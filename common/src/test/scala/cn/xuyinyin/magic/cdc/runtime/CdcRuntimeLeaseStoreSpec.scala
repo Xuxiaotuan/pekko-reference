@@ -284,6 +284,17 @@ class CdcRuntimeLeaseStoreSpec extends STSpec {
       replacement.incarnation shouldBe "new-incarnation"
     }
 
+    "must allow the same leased worker to confirm STOPPED after an UNKNOWN release" in {
+      val url    = database()
+      val leases = new CdcRuntimeLeaseStore(() => DriverManager.getConnection(url))
+      leases.initialize()
+      val worker = leases.registerWorker("worker-reused", "incarnation", "{\"snapshotSteps\":1}")
+
+      leases.releaseWorker(worker, "UNKNOWN") shouldBe true
+      leases.releaseWorker(worker, "STOPPED") shouldBe true
+      leases.registerWorker("worker-reused", "replacement", "{\"snapshotSteps\":1}").leaseEpoch shouldBe worker.leaseEpoch + 1L
+    }
+
     "must converge an expired legacy owner only when no executable work remains" in {
       val url       = database()
       val taskStore = new CdcTaskStore(() => DriverManager.getConnection(url), CdcPlatformLimits())

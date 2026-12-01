@@ -24,7 +24,7 @@ object PekkoActorImplicits {
   def receptionist(implicit context: ActorContext[_]): ActorRef[Receptionist.Command] = context.system.receptionist
 
   /**
-   * Implicit conversion for [[Receptionist.Find]].
+   * Implicit conversion for `Receptionist.Find`.
    * {{{
    *  // from
    *  receptionist ! Receptionist.Find(serviceKey, adapter)

@@ -66,9 +66,6 @@ object CalciteMysqlSqlParser {
       ))
     .toMap
 
-  // ( ˚ཫ˚ )
-  private val hackMysqlTokenMap = hackConflictToken.flatMap(x => Seq(s"`$x`" -> x, s"`${x.toUpperCase}`" -> x)).toMap
-
   val hackCalciteTokenMap: Map[String, String] = Map(" BETWEEN ASYMMETRIC " -> " BETWEEN ")
 
   /**
@@ -119,15 +116,16 @@ object CalciteMysqlSqlParser {
 
     def retrieveNode(node: SqlNode, cteAliases: Set[String] = Set.empty, inTableContext: Boolean = false): Unit = node match {
       case n: SqlWith =>
-        val newAliases = n.withList.asScala.map { case item: SqlWithItem =>
-          item.name.getSimple
+        val newAliases = n.withList.asScala.map {
+          case item: SqlWithItem => item.name.getSimple
+          case other             => throw new IllegalArgumentException(s"Unsupported CTE item: ${other.getClass.getSimpleName}")
         }.toSet
         // 处理每个CTE定义（携带叠加后的别名集合）
         n.withList.forEach { item =>
           retrieveNode(item, cteAliases ++ newAliases, inTableContext = true)
         }
         // 处理主查询体
-        retrieveNode(n.body, cteAliases ++ newAliases)
+        retrieveNode(n.body, cteAliases ++ newAliases, inTableContext = false)
 
       // 处理 CTE 定义项
       case n: SqlWithItem =>
@@ -146,8 +144,8 @@ object CalciteMysqlSqlParser {
       case n: SqlSelect =>
         // FROM进入表上下文
         retrieveNode(n.getFrom, cteAliases, inTableContext = true)
-        Option(n.getWhere).foreach(retrieveNode(_, cteAliases))
-        n.getSelectList.forEach(retrieveNode(_, cteAliases))
+        Option(n.getWhere).foreach(retrieveNode(_, cteAliases, inTableContext = false))
+        n.getSelectList.forEach(retrieveNode(_, cteAliases, inTableContext = false))
 
       // JOIN处理
       case n: SqlJoin =>
@@ -165,16 +163,16 @@ object CalciteMysqlSqlParser {
 
           case SqlKind.IN | SqlKind.EXISTS | SqlKind.SCALAR_QUERY =>
             n.getOperandList.forEach {
-              case sub: SqlSelect => retrieveNode(sub, cteAliases)
-              case other          => retrieveNode(other, cteAliases)
+              case sub: SqlSelect => retrieveNode(sub, cteAliases, inTableContext = false)
+              case other          => retrieveNode(other, cteAliases, inTableContext = false)
             }
 
           case _ =>
-            n.getOperandList.forEach(retrieveNode(_, cteAliases))
+            n.getOperandList.forEach(retrieveNode(_, cteAliases, inTableContext = false))
         }
 
       // 其他结构处理
-      case n: SqlOrderBy                      => retrieveNode(n.query, cteAliases)
+      case n: SqlOrderBy                      => retrieveNode(n.query, cteAliases, inTableContext = false)
       case n: SqlSnapshot                     => retrieveNode(n.getTableRef, cteAliases, inTableContext = true)
       case _: SqlLiteral | _: SqlDynamicParam => // 忽略字面量和参数
       case unexpected                         =>

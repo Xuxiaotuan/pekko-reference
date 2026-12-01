@@ -304,14 +304,16 @@ final class CdcRuntimeLeaseStore(open: () => Connection) {
   /**
    * Records the result of a worker shutdown without changing task evidence.
    * UNKNOWN is deliberately retained when the process or its tasks cannot be
-   * proven drained. A later registration is allowed only from STOPPED.
+   * proven drained. The same lease may later move from UNKNOWN to STOPPED
+   * after a physical release proof. A later registration is allowed only from
+   * STOPPED.
    */
   def releaseWorker(worker: WorkerLease, state: String): Boolean = {
     require(Set("STOPPED", "UNKNOWN").contains(state), "invalid worker release state")
     transaction { connection =>
       val statement = connection.prepareStatement(
         "UPDATE pekko_cdc_worker_v1 SET state=?,lease_expires_at=NULL,last_heartbeat_at=?,updated_at=?,control_revision=control_revision+1 " +
-          "WHERE worker_id=? AND incarnation=? AND worker_epoch=? AND state IN ('READY','ACTIVE','DRAINING') AND (lease_id IS NULL OR lease_id=?)")
+          "WHERE worker_id=? AND incarnation=? AND worker_epoch=? AND (state IN ('READY','ACTIVE','DRAINING') OR (state='UNKNOWN' AND ?='STOPPED')) AND (lease_id IS NULL OR lease_id=?)")
       try {
         val now = System.currentTimeMillis()
         statement.setString(1, state)
@@ -320,7 +322,8 @@ final class CdcRuntimeLeaseStore(open: () => Connection) {
         statement.setString(4, worker.workerId)
         statement.setString(5, worker.incarnation)
         statement.setLong(6, worker.leaseEpoch)
-        worker.leaseId match { case Some(value) => statement.setString(7, value); case None => statement.setObject(7, null) }
+        statement.setString(7, state)
+        worker.leaseId match { case Some(value) => statement.setString(8, value); case None => statement.setObject(8, null) }
         statement.executeUpdate() == 1
       } finally statement.close()
     }

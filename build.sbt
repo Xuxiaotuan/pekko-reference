@@ -11,6 +11,7 @@ val scalaVersion213 = "2.13.12"
 val projectVersion  = "0.1"
 val projectName     = "pekko-reference"
 val projectOrg      = "cn.xuyinyin"
+val projectMaintainer = "jia_yangchen@163.com, aka Xuxiaotuan"
 
 // Pekko 生态系统
 val pekkoVersion           = "1.1.3"
@@ -58,7 +59,6 @@ ThisBuild / fork              := true
 // ================================
 lazy val commonSettings = Seq(
   name       := projectName,
-  maintainer := "jia_yangchen@163.com, aka Xuxiaotuan",
 
   // ================================
   // Scala编译器选项 - 启用严格检查
@@ -133,6 +133,7 @@ lazy val cdcCommon = Project(id = "pekko-server", base = file("common"))
   .enablePlugins(JavaServerAppPackaging, DockerPlugin, AshScriptPlugin)
   .settings(
     commonSettings ++ Seq(
+      maintainer := projectMaintainer,
       Test / fork              := false,
       Test / parallelExecution := false,
 
@@ -284,6 +285,7 @@ lazy val cdcCommon = Project(id = "pekko-server", base = file("common"))
 // entry points and container images.
 def cdcRoleSettings(moduleName: String, entryPoint: String) = Seq(
   name                := moduleName,
+  maintainer          := projectMaintainer,
   Compile / mainClass := Some(entryPoint),
   Universal / javaOptions ++= Seq("-J-Xms256m", "-J-Xmx512m"),
   Docker / packageName := moduleName,

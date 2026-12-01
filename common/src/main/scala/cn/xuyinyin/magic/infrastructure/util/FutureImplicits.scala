@@ -26,10 +26,9 @@ object FutureImplicits {
     @throws(classOf[TimeoutException])
     @throws(classOf[InterruptedException])
     private def waitResult(timeout: Duration): T = Await.result(future, timeout)
-    private def waitResult: T                    = waitResult(Duration.Inf)
 
     /**
-     * Same as [[waitResult]]
+     * Same as `waitResult`
      */
     def sync: T                    = waitResult(Duration.Inf)
     def sync(timeout: Duration): T = waitResult(timeout)
@@ -40,10 +39,9 @@ object FutureImplicits {
      * @param timeout blocking timeout time
      */
     private def tryWaitResult(timeout: Duration): Try[T] = Try(Await.result(future, timeout))
-    private def tryWaitResult: Try[T]                    = tryWaitResult(defaultTimeout)
 
     /**
-     * Same as [[tryWaitResult]]
+     * Same as `tryWaitResult`
      */
     def trySync(timeout: Duration): Try[T] = tryWaitResult(timeout)
     def trySync: Try[T]                    = tryWaitResult(defaultTimeout)

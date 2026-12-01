@@ -13,11 +13,11 @@
       "label": "MySQL Source - xjwtest",
       "position": {"x": 100, "y": 100},
       "config": {
-        "host": "100.82.226.63",
-        "port": 31765,
-        "database": "test",
-        "username": "root",
-        "password": "asd123456",
+        "host": "${DB_HOST}",
+        "port": "${DB_PORT}",
+        "database": "${DB_NAME}",
+        "username": "${DB_USER}",
+        "password": "${DB_PASSWORD}",
         "sql": "SELECT id, name FROM xjwtest",
         "fetchSize": 1000
       }
@@ -29,12 +29,12 @@
       "label": "MySQL Sink - xjwtest1",
       "position": {"x": 400, "y": 100},
       "config": {
-        "host": "100.82.226.63",
-        "port": 31765,
-        "database": "test",
+        "host": "${DB_HOST}",
+        "port": "${DB_PORT}",
+        "database": "${DB_NAME}",
         "table": "xjwtest1",
-        "username": "root",
-        "password": "asd123456",
+        "username": "${DB_USER}",
+        "password": "${DB_PASSWORD}",
         "batchSize": 1000,
         "mode": "insert"
       }

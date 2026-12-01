@@ -17,12 +17,12 @@ echo -e "${BLUE}MySQL真实性能测试${NC}"
 echo "======================================"
 echo ""
 
-# 数据库配置
-DB_HOST="100.82.226.63"
-DB_PORT="31765"
-DB_USER="root"
-DB_PASS="asd123456"
-DB_NAME="test"
+# 数据库配置通过环境变量提供，避免把真实连接信息写入仓库。
+: "${DB_HOST:?请设置 DB_HOST}"
+: "${DB_PORT:?请设置 DB_PORT}"
+: "${DB_USER:?请设置 DB_USER}"
+: "${DB_PASSWORD:?请设置 DB_PASSWORD}"
+: "${DB_NAME:?请设置 DB_NAME}"
 
 echo -e "${YELLOW}步骤 1: 准备测试数据${NC}"
 echo "----------------------------------------"
@@ -30,7 +30,7 @@ echo "正在连接MySQL并创建测试表..."
 echo ""
 
 # 执行准备脚本
-mysql -h $DB_HOST -P $DB_PORT -u $DB_USER -p$DB_PASS $DB_NAME < .tasks/prepare-perf-test.sql
+mysql -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USER" --password="$DB_PASSWORD" "$DB_NAME" < .tasks/prepare-perf-test.sql
 
 if [ $? -eq 0 ]; then
     echo -e "${GREEN}✅ 测试表创建成功！${NC}"
@@ -42,7 +42,7 @@ fi
 
 echo -e "${YELLOW}步骤 2: 验证测试数据${NC}"
 echo "----------------------------------------"
-mysql -h $DB_HOST -P $DB_PORT -u $DB_USER -p$DB_PASS $DB_NAME -e "
+mysql -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USER" --password="$DB_PASSWORD" "$DB_NAME" -e "
 SELECT 
     'perf_test_source' AS table_name,
     COUNT(*) AS record_count
