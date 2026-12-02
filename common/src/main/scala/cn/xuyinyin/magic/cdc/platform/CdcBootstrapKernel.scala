@@ -1,7 +1,6 @@
 package cn.xuyinyin.magic.cdc.platform
 
 import cn.xuyinyin.magic.cdc.bootstrap._
-import cn.xuyinyin.magic.cdc.guardian.SnapshotGuardianWire
 import cn.xuyinyin.magic.cdc.recovery.ExecutionFailure
 import cn.xuyinyin.magic.cdc.savepoint.{CdcSavepointCoordinator, CdcSavepointHeader, CdcSavepointStore, TableCheckpointRef}
 import cn.xuyinyin.magic.connectors.mysql.source.DebeziumEngineFactory
@@ -9,7 +8,6 @@ import cn.xuyinyin.magic.connectors.mysql.source.capture._
 import org.apache.pekko.actor.typed.ActorSystem
 import spray.json._
 
-import java.sql.Connection
 import java.util.concurrent.{Executors, ThreadFactory}
 import java.util.concurrent.atomic.AtomicBoolean
 import scala.concurrent.{Await, ExecutionContext}
@@ -22,12 +20,6 @@ final class CdcBootstrapKernel(
     system: ActorSystem[_],
     observe: (String, JsObject) => Unit = (_, _) => (),
     engineFactory: DebeziumEngineFactory = DebeziumEngineFactory.real,
-    managed: Boolean = false,
-    private[cdc] val recoveryStore: Option[CdcTaskStore] = None,
-    private[cdc] val freshAttest: Option[(SnapshotGuardianWire.WorkerAttestationContext, String) => SnapshotGuardianWire.VerifiedWorkerAttestation] =
-      None,
-    private[cdc] val fenceGuardStore: Option[CdcTaskStore] = None,
-    private[cdc] val wrapSource: (String, Connection) => Connection = (_, c) => c,
     private[cdc] val savepointTasks: Option[CdcTaskStore] = None,
     private[cdc] val captureEnabled: Boolean = true)
     extends CdcPlatformKernel {
@@ -37,9 +29,6 @@ final class CdcBootstrapKernel(
   implicit private val scheduler: org.apache.pekko.actor.typed.Scheduler = system.scheduler
   private val stopping                                                   = new AtomicBoolean()
 
-  // Per-table graphs perform JDBC reads and sink commits. Keep those blocking
-  // operations off the Pekko Streams dispatcher so a locked table cannot stall
-  // another table's graph or the runtime control loop.
   private val graphBlockingExecutor = Executors.newFixedThreadPool(
     math.max(1, settings.limits.snapshotSteps + settings.limits.tailSteps),
     new ThreadFactory {
@@ -47,17 +36,14 @@ final class CdcBootstrapKernel(
     })
   private val graphBlockingEc: ExecutionContext = ExecutionContext.fromExecutorService(graphBlockingExecutor)
 
-  private val jdbcConnections = new CdcJdbcConnections(managed)
+  private val jdbcConnections     = new CdcJdbcConnections
   private val admission = new BootstrapAdmission(
     settings.limits.snapshotSteps,
     settings.limits.snapshotSteps + settings.limits.tailSteps,
     settings.limits.snapshotSteps + settings.limits.tailSteps)
-  private val tableSessionFactory =
-    new CdcTableSessionFactory(system, managed, recoveryStore, jdbcConnections, admission, graphBlockingEc, observe)
-  private val captureRegistry =
-    new CdcCaptureRegistry(settings, system, jdbcConnections, observe, engineFactory, managed, recoveryStore, fenceGuardStore, captureEnabled, stopping)
+  private val tableSessionFactory = new CdcTableSessionFactory(system, jdbcConnections, admission, graphBlockingEc, observe)
+  private val captureRegistry     = new CdcCaptureRegistry(settings, system, jdbcConnections, observe, engineFactory, captureEnabled, stopping)
   private val sessionRegistry     = new CdcTableSessionRegistry(system, settings.limits, stopping)
-  private val recoveryCoordinator = new CdcRecoveryCoordinator(system, recoveryStore, freshAttest, wrapSource, captureRegistry)
   private val savepointStore      = savepointTasks.map(s => new CdcSavepointStore(s.open))
 
   override def createSavepoint(captureId: String, savepointId: String, ownerEpoch: String): CdcSavepointHeader = synchronized {
@@ -81,14 +67,12 @@ final class CdcBootstrapKernel(
 
   def captureReleaseEvidence: Vector[(String, CaptureReleaseEvidence)] = captureRegistry.releaseEvidence
 
-  override def gcEnabled: Boolean                                      = captureRegistry.gcEnabled
-  override def gcViews: Vector[JsObject]                               = captureRegistry.gcViews
-  override def maintainGc(attempt: String, stop: () => Boolean): Unit  = captureRegistry.maintainGc(attempt, stop)
-  override def prepareManagedManifest(): String                        = captureRegistry.prepareManagedManifest()
-  override def start(): Unit                                           = captureRegistry.start()
-  override def dispatchCaptureIds: Set[String]                         = captureRegistry.dispatchCaptureIds
-  override def recoveryCaptureIds: Set[String]                         = captureRegistry.recoveryCaptureIds
-  override def admissibleTasks(pool: String): Option[Set[String]]      = sessionRegistry.admissibleTasks(pool)
+  override def gcEnabled: Boolean                                     = captureRegistry.gcEnabled
+  override def gcViews: Vector[JsObject]                              = captureRegistry.gcViews
+  override def maintainGc(attempt: String, stop: () => Boolean): Unit = captureRegistry.maintainGc(attempt, stop)
+  override def start(): Unit                                          = captureRegistry.start()
+  override def dispatchCaptureIds: Set[String]                        = captureRegistry.dispatchCaptureIds
+  override def admissibleTasks(pool: String): Option[Set[String]]     = sessionRegistry.admissibleTasks(pool)
 
   override def run(
       task: CdcTaskRequest,
@@ -107,8 +91,6 @@ final class CdcBootstrapKernel(
       sameOwner: Boolean,
       stop: () => Boolean,
       workPool: String): CdcKernelOutcome = {
-    // A parked tail needs no Journal/Actor/validation session. The immutable clean
-    // progress belongs to this runtime owner; an interrupted JVM never receives it.
     val gc        = captureRegistry.gc(task.captureId)
     val gcRequest = if (cancel) None else gc.flatMap(_.requested(id))
     if (gcRequest.isEmpty && sameOwner && !cancel && continuation.exists(_.phase == "STREAMING") && !sessionRegistry.contains(id)) {
@@ -126,8 +108,6 @@ final class CdcBootstrapKernel(
       onCreateFailure = observeFailure(id, _))
 
     try {
-      val captureSettings = settings.captures.find(_.id == task.captureId).getOrElse(throw new CdcPlatformException("CAPTURE_NOT_CONFIGURED"))
-      recoveryCoordinator.prepareSession(captureSettings, task, id, cancel, session.journal)
       if (cancel) Await.result(new BootstrapJournalAccess(session.journal).cancel(), 10.seconds)
 
       gcRequest.foreach { floor =>
@@ -147,12 +127,7 @@ final class CdcBootstrapKernel(
           }
         }
 
-      val proof = if (result.progress.phase == "STREAMING" && result.validationComplete) session.target.activation else None
-      // A STREAMING result is a durable transition, not the end of the
-      // session. Once the tail graph is materialized it still needs the same
-      // Journal actor for ACK/L progress. Releasing that actor here makes the
-      // first sink commit succeed and the following Journal persist fail,
-      // leaving the target one batch behind with no visible runtime error.
+      val proof            = if (result.progress.phase == "STREAMING" && result.validationComplete) session.target.activation else None
       val graphOwnsSession = result.progress.phase == "STREAMING" && session.graph.materializedActive
       if ((result.validationComplete && !graphOwnsSession) || result.terminal || result.paused)
         sessionRegistry.releaseSession(id, session)
@@ -160,10 +135,6 @@ final class CdcBootstrapKernel(
       CdcKernelOutcome(result.progress, result.releaseConfirmed, result.didWork, result.validationComplete, result.nextDelayMillis, proof)
     } catch {
       case e: CdcKernelDeferred =>
-        // A deferred attempt has not entered the table graph. Do not retain a
-        // Journal/graph session across the retry, otherwise a reservation or
-        // a recovery gate left by the previous owner can make every later
-        // attempt defer against the same stale session.
         try sessionRegistry.releaseSession(id, session)
         catch { case release: Throwable => release.addSuppressed(e); throw release }
         throw e

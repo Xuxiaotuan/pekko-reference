@@ -1,6 +1,6 @@
 package cn.xuyinyin.magic.connectors.mysql.source.capture
 
-import cn.xuyinyin.magic.cdc.{MySQLCdcEnvelope, MySQLCdcGroup, MySQLCdcGroupProtocol}
+import cn.xuyinyin.magic.cdc.{MySQLCdcEnvelope, MySQLCdcGroup}
 import spray.json._
 
 /** Source occurrence, not the opaque SDK resume offset or a Journal cursor. */

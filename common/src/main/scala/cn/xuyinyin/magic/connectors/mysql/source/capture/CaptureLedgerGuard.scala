@@ -1,6 +1,6 @@
 package cn.xuyinyin.magic.connectors.mysql.source.capture
 
-import java.sql.{Connection, PreparedStatement}
+import java.sql.Connection
 import java.util.Locale
 
 /** A scoped ledger guard. A trusted observer and a dedicated namespace are still required. */

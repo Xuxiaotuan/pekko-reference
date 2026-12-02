@@ -69,7 +69,7 @@ class TableGraphRegistrySpec extends AnyWordSpec with Matchers {
                   b.partitionId,
                   b.batchSequence,
                   b.batchId,
-                  cn.xuyinyin.magic.connectors.mysql.source.capture.CdcCapturedBatchWorkflowAdapter.toWorkflow(b).cursor,
+                  b.toSourceBatch.cursor,
                   b.rows.size,
                   b.rows.size)))
         },

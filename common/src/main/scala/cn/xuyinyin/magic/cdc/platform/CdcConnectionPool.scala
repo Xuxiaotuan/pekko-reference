@@ -1,6 +1,5 @@
 package cn.xuyinyin.magic.cdc.platform
 
-import cn.xuyinyin.magic.cdc.guardian.ManagedCdcJdbc
 import com.zaxxer.hikari.{HikariConfig, HikariDataSource}
 
 import java.sql.Connection
@@ -90,8 +89,6 @@ final class CdcConnectionPool(
         cfg.setIdleTimeout(defaults.idleTimeoutMs)
         cfg.setMaxLifetime(defaults.maxLifetimeMs)
         cfg.setPoolName(s"${defaults.poolNamePrefix}-$role-${Integer.toHexString(key.hashCode())}")
-        if (managed && Set("journal", "source", "target", "control").contains(role))
-          ManagedCdcJdbc.configure(cfg, role)
         new HikariDataSource(cfg)
       })
   }

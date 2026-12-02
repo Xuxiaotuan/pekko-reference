@@ -1,17 +1,22 @@
 package cn.xuyinyin.magic.connectors.mysql.source.capture
 
+import cn.xuyinyin.magic.cdc.checkpoint.{SourceBatch, SourceCursor}
 import cn.xuyinyin.magic.cdc.{MySQLCdcGroup, MySQLCdcGroupProtocol}
 import spray.json._
 
 /** Runtime-only CDC values. Persisted checkpoint types remain in their original package. */
-final case class CdcCaptureCursor(kind: String, value: String, upperBound: String)
+final case class CdcCaptureCursor(kind: String, value: String, upperBound: String) {
+  def toSourceCursor: SourceCursor = SourceCursor(kind, value, upperBound)
+}
 final case class CdcCapturedBatch(
     sourceNodeId: String,
     partitionId: String,
     batchSequence: Long,
     batchId: String,
     cursor: CdcCaptureCursor,
-    rows: Vector[String])
+    rows: Vector[String]) {
+  def toSourceBatch: SourceBatch = SourceBatch(sourceNodeId, partitionId, batchSequence, batchId, cursor.toSourceCursor, rows)
+}
 
 /** Bounded reads from L without depending on the workflow node or execution SPI. */
 final class CapturedLogReader(store: MySQLCaptureStore, database: String) {

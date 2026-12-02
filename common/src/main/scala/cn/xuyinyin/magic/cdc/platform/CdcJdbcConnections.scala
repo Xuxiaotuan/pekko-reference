@@ -1,11 +1,10 @@
 package cn.xuyinyin.magic.cdc.platform
 
 import cn.xuyinyin.magic.cdc.bootstrap.BootstrapJdbc
-import cn.xuyinyin.magic.cdc.guardian.ManagedCdcJdbc
-import java.sql.Connection
+import java.sql.{Connection, DriverManager}
 
 /** Opens the state, source and auxiliary database roles used by one capture. */
-private[platform] final class CdcJdbcConnections(managed: Boolean) {
+private[platform] final class CdcJdbcConnections {
 
   def state(capture: CdcCaptureSettings): Connection =
     open(capture.controlState.jdbcUrl, capture.controlState.username, capture.controlState.password)
@@ -23,13 +22,9 @@ private[platform] final class CdcJdbcConnections(managed: Boolean) {
   def captureLog(capture: CdcCaptureSettings): Connection =
     open(capture.controlState.jdbcUrl, capture.sdkState.username, capture.sdkState.password)
 
-  def source(capture: CdcCaptureSettings, observer: Boolean = false, controller: Boolean = false): Connection = {
-    require(!(observer && controller), "source roles are mutually exclusive")
+  def source(capture: CdcCaptureSettings, observer: Boolean = false): Connection = {
     val (username, password) =
-      if (controller) (
-        capture.sourceControllerUsername.getOrElse(throw new IllegalStateException("source controller missing")),
-        capture.sourceControllerPassword.getOrElse(throw new IllegalStateException("source controller password missing")))
-      else if (observer) (
+      if (observer) (
         capture.sourceObserverUsername.getOrElse(capture.source.username),
         capture.sourceObserverPassword.getOrElse(capture.source.password))
       else (capture.source.username, capture.source.password)
@@ -37,8 +32,7 @@ private[platform] final class CdcJdbcConnections(managed: Boolean) {
     open(
       s"jdbc:mysql://${capture.source.host}:${capture.source.port}/${capture.source.database}?useSSL=false&allowPublicKeyRetrieval=true&connectionTimeZone=UTC&connectTimeout=5000&socketTimeout=5000",
       username,
-      password,
-      role = "source")
+      password)
   }
 
   def requireStateIdentity(capture: CdcCaptureSettings): Unit = {
@@ -48,6 +42,6 @@ private[platform] final class CdcJdbcConnections(managed: Boolean) {
     }
   }
 
-  private def open(url: String, username: String, password: String, role: String = "control"): Connection =
-    ManagedCdcJdbc.open(CdcJdbc.withTimeouts(url), username, password, role, managed)
+  private def open(url: String, username: String, password: String): Connection =
+    DriverManager.getConnection(CdcJdbc.withTimeouts(url), username, password)
 }

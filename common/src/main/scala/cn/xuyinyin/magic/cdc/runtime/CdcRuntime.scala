@@ -1,7 +1,6 @@
 package cn.xuyinyin.magic.cdc.runtime
 
 import cn.xuyinyin.magic.api.http.routes.CdcTaskRoutes
-import cn.xuyinyin.magic.cdc.guardian.{ManagedCdcJdbc, SnapshotOwnerBootstrap}
 import cn.xuyinyin.magic.cdc.platform.{CdcPlatformExtension, CdcPlatformRuntime, CdcPlatformSettings, CdcTaskService}
 import com.typesafe.config.{Config, ConfigFactory}
 import com.typesafe.scalalogging.Logger
@@ -71,30 +70,15 @@ object CdcRuntime {
   }
 
   def start(config: Config): Future[Running] = {
-    val settings   = CdcPlatformSettings.load(config).getOrElse(throw new IllegalArgumentException("CDC platform must be enabled"))
-    val managed    = config.hasPath("pekko.cdc-standalone.managed-worker") && config.getBoolean("pekko.cdc-standalone.managed-worker")
-    val supervised = config.hasPath("pekko.workflow.snapshot-ha.supervisor-config")
-    val haEnabled  = config.hasPath("pekko.workflow.snapshot-ha.enabled") && config.getBoolean("pekko.workflow.snapshot-ha.enabled")
-    require(if (managed) supervised && haEnabled else !supervised && !haEnabled, "CDC managed startup requires an explicit supervisor launch")
-    if (settings.captures.exists(_.sourceFenceV2))
-      require(managed && supervised && haEnabled, "source fence v2 requires managed supervisor and guardian control")
-    // Managed standalone may use source fencing. Supervisor/guardian
-    // configuration remains mandatory and startup fails closed when its
-    // identity or release proof is unavailable.
+    CdcPlatformSettings.load(config).getOrElse(throw new IllegalArgumentException("CDC platform must be enabled"))
     val (host, port) = httpAddress(config)
     val grace        = config.getDuration("http.shutdown-grace").toMillis.millis
     val phase        = config.getDuration("pekko.coordinated-shutdown.phases.service-requests-done.timeout").toMillis.millis
     require(grace.length > 0 && grace < phase, "HTTP shutdown grace must be less than the coordinated shutdown timeout")
-    // A local actor provider starts no cluster, sharding, scheduler, or frontend.
-    // All other settings, including journal and serialization, remain unchanged.
-    val prepared = if (managed) SnapshotOwnerBootstrap.prepare(config) else config
-    val local    = standaloneConfig(prepared)
+    val local    = standaloneConfig(config)
     val stopWait = shutdownWait(local)
-    val system =
-      try ActorSystem[Nothing](Behaviors.empty, config.getString("pekko.pekko-sys"), local)
-      catch { case NonFatal(error) => if (managed) ManagedCdcJdbc.context.foreach(_.close()); throw error }
-    implicit val ec: ExecutionContext = system.executionContext
-    if (managed) system.whenTerminated.onComplete(_ => ManagedCdcJdbc.context.foreach(_.close()))(ExecutionContext.parasitic)
+    val system   = ActorSystem[Nothing](Behaviors.empty, config.getString("pekko.pekko-sys"), local)
+    implicit val ec: ExecutionContext                      = system.executionContext
     implicit val classic: org.apache.pekko.actor.ActorSystem = system.classicSystem
     try {
       val service = CdcPlatformExtension(system).service.getOrElse(throw new IllegalStateException("CDC platform unavailable"))

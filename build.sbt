@@ -229,7 +229,6 @@ lazy val cdcCommon = Project(id = "pekko-server", base = file("common"))
       // ================================
       // Only the historical Slick examples/tests use this connector; JDBC persistence supplies Slick core.
       "org.apache.pekko" %% "pekko-connectors-slick" % pekkoConnectorsVer % Test,
-      "org.apache.pekko" %% "pekko-connectors-kafka" % pekkoConnectorsVer,
 
       // ================================
       // MySQL连接器依赖
@@ -251,13 +250,6 @@ lazy val cdcCommon = Project(id = "pekko-server", base = file("common"))
       "com.fasterxml.jackson.core"    % "jackson-core"         % jacksonVersion,
       "com.fasterxml.jackson.core"    % "jackson-annotations"  % jacksonAnnotationsVersion,
       "com.fasterxml.jackson.module" %% "jackson-module-scala" % jacksonVersion,
-
-      // ================================
-      // 监控和指标 - Prometheus
-      // ================================
-      "io.prometheus" % "simpleclient"         % prometheusVersion,
-      "io.prometheus" % "simpleclient_hotspot" % prometheusVersion,
-      "io.prometheus" % "simpleclient_common"  % prometheusVersion,
 
       // ================================
       // SQL解析 - Apache Calcite (仅测试范围，不打入生产镜像)

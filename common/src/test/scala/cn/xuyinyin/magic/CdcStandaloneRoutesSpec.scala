@@ -60,14 +60,8 @@ class CdcStandaloneRoutesSpec extends AnyWordSpecLike with Matchers with Scalate
     pekko.cdc-standalone.http.port=0
   """)
   "Standalone CDC routes" should {
-    "reject disabled, managed, and v2 configurations before opening resources" in {
+    "reject disabled configurations before opening resources" in {
       intercept[IllegalArgumentException](CdcRuntime.start(ConfigFactory.empty()))
-      intercept[IllegalArgumentException](
-        CdcRuntime.start(ConfigFactory.parseString("pekko.cdc-standalone.managed-worker=true").withFallback(platform())))
-      intercept[IllegalArgumentException](
-        CdcRuntime.start(ConfigFactory.parseString("pekko.workflow.snapshot-ha.enabled=true").withFallback(platform())))
-      intercept[IllegalArgumentException](
-        CdcRuntime.start(platform(",source-fence-v2=true,source-observer-username=observer,source-observer-password=observer")))
     }
     "require an explicit loopback management endpoint" in {
       CdcRuntime.httpAddress(ConfigFactory.parseString("pekko.cdc-standalone.http.port=0")) shouldBe ("127.0.0.1" -> 0)

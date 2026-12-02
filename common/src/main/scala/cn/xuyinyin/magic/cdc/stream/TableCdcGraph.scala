@@ -4,7 +4,7 @@ import cn.xuyinyin.magic.cdc.bootstrap.{BootstrapJournal, BootstrapJournalAccess
 import cn.xuyinyin.magic.cdc.checkpoint.{AlreadyCommitted, BatchCheckpoint, BatchCommitResult, Committed}
 import cn.xuyinyin.magic.cdc.schema.TableGraphSchemaEvolver
 import cn.xuyinyin.magic.connectors.mysql.sink.{MySQLCdcApplyConfig, MySQLCdcApplyEngine}
-import cn.xuyinyin.magic.connectors.mysql.source.capture.{CdcCapturedBatch, CdcCapturedBatchWorkflowAdapter}
+import cn.xuyinyin.magic.connectors.mysql.source.capture.CdcCapturedBatch
 import org.apache.pekko.{Done, NotUsed}
 import org.apache.pekko.stream.{KillSwitches, Materializer, UniqueKillSwitch}
 import org.apache.pekko.stream.scaladsl.{Keep, Sink, Source}
@@ -130,7 +130,7 @@ final class MySQLTableGraphSink(config: MySQLCdcApplyConfig) extends TableGraphS
       executionId: String,
       batch: CdcCapturedBatch
     )(implicit ec: ExecutionContext): Future[BatchCommitResult] =
-    engine.commitBatchConfigured(config, subscriptionId, executionId, CdcCapturedBatchWorkflowAdapter.toWorkflow(batch), batch.rows, _ => ())
+    engine.commitBatchConfigured(config, subscriptionId, executionId, batch.toSourceBatch, batch.rows, _ => ())
 }
 
 /** Adapter that keeps the existing EventSourcedBehavior and its CAS protocol. */

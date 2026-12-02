@@ -1,9 +1,7 @@
 package cn.xuyinyin.magic.cdc.platform
 
-import cn.xuyinyin.magic.cdc.MySQLCdcGroup
 import cn.xuyinyin.magic.cdc.bootstrap.{BootstrapJdbc, BootstrapProgress}
 import cn.xuyinyin.magic.cdc.runtime.{CdcRuntimeLeaseStore, TaskLease, TaskProgressSnapshot, WorkerLease}
-import cn.xuyinyin.magic.connectors.mysql.source.capture.CaptureFenceBinding
 
 import java.sql.Connection
 import java.util.UUID
@@ -17,81 +15,10 @@ private[platform] final class CdcTaskGrantStore(
     limits: CdcPlatformLimits,
     requireCaptureReadiness: Boolean,
     owner: Connection => Map[String, String],
-    managedOn: (Connection, String) => Option[CdcManagedOwner],
     row: (Connection, String, Boolean) => Option[CdcTaskRecord],
     record: Map[String, String] => CdcTaskRecord,
-    permit: Map[String, String] => CdcBRecoveryPermit,
-    fenceBinding: Map[String, String] => CaptureFenceBinding,
     syncCaptureSubscription: (Connection, String, Long) => Unit) {
   import jdbc._
-
-  /** Admit only the claimed v2 recovery task while its capture reader is paused. */
-  def claimFenceRecovery(attempt: String, captures: Set[String], now: Long): Option[CdcTaskGrant] =
-    claimFenceRecoveryInternal(attempt, captures, now, None).map(_._1)
-
-  def claimFenceRecoveryWithLease(
-      attempt: String,
-      captures: Set[String],
-      now: Long,
-      worker: WorkerLease,
-      leases: CdcRuntimeLeaseStore): Option[(CdcTaskGrant, TaskLease)] =
-    claimFenceRecoveryInternal(attempt, captures, now, Some(worker -> leases)).collect { case (grant, Some(lease)) => grant -> lease }
-
-  private def claimFenceRecoveryInternal(
-      attempt: String,
-      captures: Set[String],
-      now: Long,
-      lease: Option[(WorkerLease, CdcRuntimeLeaseStore)]): Option[(CdcTaskGrant, Option[TaskLease])] = transaction { c =>
-    val o = owner(c)
-    if (o("status") != "ACTIVE" || o("owner_attempt") != attempt || managedOn(c, attempt).isEmpty || captures.isEmpty) None
-    else {
-      val count = query(c, "SELECT COUNT(*) AS n FROM pekko_cdc_grants_v1 WHERE pool='SNAPSHOT' AND status IN ('ACTIVE','UNKNOWN')").head("n").toInt
-      if (count >= limits.snapshotSteps) None
-      else {
-        val permits =
-          query(c, "SELECT * FROM pekko_cdc_b_recovery_v1 WHERE claimed_by=? AND proof_version=2 ORDER BY task_id LIMIT 2 FOR UPDATE", attempt)
-        require(permits.size <= 1, "multiple fenced recoveries require separate admission")
-        permits.headOption.map(permit).filter(p => captures(p.captureId)).flatMap { p =>
-          val fences = query(c, "SELECT * FROM pekko_cdc_b_fence_v2 WHERE permit_id=? FOR UPDATE", p.id)
-          require(fences.size == 1, "source fence evidence missing")
-          val f = fenceBinding(fences.head)
-          require(
-            f.table == p.table && f.generation == p.generation && f.action == "SUBSCRIBE" && f.operation == MySQLCdcGroup.hash(
-              p.captureId + "|B|" + p.taskId),
-            "source fence evidence mismatch")
-          if (p.consumed)
-            require(
-              query(c, "SELECT 1 FROM pekko_cdc_b_receipt_v2 WHERE permit_id=? AND task_id=? AND owner_attempt=?", p.id, p.taskId, attempt).size == 1,
-              "consumed recovery receipt missing")
-          val released = query(c, "SELECT 1 FROM pekko_cdc_b_release_v2 WHERE permit_id=?", p.id).nonEmpty
-          row(c, p.taskId, true)
-            .filter(t =>
-              !released && t.view.captureId == p.captureId && t.view.desiredState == "RUNNING" &&
-                t.grantId.isEmpty && t.workPool == "SNAPSHOT" && t.dueAt <= now && !Set("PAUSED", "CANCELED")(t.view.phase))
-            .flatMap { task =>
-              val eligible = query(c, "SELECT 1 FROM pekko_cdc_tasks_v1 WHERE task_id=? AND schedulable=TRUE", task.view.taskId).nonEmpty
-              if (!eligible) None
-              else {
-                val taskLease = lease.flatMap { case (worker, store) => store.claimTaskOn(c, worker, task.view.taskId, task.view.captureId) }
-                if (lease.nonEmpty && taskLease.isEmpty) None
-                else {
-                  val id = UUID.randomUUID().toString
-                  update(c, "INSERT INTO pekko_cdc_grants_v1 VALUES(?,?,?,?,'ACTIVE',?,NULL)", id, task.view.taskId, attempt, "SNAPSHOT", now)
-                  update(
-                    c,
-                    "UPDATE pekko_cdc_tasks_v1 SET grant_id=?,grant_owner=?,release_status='IN_USE',runtime_health='WORKING',observed_at=?,schedulable=FALSE WHERE task_id=?",
-                    id,
-                    attempt,
-                    now,
-                    task.view.taskId)
-                  Some(CdcTaskGrant(id, attempt, "SNAPSHOT", row(c, task.view.taskId, false).get) -> taskLease)
-                }
-              }
-            }
-        }
-      }
-    }
-  }
 
   def claim(attempt: String, pool: String, ready: Set[String], now: Long, onlyTasks: Option[Set[String]] = None): Option[CdcTaskGrant] =
     claimInternal(attempt, pool, ready, now, onlyTasks, None).map(_._1)
@@ -328,7 +255,7 @@ private[platform] final class CdcTaskGrantStore(
   }
 
   def finishUnknown(grant: CdcTaskGrant, code: String, now: Long, taskLease: Option[TaskLease] = None): Unit = transaction { c =>
-    val current = owner(c)
+    owner(c)
     requireGrant(c, grant)
     update(c, "UPDATE pekko_cdc_grants_v1 SET status='UNKNOWN' WHERE grant_id=?", grant.id)
     update(
@@ -340,8 +267,6 @@ private[platform] final class CdcTaskGrantStore(
     taskLease.foreach(lease =>
       updateTaskLease(c, lease, TaskProgressSnapshot(lease.lastLSeq, lease.lastJournalRevision, lease.lastTargetBatch), "UNKNOWN"))
     syncCaptureSubscription(c, grant.task.view.taskId, now)
-    if (current("owner_attempt") == grant.owner && managedOn(c, grant.owner).nonEmpty)
-      update(c, "UPDATE pekko_cdc_owner_v1 SET status='UNKNOWN',updated_at=? WHERE platform_id='default'", now)
   }
 
   private def updateTaskLease(c: Connection, lease: TaskLease, progress: TaskProgressSnapshot, state: String): Unit = {

@@ -24,7 +24,6 @@ trait CdcPlatformKernel {
   def gcEnabled: Boolean                                   = false
   def gcViews: Vector[spray.json.JsObject]                 = Vector.empty
   def maintainGc(owner: String, stop: () => Boolean): Unit = ()
-  def prepareManagedManifest(): String                     = throw new IllegalStateException("managed resource manifest unavailable")
   def start(): Unit
   def captures: Vector[CdcCaptureView]
   def run(
@@ -49,8 +48,6 @@ trait CdcPlatformKernel {
   def admissibleTasks(pool: String): Option[Set[String]] = None
   def dispatchCaptureIds: Set[String]                    = Set.empty
 
-  /** Captures whose readers are paused solely to resume a claimed v2 permit. */
-  def recoveryCaptureIds: Set[String] = Set.empty
   def createSavepoint(captureId: String, savepointId: String, ownerEpoch: String): CdcSavepointHeader =
     throw new CdcPlatformException("SAVEPOINT_UNAVAILABLE")
   def restoreSavepoint(savepointId: String): Option[(CdcSavepointHeader, Vector[TableCheckpointRef])] =
@@ -64,9 +61,6 @@ final class CdcPlatformRuntime(
     val limits: CdcPlatformLimits,
     polling: Boolean = true,
     pollIntervalMillis: Long = 100L,
-    private[cdc] val managedOwner: Option[CdcManagedOwner] = None,
-    private[cdc] val recoverManaged: () => Unit = () => (),
-    private[cdc] val guardianCheck: () => Unit = () => (),
     private[cdc] val runtimeLeases: Option[CdcRuntimeLeaseStore] = None)
     extends CdcTaskService with WorkerRuntimeControl {
   val runtimeAttemptId: String = UUID.randomUUID().toString
@@ -78,19 +72,15 @@ final class CdcPlatformRuntime(
   private val gcWorker              = if (kernel.gcEnabled) Some(Executors.newSingleThreadExecutor(threads("gc"))) else None
   private val gcBusy                = new AtomicBoolean()
   private val clock                 = Executors.newSingleThreadScheduledExecutor(threads("clock"))
-  private val guardianClock         = if (managedOwner.nonEmpty) Some(Executors.newSingleThreadScheduledExecutor(threads("guardian"))) else None
   private val workerHeartbeatClock  = runtimeLeases.map(_ => Executors.newSingleThreadScheduledExecutor(threads("worker-heartbeat")))
   private val controlEc             = ExecutionContext.fromExecutorService(controls)
   private val workerEc              = ExecutionContext.fromExecutorService(workers)
   private val active                = new AtomicInteger(); private val pending = new AtomicInteger(); private val ticking      = new AtomicBoolean()
   private val stopping              = new AtomicBoolean(); private val stopped = new AtomicBoolean(); private val closingCheck = new AtomicBoolean()
-  // Serialize the stop transition with grant acquisition. Without this small
-  // critical section a poll can claim a tail grant just after shutdown starts.
   private val admissionLock         = new AnyRef
   private val logger                = org.slf4j.LoggerFactory.getLogger(getClass)
   private val markingStartupFailure = new AtomicBoolean()
   private val startupFailedFlag     = new AtomicBoolean()
-  private val guardianLost          = new AtomicBoolean()
   private val workerRuntime = runtimeLeases.map(leases =>
     new CdcWorkerRuntime(
       leases,
@@ -113,31 +103,18 @@ final class CdcPlatformRuntime(
   private val stopRequested                   = Promise[Boolean]()
   private def now                             = System.currentTimeMillis()
   private def startOwner(): Unit = {
-    var exhausted = false
-    val recoveryProven = if (managedOwner.nonEmpty) try { guardianCheck(); recoverManaged(); guardianCheck(); true }
-    catch {
-      case e: CdcPlatformException if e.code == "AUTOMATIC_RECOVERY_EXHAUSTED" => exhausted = true; false
-      case NonFatal(e) => org.slf4j.LoggerFactory.getLogger(getClass).warn("CDC managed recovery remains paused ({})", e.getClass.getName); false
-    }
-    else true
-    if (!recoveryProven) {
-      recoveryPending = !exhausted; nextRecoveryNanos = System.nanoTime() + 1000000000L; ownerState = "UNKNOWN";
-      reason = Some(if (exhausted) "AUTOMATIC_RECOVERY_EXHAUSTED" else "OWNER_RELEASE_UNPROVEN")
-    } else if (!stopping.get() && {
+    if (!stopping.get() && {
         runtimeLeases.foreach(_.recoverExpiredOwner(now))
         runtimeLeases.foreach(_.requeueAuditedUnknownTasks(now))
-        store.beginOwner(runtimeAttemptId, now, managedOwner)
+        store.beginOwner(runtimeAttemptId, now)
       }) {
       logger.info("CDC owner admission granted attempt={} persisted={}", runtimeAttemptId, store.ownerAttempt.map(_._1).getOrElse("none"))
       recoveryPending = false
       ownerGranted = true
       workerRuntime.foreach(_.registerCurrent())
       if (!stopping.get()) {
-        if (managedOwner.nonEmpty) { store.recordManagedManifest(runtimeAttemptId, kernel.prepareManagedManifest(), now); guardianCheck() }
-        if (!stopping.get() && !guardianLost.get()) {
-          kernel.start()
-          if (!stopping.get() && !guardianLost.get()) ownerState = "ACTIVE"
-        }
+        kernel.start()
+        if (!stopping.get()) ownerState = "ACTIVE"
       }
     } else {
       logger.warn(
@@ -160,11 +137,10 @@ final class CdcPlatformRuntime(
   private def startupFailed(e: Throwable): Unit = {
     logger.warn("CDC runtime startup failed; release status will remain conservative", e)
     startupFailedFlag.set(true)
-    recoveryPending = false; startupFailurePending = managedOwner.nonEmpty
-    ownerState = if (startupFailurePending) "UNKNOWN" else "FAILED";
-    reason = Some(if (startupFailurePending) "RELEASE_UNKNOWN" else "STORAGE_UNAVAILABLE")
+    recoveryPending = false; startupFailurePending = false
+    ownerState = "FAILED"
+    reason = Some("STORAGE_UNAVAILABLE")
     initialized.tryFailure(new CdcPlatformException("STORAGE_UNAVAILABLE"))
-    // A partially started Reader must stop before any potentially blocking database read.
     stopRuntime()
     markStartupFailure()
   }
@@ -173,26 +149,6 @@ final class CdcPlatformRuntime(
       Some(clock
         .scheduleWithFixedDelay(new Runnable { def run(): Unit = { pollNow(); () } }, pollIntervalMillis, pollIntervalMillis, TimeUnit.MILLISECONDS))
     else None
-  // Safety checks are independent of scheduling and of both control threads, even with polling disabled.
-  guardianClock.foreach(
-    _.scheduleWithFixedDelay(
-      new Runnable {
-        def run(): Unit = {
-          if (!stopping.get())
-            try guardianCheck()
-            catch {
-              case NonFatal(_) =>
-                if (guardianLost.compareAndSet(false, true)) {
-                  startupFailedFlag.set(true); startupFailurePending = true; recoveryPending = false
-                  ownerState = "UNKNOWN"; reason = Some("GUARDIAN_UNAVAILABLE")
-                  stopRuntime()
-                }
-            }
-        }
-      },
-      100L,
-      1000L,
-      TimeUnit.MILLISECONDS))
   workerHeartbeatClock.foreach(
     _.scheduleWithFixedDelay(
       new Runnable {
@@ -312,7 +268,7 @@ final class CdcPlatformRuntime(
       io {
         workEntered.set(true)
         if (!stopping.get() && gcWorker.nonEmpty && gcBusy.compareAndSet(false, true)) {
-          Future(kernel.maintainGc(runtimeAttemptId, () => stopping.get() || guardianLost.get()))(ExecutionContext.fromExecutorService(gcWorker.get))
+          Future(kernel.maintainGc(runtimeAttemptId, () => stopping.get()))(ExecutionContext.fromExecutorService(gcWorker.get))
             .onComplete { r =>
               r.failed.foreach { e =>
                 if (!ExecutionFailure.from(e, "gc-maintenance").releaseConfirmed) {
@@ -335,7 +291,7 @@ final class CdcPlatformRuntime(
           if (dispatched.nonEmpty) dispatched
           else kernel.captures.filter(c => c.readiness == "ADMISSION_READY" && c.runtimeHealth == "HEALTHY").map(_.captureId).toSet
         }
-        def launch(g: CdcTaskGrant, preclaimed: Option[TaskLease] = None): Unit = {
+        def launch(g: CdcTaskGrant, preclaimed: Option[TaskLease]): Unit = {
           logger.info("CDC task grant claimed task={} grant={} pool={} owner={} phase={} dueAt={}",
             g.task.view.taskId, g.id, g.pool, runtimeAttemptId, g.task.view.phase, g.task.dueAt)
           val lease = preclaimed.orElse(workerRuntime.flatMap { runtime =>
@@ -348,7 +304,7 @@ final class CdcPlatformRuntime(
             lease.foreach(value => workerRuntime.foreach(_.track(value)))
             active.incrementAndGet()
             Future {
-              if (stopping.get() || guardianLost.get()) throw new CdcKernelDeferred
+              if (stopping.get()) throw new CdcKernelDeferred
               val current                   = store.getRecord(g.task.view.taskId).get
               val (continuation, sameOwner) = store.continuationWithProvenance(g)
               val out = kernel.runWithContinuation(
@@ -375,25 +331,13 @@ final class CdcPlatformRuntime(
               } else {
                 unknownTaskLeases.synchronized(unknownTaskLeases += g.id)
                 store.finishUnknown(g, ExecutionFailure.ReleaseUnknown, now)
-                if (managedOwner.nonEmpty) { ownerState = "UNKNOWN"; reason = Some("RELEASE_UNKNOWN") }
               }
             }(workerEc).onComplete { result =>
               result match {
                 case Failure(_: CdcKernelDeferred) =>
                   logger.warn("CDC task deferred before execution task={} owner={}", g.task.view.taskId, runtimeAttemptId)
                   try {
-                    // A bounded validation deferral is safe only while this
-                    // owner still controls the runtime. Once stop or guardian
-                    // loss has started, leaving the grant ACTIVE would make a
-                    // replacement owner wait forever. Persist the conservative
-                    // UNKNOWN result so the next owner can audit and replay it.
-                    if (stopping.get() && !guardianLost.get())
-                      // The kernel deferred before entering the graph after a
-                      // planned stop. No target or source operation started,
-                      // so this grant has a confirmed release and must not
-                      // poison a normal restart with UNKNOWN.
-                      store.finishPlannedStop(g, now, lease)
-                    else if (guardianLost.get()) store.finishUnknown(g, ExecutionFailure.ReleaseUnknown, now, lease)
+                    if (stopping.get()) store.finishPlannedStop(g, now, lease)
                     else store.defer(g, limits.tailDelayMillis, now, lease)
                   }
                   catch { case NonFatal(_) => ownerState = "UNKNOWN"; reason = Some("STORAGE_UNAVAILABLE") }
@@ -401,10 +345,7 @@ final class CdcPlatformRuntime(
                   val failure = ExecutionFailure.from(e, "cdc-step")
                   try {
                     if (failure.releaseConfirmed) store.finishFailureReleased(g, failure.code, now, lease)
-                    else {
-                      store.finishUnknown(g, failure.code, now, lease);
-                      if (managedOwner.nonEmpty) { ownerState = "UNKNOWN"; reason = Some("RELEASE_UNKNOWN") }
-                    }
+                    else store.finishUnknown(g, failure.code, now, lease)
                   } catch { case NonFatal(_) => ownerState = "UNKNOWN"; reason = Some("STORAGE_UNAVAILABLE") }
                 case _ => ()
               }
@@ -417,23 +358,6 @@ final class CdcPlatformRuntime(
             }(ExecutionContext.parasitic)
           }
         }
-        if (!stopping.get() && managedOwner.nonEmpty)
-          runtimeLeases match {
-            case Some(leases) =>
-              workerRuntime
-                .flatMap(_.currentWorker)
-                .flatMap { worker =>
-                  admissionLock.synchronized {
-                    if (stopping.get()) None
-                    else store.claimFenceRecoveryWithLease(runtimeAttemptId, kernel.recoveryCaptureIds, now, worker, leases)
-                  }
-                }
-                .foreach { case (grant, lease) => launch(grant, Some(lease)) }
-            case None =>
-              admissionLock.synchronized {
-                if (!stopping.get()) store.claimFenceRecovery(runtimeAttemptId, kernel.recoveryCaptureIds, now).foreach(g => launch(g))
-              }
-          }
         for (pool <- Vector("TAIL", "SNAPSHOT")) {
           val maximum = if (pool == "TAIL") limits.tailSteps else limits.snapshotSteps
           var left    = maximum; var more = true
@@ -489,11 +413,10 @@ final class CdcPlatformRuntime(
         ownerState,
         reason.getOrElse("none"),
         active.get(),
-        guardianLost.get())
-      guardianClock.foreach(_.shutdown()); schedule.foreach(_.cancel(false))
+        false)
+      schedule.foreach(_.cancel(false))
       workerHeartbeatClock.foreach(_.shutdown())
-      if (guardianLost.get()) { ownerState = "UNKNOWN"; reason = Some("GUARDIAN_UNAVAILABLE") }
-      else ownerState = "STOPPING"
+      ownerState = "STOPPING"
       try kernel.requestStop()
       catch { case NonFatal(_) => startupFailedFlag.set(true) }
       clock.schedule(

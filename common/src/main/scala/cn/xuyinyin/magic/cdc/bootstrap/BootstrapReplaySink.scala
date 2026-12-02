@@ -2,7 +2,7 @@ package cn.xuyinyin.magic.cdc.bootstrap
 
 import cn.xuyinyin.magic.connectors.mysql.sink.{MySQLCdcApplyConfig, MySQLCdcApplyEngine}
 import cn.xuyinyin.magic.cdc.{MySQLCdcGroup, MySQLCdcGroupProtocol}
-import cn.xuyinyin.magic.connectors.mysql.source.capture.{CdcCapturedBatch, CdcCapturedBatchWorkflowAdapter}
+import cn.xuyinyin.magic.connectors.mysql.source.capture.CdcCapturedBatch
 import cn.xuyinyin.magic.cdc.checkpoint.{BatchCommitResult, SourceBatch}
 import cn.xuyinyin.magic.cdc.recovery.{CdcExecutionException, ExecutionFailure}
 import java.sql.{Connection, DriverManager}
@@ -24,7 +24,7 @@ final class BootstrapReplaySink(open: MySQLCdcApplyConfig => Connection = Bootst
         batch: CdcCapturedBatch,
         log: String => Unit
       )(implicit ec: ExecutionContext): Future[Unit] =
-      commitBatchConfigured(config, subscriptionId, executionId, CdcCapturedBatchWorkflowAdapter.toWorkflow(batch), batch.rows, log).map(_ => ())
+      commitBatchConfigured(config, subscriptionId, executionId, batch.toSourceBatch, batch.rows, log).map(_ => ())
   }
   private[magic] def commitBatchConfigured(
       config: MySQLCdcApplyConfig,
