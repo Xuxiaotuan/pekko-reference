@@ -27,37 +27,71 @@ trait TableGraphGcPublisher {
   private[magic] def publishGcCheckpoint(retention: cn.xuyinyin.magic.connectors.mysql.source.capture.CaptureGcRetention): String
 }
 
+/** Explicit execution mode replacing the dual-Option (lifecycle, graph) representation. */
+private sealed trait TableGraphMode
+private object TableGraphMode {
+  final case class SnapshotOnly(lifecycle: TableGraphLifecycle)                            extends TableGraphMode
+  final case class SnapshotWithTail(lifecycle: TableGraphLifecycle, graph: TableCdcGraph)  extends TableGraphMode
+  final case class GraphOnly(graph: TableCdcGraph)                                         extends TableGraphMode
+}
+
 /** Owns the lifecycle decision and the optional materialized stream. */
-private final class TableGraphController(
-    lifecycle: Option[TableGraphLifecycle],
-    graph: Option[TableCdcGraph]) {
+private final class TableGraphController(mode: TableGraphMode) {
 
   private val materialized = new AtomicReference[Option[TableGraphMaterialized]](None)
 
-  def gcPublisher: TableGraphGcPublisher =
-    lifecycle.flatMap(_.gcPublisher).getOrElse(throw new IllegalStateException("GC publisher is unavailable for a materialized table graph"))
+  private def requireLifecycle: TableGraphLifecycle = mode match {
+    case TableGraphMode.SnapshotOnly(lifecycle)        => lifecycle
+    case TableGraphMode.SnapshotWithTail(lifecycle, _) => lifecycle
+    case TableGraphMode.GraphOnly(_)                   => throw new IllegalStateException("table graph lifecycle is unavailable")
+  }
 
-  def state: BootstrapProgress =
-    lifecycle.map(_.state).getOrElse(throw new IllegalStateException("table graph state is unavailable"))
+  private def requireGraph: TableCdcGraph = mode match {
+    case TableGraphMode.SnapshotWithTail(_, graph) => graph
+    case TableGraphMode.GraphOnly(graph)           => graph
+    case TableGraphMode.SnapshotOnly(_)            => throw new IllegalStateException("materialized table graph is unavailable for bootstrap runtime")
+  }
+
+  def gcPublisher: TableGraphGcPublisher = mode match {
+    case TableGraphMode.SnapshotOnly(lifecycle) =>
+      lifecycle.gcPublisher.getOrElse(throw new IllegalStateException("GC publisher is unavailable for a materialized table graph"))
+    case TableGraphMode.SnapshotWithTail(lifecycle, _) =>
+      lifecycle.gcPublisher.getOrElse(throw new IllegalStateException("GC publisher is unavailable for a materialized table graph"))
+    case TableGraphMode.GraphOnly(_) =>
+      throw new IllegalStateException("GC publisher is unavailable for a materialized table graph")
+  }
+
+  def state: BootstrapProgress = mode match {
+    case TableGraphMode.SnapshotOnly(lifecycle)        => lifecycle.state
+    case TableGraphMode.SnapshotWithTail(lifecycle, _) => lifecycle.state
+    case TableGraphMode.GraphOnly(_)                   => throw new IllegalStateException("table graph state is unavailable")
+  }
 
   def step(stop: () => Boolean, continuation: Option[BootstrapProgress]): BootstrapStepResult = {
     implicit val graphEc: ExecutionContext = ExecutionContext.parasitic
-    val activeLifecycle                   = lifecycle.getOrElse(throw new IllegalStateException("table graph lifecycle is unavailable"))
-
-    if (streamingGraphShouldRun(activeLifecycle)) runStreamingStep(activeLifecycle, stop)
-    else {
-      stopForLifecycleBoundary(activeLifecycle, stop)
-      activeLifecycle.step(stop, continuation)
+    mode match {
+      case TableGraphMode.SnapshotWithTail(lifecycle, graph) if lifecycle.state.phase == "STREAMING" && !lifecycle.gcCheckpointRequested =>
+        runStreamingStep(lifecycle, graph, stop)
+      case TableGraphMode.SnapshotWithTail(lifecycle, _) =>
+        stopForLifecycleBoundary(lifecycle, stop)
+        lifecycle.step(stop, continuation)
+      case TableGraphMode.SnapshotOnly(lifecycle) =>
+        stopForLifecycleBoundary(lifecycle, stop)
+        lifecycle.step(stop, continuation)
+      case TableGraphMode.GraphOnly(_) =>
+        throw new IllegalStateException("table graph lifecycle is unavailable")
     }
   }
 
-  def run(stop: () => Boolean): Unit =
-    lifecycle.getOrElse(throw new IllegalStateException("table graph lifecycle is unavailable")).run(stop)
+  def run(stop: () => Boolean): Unit = requireLifecycle.run(stop)
 
-  def requestGcCheckpoint(): Unit =
-    lifecycle.getOrElse(throw new IllegalStateException("table graph lifecycle is unavailable")).requestGcCheckpoint()
+  def requestGcCheckpoint(): Unit = requireLifecycle.requestGcCheckpoint()
 
-  def gcCheckpointRequested: Boolean = lifecycle.exists(_.gcCheckpointRequested)
+  def gcCheckpointRequested: Boolean = mode match {
+    case TableGraphMode.SnapshotOnly(lifecycle)        => lifecycle.gcCheckpointRequested
+    case TableGraphMode.SnapshotWithTail(lifecycle, _) => lifecycle.gcCheckpointRequested
+    case TableGraphMode.GraphOnly(_)                   => false
+  }
 
   def materializedActive: Boolean = materialized.get().nonEmpty
 
@@ -65,22 +99,21 @@ private final class TableGraphController(
     Await.result(running.stop(), 40.seconds)
   }
 
-  def materialize(): TableGraphMaterialized =
-    graph.getOrElse(throw new IllegalStateException("materialized table graph is unavailable for bootstrap runtime")).materialize()
+  def materialize(): TableGraphMaterialized = requireGraph.materialize()
 
   def materializeRecovered()(implicit ec: ExecutionContext): Future[TableGraphMaterialized] =
-    graph.getOrElse(throw new IllegalStateException("materialized table graph is unavailable for bootstrap runtime")).materializeRecovered()
+    requireGraph.materializeRecovered()
 
-  private def streamingGraphShouldRun(activeLifecycle: TableGraphLifecycle): Boolean =
-    graph.nonEmpty && activeLifecycle.state.phase == "STREAMING" && !activeLifecycle.gcCheckpointRequested
-
-  private def runStreamingStep(activeLifecycle: TableGraphLifecycle, stop: () => Boolean)(implicit ec: ExecutionContext): BootstrapStepResult = {
+  private def runStreamingStep(
+      activeLifecycle: TableGraphLifecycle,
+      graph: TableCdcGraph,
+      stop: () => Boolean)(implicit ec: ExecutionContext): BootstrapStepResult = {
     if (stop()) stopMaterialized()
     else if (materialized.get().exists(_.failure().nonEmpty)) {
       val failure = materialized.getAndSet(None).flatMap(_.failure()).get
       throw failure
     } else if (materialized.get().isEmpty) {
-      val running = Await.result(graph.get.materializeRecovered(), 40.seconds)
+      val running = Await.result(graph.materializeRecovered(), 40.seconds)
       require(materialized.compareAndSet(None, Some(running)), "table graph materialization raced")
     }
     BootstrapStepResult(activeLifecycle.state, didWork = false, releaseConfirmed = true, 250, validationComplete = true)
@@ -111,11 +144,15 @@ final class TableCdcGraphRuntime private (controller: TableGraphController) {
 object TableCdcGraphRuntime {
   def fromSnapshot(lifecycle: TableGraphLifecycle, graph: Option[TableCdcGraph]): TableCdcGraphRuntime = {
     require(lifecycle != null, "table CDC graph runtime requires a table lifecycle")
-    new TableCdcGraphRuntime(new TableGraphController(Some(lifecycle), graph))
+    val mode = graph match {
+      case Some(g) => TableGraphMode.SnapshotWithTail(lifecycle, g)
+      case None    => TableGraphMode.SnapshotOnly(lifecycle)
+    }
+    new TableCdcGraphRuntime(new TableGraphController(mode))
   }
 
   def fromGraph(graph: TableCdcGraph): TableCdcGraphRuntime = {
     require(graph != null, "table CDC graph runtime requires a graph")
-    new TableCdcGraphRuntime(new TableGraphController(None, Some(graph)))
+    new TableCdcGraphRuntime(new TableGraphController(TableGraphMode.GraphOnly(graph)))
   }
 }

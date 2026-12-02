@@ -9,12 +9,10 @@ import cn.xuyinyin.magic.cdc.MySQLCdcGroup
 import cn.xuyinyin.magic.cdc.recovery.{CdcExecutionException, ExecutionFailure}
 import cn.xuyinyin.magic.cdc.guardian.SnapshotGuardianWire
 import cn.xuyinyin.magic.cdc.guardian.SnapshotGuardianWire._
-import cn.xuyinyin.magic.cdc.savepoint.CdcSavepointStore
-import cn.xuyinyin.magic.cdc.savepoint.{CdcSavepointTaskPage, TableCheckpointRef}
-import cn.xuyinyin.magic.cdc.runtime.{CdcRuntimeLeaseStore, CdcRuntimeSchemaVersion, TaskLease, TaskProgressSnapshot, WorkerLease}
+import cn.xuyinyin.magic.cdc.savepoint.CdcSavepointTaskPage
+import cn.xuyinyin.magic.cdc.runtime.{CdcRuntimeLeaseStore, TaskLease, WorkerLease}
 import java.sql.{Connection, SQLException}
 import java.util.UUID
-import java.security.MessageDigest
 import spray.json._
 
 /** Immutable association recorded only when an owner acquires the platform. */
@@ -96,162 +94,20 @@ final class CdcTaskStore(
     requireCaptureReadiness: Boolean = false) {
   private val jdbc = new BootstrapJdbc(open, 2)
   import jdbc._
-  private val logger = org.slf4j.LoggerFactory.getLogger(getClass)
-  def initialize(): Unit = connection { c =>
-    logger.info(
-      "CDC control JDBC endpoint={} database={}",
-      c.getMetaData.getURL.replaceAll("(?i)(password=)[^&]*", "$1<redacted>"),
-      Option(c.getCatalog).getOrElse(""))
-    val mysql  = c.getMetaData.getDatabaseProductName.toLowerCase(java.util.Locale.ROOT).contains("mysql")
-    val suffix = if (mysql) " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin" else ""
-    Vector(
-      "CREATE TABLE IF NOT EXISTS pekko_cdc_owner_v1(platform_id VARCHAR(32) PRIMARY KEY,owner_attempt VARCHAR(128),status VARCHAR(32) NOT NULL,updated_at BIGINT NOT NULL)",
-      "CREATE TABLE IF NOT EXISTS pekko_cdc_clean_owner_v1(owner_attempt VARCHAR(128) PRIMARY KEY,lineage VARCHAR(128) NOT NULL,clean BOOLEAN NOT NULL)",
-      "CREATE TABLE IF NOT EXISTS pekko_cdc_managed_owner_v1(owner_attempt VARCHAR(128) PRIMARY KEY,boot_id VARCHAR(128) NOT NULL,deployment_id VARCHAR(255) NOT NULL,host_id VARCHAR(128) NOT NULL,guardian_boot VARCHAR(128) NOT NULL,guardian_key TEXT NOT NULL,process_id BIGINT NOT NULL,start_identity VARCHAR(128) NOT NULL,profile_hash VARCHAR(128) NOT NULL)",
-      "CREATE TABLE IF NOT EXISTS pekko_cdc_managed_manifest_v1(owner_attempt VARCHAR(128) PRIMARY KEY,manifest_json LONGTEXT NOT NULL,created_at BIGINT NOT NULL)",
-      "CREATE TABLE IF NOT EXISTS pekko_cdc_b_recovery_v1(owner_attempt VARCHAR(128) PRIMARY KEY,permit_id VARCHAR(128) NOT NULL,task_id CHAR(64) NOT NULL,capture_id VARCHAR(64) NOT NULL,offset_json LONGTEXT NOT NULL,marker_present BOOLEAN NOT NULL,table_name VARCHAR(128) NOT NULL,generation VARCHAR(128) NOT NULL,operation_id VARCHAR(128) NOT NULL,signed_proof LONGTEXT NOT NULL,created_at BIGINT NOT NULL,claimed_by VARCHAR(128),consumed BOOLEAN NOT NULL DEFAULT FALSE,proof_version INT NOT NULL DEFAULT 1)",
-      "CREATE TABLE IF NOT EXISTS pekko_cdc_b_fence_v2(permit_id VARCHAR(128) PRIMARY KEY,source_uuid VARCHAR(64) NOT NULL,database_name VARCHAR(128) NOT NULL,epoch BIGINT NOT NULL,owner_token VARCHAR(128) NOT NULL,version BIGINT NOT NULL,operation_id VARCHAR(128) NOT NULL,action VARCHAR(16) NOT NULL,table_name VARCHAR(128) NOT NULL,generation VARCHAR(128) NOT NULL)",
-      "CREATE TABLE IF NOT EXISTS pekko_cdc_b_fence_intent_v2(owner_attempt VARCHAR(128) PRIMARY KEY,task_id CHAR(64) NOT NULL,capture_id VARCHAR(64) NOT NULL,offset_json LONGTEXT NOT NULL,marker_present BOOLEAN NOT NULL,source_uuid VARCHAR(64) NOT NULL,database_name VARCHAR(128) NOT NULL,epoch BIGINT NOT NULL,owner_token VARCHAR(128) NOT NULL,version BIGINT NOT NULL,operation_id VARCHAR(128) NOT NULL,action VARCHAR(16) NOT NULL,table_name VARCHAR(128) NOT NULL,generation VARCHAR(128) NOT NULL,guardian_operation VARCHAR(128) NOT NULL,signed_proof LONGTEXT NOT NULL)",
-      "CREATE TABLE IF NOT EXISTS pekko_cdc_b_fence_scan_v2(owner_attempt VARCHAR(128) PRIMARY KEY,task_id CHAR(64) NOT NULL,capture_id VARCHAR(64) NOT NULL,offset_json LONGTEXT NOT NULL,marker_present BOOLEAN NOT NULL,source_uuid VARCHAR(64) NOT NULL,database_name VARCHAR(128) NOT NULL,epoch BIGINT NOT NULL,owner_token VARCHAR(128) NOT NULL,version BIGINT NOT NULL,operation_id VARCHAR(128) NOT NULL,action VARCHAR(16) NOT NULL,table_name VARCHAR(128) NOT NULL,generation VARCHAR(128) NOT NULL,previous_cursor VARCHAR(64) NOT NULL,scan_cursor VARCHAR(64) NOT NULL,done BOOLEAN NOT NULL)",
-      "CREATE TABLE IF NOT EXISTS pekko_cdc_b_receipt_v2(permit_id VARCHAR(128) PRIMARY KEY,task_id CHAR(64) NOT NULL,owner_attempt VARCHAR(128) NOT NULL,binding_digest CHAR(64) NOT NULL,version_after BIGINT NOT NULL,marker_created BOOLEAN NOT NULL,controller_account VARCHAR(255) NOT NULL,manifest_digest CHAR(64) NOT NULL,receipt_digest CHAR(64) NOT NULL,attestation LONGTEXT NOT NULL,nonce VARCHAR(64) NOT NULL)",
-      "CREATE TABLE IF NOT EXISTS pekko_cdc_b_proof_anchor_v2(permit_id VARCHAR(128) PRIMARY KEY,witness_json LONGTEXT NOT NULL,witness_digest CHAR(64) NOT NULL)",
-      "CREATE TABLE IF NOT EXISTS pekko_cdc_b_release_v2(permit_id VARCHAR(128) PRIMARY KEY,task_id CHAR(64) NOT NULL,owner_attempt VARCHAR(128) NOT NULL,receipt_digest CHAR(64) NOT NULL,release_digest CHAR(64) NOT NULL,attestation LONGTEXT NOT NULL,nonce VARCHAR(64) NOT NULL)",
-      "CREATE TABLE IF NOT EXISTS pekko_cdc_reader_start_v2(permit_id VARCHAR(128) PRIMARY KEY,task_id CHAR(64) NOT NULL,capture_id VARCHAR(64) NOT NULL,owner_attempt VARCHAR(128) NOT NULL,token_hash CHAR(64) NOT NULL,reader_connection BIGINT NOT NULL,state_uuid VARCHAR(64) NOT NULL,state_database VARCHAR(128) NOT NULL,old_offset_hash CHAR(64) NOT NULL,journal_sequence BIGINT NOT NULL,source_epoch BIGINT NOT NULL)",
-      "CREATE TABLE IF NOT EXISTS pekko_cdc_owner_freeze_v2(owner_attempt VARCHAR(128) PRIMARY KEY,permit_id VARCHAR(128) NOT NULL,task_id CHAR(64) NOT NULL,capture_id VARCHAR(64) NOT NULL,manifest_digest CHAR(64) NOT NULL,isolation_operation VARCHAR(128) NOT NULL,isolation_proof LONGTEXT NOT NULL,evidence_digest CHAR(64) NOT NULL,created_at BIGINT NOT NULL)",
-      "CREATE TABLE IF NOT EXISTS pekko_cdc_owner_admission_v2(old_attempt VARCHAR(128) PRIMARY KEY,new_attempt VARCHAR(128) NOT NULL UNIQUE,permit_id VARCHAR(128) NOT NULL,freeze_digest CHAR(64) NOT NULL,manifest_digest CHAR(64) NOT NULL,attestation LONGTEXT NOT NULL,nonce VARCHAR(64) NOT NULL,created_at BIGINT NOT NULL)",
-      "CREATE TABLE IF NOT EXISTS pekko_cdc_owner_delegation_v2(old_attempt VARCHAR(128) PRIMARY KEY,new_attempt VARCHAR(128) NOT NULL,permit_id VARCHAR(128) NOT NULL,freeze_digest CHAR(64) NOT NULL,receipt_digest CHAR(64) NOT NULL,journal_pid VARCHAR(255) NOT NULL,journal_sequence BIGINT NOT NULL,journal_revision BIGINT NOT NULL,execution_id VARCHAR(128) NOT NULL,attestation LONGTEXT NOT NULL,nonce VARCHAR(64) NOT NULL,created_at BIGINT NOT NULL)",
-      "CREATE TABLE IF NOT EXISTS pekko_cdc_b_budget_v1(task_id CHAR(64) PRIMARY KEY,attempts INT NOT NULL)",
-      "CREATE TABLE IF NOT EXISTS pekko_cdc_b_rejection_v1(permit_id VARCHAR(128) PRIMARY KEY,task_id CHAR(64) NOT NULL)",
-      "CREATE TABLE IF NOT EXISTS pekko_cdc_capture_subscription_v1(task_id CHAR(64) PRIMARY KEY,capture_id VARCHAR(64) NOT NULL,request_id VARCHAR(128) NOT NULL,table_name VARCHAR(128) NOT NULL,generation VARCHAR(128) NOT NULL,desired_state VARCHAR(32) NOT NULL,state VARCHAR(32) NOT NULL,control_revision BIGINT NOT NULL,capture_readiness VARCHAR(32) NOT NULL,initialization_evidence LONGTEXT NULL,b_offset LONGTEXT NULL,high_offset LONGTEXT NULL,f_offset LONGTEXT NULL,k_offset LONGTEXT NULL,owner_attempt VARCHAR(128) NULL,capture_owner_epoch BIGINT NULL,capture_lease_id VARCHAR(128) NULL,readiness_digest CHAR(64) NULL,updated_at BIGINT NOT NULL,UNIQUE(capture_id,table_name,generation),INDEX subscription_reconcile(capture_id,desired_state,state))",
-      "CREATE TABLE IF NOT EXISTS pekko_cdc_tasks_v1(task_id CHAR(64) PRIMARY KEY,capture_id VARCHAR(64) NOT NULL,request_id VARCHAR(128) NOT NULL,table_name VARCHAR(128) NOT NULL,generation VARCHAR(128) NOT NULL,target_table VARCHAR(128) NOT NULL,definition_hash CHAR(64) NOT NULL,desired_state VARCHAR(32) NOT NULL,control_revision BIGINT NOT NULL,phase VARCHAR(32) NOT NULL,journal_revision BIGINT NOT NULL,execution_id VARCHAR(128),capture_readiness VARCHAR(32) NOT NULL,initialization_evidence LONGTEXT,runtime_health VARCHAR(32) NOT NULL,release_status VARCHAR(32) NOT NULL,failure_code VARCHAR(64),observed_at BIGINT NOT NULL,last_verified_at BIGINT,due_at BIGINT NOT NULL,grant_id VARCHAR(64),grant_owner VARCHAR(128),continuation_json LONGTEXT,continuation_owner VARCHAR(128),cancel_evidence VARCHAR(32),work_pool VARCHAR(16) NOT NULL,schedulable BOOLEAN NOT NULL,delta_after BIGINT NOT NULL DEFAULT 0,wake_seq BIGINT NOT NULL DEFAULT 0,UNIQUE(capture_id,request_id),UNIQUE(capture_id,table_name,generation))",
-      "CREATE TABLE IF NOT EXISTS pekko_cdc_dispatch_v1(capture_id VARCHAR(64) PRIMARY KEY,after_seq BIGINT NOT NULL)",
-      "CREATE TABLE IF NOT EXISTS pekko_cdc_grants_v1(grant_id VARCHAR(64) PRIMARY KEY,task_id CHAR(64) NOT NULL,owner_attempt VARCHAR(128) NOT NULL,pool VARCHAR(16) NOT NULL,status VARCHAR(32) NOT NULL,created_at BIGINT NOT NULL,finished_at BIGINT)",
-      "CREATE TABLE IF NOT EXISTS pekko_cdc_runtime_schema_version(version INT PRIMARY KEY,checksum CHAR(64) NOT NULL,applied_at BIGINT NOT NULL)",
-      "CREATE TABLE IF NOT EXISTS pekko_cdc_unknown_recovery_v1(grant_id VARCHAR(64) PRIMARY KEY,task_id CHAR(64) NOT NULL,old_owner_attempt VARCHAR(128) NOT NULL,decision VARCHAR(64) NOT NULL,proof_json LONGTEXT NOT NULL,created_at BIGINT NOT NULL)",
-      "CREATE TABLE IF NOT EXISTS pekko_cdc_capture_owner_v1(capture_id VARCHAR(64) PRIMARY KEY,source_lineage VARCHAR(255) NOT NULL,owner_attempt VARCHAR(128) NOT NULL,owner_epoch BIGINT NOT NULL,incarnation VARCHAR(128) NOT NULL,state VARCHAR(32) NOT NULL,reader_session VARCHAR(128),source_offset_digest CHAR(64),release_proof_id VARCHAR(128),lease_expires_at BIGINT NULL,last_heartbeat_at BIGINT NULL,control_revision BIGINT NOT NULL DEFAULT 0,fence_token_hash CHAR(64) NULL,lease_id VARCHAR(128) NULL,drain_started_at BIGINT NULL,drain_deadline_at BIGINT NULL,failure_code VARCHAR(64) NULL,last_l_seq BIGINT NULL,last_source_epoch BIGINT NULL,updated_at BIGINT NOT NULL,UNIQUE KEY capture_owner_attempt(capture_id,owner_attempt))",
-      "CREATE TABLE IF NOT EXISTS pekko_cdc_worker_v1(worker_id VARCHAR(128) PRIMARY KEY,incarnation VARCHAR(128) NOT NULL,worker_epoch BIGINT NOT NULL,state VARCHAR(32) NOT NULL,capacity_json LONGTEXT NOT NULL,active_graphs INT NOT NULL,heartbeat_at BIGINT NOT NULL,lease_expires_at BIGINT NULL,last_heartbeat_at BIGINT NULL,drain_started_at BIGINT NULL,drain_deadline_at BIGINT NULL,max_active_graphs INT NULL,failure_code VARCHAR(64) NULL,lease_id VARCHAR(128) NULL,control_revision BIGINT NOT NULL DEFAULT 0,updated_at BIGINT NOT NULL,UNIQUE KEY worker_instance(worker_id,incarnation))",
-      "CREATE TABLE IF NOT EXISTS pekko_cdc_task_lease_v1(task_id CHAR(64) PRIMARY KEY,capture_id VARCHAR(64) NOT NULL,worker_id VARCHAR(128),worker_incarnation VARCHAR(128),worker_lease_id VARCHAR(128) NULL,lease_epoch BIGINT NOT NULL,state VARCHAR(32) NOT NULL,last_l_seq BIGINT NOT NULL,last_journal_revision BIGINT NOT NULL,last_target_batch VARCHAR(128),release_proof LONGTEXT,lease_expires_at BIGINT NULL,renewed_at BIGINT NULL,handoff_id VARCHAR(128) NULL,fence_token_hash CHAR(64) NULL,lease_id VARCHAR(128) NULL,last_ack_kind VARCHAR(16) NULL,last_ack_digest CHAR(64) NULL,last_progress_id CHAR(64) NULL,last_progress_digest CHAR(64) NULL,unknown_since BIGINT NULL,release_state VARCHAR(32) NULL,failure_code VARCHAR(64) NULL,control_revision BIGINT NOT NULL DEFAULT 0,capture_owner_epoch BIGINT NULL,worker_epoch BIGINT NULL,updated_at BIGINT NOT NULL,INDEX lease_worker(worker_id,state),INDEX lease_capture(capture_id,state))",
-      "CREATE TABLE IF NOT EXISTS pekko_cdc_task_handoff_v1(handoff_id VARCHAR(128) PRIMARY KEY,task_id CHAR(64) NOT NULL,old_worker_id VARCHAR(128) NOT NULL,old_incarnation VARCHAR(128) NOT NULL,old_lease_epoch BIGINT NOT NULL,new_worker_id VARCHAR(128),new_incarnation VARCHAR(128),new_lease_epoch BIGINT,state VARCHAR(32) NOT NULL,t_digest CHAR(64),journal_revision BIGINT,d_seq BIGINT,release_proof LONGTEXT,old_release_state VARCHAR(32) NULL,proof_digest CHAR(64) NULL,new_claimed_at BIGINT NULL,failure_code VARCHAR(64) NULL,created_at BIGINT NOT NULL,updated_at BIGINT NOT NULL,INDEX handoff_task(task_id,created_at))"
-    ).foreach(sql => update(c, sql + suffix))
-    def ensureColumn(table: String, column: String, definition: String): Unit = {
-      val rs    = c.getMetaData.getColumns(c.getCatalog, null, table, "%")
-      var found = false
-      try
-        while (rs.next()) if (rs.getString("TABLE_NAME").equalsIgnoreCase(table) && rs.getString("COLUMN_NAME").equalsIgnoreCase(column)) found = true
-      finally rs.close()
-      if (!found) update(c, s"ALTER TABLE $table ADD COLUMN $column $definition")
-    }
-    ensureColumn("pekko_cdc_capture_owner_v1", "lease_expires_at", "BIGINT NULL")
-    ensureColumn("pekko_cdc_capture_owner_v1", "last_heartbeat_at", "BIGINT NULL")
-    ensureColumn("pekko_cdc_capture_owner_v1", "control_revision", "BIGINT NOT NULL DEFAULT 0")
-    ensureColumn("pekko_cdc_capture_owner_v1", "fence_token_hash", "CHAR(64) NULL")
-    ensureColumn("pekko_cdc_capture_owner_v1", "lease_id", "VARCHAR(128) NULL")
-    ensureColumn("pekko_cdc_capture_owner_v1", "drain_started_at", "BIGINT NULL")
-    ensureColumn("pekko_cdc_capture_owner_v1", "drain_deadline_at", "BIGINT NULL")
-    ensureColumn("pekko_cdc_capture_owner_v1", "failure_code", "VARCHAR(64) NULL")
-    ensureColumn("pekko_cdc_capture_owner_v1", "last_l_seq", "BIGINT NULL")
-    ensureColumn("pekko_cdc_capture_owner_v1", "last_source_epoch", "BIGINT NULL")
-    ensureColumn("pekko_cdc_worker_v1", "lease_expires_at", "BIGINT NULL")
-    ensureColumn("pekko_cdc_worker_v1", "last_heartbeat_at", "BIGINT NULL")
-    ensureColumn("pekko_cdc_worker_v1", "drain_started_at", "BIGINT NULL")
-    ensureColumn("pekko_cdc_worker_v1", "drain_deadline_at", "BIGINT NULL")
-    ensureColumn("pekko_cdc_worker_v1", "max_active_graphs", "INT NULL")
-    ensureColumn("pekko_cdc_worker_v1", "failure_code", "VARCHAR(64) NULL")
-    ensureColumn("pekko_cdc_worker_v1", "lease_id", "VARCHAR(128) NULL")
-    ensureColumn("pekko_cdc_worker_v1", "control_revision", "BIGINT NOT NULL DEFAULT 0")
-    ensureColumn("pekko_cdc_task_lease_v1", "lease_expires_at", "BIGINT NULL")
-    ensureColumn("pekko_cdc_task_lease_v1", "renewed_at", "BIGINT NULL")
-    ensureColumn("pekko_cdc_task_lease_v1", "handoff_id", "VARCHAR(128) NULL")
-    ensureColumn("pekko_cdc_task_lease_v1", "fence_token_hash", "CHAR(64) NULL")
-    ensureColumn("pekko_cdc_task_lease_v1", "lease_id", "VARCHAR(128) NULL")
-    ensureColumn("pekko_cdc_task_lease_v1", "worker_lease_id", "VARCHAR(128) NULL")
-    ensureColumn("pekko_cdc_task_lease_v1", "last_ack_kind", "VARCHAR(16) NULL")
-    ensureColumn("pekko_cdc_task_lease_v1", "last_ack_digest", "CHAR(64) NULL")
-    ensureColumn("pekko_cdc_task_lease_v1", "last_progress_id", "CHAR(64) NULL")
-    ensureColumn("pekko_cdc_task_lease_v1", "last_progress_digest", "CHAR(64) NULL")
-    ensureColumn("pekko_cdc_task_lease_v1", "unknown_since", "BIGINT NULL")
-    ensureColumn("pekko_cdc_task_lease_v1", "release_state", "VARCHAR(32) NULL")
-    ensureColumn("pekko_cdc_task_lease_v1", "failure_code", "VARCHAR(64) NULL")
-    ensureColumn("pekko_cdc_task_lease_v1", "control_revision", "BIGINT NOT NULL DEFAULT 0")
-    ensureColumn("pekko_cdc_task_lease_v1", "capture_owner_epoch", "BIGINT NULL")
-    ensureColumn("pekko_cdc_task_lease_v1", "worker_epoch", "BIGINT NULL")
-    ensureColumn("pekko_cdc_capture_subscription_v1", "capture_owner_epoch", "BIGINT NULL")
-    ensureColumn("pekko_cdc_capture_subscription_v1", "capture_lease_id", "VARCHAR(128) NULL")
-    ensureColumn("pekko_cdc_capture_subscription_v1", "readiness_digest", "CHAR(64) NULL")
-    ensureColumn("pekko_cdc_task_handoff_v1", "old_release_state", "VARCHAR(32) NULL")
-    ensureColumn("pekko_cdc_task_handoff_v1", "proof_digest", "CHAR(64) NULL")
-    ensureColumn("pekko_cdc_task_handoff_v1", "new_claimed_at", "BIGINT NULL")
-    ensureColumn("pekko_cdc_task_handoff_v1", "failure_code", "VARCHAR(64) NULL")
-    CdcSavepointStore.initializeOn(c)
-    def hasProofVersion: Boolean = {
-      Vector("pekko_cdc_b_recovery_v1", "PEKKO_CDC_B_RECOVERY_V1").exists { table =>
-        val rs = c.getMetaData.getColumns(c.getCatalog, null, table, "%"); var found = false
-        try
-          while (rs.next())
-            if (rs.getString("TABLE_NAME").equalsIgnoreCase("pekko_cdc_b_recovery_v1") && rs
-                .getString("COLUMN_NAME")
-                .equalsIgnoreCase("proof_version")) found = true
-        finally rs.close()
-        found
-      }
-    }
-    if (!hasProofVersion)
-      try update(c, "ALTER TABLE pekko_cdc_b_recovery_v1 ADD COLUMN proof_version INT NOT NULL DEFAULT 1")
-      catch { case e: SQLException => if (!hasProofVersion) throw e }
-    def index(table: String, name: String, columns: String): Unit = {
-      val rs = c.getMetaData.getIndexInfo(c.getCatalog, null, table, false, false); var found = false
-      try while (rs.next()) if (Option(rs.getString("INDEX_NAME")).exists(_.equalsIgnoreCase(name))) found = true
-      finally rs.close()
-      if (!found)
-        try update(c, s"CREATE INDEX $name ON $table($columns)")
-        catch {
-          case e: SQLException =>
-            val check = c.getMetaData.getIndexInfo(c.getCatalog, null, table, false, false); var exists = false
-            try while (check.next()) if (Option(check.getString("INDEX_NAME")).exists(_.equalsIgnoreCase(name))) exists = true
-            finally check.close()
-            if (!exists) throw e
-        }
-    }
-    index("pekko_cdc_tasks_v1", "cdc_task_ready_v1", "capture_id,work_pool,schedulable,due_at,task_id")
-    index("pekko_cdc_grants_v1", "cdc_grant_budget_v1", "pool,status")
-    index("pekko_cdc_grants_v1", "cdc_grant_state_v1", "status,grant_id")
-    index("pekko_cdc_b_recovery_v1", "cdc_b_recovery_active_v2", "capture_id,task_id,claimed_by,consumed")
-    index("pekko_cdc_b_recovery_v1", "cdc_b_recovery_cancel_v1", "task_id,consumed")
-    index("pekko_cdc_b_recovery_v1", "cdc_b_recovery_claim_v1", "claimed_by,consumed")
-    index("pekko_cdc_b_recovery_v1", "cdc_b_recovery_permit_v2", "permit_id")
-    index("pekko_cdc_managed_owner_v1", "cdc_managed_owner_boot_v1", "boot_id")
-    val projectionNow = System.currentTimeMillis()
-    query(c, "SELECT task_id FROM pekko_cdc_tasks_v1 ORDER BY task_id").foreach(r => syncCaptureSubscription(c, r("task_id"), projectionNow))
-    if (query(c, "SELECT platform_id FROM pekko_cdc_owner_v1 WHERE platform_id='default'").isEmpty) {
-      val retained = Vector(
-        "pekko_cdc_clean_owner_v1",
-        "pekko_cdc_tasks_v1",
-        "pekko_cdc_grants_v1",
-        "pekko_cdc_dispatch_v1",
-        "pekko_cdc_managed_owner_v1",
-        "pekko_cdc_managed_manifest_v1",
-        "pekko_cdc_b_recovery_v1",
-        "pekko_cdc_b_fence_v2",
-        "pekko_cdc_b_fence_intent_v2",
-        "pekko_cdc_b_fence_scan_v2",
-        "pekko_cdc_b_receipt_v2",
-        "pekko_cdc_b_proof_anchor_v2",
-        "pekko_cdc_b_release_v2",
-        "pekko_cdc_reader_start_v2",
-        "pekko_cdc_owner_freeze_v2",
-        "pekko_cdc_owner_admission_v2",
-        "pekko_cdc_owner_delegation_v2",
-        "pekko_cdc_b_budget_v1",
-        "pekko_cdc_b_rejection_v1").exists(t => query(c, s"SELECT 1 AS n FROM $t LIMIT 1").nonEmpty)
-      if (retained) throw new CdcPlatformException("CONTROL_OWNER_MISSING")
-      try update(c, "INSERT INTO pekko_cdc_owner_v1 VALUES('default',NULL,'STOPPED',0)")
-      catch {
-        case _: SQLException =>
-          require(query(c, "SELECT platform_id FROM pekko_cdc_owner_v1 WHERE platform_id='default'").nonEmpty, "CDC owner initialization failed")
-      }
-    }
-    CdcRuntimeSchemaVersion.record(c, CdcRuntimeSchemaVersion.taskVersion, CdcRuntimeSchemaVersion.taskChecksum)
-  }
+  private val savepointQueries = new CdcTaskSavepointQueries(jdbc)
+  private val grantStore = new CdcTaskGrantStore(
+    jdbc,
+    limits,
+    requireCaptureReadiness,
+    owner,
+    managedOn,
+    row,
+    record,
+    permit,
+    fenceBinding,
+    syncCaptureSubscription)
+
+  def initialize(): Unit = CdcTaskStoreSchema.initialize(jdbc, syncCaptureSubscription)
   private def validateId(id: String): Unit = if (id == null || !id.matches("[a-f0-9]{64}")) throw new CdcPlatformException("INVALID_TASK_ID")
 
   /** Projects only the capture-owned fields so CaptureRuntime does not depend on task scheduling columns. */
@@ -2030,85 +1886,16 @@ final class CdcTaskStore(
       CdcTaskPage(rows.take(limit), if (rows.size > limit) rows.take(limit).lastOption.map(_.taskId) else None)
     }
   }
-  private def savepointRef(r: Map[String, String]): TableCheckpointRef = {
-    val journal = Option(r("journal_revision")).filter(_.nonEmpty).map(MySQLCdcGroup.hash)
-    val target  = Option(r("initialization_evidence")).filter(_.nonEmpty).map(MySQLCdcGroup.hash)
-    // The task index carries a definition fingerprint, not the captured schema
-    // fingerprint. Keep the latter absent until the capture registry is joined.
-    val schema = None
-    val raw = Vector(
-      r("task_id"),
-      r("generation"),
-      r("phase"),
-      r("control_revision"),
-      r("journal_revision"),
-      Option(r("continuation_json")).getOrElse(""),
-      target.getOrElse(""),
-      schema.getOrElse(""),
-      r("desired_state")).mkString("|")
-    val digest = MySQLCdcGroup.hash(raw)
-    TableCheckpointRef(
-      r("task_id"),
-      r("generation"),
-      r("phase"),
-      digest,
-      journal,
-      target,
-      schema,
-      digest,
-      if (r("phase") == "CANCELED") "TOMBSTONE" else "ACTIVE")
-  }
-
   /** Keyset page for Savepoint creation. This never creates Actors or JDBC work resources. */
-  def savepointTaskPage(captureId: String, after: Option[(String, String)], limit: Int): CdcSavepointTaskPage = {
-    require(limit > 0 && limit <= 1024)
-    connection { c =>
-      val sql =
-        "SELECT task_id,generation,phase,control_revision,journal_revision,continuation_json,initialization_evidence,definition_hash,desired_state FROM pekko_cdc_tasks_v1 WHERE capture_id=? " +
-          after.map(_ => "AND (task_id>? OR (task_id=? AND generation>?)) ").getOrElse("") + "ORDER BY task_id,generation LIMIT ?"
-      val args = Vector[Any](captureId) ++ after.map(x => Vector[Any](x._1, x._1, x._2)).getOrElse(Vector.empty[Any]) :+ limit
-      val rows = statement(c, sql, args) { q =>
-        val rs = q.executeQuery();
-        try {
-          val meta = rs.getMetaData; val out = Vector.newBuilder[Map[String, String]]
-          while (rs.next())
-            out += (1 to meta.getColumnCount).map(i => meta.getColumnLabel(i).toLowerCase(java.util.Locale.ROOT) -> rs.getString(i)).toMap
-          out.result()
-        } finally rs.close()
-      }
-      val refs = rows.map(savepointRef)
-      CdcSavepointTaskPage(refs, refs.lastOption.map(x => x.taskId -> x.generation).filter(_ => refs.size == limit))
-    }
-  }
+  def savepointTaskPage(captureId: String, after: Option[(String, String)], limit: Int): CdcSavepointTaskPage =
+    savepointQueries.taskPage(captureId, after, limit)
+
   def savepointTaskCount(captureId: String): Int =
-    connection(c => query(c, "SELECT COUNT(*) AS n FROM pekko_cdc_tasks_v1 WHERE capture_id=?", captureId).head("n").toInt)
+    savepointQueries.taskCount(captureId)
 
   /** Streaming digest over the stable task key order; it does not materialize the task set. */
-  def savepointTableSetDigest(captureId: String): String = connection { c =>
-    val q = c.prepareStatement(
-      "SELECT task_id,generation,phase,control_revision,journal_revision,continuation_json,initialization_evidence,definition_hash,desired_state FROM pekko_cdc_tasks_v1 WHERE capture_id=? ORDER BY task_id,generation")
-    q.setString(1, captureId)
-    val rs = q.executeQuery(); val md = MessageDigest.getInstance("SHA-256"); md.update('['.toByte); var first = true
-    try
-      while (rs.next()) {
-        val row = (1 to rs.getMetaData.getColumnCount).map(i => rs.getString(i)).toVector
-        val ref = savepointRef(
-          (Vector(
-            "task_id",
-            "generation",
-            "phase",
-            "control_revision",
-            "journal_revision",
-            "continuation_json",
-            "initialization_evidence",
-            "definition_hash",
-            "desired_state") zip row).toMap)
-        if (!first) md.update(','.toByte) else first = false
-        md.update(ref.canonical.getBytes(java.nio.charset.StandardCharsets.UTF_8))
-      }
-    finally { rs.close(); q.close() }
-    md.update(']'.toByte); md.digest().map(b => f"${b & 0xFF}%02x").mkString
-  }
+  def savepointTableSetDigest(captureId: String): String =
+    savepointQueries.tableSetDigest(captureId)
   def cancel(id: String, now: Long): CdcTaskView = {
     validateId(id);
     transaction { c =>
@@ -2192,7 +1979,7 @@ final class CdcTaskStore(
 
   /** Admit only the claimed v2 recovery task while its capture reader is paused. */
   private[cdc] def claimFenceRecovery(attempt: String, captures: Set[String], now: Long): Option[CdcTaskGrant] =
-    claimFenceRecoveryInternal(attempt, captures, now, None).map(_._1)
+    grantStore.claimFenceRecovery(attempt, captures, now)
 
   private[cdc] def claimFenceRecoveryWithLease(
       attempt: String,
@@ -2200,126 +1987,11 @@ final class CdcTaskStore(
       now: Long,
       worker: WorkerLease,
       leases: CdcRuntimeLeaseStore): Option[(CdcTaskGrant, TaskLease)] =
-    claimFenceRecoveryInternal(attempt, captures, now, Some(worker -> leases)).collect { case (grant, Some(lease)) => grant -> lease }
+    grantStore.claimFenceRecoveryWithLease(attempt, captures, now, worker, leases)
 
-  private def claimFenceRecoveryInternal(
-      attempt: String,
-      captures: Set[String],
-      now: Long,
-      lease: Option[(WorkerLease, CdcRuntimeLeaseStore)]): Option[(CdcTaskGrant, Option[TaskLease])] = transaction { c =>
-    val o = owner(c)
-    if (o("status") != "ACTIVE" || o("owner_attempt") != attempt || managedOn(c, attempt).isEmpty || captures.isEmpty) None
-    else {
-      val count = query(c, "SELECT COUNT(*) AS n FROM pekko_cdc_grants_v1 WHERE pool='SNAPSHOT' AND status IN ('ACTIVE','UNKNOWN')").head("n").toInt
-      if (count >= limits.snapshotSteps) None
-      else {
-        val permits =
-          query(c, "SELECT * FROM pekko_cdc_b_recovery_v1 WHERE claimed_by=? AND proof_version=2 ORDER BY task_id LIMIT 2 FOR UPDATE", attempt)
-        require(permits.size <= 1, "multiple fenced recoveries require separate admission")
-        permits.headOption.map(permit).filter(p => captures(p.captureId)).flatMap { p =>
-          val fences = query(c, "SELECT * FROM pekko_cdc_b_fence_v2 WHERE permit_id=? FOR UPDATE", p.id)
-          require(fences.size == 1, "source fence evidence missing")
-          val f = fenceBinding(fences.head)
-          require(
-            f.table == p.table && f.generation == p.generation && f.action == "SUBSCRIBE" && f.operation == MySQLCdcGroup.hash(
-              p.captureId + "|B|" + p.taskId),
-            "source fence evidence mismatch")
-          if (p.consumed)
-            require(
-              query(c, "SELECT 1 FROM pekko_cdc_b_receipt_v2 WHERE permit_id=? AND task_id=? AND owner_attempt=?", p.id, p.taskId, attempt).size == 1,
-              "consumed recovery receipt missing")
-          val released = query(c, "SELECT 1 FROM pekko_cdc_b_release_v2 WHERE permit_id=?", p.id).nonEmpty
-          row(c, p.taskId, true)
-            .filter(t =>
-              !released && t.view.captureId == p.captureId && t.view.desiredState == "RUNNING" &&
-                t.grantId.isEmpty && t.workPool == "SNAPSHOT" && t.dueAt <= now && !Set("PAUSED", "CANCELED")(t.view.phase))
-            .flatMap { task =>
-              val eligible = query(c, "SELECT 1 FROM pekko_cdc_tasks_v1 WHERE task_id=? AND schedulable=TRUE", task.view.taskId).nonEmpty
-              if (!eligible) None
-              else {
-                val taskLease = lease.flatMap { case (worker, store) => store.claimTaskOn(c, worker, task.view.taskId, task.view.captureId) }
-                if (lease.nonEmpty && taskLease.isEmpty) None
-                else {
-                  val id = UUID.randomUUID().toString
-                  update(c, "INSERT INTO pekko_cdc_grants_v1 VALUES(?,?,?,?,'ACTIVE',?,NULL)", id, task.view.taskId, attempt, "SNAPSHOT", now)
-                  update(
-                    c,
-                    "UPDATE pekko_cdc_tasks_v1 SET grant_id=?,grant_owner=?,release_status='IN_USE',runtime_health='WORKING',observed_at=?,schedulable=FALSE WHERE task_id=?",
-                    id,
-                    attempt,
-                    now,
-                    task.view.taskId)
-                  Some(CdcTaskGrant(id, attempt, "SNAPSHOT", row(c, task.view.taskId).get) -> taskLease)
-                }
-              }
-            }
-        }
-      }
-    }
-  }
   private[cdc] def claim(attempt: String, pool: String, ready: Set[String], now: Long, onlyTasks: Option[Set[String]] = None): Option[CdcTaskGrant] =
-    transaction { c =>
-      require(pool == "SNAPSHOT" || pool == "TAIL")
-      val o = owner(c)
-      if (o("status") != "ACTIVE" || o("owner_attempt") != attempt || ready.isEmpty || onlyTasks.exists(_.isEmpty)) None
-      else {
-        val count   = query(c, "SELECT COUNT(*) AS n FROM pekko_cdc_grants_v1 WHERE pool=? AND status IN ('ACTIVE','UNKNOWN')", pool).head("n").toInt
-        val maximum = if (pool == "TAIL") limits.tailSteps else limits.snapshotSteps
-        if (count >= maximum) None
-        else {
-          val captureIds = ready.toVector.sorted
-          require(captureIds.size <= 32, "too many configured capture domains")
-          val candidates = onlyTasks match {
-            case Some(ids) =>
-              require(ids.size <= 32, "too many pinned validation tasks")
-              ids.toVector.sorted
-                .flatMap { id =>
-                  query(
-                    c,
-                    "SELECT * FROM pekko_cdc_tasks_v1 WHERE task_id=? AND work_pool=? AND desired_state='RUNNING' AND phase NOT IN ('PAUSED','CANCELED') AND schedulable=TRUE AND due_at<=? FOR UPDATE",
-                    id,
-                    pool,
-                    now).map(record)
-                }
-                .filter(t => ready(t.view.captureId) && captureSubscriptionReady(c, t))
-            case None =>
-              // Equality predicates match the scheduling index prefix. At most one head row
-              // per configured capture is locked; terminal and unready domains are never scanned.
-              captureIds
-                .flatMap { capture =>
-                  val readiness =
-                    if (requireCaptureReadiness)
-                      " AND EXISTS (SELECT 1 FROM pekko_cdc_capture_subscription_v1 ready_subscription WHERE ready_subscription.task_id=pekko_cdc_tasks_v1.task_id AND ready_subscription.capture_id=pekko_cdc_tasks_v1.capture_id AND ready_subscription.state='CAPTURE_READY' AND ready_subscription.capture_readiness='CAPTURE_READY')"
-                    else ""
-                  query(
-                    c,
-                    s"SELECT * FROM pekko_cdc_tasks_v1 WHERE capture_id=? AND work_pool=? AND desired_state='RUNNING' AND phase NOT IN ('PAUSED','CANCELED') AND schedulable=TRUE AND due_at<=?$readiness ORDER BY due_at,task_id LIMIT 1 FOR UPDATE",
-                    capture,
-                    pool,
-                    now).map(record)
-                }
-                .filter(t => captureSubscriptionReady(c, t))
-          }
-          candidates.sortBy(t => (t.dueAt, t.view.taskId)).headOption.map { task =>
-            val id = UUID.randomUUID().toString
-            update(c, "INSERT INTO pekko_cdc_grants_v1 VALUES(?,?,?,?,'ACTIVE',?,NULL)", id, task.view.taskId, attempt, pool, now)
-            update(
-              c,
-              "UPDATE pekko_cdc_tasks_v1 SET grant_id=?,grant_owner=?,release_status='IN_USE',runtime_health='WORKING',observed_at=?,schedulable=FALSE WHERE task_id=?",
-              id,
-              attempt,
-              now,
-              task.view.taskId)
-            CdcTaskGrant(id, attempt, pool, row(c, task.view.taskId).get)
-          }
-        }
-      }
-    }
+    grantStore.claim(attempt, pool, ready, now, onlyTasks)
 
-  /**
-   * Atomically acquires the runtime task lease and the legacy execution grant.
-   * The runtime lease table and the task/grant tables share this transaction.
-   */
   private[cdc] def claimWithLease(
       attempt: String,
       pool: String,
@@ -2327,114 +1999,15 @@ final class CdcTaskStore(
       now: Long,
       onlyTasks: Option[Set[String]],
       worker: WorkerLease,
-      leases: CdcRuntimeLeaseStore): Option[(CdcTaskGrant, TaskLease)] = transaction { c =>
-    require(pool == "SNAPSHOT" || pool == "TAIL")
-    val o = owner(c)
-    if (o("status") != "ACTIVE" || o("owner_attempt") != attempt || ready.isEmpty || onlyTasks.exists(_.isEmpty)) None
-    else {
-      val count   = query(c, "SELECT COUNT(*) AS n FROM pekko_cdc_grants_v1 WHERE pool=? AND status IN ('ACTIVE','UNKNOWN')", pool).head("n").toInt
-      val maximum = if (pool == "TAIL") limits.tailSteps else limits.snapshotSteps
-      if (count >= maximum) None
-      else {
-        val captureIds = ready.toVector.sorted
-        require(captureIds.size <= 32, "too many configured capture domains")
-        val candidates = onlyTasks match {
-          case Some(ids) =>
-            require(ids.size <= 32, "too many pinned validation tasks")
-            ids.toVector.sorted
-              .flatMap { id =>
-                query(
-                  c,
-                  "SELECT * FROM pekko_cdc_tasks_v1 WHERE task_id=? AND work_pool=? AND desired_state='RUNNING' AND phase NOT IN ('PAUSED','CANCELED') AND schedulable=TRUE AND due_at<=? FOR UPDATE",
-                  id,
-                  pool,
-                  now).map(record)
-              }
-              .filter(t => ready(t.view.captureId) && captureSubscriptionReady(c, t))
-          case None =>
-            captureIds
-              .flatMap { capture =>
-                val readiness =
-                  if (requireCaptureReadiness)
-                    " AND EXISTS (SELECT 1 FROM pekko_cdc_capture_subscription_v1 ready_subscription WHERE ready_subscription.task_id=pekko_cdc_tasks_v1.task_id AND ready_subscription.capture_id=pekko_cdc_tasks_v1.capture_id AND ready_subscription.state='CAPTURE_READY' AND ready_subscription.capture_readiness='CAPTURE_READY')"
-                  else ""
-                query(
-                  c,
-                  s"SELECT * FROM pekko_cdc_tasks_v1 WHERE capture_id=? AND work_pool=? AND desired_state='RUNNING' AND phase NOT IN ('PAUSED','CANCELED') AND schedulable=TRUE AND due_at<=?$readiness ORDER BY due_at,task_id LIMIT 1 FOR UPDATE",
-                  capture,
-                  pool,
-                  now).map(record)
-              }
-              .filter(t => captureSubscriptionReady(c, t))
-        }
-        candidates.sortBy(t => (t.dueAt, t.view.taskId)).headOption.flatMap { task =>
-          leases.claimTaskOn(c, worker, task.view.taskId, task.view.captureId).map { taskLease =>
-            val id = UUID.randomUUID().toString
-            update(c, "INSERT INTO pekko_cdc_grants_v1 VALUES(?,?,?,?,'ACTIVE',?,NULL)", id, task.view.taskId, attempt, pool, now)
-            update(
-              c,
-              "UPDATE pekko_cdc_tasks_v1 SET grant_id=?,grant_owner=?,release_status='IN_USE',runtime_health='WORKING',observed_at=?,schedulable=FALSE WHERE task_id=?",
-              id,
-              attempt,
-              now,
-              task.view.taskId)
-            CdcTaskGrant(id, attempt, pool, row(c, task.view.taskId).get) -> taskLease
-          }
-        }
-      }
-    }
-  }
+      leases: CdcRuntimeLeaseStore): Option[(CdcTaskGrant, TaskLease)] =
+    grantStore.claimWithLease(attempt, pool, ready, now, onlyTasks, worker, leases)
 
-  /**
-   * Worker-only mode must wait for the shared Reader's durable CAPTURE_READY
-   * subscription. Production enables the Control DB projection; legacy
-   * fixtures retain the previous scheduling behavior.
-   */
-  private def captureSubscriptionReady(c: Connection, task: CdcTaskRecord): Boolean = {
-    if (!requireCaptureReadiness) true
-    else if (query(c, "SELECT 1 AS n FROM pekko_cdc_capture_owner_v1 WHERE capture_id=?", task.view.captureId).isEmpty)
-      query(
-        c,
-        "SELECT 1 AS n FROM pekko_cdc_capture_subscription_v1 WHERE task_id=? AND capture_id=? AND state='CAPTURE_READY' AND capture_readiness='CAPTURE_READY' LIMIT 1",
-        task.view.taskId,
-        task.view.captureId).nonEmpty
-    else
-      query(
-        c,
-        "SELECT 1 AS n FROM pekko_cdc_capture_subscription_v1 s " +
-          "JOIN pekko_cdc_capture_owner_v1 o ON o.capture_id=s.capture_id " +
-          "WHERE s.task_id=? AND s.capture_id=? AND s.state='CAPTURE_READY' AND s.capture_readiness='CAPTURE_READY' " +
-          "AND o.state='ACTIVE' AND s.capture_owner_epoch=o.owner_epoch " +
-          "AND (s.capture_lease_id IS NULL OR s.capture_lease_id=o.lease_id) LIMIT 1",
-        task.view.taskId,
-        task.view.captureId).nonEmpty
-  }
-  private def requireGrant(c: Connection, grant: CdcTaskGrant): CdcTaskRecord = {
-    val r = row(c, grant.task.view.taskId, true).getOrElse(throw new CdcPlatformException("NOT_FOUND"))
-    if (!r.grantId.contains(grant.id) || !r.grantOwner.contains(grant.owner)) throw new CdcPlatformException("STALE_GRANT")
-    r
-  }
-  private[cdc] def continuation(grant: CdcTaskGrant): Option[BootstrapProgress] = continuationWithProvenance(grant)._1
+  private[cdc] def continuation(grant: CdcTaskGrant): Option[BootstrapProgress] =
+    grantStore.continuation(grant)
 
-  /** Cross-owner evidence remains a candidate until Runner compares it with persisted Journal. */
-  private[cdc] def continuationWithProvenance(grant: CdcTaskGrant): (Option[BootstrapProgress], Boolean) = connection { c =>
-    val r = query(
-      c,
-      "SELECT continuation_json,continuation_owner FROM pekko_cdc_tasks_v1 WHERE task_id=? AND grant_id=? AND grant_owner=?",
-      grant.task.view.taskId,
-      grant.id,
-      grant.owner).head
-    val previous = Option(r("continuation_owner"))
-    val same     = previous.contains(grant.owner)
-    val inherited = previous.exists { p =>
-      query(
-        c,
-        "SELECT previous.lineage FROM pekko_cdc_clean_owner_v1 previous JOIN pekko_cdc_clean_owner_v1 current_owner ON previous.lineage=current_owner.lineage WHERE previous.owner_attempt=? AND previous.clean=TRUE AND current_owner.owner_attempt=?",
-        p,
-        grant.owner).nonEmpty
-    }
-    (if (same || inherited) Option(r("continuation_json")).map(CdcProgressJson.decode) else None, same)
-  }
+  private[cdc] def continuationWithProvenance(grant: CdcTaskGrant): (Option[BootstrapProgress], Boolean) =
+    grantStore.continuationWithProvenance(grant)
+
   private[cdc] def finish(
       grant: CdcTaskGrant,
       progress: BootstrapProgress,
@@ -2444,173 +2017,28 @@ final class CdcTaskStore(
       validationComplete: Boolean,
       delay: Long,
       now: Long,
-      taskLease: Option[TaskLease] = None): Unit = transaction { c =>
-    val old      = requireGrant(c, grant)
-    val canceled = old.view.desiredState == "CANCELED"
-    val phase    = if (canceled && !Set("PAUSED", "CANCELED").contains(progress.phase)) "CANCELING" else progress.phase
-    update(c, "UPDATE pekko_cdc_grants_v1 SET status='RELEASED',finished_at=? WHERE grant_id=? AND status='ACTIVE'", now, grant.id)
-    update(
-      c,
-      "UPDATE pekko_cdc_tasks_v1 SET phase=?,journal_revision=?,execution_id=?,capture_readiness=?,initialization_evidence=?,runtime_health=?,release_status='RELEASED',failure_code=?,observed_at=?,last_verified_at=?,due_at=?,grant_id=NULL,grant_owner=NULL,continuation_json=?,continuation_owner=?,work_pool=?,schedulable=?,delta_after=? WHERE task_id=?",
-      phase,
-      progress.revision,
-      Option(progress.executionId).filter(_.nonEmpty).orNull,
-      readiness,
-      initialization.orElse(old.view.initializationEvidence).orNull,
-      if (phase == "PAUSED") "PAUSED"
-      else if (phase == "CANCELED") "STOPPED"
-      else if (validationComplete && progress.phase == "STREAMING") "HEALTHY"
-      else "VERIFYING",
-      if (validationComplete && progress.phase == "STREAMING") null else progress.failure.orNull,
-      now,
-      if (validationComplete) Long.box(now) else old.view.lastVerifiedAt.map(Long.box).orNull,
-      now + math.max(0L, delay),
-      CdcProgressJson.encode(progress),
-      grant.owner,
-      if (progress.phase == "STREAMING" || (phase == "CANCELING" && old.workPool == "TAIL")) "TAIL" else "SNAPSHOT",
-      !Set("PAUSED", "CANCELED").contains(
-        phase) && (phase != "STREAMING" || !validationComplete || canceled || old.wakeSequence > progress.deltaAfter),
-      progress.deltaAfter,
-      old.view.taskId)
-    taskLease.foreach(lease =>
-      updateTaskLease(
-        c,
-        lease,
-        TaskProgressSnapshot(progress.deltaAfter, progress.revision, Option(progress.completionRoot).filter(_.nonEmpty)),
-        "RELEASED"))
-    syncCaptureSubscription(c, old.view.taskId, now)
-  }
-  private[cdc] def defer(grant: CdcTaskGrant, delay: Long, now: Long, taskLease: Option[TaskLease] = None): Unit = transaction { c =>
-    val old = requireGrant(c, grant)
-    update(c, "UPDATE pekko_cdc_grants_v1 SET status='RELEASED',finished_at=? WHERE grant_id=?", now, grant.id)
-    update(
-      c,
-      "UPDATE pekko_cdc_tasks_v1 SET grant_id=NULL,grant_owner=NULL,release_status='RELEASED',runtime_health='WAITING',due_at=?,schedulable=TRUE WHERE task_id=?",
-      now + delay,
-      old.view.taskId)
-    taskLease.foreach(lease =>
-      updateTaskLease(c, lease, TaskProgressSnapshot(lease.lastLSeq, lease.lastJournalRevision, lease.lastTargetBatch), "RELEASED"))
-    syncCaptureSubscription(c, old.view.taskId, now)
-  }
-  private[cdc] def finishFailureReleased(grant: CdcTaskGrant, code: String, now: Long, taskLease: Option[TaskLease] = None): Unit = transaction { c =>
-    requireGrant(c, grant)
-    update(c, "UPDATE pekko_cdc_grants_v1 SET status='RELEASED',finished_at=? WHERE grant_id=?", now, grant.id)
-    update(
-      c,
-      "UPDATE pekko_cdc_tasks_v1 SET phase='PAUSED',runtime_health='PAUSED',release_status='RELEASED',failure_code=?,observed_at=?,schedulable=FALSE,grant_id=NULL,grant_owner=NULL WHERE task_id=?",
-      code,
-      now,
-      grant.task.view.taskId)
-    taskLease.foreach(lease =>
-      updateTaskLease(c, lease, TaskProgressSnapshot(lease.lastLSeq, lease.lastJournalRevision, lease.lastTargetBatch), "RELEASED"))
-    syncCaptureSubscription(c, grant.task.view.taskId, now)
-  }
-  /** Release a grant acquired immediately before a planned runtime stop. */
-  private[cdc] def finishPlannedStop(grant: CdcTaskGrant, now: Long, taskLease: Option[TaskLease] = None): Unit = transaction { c =>
-    val old = requireGrant(c, grant)
-    update(c, "UPDATE pekko_cdc_grants_v1 SET status='RELEASED',finished_at=? WHERE grant_id=?", now, grant.id)
-    update(
-      c,
-      "UPDATE pekko_cdc_tasks_v1 SET runtime_health='WAITING',release_status='RELEASED',failure_code=NULL,observed_at=?,schedulable=TRUE,grant_id=NULL,grant_owner=NULL,due_at=? WHERE task_id=?",
-      now,
-      now,
-      old.view.taskId)
-    taskLease.foreach(lease =>
-      updateTaskLease(c, lease, TaskProgressSnapshot(lease.lastLSeq, lease.lastJournalRevision, lease.lastTargetBatch), "RELEASED"))
-    syncCaptureSubscription(c, old.view.taskId, now)
-  }
-  private[cdc] def finishUnknown(grant: CdcTaskGrant, code: String, now: Long, taskLease: Option[TaskLease] = None): Unit = transaction { c =>
-    val current = owner(c)
-    requireGrant(c, grant)
-    update(c, "UPDATE pekko_cdc_grants_v1 SET status='UNKNOWN' WHERE grant_id=?", grant.id)
-    update(
-      c,
-      "UPDATE pekko_cdc_tasks_v1 SET phase='PAUSED',runtime_health='UNKNOWN',release_status='UNKNOWN',failure_code=?,observed_at=?,schedulable=FALSE WHERE task_id=?",
-      code,
-      now,
-      grant.task.view.taskId)
-    taskLease.foreach(lease =>
-      updateTaskLease(c, lease, TaskProgressSnapshot(lease.lastLSeq, lease.lastJournalRevision, lease.lastTargetBatch), "UNKNOWN"))
-    syncCaptureSubscription(c, grant.task.view.taskId, now)
-    if (current("owner_attempt") == grant.owner && managedOn(c, grant.owner).nonEmpty)
-      update(c, "UPDATE pekko_cdc_owner_v1 SET status='UNKNOWN',updated_at=? WHERE platform_id='default'", now)
-  }
-  private def updateTaskLease(c: Connection, lease: TaskLease, progress: TaskProgressSnapshot, state: String): Unit = {
-    require(Set("RELEASED", "UNKNOWN").contains(state), "invalid task lease transition")
-    val changed = update(
-      c,
-      "UPDATE pekko_cdc_task_lease_v1 SET last_l_seq=CASE WHEN last_l_seq<? THEN ? ELSE last_l_seq END,last_journal_revision=CASE WHEN last_journal_revision<? THEN ? ELSE last_journal_revision END,last_target_batch=COALESCE(?,last_target_batch),state=?,lease_expires_at=NULL,control_revision=control_revision+1,updated_at=? WHERE task_id=? AND worker_id=? AND worker_incarnation=? AND lease_epoch=? AND state='ACTIVE' AND (worker_epoch IS NULL OR worker_epoch=?) AND (capture_owner_epoch IS NULL OR capture_owner_epoch=?) AND (lease_id IS NULL OR lease_id=?)",
-      progress.lastLSeq,
-      progress.lastLSeq,
-      progress.lastJournalRevision,
-      progress.lastJournalRevision,
-      progress.lastTargetBatch.orNull,
-      state,
-      System.currentTimeMillis(),
-      lease.taskId,
-      lease.workerId,
-      lease.workerIncarnation,
-      lease.leaseEpoch,
-      lease.workerEpoch.map(Long.box).orNull,
-      lease.captureOwnerEpoch.map(Long.box).orNull,
-      lease.leaseId.orNull)
-    require(changed == 1, "task lease is stale while committing progress")
-  }
+      taskLease: Option[TaskLease] = None): Unit =
+    grantStore.finish(grant, progress, initialization, readiness, didWork, validationComplete, delay, now, taskLease)
 
-  /** Bounded scan of new immutable L frames, not a poll of every subscribed table. */
-  def dispatch(attempt: String, captures: Set[String], maxFrames: Int, now: Long): CdcDispatchResult = transaction { c =>
-    require(captures.size <= 32 && maxFrames >= math.max(1, captures.size) && maxFrames <= 128)
-    val own = owner(c)
-    if (own("owner_attempt") != attempt || own("status") != "ACTIVE") throw new CdcPlatformException("OWNER_RELEASE_UNPROVEN")
-    var frames = 0; var caughtUp = true
-    val budget = math.max(1, maxFrames / math.max(1, captures.size))
-    captures.toVector.sorted.foreach { capture =>
-      val previous = query(c, "SELECT after_seq FROM pekko_cdc_dispatch_v1 WHERE capture_id=? FOR UPDATE", capture).headOption
-      val after    = previous.map(_("after_seq").toLong).getOrElse(0L)
-      if (previous.isEmpty) update(c, "INSERT INTO pekko_cdc_dispatch_v1 VALUES(?,0)", capture)
-      val entries =
-        query(c, "SELECT seq,kind,subscription_id FROM pekko_capture_log WHERE capture_id=? AND seq>? ORDER BY seq LIMIT ?", capture, after, budget)
-      frames += entries.size
-      if (entries.size == budget) caughtUp = false
-      entries.filter(_("kind") == "GROUP").foreach { entry =>
-        val sequence = entry("seq").toLong
-        update(
-          c,
-          "UPDATE pekko_cdc_tasks_v1 SET wake_seq=CASE WHEN wake_seq<? THEN ? ELSE wake_seq END,schedulable=CASE WHEN phase='STREAMING' AND grant_id IS NULL AND delta_after<? THEN TRUE ELSE schedulable END,due_at=CASE WHEN phase='STREAMING' AND delta_after<? THEN ? ELSE due_at END WHERE task_id=? AND capture_id=? AND phase NOT IN ('PAUSED','CANCELED')",
-          sequence,
-          sequence,
-          sequence,
-          sequence,
-          now,
-          entry("subscription_id"),
-          capture)
-      }
-      entries.lastOption.foreach(e => update(c, "UPDATE pekko_cdc_dispatch_v1 SET after_seq=? WHERE capture_id=?", e("seq").toLong, capture))
-    }
-    CdcDispatchResult(frames, caughtUp)
-  }
+  private[cdc] def defer(grant: CdcTaskGrant, delay: Long, now: Long, taskLease: Option[TaskLease] = None): Unit =
+    grantStore.defer(grant, delay, now, taskLease)
 
-  /** Controlled owner restart: activate only a bounded metadata page, never all Actors. */
-  def recoverColdPage(attempt: String, after: Option[String], limit: Int, now: Long): Option[String] = transaction { c =>
-    require(limit > 0 && limit <= 128 && after.forall(_.matches("[a-f0-9]{64}")))
-    val own = owner(c)
-    if (own("owner_attempt") != attempt || own("status") != "ACTIVE") throw new CdcPlatformException("OWNER_RELEASE_UNPROVEN")
-    val page = query(c, "SELECT task_id FROM pekko_cdc_tasks_v1 WHERE task_id>? ORDER BY task_id LIMIT ?", after.getOrElse(""), limit + 1)
-    val ids  = page.take(limit).map(_("task_id"))
-    if (ids.nonEmpty)
-      update(
-        c,
-        "UPDATE pekko_cdc_tasks_v1 SET schedulable=TRUE,due_at=?,runtime_health='VERIFYING' WHERE task_id IN (" + ids
-          .map(_ => "?")
-          .mkString(",") + ") AND grant_id IS NULL AND phase NOT IN ('PAUSED','CANCELED')",
-        (Vector[Any](now) ++ ids): _*)
-    if (page.size > limit) ids.lastOption else None
-  }
-  def grants: Vector[(String, String, String)] = connection(c =>
-    query(c, "SELECT grant_id,owner_attempt,status FROM pekko_cdc_grants_v1 WHERE status IN ('ACTIVE','UNKNOWN') ORDER BY grant_id LIMIT 128").map(
-      r => (r("grant_id"), r("owner_attempt"), r("status"))))
-  def counts: Map[String, Long] = connection(c =>
-    query(c, "SELECT status,COUNT(*) AS n FROM pekko_cdc_grants_v1 WHERE status IN ('ACTIVE','UNKNOWN') GROUP BY status")
-      .map(r => r("status") -> r("n").toLong)
-      .toMap)
+  private[cdc] def finishFailureReleased(grant: CdcTaskGrant, code: String, now: Long, taskLease: Option[TaskLease] = None): Unit =
+    grantStore.finishFailureReleased(grant, code, now, taskLease)
+
+  private[cdc] def finishPlannedStop(grant: CdcTaskGrant, now: Long, taskLease: Option[TaskLease] = None): Unit =
+    grantStore.finishPlannedStop(grant, now, taskLease)
+
+  private[cdc] def finishUnknown(grant: CdcTaskGrant, code: String, now: Long, taskLease: Option[TaskLease] = None): Unit =
+    grantStore.finishUnknown(grant, code, now, taskLease)
+
+  def dispatch(attempt: String, captures: Set[String], maxFrames: Int, now: Long): CdcDispatchResult =
+    grantStore.dispatch(attempt, captures, maxFrames, now)
+
+  def recoverColdPage(attempt: String, after: Option[String], limit: Int, now: Long): Option[String] =
+    grantStore.recoverColdPage(attempt, after, limit, now)
+
+  def grants: Vector[(String, String, String)] = grantStore.grants
+
+  def counts: Map[String, Long] = grantStore.counts
 }

@@ -111,8 +111,25 @@ final class MySQLCaptureStore(open: () => Connection, val captureId: String, val
   val protocol                    = MySQLCdcGroupProtocol(captureId, "capture-v1", lineage)
   private val permits             = new Semaphore(4)
   private val fenced              = new AtomicBoolean(false)
-  private val archiveAvailability = new java.util.IdentityHashMap[Connection, java.lang.Boolean]()
-  private val gcAvailability      = new java.util.IdentityHashMap[Connection, java.lang.Boolean]()
+  private val archiveStore = new CaptureArchiveStore(
+    captureId,
+    lineage,
+    maxBytes,
+    f => connection(f),
+    f => tx(f),
+    (c, sql, args) => rows(c, sql, args: _*),
+    (c, sql, args) => update(c, sql, args: _*),
+    checkedFrame,
+    frame)
+  private val consumerStore = new CaptureConsumerStore(
+    captureId,
+    lineage,
+    f => connection(f),
+    f => tx(f),
+    (c, sql, args) => rows(c, sql, args: _*),
+    (c, sql, args) => update(c, sql, args: _*),
+    find,
+    frame)
   // Capture callbacks and proof pagination share the state schema. A short
   // five-second query timeout turns ordinary row-lock overlap into a Reader
   // failure, so keep the JDBC operation bounded but longer than one proof page.
@@ -130,7 +147,7 @@ final class MySQLCaptureStore(open: () => Connection, val captureId: String, val
     finally {
       try {
         if (c != null) {
-          archiveAvailability.synchronized(archiveAvailability.remove(c)); gcAvailability.synchronized(gcAvailability.remove(c)); c.close()
+          archiveStore.clearConnection(c); c.close()
         }; released = true
       } catch {
         case close: Throwable =>
@@ -198,7 +215,7 @@ final class MySQLCaptureStore(open: () => Connection, val captureId: String, val
       captureId).head
     require(head("lineage") == lineage, "capture lineage changed")
     require(head("next_seq").toLong > head("maximum").toLong, "capture head inconsistent with L")
-    archiveAvailability.synchronized(archiveAvailability.remove(c))
+    archiveStore.clearArchiveCache(c)
   }
   private def appendRaw(
       c: Connection,
@@ -259,87 +276,9 @@ final class MySQLCaptureStore(open: () => Connection, val captureId: String, val
     appendRaw(c, "capture-profile", "PROFILE", "", "", "", MySQLCdcGroup.canonical(profile.parseJson))
   }
 
-  /** No archive tables or per-read joins are required for captures that never opted in. */
-  private def archiveEnabled(c: Connection): Boolean = {
-    val cached = archiveAvailability.synchronized(Option(archiveAvailability.get(c)))
-    cached match {
-      case Some(value) => value.booleanValue()
-      case None =>
-        val found = rows(
-          c,
-          """SELECT COUNT(*) AS n FROM information_schema.tables WHERE table_schema=DATABASE() AND engine='InnoDB'
-          AND table_name IN ('pekko_capture_archive_ranges_v1','pekko_capture_archive_frames_v1','pekko_capture_archive_budget_v1')""")
-          .head("n")
-          .toInt
-        require(found == 0 || found == 3, "capture archive schema incomplete")
-        val enabled =
-          if (found == 0) false
-          else {
-            val budget = rows(c, "SELECT used_bytes FROM pekko_capture_archive_budget_v1 WHERE capture_id=?", captureId).headOption
-            if (budget.isEmpty) {
-              require(
-                rows(c, "SELECT from_seq FROM pekko_capture_archive_ranges_v1 WHERE capture_id=? LIMIT 1", captureId).isEmpty &&
-                  rows(c, "SELECT seq FROM pekko_capture_archive_frames_v1 WHERE capture_id=? LIMIT 1", captureId).isEmpty,
-                "archive budget missing behind retained evidence")
-              false
-            } else {
-              val sum = rows(c, "SELECT COALESCE(SUM(stored_bytes),0) AS total FROM pekko_capture_archive_ranges_v1 WHERE capture_id=?", captureId)
-                .head("total")
-                .toLong
-              require(budget.get("used_bytes").toLong >= 0 && budget.get("used_bytes").toLong == sum, "capture archive budget conflict")
-              true
-            }
-          }
-        // This cache lasts only for the current connection/operation, not for the Store instance.
-        archiveAvailability.synchronized(archiveAvailability.put(c, java.lang.Boolean.valueOf(enabled)))
-        enabled
-    }
-  }
-  private def createArchiveTables(c: Connection): Unit = {
-    Vector(
-      "CREATE TABLE IF NOT EXISTS pekko_capture_archive_ranges_v1(capture_id VARCHAR(64) NOT NULL,from_seq BIGINT NOT NULL,to_seq BIGINT NOT NULL,lineage VARCHAR(255) NOT NULL,frame_count INT NOT NULL,stored_bytes BIGINT NOT NULL,root CHAR(64) NOT NULL,leaves_json LONGTEXT NOT NULL,PRIMARY KEY(capture_id,from_seq))",
-      "CREATE TABLE IF NOT EXISTS pekko_capture_archive_frames_v1(capture_id VARCHAR(64) NOT NULL,seq BIGINT NOT NULL,source_key CHAR(64) NOT NULL,kind VARCHAR(16) NOT NULL,table_name VARCHAR(128) NOT NULL,subscription_id VARCHAR(128) NOT NULL,schema_id CHAR(64) NOT NULL,payload LONGTEXT NOT NULL,digest CHAR(64) NOT NULL,point_json TEXT NULL,resume_json LONGTEXT NULL,from_seq BIGINT NOT NULL,PRIMARY KEY(capture_id,seq),UNIQUE KEY archived_occurrence(capture_id,source_key))",
-      "CREATE TABLE IF NOT EXISTS pekko_capture_archive_budget_v1(capture_id VARCHAR(64) PRIMARY KEY,used_bytes BIGINT NOT NULL)"
-    ).foreach(sql => update(c, sql + " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"))
-    require(
-      rows(
-        c,
-        """SELECT COUNT(*) AS n FROM information_schema.tables WHERE table_schema=DATABASE() AND engine='InnoDB'
-      AND table_name IN ('pekko_capture_archive_ranges_v1','pekko_capture_archive_frames_v1','pekko_capture_archive_budget_v1')""").head("n") == "3",
-      "capture archive requires InnoDB")
-    if (rows(c, "SELECT used_bytes FROM pekko_capture_archive_budget_v1 WHERE capture_id=?", captureId).isEmpty) {
-      require(
-        rows(c, "SELECT from_seq FROM pekko_capture_archive_ranges_v1 WHERE capture_id=? LIMIT 1", captureId).isEmpty &&
-          rows(c, "SELECT seq FROM pekko_capture_archive_frames_v1 WHERE capture_id=? LIMIT 1", captureId).isEmpty,
-        "archive budget missing behind retained evidence")
-      update(c, "INSERT IGNORE INTO pekko_capture_archive_budget_v1 VALUES(?,0)", captureId)
-    }
-    archiveAvailability.synchronized(archiveAvailability.remove(c))
-    require(archiveEnabled(c), "capture archive not initialized")
-  }
-  private val archiveCopies = CaptureArchiveV1.fields.map(k => s",a.$k AS copy_$k").mkString
-  private def logicalLog(c: Connection): String = {
-    val enabled = gcAvailability.synchronized {
-      Option(gcAvailability.get(c)).map(_.booleanValue()).getOrElse {
-        val found =
-          rows(c, "SELECT COUNT(*) AS n FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name='pekko_capture_gc_frames_v1'")
-            .head("n") == "1"
-        gcAvailability.put(c, java.lang.Boolean.valueOf(found)); found
-      }
-    }
-    if (!enabled) "pekko_capture_log"
-    else {
-      val fields = CaptureArchiveV1.fields.mkString(",")
-      s"(SELECT $fields,NULL AS gc_proof FROM pekko_capture_log UNION ALL SELECT $fields,proof_id AS gc_proof FROM pekko_capture_gc_frames_v1)"
-    }
-  }
-  private def archiveSelect(c: Connection): String = frameSelect.replace("FROM pekko_capture_log l", s"FROM ${logicalLog(c)} l")
-  private val frameSelect =
-    """SELECT l.*,m.from_seq AS archive_from_seq,a.from_seq AS archive_frame_from_seq,m.to_seq AS archive_to_seq,m.lineage AS archive_lineage,
-    m.frame_count AS archive_count,m.root AS archive_root,m.leaves_json AS archive_leaves
-    """ + archiveCopies + """ FROM pekko_capture_log l LEFT JOIN pekko_capture_archive_ranges_v1 m ON m.capture_id=l.capture_id
-    AND m.from_seq=(SELECT MAX(mx.from_seq) FROM pekko_capture_archive_ranges_v1 mx WHERE mx.capture_id=l.capture_id AND mx.from_seq<=l.seq)
-    AND m.to_seq>=l.seq LEFT JOIN pekko_capture_archive_frames_v1 a ON a.capture_id=l.capture_id AND a.seq=l.seq"""
+  private def archiveEnabled(c: Connection): Boolean = archiveStore.archiveEnabled(c)
+  private def logicalLog(c: Connection): String      = archiveStore.logicalLog(c)
+  private def archiveSelect(c: Connection): String   = archiveStore.archiveSelect(c)
 
   /** A compacted GROUP retains its L row and is reconstructed only from the same-schema target ledger. */
   private def materializeGroup(c: Connection, r: Map[String, String]): Map[String, String] = {
@@ -412,49 +351,16 @@ final class MySQLCaptureStore(open: () => Connection, val captureId: String, val
     }
   }
   private[capture] def proofFrame(c: Connection, sequence: Long): Map[String, String] = frame(c, sequence)
-  private[capture] def clearProofConnection(c: Connection): Unit = {
-    archiveAvailability.synchronized { archiveAvailability.remove(c) }; gcAvailability.synchronized { gcAvailability.remove(c) }; ()
-  }
+  private[capture] def clearProofConnection(c: Connection): Unit = archiveStore.clearConnection(c)
   private[capture] def proofOffsetKey(offset: String): String = offsetKey(offset)
 
   /** Same head lock as append/admission/GC: newly admitted work cannot race a deletion plan. */
-  private def protectGcAdmission(c: Connection, id: String, kind: String): Unit = {
-    if (rows(c, "SELECT 1 AS n FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name='pekko_capture_gc_pins_v1'").nonEmpty) {
-      val head = rows(c, "SELECT next_seq FROM pekko_capture_readers WHERE capture_id=?", captureId).head("next_seq").toLong
-      if (update(c, "INSERT IGNORE INTO pekko_capture_gc_pins_v1 VALUES(?,?,?,?,0)", captureId, id, kind, head) == 1)
-        update(c, "UPDATE pekko_capture_gc_retention_v1 SET epoch=epoch+1 WHERE capture_id=?", captureId)
-    }
-  }
+  private def protectGcAdmission(c: Connection, id: String, kind: String): Unit =
+    consumerStore.protectGcAdmission(c, id, kind)
 
   /** Registration is durable before materialization. UNKNOWN history never enables GC. */
-  private[magic] def registerConsumer(consumer: String, kind: String, subscription: String, node: String, resume: Long): Unit = tx { c =>
-    require(
-      consumer.matches("[a-f0-9]{64}") && Set("WORKFLOW", "BOOTSTRAP")(kind) && subscription.nonEmpty &&
-        subscription.length <= 128 && node.nonEmpty && node.length <= 128 && resume >= 0,
-      "invalid capture consumer")
-    val barrier = rows(c, "SELECT discovery_status,barrier_status FROM pekko_capture_gc_state_v1 WHERE capture_id=? FOR UPDATE", captureId).head
-    require(Set("UNKNOWN", "COMPLETE")(barrier("discovery_status")) && barrier("barrier_status") == "OPEN", "capture consumer admission fenced")
-    val existing = rows(c, "SELECT * FROM pekko_capture_consumers_v1 WHERE capture_id=? AND consumer_id=? FOR UPDATE", captureId, consumer).headOption
-    existing match {
-      case None =>
-        if (rows(
-            c,
-            "SELECT 1 AS n FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name='pekko_capture_gc_retention_v1'").nonEmpty) {
-          val reclaimed =
-            rows(c, "SELECT reclaimed_before FROM pekko_capture_gc_retention_v1 WHERE capture_id=?", captureId).head("reclaimed_before").toLong
-          require(
-            find(c, subscription).flatMap(_.bSequence).forall(_ >= reclaimed) || resume >= reclaimed,
-            "new consumer precedes protected recovery floor")
-        }
-        update(c, "INSERT INTO pekko_capture_consumers_v1 VALUES(?,?,?,?,?,0,0,0,0,'')", captureId, consumer, kind, subscription, node)
-        protectGcAdmission(c, "consumer:" + consumer, "CONSUMER")
-      case Some(r) =>
-        require(
-          r("consumer_kind") == kind && r("subscription_id") == subscription && r("source_node") == node &&
-            resume >= r("journal_floor").toLong,
-          "consumer identity or persisted Journal cursor changed")
-    }
-  }
+  private[magic] def registerConsumer(consumer: String, kind: String, subscription: String, node: String, resume: Long): Unit =
+    consumerStore.registerConsumer(consumer, kind, subscription, node, resume)
 
   /** Invoke only after the corresponding Actor Journal write has acknowledged persistence. */
   private[magic] def projectConsumerJournal(
@@ -464,38 +370,10 @@ final class MySQLCaptureStore(open: () => Connection, val captureId: String, val
       node: String,
       floor: Long,
       revision: Long,
-      checkpointId: String): Unit = tx { c =>
-    require(floor >= 0 && revision >= 0 && checkpointId != null && checkpointId.length <= 128, "invalid consumer Journal projection")
-    val barrier = rows(c, "SELECT barrier_status FROM pekko_capture_gc_state_v1 WHERE capture_id=? FOR UPDATE", captureId).head
-    require(barrier("barrier_status") == "OPEN", "capture consumer projection fenced")
-    val r = rows(c, "SELECT * FROM pekko_capture_consumers_v1 WHERE capture_id=? AND consumer_id=? FOR UPDATE", captureId, consumer).headOption
-      .getOrElse(throw new IllegalArgumentException("capture consumer not registered"))
-    require(
-      r("consumer_kind") == kind && r("subscription_id") == subscription && r("source_node") == node &&
-        floor >= r("observed_floor").toLong && revision >= r("journal_revision").toLong,
-      "consumer Journal observation regressed")
-    if (revision == r("journal_revision").toLong && r("checkpoint_id").nonEmpty)
-      require(floor == r("observed_floor").toLong && checkpointId == r("checkpoint_id"), "consumer Journal revision conflict")
-    if (floor > 0 && kind == "WORKFLOW") {
-      val f = frame(c, floor); require(f("kind") == "GROUP" && f("subscription_id") == subscription, "consumer checkpoint frame conflict")
-    }
-    require(
-      floor < rows(c, "SELECT next_seq FROM pekko_capture_readers WHERE capture_id=?", captureId).head("next_seq").toLong || floor == 0,
-      "consumer checkpoint beyond L")
-    update(
-      c,
-      "UPDATE pekko_capture_consumers_v1 SET observed_floor=?,journal_revision=?,checkpoint_id=? WHERE capture_id=? AND consumer_id=?",
-      floor,
-      revision,
-      checkpointId,
-      captureId,
-      consumer)
-  // Observation is not a Journal proof: retention floors remain zero until verified from persisted events.
-  }
-  private[magic] def discoveryComplete: Boolean = connection { c =>
-    rows(c, "SELECT discovery_status FROM pekko_capture_gc_state_v1 WHERE capture_id=?", captureId).headOption.exists(
-      _("discovery_status") == "COMPLETE")
-  }
+      checkpointId: String): Unit =
+    consumerStore.projectConsumerJournal(consumer, kind, subscription, node, floor, revision, checkpointId)
+
+  private[magic] def discoveryComplete: Boolean = consumerStore.discoveryComplete
 
   /** The event is read and range-locked in this same transaction before moving a retention floor. */
   private[magic] def projectBootstrapVerified(
@@ -504,143 +382,13 @@ final class MySQLCaptureStore(open: () => Connection, val captureId: String, val
       generation: String,
       definition: String,
       receipt: BootstrapJournal.PersistedProgress,
-      verifier: BootstrapJournalProgressVerifier): Unit = connection { c =>
-    c.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ); c.setAutoCommit(false)
-    try {
-      val head = rows(c, "SELECT lineage,next_seq FROM pekko_capture_readers WHERE capture_id=? FOR UPDATE", captureId).head
-      require(
-        head("lineage") == lineage && consumer == CaptureConsumerIdentity.bootstrap(captureId, subscription, generation),
-        "bootstrap consumer identity conflict")
-      val state = rows(c, "SELECT discovery_status,barrier_status FROM pekko_capture_gc_state_v1 WHERE capture_id=? FOR UPDATE", captureId).head
-      require(state("discovery_status") == "COMPLETE" && state("barrier_status") == "OPEN", "verified bootstrap projection is not admitted")
-      val r = rows(c, "SELECT * FROM pekko_capture_consumers_v1 WHERE capture_id=? AND consumer_id=? FOR UPDATE", captureId, consumer).headOption
-        .getOrElse(throw new IllegalArgumentException("bootstrap consumer missing"))
-      require(
-        r("consumer_kind") == "BOOTSTRAP" && r("subscription_id") == subscription && r("source_node") == "bootstrap",
-        "bootstrap consumer registration conflict")
-      verifier.verifyOn(c, receipt, captureId, subscription, definition)
-      val floor = receipt.state.deltaAfter
-      require(
-        floor >= r("journal_floor").toLong && floor <= r("observed_floor").toLong && floor < head("next_seq").toLong,
-        "verified bootstrap Journal floor conflict")
-      update(c, "UPDATE pekko_capture_consumers_v1 SET journal_floor=? WHERE capture_id=? AND consumer_id=?", floor, captureId, consumer)
-      c.commit()
-    } catch {
-      case e: Throwable =>
-        try c.rollback()
-        catch { case x: Throwable => e.addSuppressed(x) }; throw e
-    }
-  }
+      verifier: BootstrapJournalProgressVerifier): Unit =
+    consumerStore.projectBootstrapVerified(consumer, subscription, generation, definition, receipt, verifier)
 
   /** Explicit offline archive; the owner lock prevents a running Reader racing opt-in. */
-  def sealArchiveRange(from: Long, to: Long): String = connection { c =>
-    val lockName = "pekko_capture_" + captureId
-    require(rows(c, "SELECT GET_LOCK(?,0) AS acquired", lockName).headOption.exists(_("acquired") == "1"), "capture archive requires inactive Reader")
-    var primary: Throwable = null
-    try {
-      createArchiveTables(c)
-      c.setAutoCommit(false)
-      require(
-        rows(c, "SELECT lineage FROM pekko_capture_readers WHERE capture_id=? FOR UPDATE", captureId).head("lineage") == lineage,
-        "capture source lineage conflict")
-      val result = sealArchiveOn(c, from, to)
-      try c.commit()
-      catch { case e: Throwable => throw new CdcExecutionException(ExecutionFailure(ExecutionFailure.CommitUnknown, "capture-archive-commit"), e) }
-      result
-    } catch {
-      case e: Throwable =>
-        primary = e;
-        try c.rollback()
-        catch { case r: Throwable => e.addSuppressed(r) }; throw e
-    } finally
-      try {
-        require(
-          rows(c, "SELECT RELEASE_LOCK(?) AS released", lockName).headOption.exists(_("released") == "1"),
-          "capture archive owner release unknown")
-      } catch { case release: Throwable => if (primary != null) primary.addSuppressed(release) else throw release }
-  }
-  private def sealArchiveOn(c: Connection, from: Long, to: Long): String = {
-    require(from > 0 && to >= from && to - from < 128, "invalid capture archive range")
-    val overlaps = rows(
-      c,
-      "SELECT from_seq,to_seq FROM pekko_capture_archive_ranges_v1 WHERE capture_id=? AND from_seq<=? AND to_seq>=? LIMIT 2",
-      captureId,
-      to,
-      from)
-    if (overlaps.nonEmpty) {
-      require(
-        overlaps.size == 1 && overlaps.head("from_seq").toLong == from && overlaps.head("to_seq").toLong == to,
-        "capture archive range overlaps existing range")
-      verifyArchiveOn(c, from, to)
-    } else {
-      val size = rows(
-        c,
-        """SELECT COUNT(*) AS n,COALESCE(SUM(OCTET_LENGTH(payload)+COALESCE(OCTET_LENGTH(resume_json),0)+
-        COALESCE(OCTET_LENGTH(point_json),0)+1024),0) AS bytes FROM pekko_capture_log WHERE capture_id=? AND seq>=? AND seq<=?""",
-        captureId,
-        from,
-        to).head
-      require(size("n").toLong == to - from + 1 && size("bytes").toLong <= 1048576, "capture archive range missing or exceeds byte budget")
-      val head = rows(c, "SELECT used_bytes FROM pekko_capture_readers WHERE capture_id=?", captureId).head("used_bytes").toLong
-      val archivedBytes =
-        rows(c, "SELECT used_bytes FROM pekko_capture_archive_budget_v1 WHERE capture_id=? FOR UPDATE", captureId).head("used_bytes").toLong
-      require(BigInt(head) + BigInt(archivedBytes) + BigInt(size("bytes")) <= BigInt(maxBytes), "capture archive capacity exhausted")
-      val selected = rows(c, frameSelect + " WHERE l.capture_id=? AND l.seq>=? AND l.seq<=? ORDER BY l.seq", captureId, from, to).map(checkedFrame)
-      require(
-        selected.size == to - from + 1 && selected.zipWithIndex.forall { case (r, i) => r("seq").toLong == from + i },
-        "capture archive range is not contiguous")
-      val leaves   = selected.map(r => CaptureArchiveV1.leaf(lineage, from, to, r))
-      val root     = CaptureArchiveV1.root(captureId, lineage, from, to, leaves)
-      val leafJson = MySQLCdcGroup.canonical(JsArray(leaves.map(JsString(_))))
-      update(
-        c,
-        "INSERT INTO pekko_capture_archive_ranges_v1 VALUES(?,?,?,?,?,?,?,?)",
-        captureId,
-        from,
-        to,
-        lineage,
-        selected.size,
-        size("bytes").toLong,
-        root,
-        leafJson)
-      selected.foreach { r =>
-        update(
-          c,
-          "INSERT INTO pekko_capture_archive_frames_v1 VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-          captureId,
-          r("seq").toLong,
-          r("source_key"),
-          r("kind"),
-          r("table_name"),
-          r("subscription_id"),
-          r("schema_id"),
-          r("payload"),
-          r("digest"),
-          r("point_json"),
-          r("resume_json"),
-          from)
-      }
-      update(c, "UPDATE pekko_capture_archive_budget_v1 SET used_bytes=used_bytes+? WHERE capture_id=?", size("bytes").toLong, captureId)
-      verifyArchiveOn(c, from, to)
-    }
-  }
-  def verifyArchiveRange(from: Long, to: Long): String = tx(c => verifyArchiveOn(c, from, to))
-  private def verifyArchiveOn(c: Connection, from: Long, to: Long): String = {
-    require(from > 0 && to >= from && to - from < 128, "invalid capture archive range")
-    val m = rows(c, "SELECT * FROM pekko_capture_archive_ranges_v1 WHERE capture_id=? AND from_seq=? AND to_seq=?", captureId, from, to).headOption
-      .getOrElse(throw new IllegalArgumentException("capture archive range missing"))
-    require(m("lineage") == lineage && m("frame_count").toLong == to - from + 1, "capture archive lineage or count conflict")
-    val leaves = m("leaves_json").parseJson.asInstanceOf[JsArray].elements.map(_.asInstanceOf[JsString].value).toVector
-    require(leaves.size == to - from + 1 && CaptureArchiveV1.root(captureId, lineage, from, to, leaves) == m("root"), "capture archive root conflict")
-    val archived = rows(c, "SELECT * FROM pekko_capture_archive_frames_v1 WHERE capture_id=? AND from_seq=? ORDER BY seq", captureId, from)
-    require(
-      archived.size == leaves.size && archived.zipWithIndex.forall { case (r, i) =>
-        r("seq").toLong == from + i && CaptureArchiveV1.leaf(lineage, from, to, r) == leaves(i)
-      },
-      "capture archive frame conflict")
-    archived.foreach(r => frame(c, r("seq").toLong))
-    m("root")
-  }
+  def sealArchiveRange(from: Long, to: Long): String = archiveStore.sealArchiveRange(from, to)
+
+  def verifyArchiveRange(from: Long, to: Long): String = archiveStore.verifyArchiveRange(from, to)
   def schemaSequence(table: String, id: String): Long = connection { c =>
     rows(c, "SELECT seq FROM pekko_capture_log WHERE capture_id=? AND source_key=?", captureId, MySQLCdcGroup.hash("schema:" + table + ":" + id))
       .head("seq")
