@@ -3,7 +3,6 @@ package cn.xuyinyin.magic.cdc.platform
 import cn.xuyinyin.magic.cdc.bootstrap.BootstrapJournal
 import cn.xuyinyin.magic.cdc.guardian.ManagedCdcJdbc
 import org.apache.pekko.actor.typed.ActorSystem
-import org.apache.pekko.actor.typed.scaladsl.adapter._
 import org.apache.pekko.serialization.SerializationExtension
 import java.sql.Connection
 

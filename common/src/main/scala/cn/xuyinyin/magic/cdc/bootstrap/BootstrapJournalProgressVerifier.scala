@@ -2,7 +2,6 @@ package cn.xuyinyin.magic.cdc.bootstrap
 
 import java.sql.Connection
 import org.apache.pekko.actor.typed.ActorSystem
-import org.apache.pekko.actor.typed.scaladsl.adapter._
 import org.apache.pekko.serialization.SerializationExtension
 
 /** Verifies one actor-issued progress receipt against the latest persisted same-schema event. */

@@ -10,6 +10,7 @@ import scala.collection.mutable
 import scala.concurrent.{ExecutionContext, Future}
 
 object CdcCaptureRuntime {
+  private[runtime] final case class Entry(config: CdcCaptureSettings, lease: CaptureLease, store: MySQLCaptureStore, reader: SharedMySQLCapture)
   private[runtime] def requireIncarnation(current: CaptureLease, requested: String): CaptureLease = {
     require(requested.nonEmpty && requested == current.incarnation, "capture incarnation is stale")
     current
@@ -19,12 +20,12 @@ object CdcCaptureRuntime {
 /** Capture-only runtime. It owns source readers and L, never task grants. */
 final class CdcCaptureRuntime(settings: CdcPlatformSettings, leases: CdcRuntimeLeaseStore)(implicit ec: ExecutionContext)
     extends CaptureRuntimeControl with AutoCloseable {
+  import CdcCaptureRuntime.Entry
   private val logger         = org.slf4j.LoggerFactory.getLogger(getClass)
   private val leaseTtlMillis = 5000L
   private val heartbeat: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor(r => {
     val thread = new Thread(r, "cdc-capture-heartbeat"); thread.setDaemon(true); thread
   })
-  final private case class Entry(config: CdcCaptureSettings, lease: CaptureLease, store: MySQLCaptureStore, reader: SharedMySQLCapture)
   private val entries       = mutable.Map.empty[String, Entry]
   private val reconcileBusy = mutable.Set.empty[String]
   private val incarnation   = UUID.randomUUID().toString

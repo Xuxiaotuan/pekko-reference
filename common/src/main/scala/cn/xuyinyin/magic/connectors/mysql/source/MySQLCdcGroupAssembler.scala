@@ -1,6 +1,6 @@
 package cn.xuyinyin.magic.connectors.mysql.source
 
-import cn.xuyinyin.magic.cdc.{CdcOperation, MySQLCdcEnvelope, MySQLCdcGroup, MySQLCdcGroupProtocol}
+import cn.xuyinyin.magic.cdc.{CdcOperation, MySQLCdcEnvelope, MySQLCdcGroup}
 import org.apache.kafka.connect.data.Struct
 import org.apache.kafka.connect.source.SourceRecord
 import spray.json._
@@ -107,7 +107,7 @@ final private[source] class MySQLCdcGroupAssembler(
         onLog(s"CDC raw callback acknowledged callback=${entry.id}")
         // A PK group may still be referenced by the next raw callback. Keep only live references.
         val referenced = pending.iterator.flatMap(_.groups).toSet
-        covered.retain(referenced.contains)
+        covered.filterInPlace(referenced.contains)
       }
     } finally {
       inside.set(false)

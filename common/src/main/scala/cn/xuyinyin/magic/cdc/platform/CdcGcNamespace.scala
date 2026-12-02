@@ -5,7 +5,6 @@ import cn.xuyinyin.magic.cdc.bootstrap.{BootstrapJdbc, BootstrapJournal}
 import cn.xuyinyin.magic.connectors.mysql.source.capture._
 import java.sql.Connection
 import org.apache.pekko.actor.typed.ActorSystem
-import org.apache.pekko.actor.typed.scaladsl.adapter._
 import org.apache.pekko.serialization.SerializationExtension
 import spray.json._
 
@@ -74,7 +73,10 @@ private[cdc] object CdcGcNamespace {
     require(all == g.trustedAdmins ++ g.producerAccounts + g.account, "GC namespace client inventory incomplete")
     require(g.trustedAdmins(j.query(c, "SELECT CURRENT_USER() AS account").head("account")), "GC observer is not a trusted controller")
     (g.producerAccounts + g.account).foreach { a =>
-      val Array(user, host) = a.split("@", 2); val grantee = "'" + user + "'@'" + host + "'"
+      val parts   = a.split("@", 2)
+      require(parts.length == 2, "invalid account grantee format")
+      val (user, host) = (parts(0), parts(1))
+      val grantee      = "'" + user + "'@'" + host + "'"
       val grants            = j.query(c, s"SHOW GRANTS FOR '$user'@'$host'").flatMap(_.values).map(_.toUpperCase(java.util.Locale.ROOT))
       require(
         grants.forall(x => x.startsWith("GRANT ") && x.contains(" ON ") && !x.contains("WITH GRANT OPTION") && !x.contains("GRANT PROXY")),
