@@ -2,6 +2,7 @@ package cn.xuyinyin.magic.cdc.runtime
 
 import cn.xuyinyin.magic.api.http.routes.CdcTaskRoutes
 import cn.xuyinyin.magic.cdc.platform.{CdcPlatformExtension, CdcPlatformRuntime, CdcPlatformSettings, CdcTaskService}
+import cn.xuyinyin.magic.cdc.stream.TableCdcSharding
 import com.typesafe.config.{Config, ConfigFactory}
 import com.typesafe.scalalogging.Logger
 import org.apache.pekko.Done
@@ -10,6 +11,8 @@ import org.apache.pekko.actor.typed.ActorSystem
 import org.apache.pekko.actor.typed.scaladsl.Behaviors
 import org.apache.pekko.http.scaladsl.Http
 import org.apache.pekko.http.scaladsl.server.Route
+import org.apache.pekko.management.cluster.bootstrap.ClusterBootstrap
+import org.apache.pekko.management.scaladsl.PekkoManagement
 
 import scala.concurrent.{Await, ExecutionContext, Future, Promise}
 import scala.concurrent.duration._
@@ -24,10 +27,14 @@ object CdcRuntime {
   private[magic] def routes(service: CdcTaskService)(implicit ec: ExecutionContext): Route =
     new CdcTaskRoutes(Some(service)).routes
 
+  private[magic] def isClusterMode(config: Config): Boolean =
+    config.hasPath("pekko.actor.provider") && config.getString("pekko.actor.provider") == "cluster"
+
   private[magic] def httpAddress(config: Config): (String, Int) = {
     val prefix = "pekko.cdc-standalone.http."
     val host   = if (config.hasPath(prefix + "host")) config.getString(prefix + "host") else "127.0.0.1"
-    require(Set("127.0.0.1", "localhost", "::1").contains(host), "CDC standalone API requires a loopback host")
+    if (!isClusterMode(config))
+      require(Set("127.0.0.1", "localhost", "::1").contains(host), "CDC standalone API requires a loopback host")
     require(config.hasPath(prefix + "port"), "CDC standalone API port must be configured")
     val port = config.getInt(prefix + "port")
     require(port >= 0 && port <= 65535, "invalid CDC standalone API port")
@@ -44,10 +51,9 @@ object CdcRuntime {
   }
 
   private[magic] def standaloneConfig(config: Config): Config = {
-    // Only this entry gets a longer release observation window. An explicitly
-    // configured phase timeout retains precedence over this fallback.
     val phaseDefault = ConfigFactory.parseString("pekko.coordinated-shutdown.phases.before-actor-system-terminate.timeout = 20s")
-    ConfigFactory.parseString("pekko.actor.provider = local").withFallback(config).withFallback(phaseDefault).resolve()
+    if (isClusterMode(config)) config.withFallback(phaseDefault).resolve()
+    else ConfigFactory.parseString("pekko.actor.provider = local").withFallback(config).withFallback(phaseDefault).resolve()
   }
 
   /** Wait for the existing close operation; timeout never certifies resource release. */
@@ -81,6 +87,19 @@ object CdcRuntime {
     implicit val ec: ExecutionContext                      = system.executionContext
     implicit val classic: org.apache.pekko.actor.ActorSystem = system.classicSystem
     try {
+      if (isClusterMode(local)) {
+        PekkoManagement(system).start()
+        if (local.hasPath("pekko.workflow.cluster-bootstrap.enabled") && local.getBoolean("pekko.workflow.cluster-bootstrap.enabled")) {
+          ClusterBootstrap(system).start()
+        }
+        TableCdcSharding.init(
+          system,
+          graphForTable = (tableId: String) =>
+            throw new IllegalStateException(s"TableCdcGraph factory not yet bound for sharded table=$tableId"),
+          idlePassivateAfter = Some(30.minutes),
+          role = Some("worker"))
+        logger.info("Pekko Cluster + TableCdcSharding initialized (role=worker, passivate=30m)")
+      }
       val service = CdcPlatformExtension(system).service.getOrElse(throw new IllegalStateException("CDC platform unavailable"))
       val runtime = service match {
         case value: CdcPlatformRuntime => value

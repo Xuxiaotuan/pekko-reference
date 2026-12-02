@@ -7,3 +7,17 @@ spec:
   selector: {app: pekko-cdc-worker}
   ports:
     - {name: http, port: 8080, targetPort: http}
+    - {name: management, port: 8558, targetPort: management}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: pekko-cdc-worker-headless
+  namespace: bigdata-lab
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: {app: pekko-cdc-worker}
+  ports:
+    - {name: artery, port: 2551, targetPort: artery}
+    - {name: management, port: 8558, targetPort: management}

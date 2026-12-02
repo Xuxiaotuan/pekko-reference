@@ -117,11 +117,13 @@ final class CdcPlatformRuntime(
         if (!stopping.get()) ownerState = "ACTIVE"
       }
     } else {
-      logger.warn(
-        "CDC owner admission rejected attempt={} persisted={}",
-        runtimeAttemptId,
-        store.ownerAttempt.map(x => x._1 + ":" + x._2).getOrElse("none"))
-      recoveryPending = !stopping.get(); nextRecoveryNanos = System.nanoTime() + 1000000000L; ownerState = "UNKNOWN";
+      if (!recoveryPending) {
+        logger.info(
+          "CDC worker standing by: active owner={} (this attempt={}, will retry every 15s for failover)",
+          store.ownerAttempt.map(x => x._1 + ":" + x._2).getOrElse("none"),
+          runtimeAttemptId)
+      }
+      recoveryPending = !stopping.get(); nextRecoveryNanos = System.nanoTime() + 15000000000L; ownerState = "UNKNOWN";
       reason = Some("OWNER_RELEASE_UNPROVEN")
     }
   }
