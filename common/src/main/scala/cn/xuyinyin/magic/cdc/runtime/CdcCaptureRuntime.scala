@@ -1,9 +1,9 @@
 package cn.xuyinyin.magic.cdc.runtime
 
-import cn.xuyinyin.magic.cdc.platform.{CdcCaptureSettings, CdcPlatformSettings}
+import cn.xuyinyin.magic.cdc.platform.{CdcCaptureSettings, CdcConnectionPool, CdcPlatformSettings, CdcPoolSettings}
 import cn.xuyinyin.magic.connectors.mysql.source.capture.{CaptureSubscription, MySQLCaptureStore, SharedMySQLCapture}
 import cn.xuyinyin.magic.connectors.mysql.source.DebeziumEngineFactory
-import java.sql.DriverManager
+import java.sql.Connection
 import java.util.UUID
 import java.util.concurrent.{Executors, ScheduledExecutorService, TimeUnit}
 import scala.collection.mutable
@@ -28,12 +28,21 @@ final class CdcCaptureRuntime(settings: CdcPlatformSettings, leases: CdcRuntimeL
   private val entries       = mutable.Map.empty[String, Entry]
   private val reconcileBusy = mutable.Set.empty[String]
   private val incarnation   = UUID.randomUUID().toString
+  private val pools         = new CdcConnectionPool(CdcPoolSettings(maxPoolSize = 4, minIdle = 1, poolNamePrefix = "cdc-capture"))
 
-  private def openState(config: CdcCaptureSettings) =
-    DriverManager.getConnection(config.sdkState.jdbcUrl, config.sdkState.username, config.sdkState.password)
+  private def openState(config: CdcCaptureSettings): Connection =
+    pools.open("sdk-state", config.sdkState.jdbcUrl, config.sdkState.username, config.sdkState.password)
 
-  private def openControl(config: CdcCaptureSettings) =
-    DriverManager.getConnection(config.controlState.jdbcUrl, config.controlState.username, config.controlState.password)
+  private def openControl(config: CdcCaptureSettings): Connection =
+    pools.open("control", config.controlState.jdbcUrl, config.controlState.username, config.controlState.password)
+
+  private def openSource(config: CdcCaptureSettings): Connection =
+    pools.open(
+      "source",
+      s"jdbc:mysql://${config.source.host}:${config.source.port}/${config.source.database}?useSSL=false&allowPublicKeyRetrieval=true&connectionTimeZone=UTC&connectTimeout=5000&socketTimeout=5000",
+      config.source.username,
+      config.source.password,
+      maxPoolSize = 2)
 
   /**
    * Publish the Reader fact after its Capture State transaction has returned.
@@ -65,11 +74,8 @@ final class CdcCaptureRuntime(settings: CdcPlatformSettings, leases: CdcRuntimeL
 
   /** A stale owner is recoverable only after the source proves its old lock is gone. */
   private def sourceLockFree(config: CdcCaptureSettings, ownerAttempt: String): Boolean = {
-    val connection = DriverManager.getConnection(
-      s"jdbc:mysql://${config.source.host}:${config.source.port}/${config.source.database}?useSSL=false&allowPublicKeyRetrieval=true&connectionTimeZone=UTC&connectTimeout=5000&socketTimeout=5000",
-      config.source.username,
-      config.source.password)
-    val statement = connection.prepareStatement("SELECT IS_USED_LOCK(?)")
+    val connection = openSource(config)
+    val statement  = connection.prepareStatement("SELECT IS_USED_LOCK(?)")
     try {
       statement.setString(1, s"pekko_capture_${config.id}_${ownerAttempt}")
       val result = statement.executeQuery()
@@ -79,10 +85,7 @@ final class CdcCaptureRuntime(settings: CdcPlatformSettings, leases: CdcRuntimeL
   }
 
   private def sourceTransactionsDrained(config: CdcCaptureSettings): Boolean = {
-    val connection = DriverManager.getConnection(
-      s"jdbc:mysql://${config.source.host}:${config.source.port}/${config.source.database}?useSSL=false&allowPublicKeyRetrieval=true&connectionTimeZone=UTC&connectTimeout=5000&socketTimeout=5000",
-      config.source.username,
-      config.source.password)
+    val connection = openSource(config)
     val statement = connection.prepareStatement(
       "SELECT COUNT(*) FROM information_schema.innodb_trx t JOIN information_schema.processlist p ON p.ID=t.trx_mysql_thread_id WHERE p.USER=?")
     try {
@@ -318,7 +321,10 @@ final class CdcCaptureRuntime(settings: CdcPlatformSettings, leases: CdcRuntimeL
     }
     entries.clear()
     val results: Future[Seq[Boolean]] = Future.sequence(closing)
-    results.map(_.forall(identity))
+    results.map { outcome =>
+      pools.close()
+      outcome.forall(identity)
+    }
   }
 
   override def close(): Unit = {

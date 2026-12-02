@@ -1,11 +1,9 @@
 package cn.xuyinyin.magic.cdc.runtime
 
-import cn.xuyinyin.magic.cdc.platform.CdcPlatformSettings
+import cn.xuyinyin.magic.cdc.platform.{CdcConnectionPool, CdcPlatformSettings, CdcPoolSettings}
 import com.typesafe.config.ConfigFactory
-import java.sql.DriverManager
-import scala.concurrent.ExecutionContext
+import scala.concurrent.{Await, ExecutionContext}
 import scala.concurrent.duration.Duration
-import scala.concurrent.Await
 
 /** Capture-only entry point. Worker scheduling remains in CdcRuntimeMain. */
 object CdcCaptureRuntimeMain {
@@ -14,11 +12,15 @@ object CdcCaptureRuntimeMain {
     val config                        = ConfigFactory.load()
     val settings                      = CdcPlatformSettings.load(config).getOrElse(throw new IllegalArgumentException("CDC platform must be enabled"))
     val state                         = settings.captures.head.controlState
-    val leases                        = new CdcRuntimeLeaseStore(() => DriverManager.getConnection(state.jdbcUrl, state.username, state.password))
+    val leasePool                     = new CdcConnectionPool(CdcPoolSettings(maxPoolSize = 4, minIdle = 1, poolNamePrefix = "cdc-capture-lease"))
+    val leases                        = new CdcRuntimeLeaseStore(leasePool.provider("control", state.jdbcUrl, state.username, state.password))
     implicit val ec: ExecutionContext = ExecutionContext.global
     val runtime                       = new CdcCaptureRuntime(settings, leases)
     runtime.start()
-    sys.addShutdownHook(Await.result(runtime.stop(), Duration.Inf))
+    sys.addShutdownHook {
+      try Await.result(runtime.stop(), Duration.Inf)
+      finally leasePool.close()
+    }
     Await.result(scala.concurrent.Promise[Unit]().future, Duration.Inf)
   }
 }

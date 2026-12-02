@@ -1,5 +1,6 @@
 package cn.xuyinyin.magic.cdc.bootstrap
 
+import cn.xuyinyin.magic.cdc.schema.{CdcSchemaEvolution, CdcTableSchema, SchemaEvolutionPolicy, SchemaEvolutionResult}
 import java.sql.Types
 
 /**
@@ -19,4 +20,13 @@ object BootstrapSchemaCompatibility {
     expected.size == actual.size && expected.zip(actual).forall { case ((expectedName, expectedType, expectedTypeName), (actualName, actualType)) =>
       expectedName == actualName && compatible(expectedType, expectedTypeName, actualType)
     }
+
+  /** Plan a fail-closed online DDL evolution between two sealed Debezium/Capture schema JSONs. */
+  def planEvolution(
+      tableName: String,
+      fromSchemaJson: String,
+      toSchemaJson: String,
+      policy: SchemaEvolutionPolicy = SchemaEvolutionPolicy(),
+      mysqlDialect: Boolean = true): SchemaEvolutionResult =
+    CdcSchemaEvolution.plan(tableName, CdcTableSchema.parse(fromSchemaJson), CdcTableSchema.parse(toSchemaJson), policy, mysqlDialect)
 }
