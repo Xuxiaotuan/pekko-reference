@@ -73,8 +73,8 @@ final class ShardedCdcWorkerService(
               .filter(t => t.desiredState == "RUNNING" && t.phase != "PAUSED" && t.phase != "CANCELED")
               .foreach { task =>
                 val ref = TableCdcSharding.entityRef(system, task.taskId)
-                ref.ask[TableActor.Reply](replyTo => TableActor.Start(replyTo)).onComplete { res =>
-                  logger.info("Sharded TableActor Start taskId={} table={} result={}", task.taskId, task.table, res)
+                ref.ask[TableActor.Reply](replyTo => TableActor.StartRecovered(replyTo)).onComplete { res =>
+                  logger.info("Sharded TableActor StartRecovered taskId={} table={} result={}", task.taskId, task.table, res)
                 }
                 routed += 1
               }
@@ -88,7 +88,7 @@ final class ShardedCdcWorkerService(
         }
       }
 
-      timers.startSingleTimer("initial-reconcile", "reconcile", 3.seconds)
+      timers.startSingleTimer("initial-reconcile", "reconcile", 12.seconds)
       timers.startTimerAtFixedRate("periodic-reconcile", "reconcile", 30.seconds)
 
       Behaviors.receiveMessage {
