@@ -24,6 +24,7 @@ final private[cdc] class CdcGcCoordinator(
   private val jdbc                                      = new BootstrapJdbc(open); import jdbc._
   private var permit: Option[CaptureGcNamespace.Permit] = None
   private var retention: CaptureGcRetention             = null
+  private var physicalReclaimer: CaptureLogPhysicalReclaimer = null
   @volatile private var disabled: Option[String]        = None
   private val capture                                   = cfg.id
   private var nextWorkNanos                             = 0L
@@ -63,6 +64,8 @@ final private[cdc] class CdcGcCoordinator(
     }
     permit = Some(CdcGcNamespace.enable(open, store, settings, captures, owner, system, stop, observe))
     retention = new CaptureGcRetention(writer, store, offset, permit)
+    physicalReclaimer = new CaptureLogPhysicalReclaimer(writer, capture)
+    physicalReclaimer.initialize()
     connection(c => update(c, "UPDATE pekko_capture_gc_schedule_v1 SET phase='READY',reason=NULL WHERE capture_id=?", capture))
     observe("GC_NAMESPACE_READY", JsObject("captureId" -> JsString(capture)))
   } catch {
@@ -213,6 +216,19 @@ final private[cdc] class CdcGcCoordinator(
             if (phase == "DONE") null else op,
             capture))
         observe("GC_BATCH", JsObject("captureId" -> JsString(capture), "operation" -> JsString(op), "phase" -> JsString(phase)))
+        if (phase == "DONE" && physicalReclaimer != null) {
+          val phys = physicalReclaimer.reclaim()
+          if (phys.status != "SKIPPED")
+            observe(
+              "GC_PHYSICAL_RECLAIM",
+              JsObject(
+                "captureId"       -> JsString(capture),
+                "compactionId"    -> JsString(phys.compactionId),
+                "status"          -> JsString(phys.status),
+                "reason"          -> JsString(phys.reason),
+                "beforeFreeBytes" -> JsNumber(phys.beforeMetrics.freeBytes),
+                "afterFreeBytes"  -> JsNumber(phys.afterMetrics.freeBytes)))
+        }
       }
     val proofGc = retention.gcAckProofBatch(settings.ackProofGcBatch, settings.ackProofChildRows)
     if (proofGc.deletedProofs > 0 || proofGc.blockedReason.nonEmpty)

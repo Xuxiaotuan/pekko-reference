@@ -2,6 +2,7 @@ package cn.xuyinyin.magic.cdc.stream
 
 import cn.xuyinyin.magic.cdc.bootstrap.{BootstrapJournal, BootstrapJournalAccess}
 import cn.xuyinyin.magic.cdc.checkpoint.{AlreadyCommitted, BatchCheckpoint, BatchCommitResult, Committed}
+import cn.xuyinyin.magic.cdc.schema.TableGraphSchemaEvolver
 import cn.xuyinyin.magic.connectors.mysql.sink.{MySQLCdcApplyConfig, MySQLCdcApplyEngine}
 import cn.xuyinyin.magic.connectors.mysql.source.capture.{CdcCapturedBatch, CdcCapturedBatchWorkflowAdapter}
 import org.apache.pekko.{Done, NotUsed}
@@ -74,7 +75,8 @@ final class TableCdcGraph(
     settings: TableGraphSettings,
     sink: TableGraphSink,
     journal: TableGraphJournal,
-    blockingEc: ExecutionContext = ExecutionContext.global
+    blockingEc: ExecutionContext = ExecutionContext.global,
+    schemaEvolver: TableGraphSchemaEvolver = TableGraphSchemaEvolver.NoOp
   )(implicit materializer: Materializer,
     ec: ExecutionContext) {
   require(settings.consumerId.matches("[a-f0-9]{64}"))
@@ -95,15 +97,17 @@ final class TableCdcGraph(
     val (kill, done) = source
       .viaMat(KillSwitches.single)(Keep.right)
       .mapAsync(1) { batch =>
-        sink.commit(activeSettings.subscriptionId, activeSettings.executionId, batch)(blockingEc).flatMap { result =>
-          val checkpoint = result match {
-            case Committed(value)        => value
-            case AlreadyCommitted(value) => value
-          }
-          journal.persist(checkpoint).flatMap { revision =>
-            capture
-              .acknowledgeTableBatch(activeSettings.subscriptionId, activeSettings.sourceNodeId, activeSettings.consumerId, batch, revision)
-              .flatMap(_ => journal.afterAck(checkpoint, revision))
+        schemaEvolver.ensureSchema(activeSettings.subscriptionId, batch)(blockingEc).flatMap { _ =>
+          sink.commit(activeSettings.subscriptionId, activeSettings.executionId, batch)(blockingEc).flatMap { result =>
+            val checkpoint = result match {
+              case Committed(value)        => value
+              case AlreadyCommitted(value) => value
+            }
+            journal.persist(checkpoint).flatMap { revision =>
+              capture
+                .acknowledgeTableBatch(activeSettings.subscriptionId, activeSettings.sourceNodeId, activeSettings.consumerId, batch, revision)
+                .flatMap(_ => journal.afterAck(checkpoint, revision))
+            }
           }
         }
       }
