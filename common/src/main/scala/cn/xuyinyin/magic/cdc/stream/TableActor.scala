@@ -1,5 +1,6 @@
 package cn.xuyinyin.magic.cdc.stream
 
+import cn.xuyinyin.magic.common.CborSerializable
 import org.apache.pekko.Done
 import org.apache.pekko.actor.typed.{ActorRef, Behavior}
 import org.apache.pekko.actor.typed.scaladsl.{ActorContext, Behaviors, TimerScheduler}
@@ -10,7 +11,7 @@ import scala.concurrent.duration._
 import scala.util.{Failure, Success}
 
 /** Explicit lifecycle phase of one table entity. */
-sealed trait TablePhase
+sealed trait TablePhase extends CborSerializable
 object TablePhase {
   case object Idle         extends TablePhase
   case object Initializing extends TablePhase
@@ -28,7 +29,7 @@ object TablePhase {
  * and automatic idle Passivation (sharded).
  */
 object TableActor {
-  sealed trait Command
+  sealed trait Command extends CborSerializable
   final case class Start(replyTo: ActorRef[Reply])                                           extends Command
   final case class StartRecovered(replyTo: ActorRef[Reply])                                  extends Command
   final case class Stop(replyTo: ActorRef[Reply])                                            extends Command
@@ -38,7 +39,7 @@ object TableActor {
   final case class Resume(replyTo: ActorRef[Reply])                                          extends Command
   case object Passivate                                                                      extends Command
 
-  sealed trait Reply
+  sealed trait Reply extends CborSerializable
   case object Started                                                   extends Reply
   case object Stopped                                                   extends Reply
   final case class Running(value: Boolean)                              extends Reply

@@ -1,8 +1,8 @@
 package cn.xuyinyin.magic.cdc.runtime
 
 import cn.xuyinyin.magic.api.http.routes.CdcTaskRoutes
-import cn.xuyinyin.magic.cdc.platform.{CdcPlatformExtension, CdcPlatformRuntime, CdcPlatformSettings, CdcTaskService}
-import cn.xuyinyin.magic.cdc.stream.TableCdcSharding
+import cn.xuyinyin.magic.cdc.platform.{CdcBootstrapKernel, CdcJdbc, CdcPlatformExtension, CdcPlatformRuntime, CdcPlatformSettings, CdcTaskService, CdcTaskStore}
+import cn.xuyinyin.magic.connectors.mysql.source.MySQLCdcStateConfig
 import com.typesafe.config.{Config, ConfigFactory}
 import com.typesafe.scalalogging.Logger
 import org.apache.pekko.Done
@@ -14,6 +14,7 @@ import org.apache.pekko.http.scaladsl.server.Route
 import org.apache.pekko.management.cluster.bootstrap.ClusterBootstrap
 import org.apache.pekko.management.scaladsl.PekkoManagement
 
+import java.sql.DriverManager
 import scala.concurrent.{Await, ExecutionContext, Future, Promise}
 import scala.concurrent.duration._
 import scala.util.control.NonFatal
@@ -76,7 +77,7 @@ object CdcRuntime {
   }
 
   def start(config: Config): Future[Running] = {
-    CdcPlatformSettings.load(config).getOrElse(throw new IllegalArgumentException("CDC platform must be enabled"))
+    val settings     = CdcPlatformSettings.load(config).getOrElse(throw new IllegalArgumentException("CDC platform must be enabled"))
     val (host, port) = httpAddress(config)
     val grace        = config.getDuration("http.shutdown-grace").toMillis.millis
     val phase        = config.getDuration("pekko.coordinated-shutdown.phases.service-requests-done.timeout").toMillis.millis
@@ -87,27 +88,33 @@ object CdcRuntime {
     implicit val ec: ExecutionContext                      = system.executionContext
     implicit val classic: org.apache.pekko.actor.ActorSystem = system.classicSystem
     try {
-      if (isClusterMode(local)) {
-        PekkoManagement(system).start()
-        if (local.hasPath("pekko.workflow.cluster-bootstrap.enabled") && local.getBoolean("pekko.workflow.cluster-bootstrap.enabled")) {
-          ClusterBootstrap(system).start()
+      val service: CdcTaskService =
+        if (isClusterMode(local)) {
+          PekkoManagement(system).start()
+          if (local.hasPath("pekko.workflow.cluster-bootstrap.enabled") && local.getBoolean("pekko.workflow.cluster-bootstrap.enabled")) {
+            ClusterBootstrap(system).start()
+          }
+          val state = MySQLCdcStateConfig.load(local)
+          val openControl = () =>
+            DriverManager.getConnection(CdcJdbc.withTimeouts(state.jdbcUrl), state.username, state.password)
+          val store  = new CdcTaskStore(openControl, settings.limits, requireCaptureReadiness = true)
+          val kernel = new CdcBootstrapKernel(settings, system, savepointTasks = Some(store), captureEnabled = false)
+          val sharded = new ShardedCdcWorkerService(system, store, kernel, settings)
+          CoordinatedShutdown(system).addTask(CoordinatedShutdown.PhaseBeforeActorSystemTerminate, "stop-sharded-cdc-worker") { () =>
+            sharded.stop()
+          }
+          sharded
+        } else {
+          val s = CdcPlatformExtension(system).service.getOrElse(throw new IllegalStateException("CDC platform unavailable"))
+          val runtime = s match {
+            case value: CdcPlatformRuntime => value
+            case _                         => throw new IllegalStateException("CDC platform runtime unavailable")
+          }
+          CoordinatedShutdown(system).addTask(CoordinatedShutdown.PhaseBeforeActorSystemTerminate, "wait-cdc-release") { () =>
+            awaitStopped(() => { runtime.stopRuntime(); () }, () => runtime.status.ownerState, stopWait)(system, ec)
+          }
+          s
         }
-        TableCdcSharding.init(
-          system,
-          graphForTable = (tableId: String) =>
-            throw new IllegalStateException(s"TableCdcGraph factory not yet bound for sharded table=$tableId"),
-          idlePassivateAfter = Some(30.minutes),
-          role = Some("worker"))
-        logger.info("Pekko Cluster + TableCdcSharding initialized (role=worker, passivate=30m)")
-      }
-      val service = CdcPlatformExtension(system).service.getOrElse(throw new IllegalStateException("CDC platform unavailable"))
-      val runtime = service match {
-        case value: CdcPlatformRuntime => value
-        case _                         => throw new IllegalStateException("CDC platform runtime unavailable")
-      }
-      CoordinatedShutdown(system).addTask(CoordinatedShutdown.PhaseBeforeActorSystemTerminate, "wait-cdc-release") { () =>
-        awaitStopped(() => { runtime.stopRuntime(); () }, () => runtime.status.ownerState, stopWait)(system, ec)
-      }
       Http()
         .newServerAt(host, port)
         .bind(routes(service))

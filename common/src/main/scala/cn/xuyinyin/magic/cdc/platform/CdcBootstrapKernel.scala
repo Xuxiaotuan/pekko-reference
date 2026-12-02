@@ -74,6 +74,12 @@ final class CdcBootstrapKernel(
   override def dispatchCaptureIds: Set[String]                        = captureRegistry.dispatchCaptureIds
   override def admissibleTasks(pool: String): Option[Set[String]]     = sessionRegistry.admissibleTasks(pool)
 
+  /** Builds a standalone TableCdcGraph for a sharded TableActor entity. */
+  def tableGraphFor(task: CdcTaskRequest, taskId: String): cn.xuyinyin.magic.cdc.stream.TableCdcGraph = {
+    val session = tableSessionFactory.create(task, taskId, "TAIL", captureRegistry.handle(task.captureId), sessionRegistry.stopJournal)
+    session.graph.tailGraph.getOrElse(throw new IllegalStateException(s"TableCdcGraph unavailable for task=$taskId"))
+  }
+
   override def run(
       task: CdcTaskRequest,
       id: String,

@@ -52,6 +52,12 @@ private final class TableGraphController(mode: TableGraphMode) {
     case TableGraphMode.SnapshotOnly(_)            => throw new IllegalStateException("materialized table graph is unavailable for bootstrap runtime")
   }
 
+  def tailGraph: Option[TableCdcGraph] = mode match {
+    case TableGraphMode.SnapshotWithTail(_, graph) => Some(graph)
+    case TableGraphMode.GraphOnly(graph)           => Some(graph)
+    case TableGraphMode.SnapshotOnly(_)            => None
+  }
+
   def gcPublisher: TableGraphGcPublisher = mode match {
     case TableGraphMode.SnapshotOnly(lifecycle) =>
       lifecycle.gcPublisher.getOrElse(throw new IllegalStateException("GC publisher is unavailable for a materialized table graph"))
@@ -126,6 +132,7 @@ private final class TableGraphController(mode: TableGraphMode) {
 
 /** Stable public facade used by the platform and tests. */
 final class TableCdcGraphRuntime private (controller: TableGraphController) {
+  private[cdc] def tailGraph: Option[TableCdcGraph] = controller.tailGraph
   def gcPublisher: TableGraphGcPublisher = controller.gcPublisher
   def state: BootstrapProgress = controller.state
   def step(stop: () => Boolean = () => false, continuation: Option[BootstrapProgress] = None): BootstrapStepResult =
