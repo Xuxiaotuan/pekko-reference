@@ -260,10 +260,10 @@ lazy val cdcCommon = Project(id = "pekko-server", base = file("common"))
       "io.prometheus" % "simpleclient_common"  % prometheusVersion,
 
       // ================================
-      // SQL解析 - Apache Calcite
+      // SQL解析 - Apache Calcite (仅测试范围，不打入生产镜像)
       // ================================
-      "org.apache.calcite" % "calcite-core"   % calciteVersion exclude ("org.slf4j", "slf4j-api") exclude ("commons-logging", "commons-logging"),
-      "org.apache.calcite" % "calcite-server" % calciteVersion exclude ("org.slf4j", "slf4j-api") exclude ("commons-logging", "commons-logging"),
+      "org.apache.calcite" % "calcite-core"   % calciteVersion % Test exclude ("org.slf4j", "slf4j-api") exclude ("commons-logging", "commons-logging"),
+      "org.apache.calcite" % "calcite-server" % calciteVersion % Test exclude ("org.slf4j", "slf4j-api") exclude ("commons-logging", "commons-logging"),
 
       // ================================
       // 测试依赖
