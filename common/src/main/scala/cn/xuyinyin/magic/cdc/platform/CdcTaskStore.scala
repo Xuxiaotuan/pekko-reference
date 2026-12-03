@@ -6,7 +6,15 @@ import cn.xuyinyin.magic.cdc.platform.CdcSavepointTaskPage
 import java.sql.{Connection, SQLException}
 import java.util.UUID
 
-/** Control-plane task and savepoint index. Never mutates Journal, L, D, or target receipts. */
+/**
+ * Slim control-plane task and savepoint catalog (`pekko_cdc_tasks_v1`).
+ *
+ * Architectural boundary:
+ *   - Stores desired subscription intent (`RUNNING` / `CANCELED`) and projects capture-owned fields
+ *     to `pekko_cdc_capture_subscription_v1` so `CaptureMain` stays decoupled from Worker scheduling.
+ *   - Never mutates `BootstrapJournal` (`J`), capture log (`L`), Debezium offsets (`D`), or target ledger (`T`).
+ *   - In cluster mode, `ShardedCdcWorkerService` reads active tasks here and routes them into `TableCdcSharding`.
+ */
 final class CdcTaskStore(
     val open: () => Connection,
     val limits: CdcPlatformLimits,

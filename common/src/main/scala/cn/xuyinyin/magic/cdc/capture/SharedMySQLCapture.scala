@@ -17,7 +17,18 @@ import scala.util.Failure
 import cn.xuyinyin.magic.cdc.platform.CaptureEpoch
 import cn.xuyinyin.magic.cdc.stream.TableGraphCapture
 
-/** Single managed owner. A subscription becoming CAPTURE_READY does not initialize its target. */
+/**
+ * Single shared Debezium MySQL binlog reader per source MySQL instance (runs in `pekko-cdc-capture`).
+ *
+ * Core responsibilities & isolation guarantees:
+ *   1. Receives ordered Debezium `SourceRecord` callbacks and buffers them within a bounded pending budget.
+ *   2. Delegates to `MySQLCdcGroupAssembler` to build immutable, transaction-ordered `MySQLCdcGroup` batches (`I_g`).
+ *   3. Appends groups + schema versions + control markers (`B` / `F`) into durable capture log `L` (`MySQLCaptureStore`).
+ *   4. Acknowledges Debezium callback offsets (`D`) ONLY after `L` durably covers the callback prefix.
+ *
+ * Because tables consume asynchronously from `L` via their own `TableActor`, a slow target Sink or an
+ * unsafe DDL pause on one table never blocks or restarts the shared binlog reader for other tables.
+ */
 class SharedMySQLCapture(
     source: MySQLCdcSourceConfig,
     state: MySQLCdcStateConfig,

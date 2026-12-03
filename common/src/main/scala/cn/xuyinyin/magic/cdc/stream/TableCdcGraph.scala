@@ -13,7 +13,15 @@ import scala.util.{Failure, Success}
 import java.util.concurrent.atomic.AtomicReference
 import spray.json._
 
-/** A table graph owns one table's Source, Sink, Journal handoff and ACK order. */
+/**
+ * Per-table Pekko Streams execution pipeline (`ensureSchema -> Sink(T) -> Journal(J) -> ACK(L)`).
+ *
+ * Key invariant:
+ *   - Uses `mapAsync(1)` per table to guarantee strict causal order (same-PK updates) and prefix-ordered
+ *     ACK ancestry (`D` can only advance after every preceding batch is committed and journaled).
+ *   - Horizontal throughput scales across tables via `TableCdcSharding` + `TableActor` across Worker pods.
+ *   - Exposes a single `UniqueKillSwitch` for clean cancellation and automatic idle `Passivate`.
+ */
 trait TableGraphSink {
   def commit(subscriptionId: String, executionId: String, batch: CdcCapturedBatch)(implicit ec: ExecutionContext): Future[BatchCommitResult]
 }

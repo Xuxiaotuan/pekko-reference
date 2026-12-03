@@ -30,6 +30,15 @@ object MySQLCdcGroupProtocol {
   }
 }
 
+/**
+ * Immutable, transaction-ordered batch of CDC row envelopes with deterministic identity `I_g`.
+ *
+ * Why binlog `(file, pos)` alone is insufficient:
+ *   - A single ROW event can carry multiple rows, PK updates split into `DELETE(old) + CREATE(new)`,
+ *     and Debezium callback batch boundaries can shift across restarts.
+ *   - `MySQLCdcGroup.canonical` recursively sorts JSON keys before SHA-256 hashing so replaying the
+ *     same logical changes always yields the exact same `groupId` (`I_g`) and `payloadDigest`.
+ */
 final case class MySQLCdcGroup(groupId: String, members: Vector[(String, MySQLCdcEnvelope)]) {
   def canonicalJson: String = MySQLCdcGroup.canonical(
     JsObject(

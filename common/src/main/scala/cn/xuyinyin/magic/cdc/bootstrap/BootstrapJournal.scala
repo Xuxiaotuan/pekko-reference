@@ -11,6 +11,14 @@ import org.apache.pekko.util.Timeout
 import scala.concurrent.{ExecutionContext, Future}
 import scala.concurrent.duration._
 
+/**
+ * Per-table Pekko Persistence EventSourcedBehavior (the `J` evidence layer in `T / J / D`).
+ *
+ * Responsibilities & protocol invariants:
+ *   - Persists durable table-level progress (`BootstrapProgress`) across snapshot, replay, and streaming phases.
+ *   - Enforces optimistic concurrency via `expected` revision so stale or split-brain writers cannot rewind `deltaAfter`.
+ *   - `BootstrapJournal` never mutates target data (`T`) or capture log (`L`) directly; recovery combines `T + J + D`.
+ */
 object BootstrapJournal {
   sealed trait Command
 

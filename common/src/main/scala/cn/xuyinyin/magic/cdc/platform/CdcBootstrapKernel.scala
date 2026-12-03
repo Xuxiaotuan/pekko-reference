@@ -14,7 +14,15 @@ import scala.concurrent.{Await, ExecutionContext}
 import scala.concurrent.duration._
 import scala.util.control.NonFatal
 
-/** Real kernel assembly; control/query rows never substitute for the existing T/J/D evidence. */
+/**
+ * Kernel factory assembling per-table `TableCdcGraph` / `BootstrapRunner` sessions and capture log access.
+ *
+ * Key responsibilities:
+ *   - Isolates blocking JDBC snapshot/sink IO onto a dedicated daemon thread pool (`cdc-graph-blocking`)
+ *     so a slow table cannot starve Pekko's actor or stream dispatchers.
+ *   - Exposes `tableGraphFor(task, taskId)` for `ShardedCdcWorkerService` / `TableCdcSharding` to materialize
+ *     independent `TableActor` streams on demand across Worker pods.
+ */
 final class CdcBootstrapKernel(
     settings: CdcPlatformSettings,
     system: ActorSystem[_],

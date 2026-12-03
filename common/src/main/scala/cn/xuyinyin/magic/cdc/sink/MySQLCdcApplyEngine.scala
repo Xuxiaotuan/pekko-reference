@@ -14,6 +14,18 @@ import java.util.{Calendar, Locale, TimeZone}
 import scala.concurrent.{ExecutionContext, Future}
 import scala.util.control.NonFatal
 
+/**
+ * Idempotent MySQL CDC target apply engine (the `T` evidence layer in `T / J / D`).
+ *
+ * Core exact-once / idempotent replay protocol:
+ *   - Executes business DML (`INSERT` / `UPDATE` / `DELETE`) and inserts the deterministic group identity `I_g`
+ *     into `pekko_sync_cdc_group_ledger` inside ONE atomic MySQL local transaction (no fragile 2PC/XA).
+ *   - On replay after a crash between `T` and `J`, three outcomes are distinguished:
+ *       1. Ledger hit with matching `payload_digest` -> rollback and return `AlreadyCommitted` (zero duplicate DML).
+ *       2. Ledger hit with mismatched `payload_digest` -> fail-closed with `ProtocolConflict`.
+ *       3. Ledger miss -> apply ordered row events, insert ledger row, and commit atomically.
+ *   - Preserves exact source transaction event order (never collapses multi-row PK updates into an unordered Map).
+ */
 class MySQLCdcApplyEngine {
   import MySQLCdcApplyEngine._
 

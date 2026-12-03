@@ -126,7 +126,17 @@ private[cdc] object CaptureArchiveV1 {
  * One source writer; routing changes, immutable records and their evidence share transactions.
  * No automatic truncation or owner takeover. SDK Offset tables remain SDK-owned.
  */
-final class MySQLCaptureStore(open: () => Connection, val captureId: String, val lineage: String, val maxBytes: Long) {
+final /**
+ * Durable append-only MySQL capture log (`L`: `pekko_capture_log`) and paged ACK ancestry store.
+ *
+ * Core protocol guarantees:
+ *   - Assigns strictly monotonic `sequence` IDs to every captured `MySQLCdcGroup`, schema version, and control marker.
+ *   - Tracks per-table consumer ACK progress and paged Merkle ancestry proofs (`CaptureAckPaging`) so GC
+ *     never deletes log frames still needed by a slow table, unconfirmed Debezium offset `D`, or sealed Savepoint.
+ *   - Coordinates with `CaptureLogPhysicalReclaimer` to run online `ALTER TABLE ... ALGORITHM=INPLACE, LOCK=NONE`
+ *     after logical GC batches complete, reclaiming InnoDB `DATA_FREE` disk space without blocking binlog ingestion.
+ */
+class MySQLCaptureStore(open: () => Connection, val captureId: String, val lineage: String, val maxBytes: Long) {
   require(captureId.matches("[A-Za-z0-9_-]{1,64}") && lineage.nonEmpty && maxBytes > 0)
   val protocol                    = MySQLCdcGroupProtocol(captureId, "capture-v1", lineage)
   private val permits             = new Semaphore(4)
