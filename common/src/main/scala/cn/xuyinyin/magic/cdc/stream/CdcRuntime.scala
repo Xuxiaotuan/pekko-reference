@@ -73,7 +73,7 @@ object CdcRuntime {
         DriverManager.getConnection(CdcJdbc.withTimeouts(state.jdbcUrl), state.username, state.password)
 
       val store   = new CdcTaskStore(openControl, settings.limits, requireCaptureReadiness = true)
-      val kernel  = new CdcBootstrapKernel(settings, system, savepointTasks = Some(store), captureEnabled = false)
+      val kernel  = new CdcBootstrapKernel(settings, system, captureEnabled = false)
       val service = new ShardedCdcWorkerService(system, store, kernel, settings)
 
       CoordinatedShutdown(system).addTask(CoordinatedShutdown.PhaseBeforeActorSystemTerminate, "stop-sharded-cdc-worker") { () =>

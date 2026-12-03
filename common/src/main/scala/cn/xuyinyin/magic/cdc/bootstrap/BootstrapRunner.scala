@@ -3,7 +3,7 @@ package cn.xuyinyin.magic.cdc.bootstrap
 import cn.xuyinyin.magic.cdc.model.{CdcReplaySink, MySQLCdcGroup}
 import cn.xuyinyin.magic.cdc.capture._
 import cn.xuyinyin.magic.cdc.model.{CdcExecutionException, ExecutionFailure}
-import cn.xuyinyin.magic.cdc.stream.{TableGraphGcPublisher, TableGraphLifecycle}
+import cn.xuyinyin.magic.cdc.stream.TableGraphLifecycle
 import java.sql.Connection
 import java.util.concurrent.{Semaphore, TimeUnit}
 import scala.concurrent.{Await, ExecutionContext, Future}
@@ -131,20 +131,7 @@ final class BootstrapRunner(
     gcSealRequested = true
   }
 
-  /** Handoff stays with the running table session; raw Journal capabilities are not exposed. */
-  private[magic] def publishGcCheckpoint(retention: CaptureGcRetention): String = {
-    val verifier = journalProgressVerifier.getOrElse(throw new IllegalStateException("verified Journal required for GC"))
-    val receipt  = waitFor(journal.persistedProgress()).getOrElse(throw new IllegalStateException("durable GC checkpoint missing"))
-    retention.rememberCheckpoint(receipt, verifier)
-  }
-
   override def gcCheckpointRequested: Boolean = gcSealRequested
-
-  override def gcPublisher: Option[TableGraphGcPublisher] = Some(new TableGraphGcPublisher {
-    override def state: BootstrapProgress = BootstrapRunner.this.state
-    override private[magic] def publishGcCheckpoint(retention: CaptureGcRetention): String =
-      BootstrapRunner.this.publishGcCheckpoint(retention)
-  })
 
   private def sealGcUnit(): Unit = {
     val s = state

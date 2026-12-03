@@ -22,15 +22,6 @@ trait TableGraphLifecycle {
   def requestGcCheckpoint(): Unit
 
   def gcCheckpointRequested: Boolean
-
-  def gcPublisher: Option[TableGraphGcPublisher]
-}
-
-/** Narrow capability needed by GC. The runtime no longer exposes BootstrapRunner. */
-trait TableGraphGcPublisher {
-  def state: BootstrapProgress
-
-  private[magic] def publishGcCheckpoint(retention: cn.xuyinyin.magic.cdc.capture.CaptureGcRetention): String
 }
 
 /** Explicit execution mode replacing the dual-Option (lifecycle, graph) representation. */
@@ -64,15 +55,6 @@ private final class TableGraphController(mode: TableGraphMode) {
     case TableGraphMode.SnapshotWithTail(_, graph) => Some(graph)
     case TableGraphMode.GraphOnly(graph)           => Some(graph)
     case TableGraphMode.SnapshotOnly(_)            => None
-  }
-
-  def gcPublisher: TableGraphGcPublisher = mode match {
-    case TableGraphMode.SnapshotOnly(lifecycle) =>
-      lifecycle.gcPublisher.getOrElse(throw new IllegalStateException("GC publisher is unavailable for a materialized table graph"))
-    case TableGraphMode.SnapshotWithTail(lifecycle, _) =>
-      lifecycle.gcPublisher.getOrElse(throw new IllegalStateException("GC publisher is unavailable for a materialized table graph"))
-    case TableGraphMode.GraphOnly(_) =>
-      throw new IllegalStateException("GC publisher is unavailable for a materialized table graph")
   }
 
   def state: BootstrapProgress = mode match {
@@ -141,8 +123,6 @@ private final class TableGraphController(mode: TableGraphMode) {
 /** Stable public facade used by the platform and tests. */
 final class TableCdcGraphRuntime private (controller: TableGraphController) {
   private[cdc] def tailGraph: Option[TableCdcGraph] = controller.tailGraph
-
-  def gcPublisher: TableGraphGcPublisher = controller.gcPublisher
 
   def state: BootstrapProgress = controller.state
 

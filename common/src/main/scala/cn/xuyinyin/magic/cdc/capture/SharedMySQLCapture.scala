@@ -14,7 +14,6 @@ import scala.collection.mutable
 import scala.concurrent.{ExecutionContext, Future}
 import scala.jdk.CollectionConverters._
 import scala.util.Failure
-import cn.xuyinyin.magic.cdc.platform.CaptureEpoch
 import cn.xuyinyin.magic.cdc.stream.TableGraphCapture
 
 /**
@@ -114,19 +113,6 @@ class SharedMySQLCapture(
   }
 
   def endSavepoint(): Unit = commandLock.synchronized { savepointAdmissionFrozen = false }
-
-  /** Seal a persisted L/route boundary. The source callback is serialized with this command. */
-  def sealCaptureEpoch(): CaptureEpoch = commandLock.synchronized {
-    requireAdmission()
-    CaptureEpoch(
-      store.captureId,
-      store.nextCaptureEpoch(),
-      store.lineage,
-      store.lastAckSequence,
-      store.frontier,
-      store.routeDigest,
-      store.tableSetDigest)
-  }
 
   /**
    * Materializable per-table view of the durable capture log.

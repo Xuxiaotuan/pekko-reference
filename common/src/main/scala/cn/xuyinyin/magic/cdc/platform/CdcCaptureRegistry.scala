@@ -1,8 +1,6 @@
 package cn.xuyinyin.magic.cdc.platform
 
-import cn.xuyinyin.magic.cdc.bootstrap.BootstrapJdbc
-import cn.xuyinyin.magic.cdc.capture.DebeziumEngineFactory
-import cn.xuyinyin.magic.cdc.capture._
+import cn.xuyinyin.magic.cdc.capture.{CaptureReleaseEvidence, CaptureResourceObserver, DebeziumEngineFactory, MySQLCaptureStore, SharedMySQLCapture}
 import org.apache.pekko.actor.typed.ActorSystem
 import spray.json._
 
@@ -13,7 +11,7 @@ import scala.concurrent.Future
 import scala.util.control.NonFatal
 
 /**
- * Owns capture domain lifecycle: Reader/GC initialization, periodic health/evidence
+ * Owns capture domain lifecycle: Reader initialization, periodic health/evidence
  * refresh, and release verification.
  */
 private[cdc] final class CdcCaptureRegistry(
@@ -30,7 +28,6 @@ private[cdc] final class CdcCaptureRegistry(
   })
 
   private val capturesById           = mutable.Map.empty[String, CdcCaptureHandle]
-  private val gcById                 = mutable.Map.empty[String, CdcGcCoordinator]
   private val closing                = mutable.Map.empty[String, Future[CaptureReleaseEvidence]]
   private val nextEvidence           = mutable.Map.empty[String, Long]
   @volatile private var observations = Map.empty[String, Long]
@@ -42,8 +39,6 @@ private[cdc] final class CdcCaptureRegistry(
     capturesById.getOrElse(captureId, throw new CdcPlatformException("CAPTURE_NOT_CONFIGURED"))
   }
 
-  def gc(captureId: String): Option[CdcGcCoordinator] = synchronized(gcById.get(captureId))
-
   def captures: Vector[CdcCaptureView] = {
     if (stopping.get()) captureViews.map(_.copy(readiness = "STOPPING", runtimeHealth = "UNKNOWN"))
     else if (!captureEnabled) captureViews
@@ -53,15 +48,6 @@ private[cdc] final class CdcCaptureRegistry(
   def dispatchCaptureIds: Set[String] =
     if (!captureEnabled) settings.captures.map(_.id).toSet
     else captures.filter(c => c.readiness == "ADMISSION_READY" && c.runtimeHealth == "HEALTHY").map(_.captureId).toSet
-
-  def gcEnabled: Boolean = captureEnabled && settings.captures.exists(_.gc.nonEmpty)
-
-  def gcViews: Vector[JsObject] = synchronized(gcById.values.toVector).map(_.status)
-
-  def maintainGc(attempt: String, stop: () => Boolean): Unit = {
-    val ready = dispatchCaptureIds
-    synchronized(gcById.toVector).filter(x => ready(x._1)).foreach(_._2.tick(attempt, stop))
-  }
 
   def releaseEvidence: Vector[(String, CaptureReleaseEvidence)] = synchronized(capturesById.toVector.collect {
     case (id, c) if closing.contains(id) => id -> c.reader.releaseEvidence
@@ -119,15 +105,13 @@ private[cdc] final class CdcCaptureRegistry(
           "durableAck"         -> JsNumber(evidence.durableAck),
           "confirmedAck"       -> JsNumber(evidence.confirmedAck),
           "streamingConnected" -> reader.streamingConnected.map(JsBoolean(_)).getOrElse(JsNull)))
-      throw new CdcKernelDeferred
+      throw new IllegalStateException("capture recovery readiness timeout")
     }
     markCaptureReady(captureId)
   }
 
   private def initializeCapture(cfg: CdcCaptureSettings): Boolean = {
     val capture = prepareCapture(cfg)
-    if (stopping.get()) return false
-    initializeGc(cfg, capture)
     if (stopping.get()) return false
     if (captureEnabled) startCapture(cfg, capture.reader)
     else markCaptureReady(cfg.id)
@@ -159,24 +143,6 @@ private[cdc] final class CdcCaptureRegistry(
     }
     if (!registered) { reader.requestClose(); throw new IllegalStateException("CDC kernel stopping") }
     handle
-  }
-
-  private def initializeGc(cfg: CdcCaptureSettings, capture: CdcCaptureHandle): Unit = {
-    if (captureEnabled) cfg.gc.foreach { _ =>
-      val gc = new CdcGcCoordinator(
-        cfg,
-        capture.store,
-        capture.reader,
-        () => jdbcConnections.state(cfg),
-        () => jdbcConnections.gc(cfg),
-        system,
-        settings.captures.map(_.id).toSet,
-        observe)
-      synchronized { gcById.update(cfg.id, gc) }
-      val root  = new BootstrapJdbc(() => jdbcConnections.state(cfg))
-      val owner = root.connection(c => root.query(c, "SELECT owner_attempt FROM pekko_cdc_owner_v1 WHERE platform_id='default'").head("owner_attempt"))
-      gc.initialize(owner, () => stopping.get())
-    }
   }
 
   private def startCapture(cfg: CdcCaptureSettings, reader: SharedMySQLCapture): Unit = {

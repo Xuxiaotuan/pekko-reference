@@ -93,64 +93,21 @@ final case class CaptureBDescriptor(
     intentSeq: Long,
     intentDigest: String)
 
-/** Full-frame archive checksums are separate from legacy ACK frame digests. */
-private[cdc] object CaptureArchiveV1 {
-  val fields =
-    Vector("capture_id", "seq", "source_key", "kind", "table_name", "subscription_id", "schema_id", "payload", "digest", "point_json", "resume_json")
-
-  def leaf(lineage: String, from: Long, to: Long, row: Map[String, String]): String = {
-    val data = JsObject(fields.map(k => k -> Option(row.getOrElse(k, null)).fold[JsValue](JsNull)(JsString(_))).toMap)
-    MySQLCdcGroup.hash(
-      MySQLCdcGroup.canonical(
-        JsObject(
-          "format"  -> JsString("capture-archive-frame-v1"),
-          "lineage" -> JsString(lineage),
-          "from"    -> JsNumber(from),
-          "to"      -> JsNumber(to),
-          "frame"   -> data)))
-  }
-
-  def root(capture: String, lineage: String, from: Long, to: Long, leaves: Vector[String]): String = {
-    val data = JsObject(
-      "format"  -> JsString("capture-archive-range-v1"),
-      "capture" -> JsString(capture),
-      "lineage" -> JsString(lineage),
-      "from"    -> JsNumber(from),
-      "to"      -> JsNumber(to),
-      "leaves"  -> JsArray(leaves.map(JsString(_))))
-    MySQLCdcGroup.hash(MySQLCdcGroup.canonical(data))
-  }
-}
-
 /**
- * One source writer; routing changes, immutable records and their evidence share transactions.
- * No automatic truncation or owner takeover. SDK Offset tables remain SDK-owned.
- */
-final /**
- * Durable append-only MySQL capture log (`L`: `pekko_capture_log`) and paged ACK ancestry store.
+ * Durable append-only MySQL capture log (`L`: `pekko_capture_log`).
  *
  * Core protocol guarantees:
  *   - Assigns strictly monotonic `sequence` IDs to every captured `MySQLCdcGroup`, schema version, and control marker.
- *   - Tracks per-table consumer ACK progress and paged Merkle ancestry proofs (`CaptureAckPaging`) so GC
- *     never deletes log frames still needed by a slow table, unconfirmed Debezium offset `D`, or sealed Savepoint.
+ *   - Tracks per-table consumer ACK progress so GC never deletes log frames still needed by a slow table
+ *     or unconfirmed Debezium offset `D`.
  *   - Coordinates with `CaptureLogPhysicalReclaimer` to run online `ALTER TABLE ... ALGORITHM=INPLACE, LOCK=NONE`
  *     after logical GC batches complete, reclaiming InnoDB `DATA_FREE` disk space without blocking binlog ingestion.
  */
-class MySQLCaptureStore(open: () => Connection, val captureId: String, val lineage: String, val maxBytes: Long) {
+final class MySQLCaptureStore(open: () => Connection, val captureId: String, val lineage: String, val maxBytes: Long) {
   require(captureId.matches("[A-Za-z0-9_-]{1,64}") && lineage.nonEmpty && maxBytes > 0)
   val protocol                    = MySQLCdcGroupProtocol(captureId, "capture-v1", lineage)
   private val permits             = new Semaphore(4)
   private val fenced              = new AtomicBoolean(false)
-  private val archiveStore = new CaptureArchiveStore(
-    captureId,
-    lineage,
-    maxBytes,
-    f => connection(f),
-    f => tx(f),
-    (c, sql, args) => rows(c, sql, args: _*),
-    (c, sql, args) => update(c, sql, args: _*),
-    checkedFrame,
-    frame)
   private val consumerStore = new CaptureConsumerStore(
     captureId,
     lineage,
@@ -180,10 +137,7 @@ class MySQLCaptureStore(open: () => Connection, val captureId: String, val linea
     catch { case e: Throwable => primary = e; throw e }
     finally {
       try {
-        if (c != null) {
-          archiveStore.clearConnection(c)
-          c.close()
-        }
+        if (c != null) c.close()
         released = true
       } catch {
         case close: Throwable =>
@@ -262,7 +216,6 @@ class MySQLCaptureStore(open: () => Connection, val captureId: String, val linea
       captureId).head
     require(head("lineage") == lineage, "capture lineage changed")
     require(head("next_seq").toLong > head("maximum").toLong, "capture head inconsistent with L")
-    archiveStore.clearArchiveCache(c)
   }
 
   private def appendRaw(
@@ -276,32 +229,16 @@ class MySQLCaptureStore(open: () => Connection, val captureId: String, val linea
       point: Option[CapturePoint] = None,
       resume: String = ""): Long = {
     val digest = frameDigest(kind, table, sub, schema, payload, point.map(_.json))
-    rows(c, s"SELECT seq,digest FROM ${logicalLog(c)} l WHERE capture_id=? AND source_key=?", captureId, MySQLCdcGroup.hash(key)).headOption match {
+    rows(c, "SELECT seq,digest FROM pekko_capture_log WHERE capture_id=? AND source_key=?", captureId, MySQLCdcGroup.hash(key)).headOption match {
       case Some(r) =>
         require(r("digest") == digest, "capture occurrence content conflict")
         if (kind == "GROUP") require(frame(c, r("seq").toLong)("payload") == payload, "capture occurrence payload conflict")
         r("seq").toLong
       case None =>
-        val enabled = archiveEnabled(c)
-        if (enabled)
-          require(
-            rows(
-              c,
-              "SELECT seq FROM pekko_capture_archive_frames_v1 WHERE capture_id=? AND source_key=? LIMIT 1",
-              captureId,
-              MySQLCdcGroup.hash(key)).isEmpty,
-            "archived occurrence missing from retained L; restore required")
-        val sql =
-          if (enabled)
-            "SELECT r.next_seq,r.used_bytes,b.used_bytes AS archive_bytes FROM pekko_capture_readers r JOIN pekko_capture_archive_budget_v1 b ON b.capture_id=r.capture_id WHERE r.capture_id=?"
-          else "SELECT next_seq,used_bytes FROM pekko_capture_readers WHERE capture_id=?"
-        val h = rows(c, sql, captureId).head
-        val n = h("next_seq").toLong
+        val h     = rows(c, "SELECT next_seq,used_bytes FROM pekko_capture_readers WHERE capture_id=?", captureId).head
+        val n     = h("next_seq").toLong
         val bytes = payload.getBytes(java.nio.charset.StandardCharsets.UTF_8).length.toLong + resume.length + 256
-        val archiveBytes = if (enabled) h("archive_bytes").toLong else 0L
-        require(
-          archiveBytes >= 0 && BigInt(h("used_bytes").toLong) + BigInt(archiveBytes) + BigInt(bytes) <= BigInt(maxBytes),
-          "capture log capacity exhausted")
+        require(BigInt(h("used_bytes").toLong) + BigInt(bytes) <= BigInt(maxBytes), "capture log capacity exhausted")
         update(
           c,
           "INSERT INTO pekko_capture_log VALUES(?,?,?,?,?,?,?,?,?,?,?)",
@@ -328,94 +265,16 @@ class MySQLCaptureStore(open: () => Connection, val captureId: String, val linea
     appendRaw(c, "capture-profile", "PROFILE", "", "", "", MySQLCdcGroup.canonical(profile.parseJson))
   }
 
-  private def archiveEnabled(c: Connection): Boolean = archiveStore.archiveEnabled(c)
-
-  private def logicalLog(c: Connection): String      = archiveStore.logicalLog(c)
-
-  private def archiveSelect(c: Connection): String   = archiveStore.archiveSelect(c)
-
-  /** A compacted GROUP retains its L row and is reconstructed only from the same-schema target ledger. */
-  private def materializeGroup(c: Connection, r: Map[String, String]): Map[String, String] = {
-    Option(r.getOrElse("gc_proof", null)).foreach { proof =>
-      val saved = rows(c, "SELECT * FROM pekko_capture_gc_checkpoints_v1 WHERE capture_id=? AND proof_id=?", captureId, proof).headOption
-        .getOrElse(throw new IllegalArgumentException("GC recovery certificate missing"))
-      require(
-        saved("phase") == "ACTIVE" && saved("subscription_id") == r("subscription_id"),
-        "GC recovery certificate inactive or wrong subscription")
-      val checkpoint = saved("proof_json").parseJson.asJsObject.fields
-      require(
-        checkpoint("capture") == JsString(captureId) && checkpoint("lineage") == JsString(lineage) &&
-          MySQLCdcGroup.hash(MySQLCdcGroup.canonical(saved("proof_json").parseJson)) == proof,
-        "GC recovery certificate identity changed")
-      val journal = rows(
-        c,
-        "SELECT HEX(event_payload) AS payload,deleted FROM event_journal WHERE persistence_id=? AND sequence_number=?",
-        saved("journal_id"),
-        saved("journal_sequence").toLong).headOption.getOrElse(throw new IllegalArgumentException("GC recovery Journal missing"))
-      require(
-        Set("0", "false")(journal("deleted").toLowerCase(java.util.Locale.ROOT)) &&
-          MySQLCdcGroup.hash(journal("payload").toLowerCase(java.util.Locale.ROOT)) == saved("journal_digest"),
-        "GC recovery Journal changed")
-    }
-    val payload = Option(r.getOrElse("payload", null)).getOrElse("")
-    if (r.get("kind").contains("GROUP") && payload.startsWith(CaptureGroupTombstone.Prefix)) {
-      val tombstone   = payload.stripPrefix(CaptureGroupTombstone.Prefix)
-      val f = tombstone.parseJson.asJsObject.fields
-      val targetGroup = f("targetGroup").asInstanceOf[JsString].value
-      require(targetGroup.matches("[a-f0-9]{64}"), "invalid tombstone target group")
-      val ledger = rows(c, "SELECT evidence FROM pekko_sync_cdc_group_ledger WHERE group_id=?", targetGroup)
-      require(ledger.size == 1, "compacted GROUP target ledger missing")
-      val evidence = ledger.head("evidence")
-      val fields                    = evidence.parseJson.asJsObject.fields
-      val identity = MySQLCdcGroup.canonical(fields("identity"))
-      val table = f("targetTable").asInstanceOf[JsString].value
-      r.updated("payload", CaptureGroupTombstone.recover(r, tombstone, protocol, table, identity, evidence))
-    } else r
-  }
-
-  private def checkedFrame(r: Map[String, String]): Map[String, String] = {
+  private def frame(c: Connection, sequence: Long): Map[String, String] = {
+    val r = rows(c, "SELECT * FROM pekko_capture_log WHERE capture_id=? AND seq=?", captureId, sequence).headOption
+      .getOrElse(throw new IllegalArgumentException("capture proof references a missing frame"))
     require(
       frameDigest(r("kind"), r("table_name"), r("subscription_id"), r("schema_id"), r("payload"), Option(r("point_json"))) == r("digest"),
       "capture frame corrupted")
-    require(Option(r("archive_from_seq")) == Option(r("archive_frame_from_seq")), "capture archive frame or range missing")
-    Option(r("archive_from_seq")).foreach { first =>
-      require(
-        Option(r("archive_to_seq")).nonEmpty && r("archive_lineage") == lineage && r("capture_id") == captureId,
-        "capture archive range missing or wrong lineage")
-      val from     = first.toLong
-      val to = r("archive_to_seq").toLong
-      val seq = r("seq").toLong
-      val leaves   = r("archive_leaves").parseJson.asInstanceOf[JsArray].elements.map(_.asInstanceOf[JsString].value).toVector
-      val archived = CaptureArchiveV1.fields.map(k => k -> r("copy_" + k)).toMap
-      require(
-        to >= from && to - from < 128 && leaves.size == to - from + 1 && r("archive_count").toInt == leaves.size &&
-          seq >= from && seq <= to && CaptureArchiveV1.root(captureId, lineage, from, to, leaves) == r("archive_root") &&
-          leaves((seq - from).toInt) == CaptureArchiveV1.leaf(lineage, from, to, r) &&
-          leaves((seq - from).toInt) == CaptureArchiveV1.leaf(lineage, from, to, archived),
-        "capture archive proof conflict")
-    }
-    r.filter { case (k, _) => CaptureArchiveV1.fields.contains(k) }
-  }
-
-  private def frame(c: Connection, sequence: Long): Map[String, String] = {
-    val enabled = archiveEnabled(c)
-    val sql =
-      if (enabled) archiveSelect(c) + " WHERE l.capture_id=? AND l.seq=?" else s"SELECT * FROM ${logicalLog(c)} l WHERE capture_id=? AND seq=?"
-    val r = rows(c, sql, captureId, sequence).headOption
-      .map(materializeGroup(c, _))
-      .getOrElse(throw new IllegalArgumentException("capture proof references a missing frame"))
-    if (enabled) checkedFrame(r)
-    else {
-      require(
-        frameDigest(r("kind"), r("table_name"), r("subscription_id"), r("schema_id"), r("payload"), Option(r("point_json"))) == r("digest"),
-        "capture frame corrupted")
-        r
-    }
+    r
   }
 
   private[cdc] def proofFrame(c: Connection, sequence: Long): Map[String, String] = frame(c, sequence)
-
-  private[cdc] def clearProofConnection(c: Connection): Unit = archiveStore.clearConnection(c)
 
   private[cdc] def proofOffsetKey(offset: String): String = offsetKey(offset)
 
@@ -449,11 +308,6 @@ class MySQLCaptureStore(open: () => Connection, val captureId: String, val linea
       receipt: BootstrapJournal.PersistedProgress,
       verifier: BootstrapJournalProgressVerifier): Unit =
     consumerStore.projectBootstrapVerified(consumer, subscription, generation, definition, receipt, verifier)
-
-  /** Explicit offline archive; the owner lock prevents a running Reader racing opt-in. */
-  def sealArchiveRange(from: Long, to: Long): String = archiveStore.sealArchiveRange(from, to)
-
-  def verifyArchiveRange(from: Long, to: Long): String = archiveStore.verifyArchiveRange(from, to)
 
   def schemaSequence(table: String, id: String): Long = connection { c =>
     rows(c, "SELECT seq FROM pekko_capture_log WHERE capture_id=? AND source_key=?", captureId, MySQLCdcGroup.hash("schema:" + table + ":" + id))
@@ -905,8 +759,7 @@ class MySQLCaptureStore(open: () => Connection, val captureId: String, val linea
     require(!c.getAutoCommit, "B descriptor requires a state transaction")
     val head = rows(c, "SELECT lineage FROM pekko_capture_readers WHERE capture_id=? FOR UPDATE", captureId).head
     require(head("lineage") == lineage, "capture source lineage conflict")
-    try {
-      val canonical = offsetKey(offset)
+    val canonical = offsetKey(offset)
       if (rows(c, "SELECT 1 FROM pekko_capture_fences WHERE capture_id=? AND seq IS NULL LIMIT 1", captureId).nonEmpty ||
         rows(
           c,
@@ -969,7 +822,6 @@ class MySQLCaptureStore(open: () => Connection, val captureId: String, val linea
                 }
             }
           }
-    } finally clearProofConnection(c)
   }
 
   def recoverablePendingProofAt(offset: String, id: String): Option[BoundBProof] = connection { c =>
@@ -1094,7 +946,7 @@ class MySQLCaptureStore(open: () => Connection, val captureId: String, val linea
     val head             = rows(c, "SELECT next_seq,used_bytes,frontier FROM pekko_capture_readers WHERE capture_id=?", captureId).head
     val frames = rows(
       c,
-      s"SELECT COUNT(*) AS n,COUNT(DISTINCT seq) AS distinct_n,COALESCE(MAX(seq),0) AS maximum FROM ${logicalLog(c)} l WHERE capture_id=?",
+      "SELECT COUNT(*) AS n,COUNT(DISTINCT seq) AS distinct_n,COALESCE(MAX(seq),0) AS maximum FROM pekko_capture_log WHERE capture_id=?",
       captureId).head
     if (head("next_seq").toLong != frames("maximum").toLong + 1 || frames("n") != frames("maximum") || frames("distinct_n") != frames("n"))
       throw new CaptureAdmissionException("CAPTURE_LOG_HEAD_INCONSISTENT")
@@ -1174,88 +1026,6 @@ class MySQLCaptureStore(open: () => Connection, val captureId: String, val linea
     }
   }
 
-  /** Bounded source-control page against a COMPLETE proof, on the caller's state transaction. */
-  private[magic] def completeModeOn(
-      c: Connection,
-      id: String,
-      descriptor: CaptureBDescriptor,
-      ack: CaptureAckPageIdentity,
-      pages: CaptureAckPaging): String = {
-    require(
-      ack.task == id && ack.head == descriptor.head && ack.anchor == descriptor.anchor && ack.intent == descriptor.intentDigest,
-      "control page proof identity conflict")
-    require(pendingBDescriptorOn(c, ack.offset, id).contains(descriptor), "B descriptor changed")
-    val state = pages.statusOn(c, ack)
-    require(state.done, "ACK proof incomplete")
-    if (descriptor.status == "B_PENDING" && state.anchorMatchesOffset) "PENDING"
-    else if (descriptor.status == "CAPTURE_READY" && descriptor.barrier.exists(pages.containsOn(c, ack, _))) "COVERED"
-    else if (descriptor.status == "CAPTURE_READY" && state.anchorMatchesOffset && descriptor.originalOffset == offsetKey(ack.offset)) "REPLAY"
-    else throw new IllegalArgumentException("B is not covered by complete D ACK proof")
-  }
-
-  private[magic] def controlsBoundOn(
-      c: Connection,
-      controls: Vector[(String, String, String, String)],
-      id: String,
-      descriptor: CaptureBDescriptor,
-      ack: CaptureAckPageIdentity,
-      pages: CaptureAckPaging): Boolean = {
-    require(controls.size <= 128, "control proof page too large")
-    val mode                      = completeModeOn(c, id, descriptor, ack, pages)
-    def covered(n: Long): Boolean = pages.containsOn(c, ack, n)
-    try
-      controls.forall { case (operation, action, table, generation) =>
-        if (action == "SUBSCRIBE" || action == "STOP") {
-          val found = rows(
-            c,
-            "SELECT * FROM pekko_capture_subscriptions WHERE capture_id=? AND table_name=? AND generation=? LIMIT 129",
-            captureId,
-            table,
-            generation)
-          require(found.size <= 128, "control proof generation too large")
-          found.map(checked(c, _)).find(s => markerId(s.requestId, action == "STOP") == operation).exists { s =>
-            val seq =
-              if (action == "STOP" && s.k.nonEmpty)
-                rows(
-                  c,
-                  "SELECT seq FROM pekko_capture_log WHERE capture_id=? AND source_key=?",
-                  captureId,
-                  MySQLCdcGroup.hash("K:" + s.requestId)).headOption.map(_("seq").toLong)
-              else if (action == "STOP") None
-              else s.bSequence
-            (action == "SUBSCRIBE" && s.requestId == id && s.status == "B_PENDING" && mode == "PENDING") ||
-            seq.exists(n => covered(n) || (action == "SUBSCRIBE" && s.requestId == id && mode == "REPLAY"))
-          }
-        } else if (Set("LOW", "HIGH", "F")(action)) {
-          rows(c, "SELECT * FROM pekko_capture_fences WHERE capture_id=? AND operation_id=?", captureId, operation).headOption.exists { r =>
-            val sub    = find(c, r("subscription_id")).get
-            val seq    = Option(r("seq")).map(_.toLong)
-            val point = Option(r("point_json")).map(CapturePoint.parse)
-            val ackSeq = Option(r("covered_seq")).map(_.toLong)
-            seq.exists { n =>
-              val f = frame(c, n)
-              val expected = MySQLCdcGroup.canonical(
-                JsObject("id" -> JsString(r("fence_id")), "action" -> JsString(r("action")), "context" -> r("context_json").parseJson))
-              require(
-                f("kind") == "FENCE" && f("subscription_id") == sub.requestId && f("payload") == expected && f("point_json") == r("point_json"),
-                "bootstrap fence binding conflict")
-              ackSeq.exists { a =>
-                val sourceAck = frame(c, a)
-                val refs = sourceAck("payload").parseJson.asJsObject.fields("references").asInstanceOf[JsArray].elements
-                sourceAck("kind") == "ACK" && pages.containsAckOn(c, ack, a) && refs.exists(v =>
-                  v.asJsObject.fields("sequence") == JsNumber(n) &&
-                    v.asJsObject.fields("digest") == JsString(f("digest"))) && covered(n) && point.exists(p => !sub.k.exists(p.after))
-              } && r("action") == action && sub.table == table && sub.generation == generation
-            }
-          }
-        } else if (action == "WAKE")
-          wakeOwner(c, operation, table, generation).exists(boot =>
-            rows(c, "SELECT 1 FROM pekko_cdc_managed_owner_v1 WHERE boot_id=? LIMIT 1", boot).nonEmpty)
-        else false
-      }
-    finally clearProofConnection(c)
-  }
-
   private def verifyChain(c: Connection, head: Long): Unit = {
     var next = Option(head)
     while (next.nonEmpty) {
@@ -1297,26 +1067,18 @@ class MySQLCaptureStore(open: () => Connection, val captureId: String, val linea
             "capture consumer missing or below retained floor")
         }
         require(find(c, id).exists(_.b.nonEmpty), "subscription not capture-ready")
-        val enabled = archiveEnabled(c)
         val sql =
-          if (enabled) archiveSelect(c) + " WHERE l.capture_id=? AND l.subscription_id=? AND l.kind='GROUP' AND l.seq>? ORDER BY l.seq LIMIT ?"
-          else s"SELECT * FROM ${logicalLog(c)} l WHERE capture_id=? AND subscription_id=? AND kind='GROUP' AND seq>? ORDER BY seq LIMIT ?"
-        rows(c, sql, captureId, id, after, limit).map { input =>
-          val raw = materializeGroup(c, input)
-          val r =
-            if (enabled) checkedFrame(raw)
-            else {
-              require(
-                frameDigest(
-                  raw("kind"),
-                  raw("table_name"),
-                  raw("subscription_id"),
-                  raw("schema_id"),
-                  raw("payload"),
-                  Option(raw("point_json"))) == raw("digest"),
-                "capture frame corrupted")
-                raw
-            }
+          "SELECT * FROM pekko_capture_log WHERE capture_id=? AND subscription_id=? AND kind='GROUP' AND seq>? ORDER BY seq LIMIT ?"
+        rows(c, sql, captureId, id, after, limit).map { r =>
+          require(
+            frameDigest(
+              r("kind"),
+              r("table_name"),
+              r("subscription_id"),
+              r("schema_id"),
+              r("payload"),
+              Option(r("point_json"))) == r("digest"),
+            "capture frame corrupted")
           CaptureLogEntry(r("seq").toLong, id, r("schema_id"), MySQLCdcGroup.parse(r("payload"), protocol))
         }
       } finally c.rollback()
@@ -1425,13 +1187,8 @@ class MySQLCaptureStore(open: () => Connection, val captureId: String, val linea
   def evidence: JsObject = connection { c =>
     def json(sql: String): JsArray =
       JsArray(rows(c, sql, captureId).map(r => JsObject(r.map { case (k, v) => k -> Option(v).fold[JsValue](JsNull)(JsString(_)) })))
-    val enabled = archiveEnabled(c)
-    val sql =
-      if (enabled) archiveSelect(c) + " WHERE l.capture_id=? ORDER BY l.seq" else s"SELECT * FROM ${logicalLog(c)} l WHERE capture_id=? ORDER BY seq"
     val log = JsArray(
-      rows(c, sql, captureId)
-        .map(materializeGroup(c, _))
-        .map(r => if (enabled) checkedFrame(r) else r)
+      rows(c, "SELECT * FROM pekko_capture_log WHERE capture_id=? ORDER BY seq", captureId)
         .map(r => JsObject(r.map { case (k, v) => k -> Option(v).fold[JsValue](JsNull)(JsString(_)) })))
     JsObject(
       "reader"        -> json("SELECT * FROM pekko_capture_readers WHERE capture_id=?"),

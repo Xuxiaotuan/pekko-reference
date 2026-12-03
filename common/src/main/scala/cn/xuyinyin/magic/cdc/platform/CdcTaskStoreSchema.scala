@@ -2,7 +2,6 @@ package cn.xuyinyin.magic.cdc.platform
 
 import cn.xuyinyin.magic.cdc.bootstrap.BootstrapJdbc
 import cn.xuyinyin.magic.cdc.capture.CdcRuntimeSchemaVersion
-import cn.xuyinyin.magic.cdc.platform.CdcSavepointStore
 
 import java.sql.{Connection, SQLException}
 
@@ -99,8 +98,6 @@ private[cdc] object CdcTaskStoreSchema {
     ensureColumn("pekko_cdc_task_handoff_v1", "proof_digest", "CHAR(64) NULL")
     ensureColumn("pekko_cdc_task_handoff_v1", "new_claimed_at", "BIGINT NULL")
     ensureColumn("pekko_cdc_task_handoff_v1", "failure_code", "VARCHAR(64) NULL")
-
-    CdcSavepointStore.initializeOn(c)
 
     def hasProofVersion: Boolean = {
       Vector("pekko_cdc_b_recovery_v1", "PEKKO_CDC_B_RECOVERY_V1").exists { table =>

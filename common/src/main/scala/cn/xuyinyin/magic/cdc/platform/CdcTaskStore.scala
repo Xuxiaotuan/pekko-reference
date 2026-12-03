@@ -1,13 +1,12 @@
 package cn.xuyinyin.magic.cdc.platform
 
 import cn.xuyinyin.magic.cdc.bootstrap.BootstrapJdbc
-import cn.xuyinyin.magic.cdc.platform.CdcSavepointTaskPage
 
 import java.sql.{Connection, SQLException}
 import java.util.UUID
 
 /**
- * Slim control-plane task and savepoint catalog (`pekko_cdc_tasks_v1`).
+ * Slim control-plane task catalog (`pekko_cdc_tasks_v1`).
  *
  * Architectural boundary:
  *   - Stores desired subscription intent (`RUNNING` / `CANCELED`) and projects capture-owned fields
@@ -21,8 +20,6 @@ final class CdcTaskStore(
     requireCaptureReadiness: Boolean = false) {
   private val jdbc = new BootstrapJdbc(open, 2)
   import jdbc._
-
-  private val savepointQueries = new CdcTaskSavepointQueries(jdbc)
 
   def initialize(): Unit = CdcTaskStoreSchema.initialize(jdbc, syncCaptureSubscription)
 
@@ -182,15 +179,6 @@ final class CdcTaskStore(
       CdcTaskPage(rows.take(limit), if (rows.size > limit) rows.take(limit).lastOption.map(_.taskId) else None)
     }
   }
-
-  def savepointTaskPage(captureId: String, after: Option[(String, String)], limit: Int): CdcSavepointTaskPage =
-    savepointQueries.taskPage(captureId, after, limit)
-
-  def savepointTaskCount(captureId: String): Int =
-    savepointQueries.taskCount(captureId)
-
-  def savepointTableSetDigest(captureId: String): String =
-    savepointQueries.tableSetDigest(captureId)
 
   def cancel(id: String, now: Long): CdcTaskView = {
     validateId(id)

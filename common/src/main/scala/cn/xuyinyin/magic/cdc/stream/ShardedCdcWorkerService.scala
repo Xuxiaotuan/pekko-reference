@@ -1,7 +1,6 @@
 package cn.xuyinyin.magic.cdc.stream
 
 import cn.xuyinyin.magic.cdc.platform._
-import cn.xuyinyin.magic.cdc.platform.{CdcSavepointHeader, TableCheckpointRef}
 import cn.xuyinyin.magic.cdc.stream.{TableActor, TableCdcSharding}
 import com.typesafe.scalalogging.Logger
 import org.apache.pekko.Done
@@ -116,7 +115,7 @@ final class ShardedCdcWorkerService(
       maxActiveSteps = settings.limits.snapshotSteps + settings.limits.tailSteps)
 
   override def gcStatus(): Future[Vector[JsObject]] =
-    Future.successful(kernel.gcViews)
+    Future.successful(Vector.empty)
 
   override def captures(): Future[Vector[CdcCaptureView]] =
     Future.successful(kernel.captures)
@@ -144,12 +143,6 @@ final class ShardedCdcWorkerService(
     }
     view
   }
-
-  override def createSavepoint(captureId: String, savepointId: String): Future[CdcSavepointHeader] =
-    Future(kernel.createSavepoint(captureId, savepointId, "cluster-sharding"))
-
-  override def restoreSavepoint(savepointId: String): Future[Option[(CdcSavepointHeader, Vector[TableCheckpointRef])]] =
-    Future(kernel.restoreSavepoint(savepointId))
 
   def stop(): Future[Done] = Future {
     stopping = true
