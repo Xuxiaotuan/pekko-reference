@@ -3,7 +3,6 @@ package cn.xuyinyin.magic.cdc.platform
 import cn.xuyinyin.magic.cdc.bootstrap.BootstrapJdbc
 
 import java.sql.{Connection, SQLException}
-import java.util.UUID
 
 /**
  * Slim control-plane task catalog (`pekko_cdc_tasks_v1`).
@@ -53,7 +52,6 @@ final class CdcTaskStore(
   private def record(r: Map[String, String]): CdcTaskRecord = {
     val request = CdcTaskRequest(r("request_id"), r("capture_id"), r("table_name"), r("generation"), r("target_table"))
     val phase   = r("phase")
-    val grant   = Option(r("grant_id"))
     val view = CdcTaskView(
       r("task_id"),
       request.requestId,
@@ -79,11 +77,8 @@ final class CdcTaskStore(
     CdcTaskRecord(
       view,
       request,
-      grant,
-      Option(r("grant_owner")),
       r("due_at").toLong,
       Option(r("continuation_json")).map(CdcProgressJson.decode),
-      r("work_pool"),
       Set("1", "TRUE", "true")(r("schedulable")),
       r("wake_seq").toLong)
   }
@@ -94,45 +89,10 @@ final class CdcTaskStore(
       "SELECT t.* FROM pekko_cdc_tasks_v1 t WHERE t.task_id=?" + (if (lock) " FOR UPDATE" else ""),
       id).headOption.map(record)
 
-  private def owner(c: Connection): Map[String, String] =
-    query(c, "SELECT * FROM pekko_cdc_owner_v1 WHERE platform_id='default' FOR UPDATE").head
-
-  def beginOwner(attempt: String, now: Long): Boolean = transaction { c =>
-    require(attempt.matches("[A-Za-z0-9_-]{1,128}"))
-    val old    = owner(c)
-    val active = query(c, "SELECT COUNT(*) AS n FROM pekko_cdc_grants_v1 WHERE status IN ('ACTIVE','UNKNOWN')").head("n").toLong
-    if (old("status") == "STOPPED" && active == 0) {
-      val lineage = Option(old("owner_attempt"))
-        .flatMap { previous =>
-          query(c, "SELECT lineage FROM pekko_cdc_clean_owner_v1 WHERE owner_attempt=? AND clean=TRUE", previous).headOption.map(_("lineage"))
-        }
-        .getOrElse(UUID.randomUUID().toString)
-      update(c, "INSERT INTO pekko_cdc_clean_owner_v1(owner_attempt,lineage,clean) VALUES(?,?,FALSE)", attempt, lineage)
-      update(c, "UPDATE pekko_cdc_owner_v1 SET owner_attempt=?,status='ACTIVE',updated_at=? WHERE platform_id='default'", attempt, now)
-      true
-    } else old("owner_attempt") == attempt && old("status") == "ACTIVE"
-  }
-
-  def ownerStatus: String =
-    connection(c => query(c, "SELECT status FROM pekko_cdc_owner_v1 WHERE platform_id='default'").head("status"))
-
-  def endOwner(attempt: String, confirmed: Boolean, now: Long): Boolean = transaction { c =>
-    val old = owner(c)
-    if (old("owner_attempt") != attempt) false
-    else {
-      val active = query(c, "SELECT COUNT(*) AS n FROM pekko_cdc_grants_v1 WHERE status IN ('ACTIVE','UNKNOWN')").head("n").toLong
-      val clean  = confirmed && active == 0
-      update(c, "UPDATE pekko_cdc_clean_owner_v1 SET clean=? WHERE owner_attempt=?", clean, attempt)
-      update(c, "UPDATE pekko_cdc_owner_v1 SET status=?,updated_at=? WHERE platform_id='default'", if (clean) "STOPPED" else "UNKNOWN", now)
-      clean
-    }
-  }
-
   def submit(request: CdcTaskRequest, now: Long): CdcTaskAcceptance = {
     request.validate()
     try
       transaction { c =>
-        owner(c)
         row(c, request.taskId, lock = true) match {
           case Some(existing) =>
             if (existing.view.definitionFingerprint != request.fingerprint) throw new CdcPlatformException("CONFLICT")
@@ -201,12 +161,11 @@ final class CdcTaskStore(
   def cancel(id: String, now: Long): CdcTaskView = {
     validateId(id)
     transaction { c =>
-      owner(c)
       val task = row(c, id, lock = true).getOrElse(throw new CdcPlatformException("NOT_FOUND"))
       val v    = task.view
       if (v.phase == "PAUSED" || v.releaseStatus == "UNKNOWN") throw new CdcPlatformException("CANCEL_NOT_PERMITTED")
       if (v.desiredState != "CANCELED" && v.phase != "CANCELED") {
-        val preexec = v.executionId.isEmpty && task.grantId.isEmpty && v.phase == "QUEUED"
+        val preexec = v.executionId.isEmpty && v.phase == "QUEUED"
         update(
           c,
           "UPDATE pekko_cdc_tasks_v1 SET desired_state='CANCELED',control_revision=control_revision+1,phase=?,cancel_evidence=?,observed_at=?,due_at=?,schedulable=? WHERE task_id=?",
@@ -214,7 +173,7 @@ final class CdcTaskStore(
           if (preexec) "PREEXEC_CANCEL" else v.cancellationEvidence.orNull,
           now,
           now,
-          !preexec && task.grantId.isEmpty,
+          !preexec,
           id)
         syncCaptureSubscription(c, id, now)
       }

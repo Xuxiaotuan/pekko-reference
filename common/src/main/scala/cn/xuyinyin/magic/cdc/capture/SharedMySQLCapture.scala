@@ -102,17 +102,7 @@ class SharedMySQLCapture(
 
   private case class Marker(id: String, table: String, generation: String, action: String, point: CapturePoint, done: Long => Unit)
   private val markers                            = mutable.Map.empty[String, Marker]
-  private val commandLock                        = new AnyRef
-  @volatile private var savepointAdmissionFrozen = false
-
-  /** Freeze subscription and fence mutations while a Runtime Savepoint aligns. */
-  def beginSavepoint(): Unit = commandLock.synchronized {
-    requireAdmission()
-    require(!savepointAdmissionFrozen, "SAVEPOINT_ALREADY_ALIGNING")
-    savepointAdmissionFrozen = true
-  }
-
-  def endSavepoint(): Unit = commandLock.synchronized { savepointAdmissionFrozen = false }
+  private val commandLock = new AnyRef
 
   /**
    * Materializable per-table view of the durable capture log.
@@ -392,7 +382,6 @@ class SharedMySQLCapture(
 
   private def requireAdmission(): Unit = {
     active()
-    require(!savepointAdmissionFrozen, "SAVEPOINT_ADMISSION_FROZEN")
     failure.foreach(throw _)
     if (!sharedLogOnly.get()) {
       assertOwner()
@@ -769,7 +758,6 @@ class SharedMySQLCapture(
   def unsubscribe(id: String): Unit = commandLock.synchronized {
     active()
     assertOwner()
-    require(!savepointAdmissionFrozen, "SAVEPOINT_ADMISSION_FROZEN")
     val s = store.subscription(id).get
     require(s.status == "CAPTURE_READY" || s.status == "CAPTURE_STOPPED", "subscription not ready to stop")
     if (s.status == "CAPTURE_READY") { requireAdmission(); writeMarker(s, stop = true) }
@@ -779,7 +767,6 @@ class SharedMySQLCapture(
   def cancelPending(id: String): Unit = commandLock.synchronized {
     active()
     assertOwner()
-    require(!savepointAdmissionFrozen, "SAVEPOINT_ADMISSION_FROZEN")
     requireAdmission()
     store.cancelPending(id)
   }
@@ -787,7 +774,6 @@ class SharedMySQLCapture(
   def requestFence(id: String, subscriptionId: String, action: String, context: String): CaptureFence = commandLock.synchronized {
     active()
     assertOwner()
-    require(!savepointAdmissionFrozen, "SAVEPOINT_ADMISSION_FROZEN")
     store.fence(id).filter(_.sequence.nonEmpty).foreach { f =>
       require(
         f.subscriptionId == subscriptionId && f.action == action && f.context == MySQLCdcGroup.canonical(context.parseJson),

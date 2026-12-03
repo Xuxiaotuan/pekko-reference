@@ -110,7 +110,6 @@ final class BootstrapRunner(
   def state: BootstrapProgress           = waitFor(journal.read())
   private val retentionConsumer                         = CaptureConsumerIdentity.bootstrap(logStore.captureId, id, generation)
   private var retentionRegistered                       = false
-  @volatile private var gcSealRequested                 = false
   private lazy val auditor = new BootstrapAuditor(
     id,
     boundDefinition,
@@ -123,31 +122,6 @@ final class BootstrapRunner(
     retentionConsumer,
     context,
     activationFence)
-  private var gcAudit: Option[auditor.BootstrapStepAudit] = None
-
-  /** Consumed by normal bounded scheduling steps, never on the Reader callback thread. */
-  def requestGcCheckpoint(): Unit = synchronized {
-    require(state.phase == BootstrapPhase.Streaming && !state.cancelRequested, "GC checkpoint requires an active streaming subscription")
-    gcSealRequested = true
-  }
-
-  override def gcCheckpointRequested: Boolean = gcSealRequested
-
-  private def sealGcUnit(): Unit = {
-    val s = state
-    if (gcAudit.isEmpty) gcAudit = Some(auditor.newStepAudit(s))
-    gcAudit.get.advance().foreach { activation =>
-      require(state == gcAudit.get.accepted, "Journal moved during GC audit")
-      val proof = BootstrapGcCheckpoint.create(logStore.captureId, logStore.lineage, id, generation, s, activation, target.table, database)
-      emit("GC_AUDIT_COMPLETE", "proof" -> proof.parseJson)
-      val result = waitFor(journal.sealGcCheckpoint(s.revision, proof))
-      require(result.accepted, "GC checkpoint explicitly rejected")
-      recordProgress(result.state)
-      emit("GC_SEALED", "proof" -> proof.parseJson)
-      gcAudit = None
-      gcSealRequested = false
-    }
-  }
 
   private def registerRetention(current: BootstrapProgress): Unit = if (!retentionRegistered) {
     logStore.registerConsumer(retentionConsumer, "BOOTSTRAP", id, "bootstrap", current.deltaAfter)
@@ -560,10 +534,6 @@ final class BootstrapRunner(
               }
               work.didWork = true
               work.complete = state.phase == BootstrapPhase.Streaming
-            case BootstrapPhase.Streaming if gcSealRequested =>
-              sealGcUnit()
-              work.didWork = true
-              work.complete = !gcSealRequested
             case BootstrapPhase.Streaming => work.didWork = replay(true)
             case other       => throw new IllegalArgumentException("unexpected bootstrap phase: " + other)
           }
@@ -748,9 +718,8 @@ final class BootstrapRunner(
           if (accepted.phase == BootstrapPhase.Streaming) emit(BootstrapPhase.Streaming, "proof" -> proof.parseJson)
         }
       }
-    case BootstrapPhase.Streaming if gcSealRequested => sealGcUnit()
-    case BootstrapPhase.Streaming                    => if (!replay(true)) Thread.sleep(50)
-    case other                                       => throw new IllegalArgumentException("unexpected bootstrap phase: " + other)
+    case BootstrapPhase.Streaming => if (!replay(true)) Thread.sleep(50)
+    case other                    => throw new IllegalArgumentException("unexpected bootstrap phase: " + other)
   }
 
   private def handleRunFailure(error: Throwable, markRecovering: () => Unit): Boolean = {

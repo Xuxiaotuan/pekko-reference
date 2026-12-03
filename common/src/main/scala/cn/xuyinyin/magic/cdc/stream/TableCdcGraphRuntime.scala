@@ -18,10 +18,6 @@ trait TableGraphLifecycle {
   def step(stop: () => Boolean, continuation: Option[BootstrapProgress]): BootstrapStepResult
 
   def run(stop: () => Boolean): Unit
-
-  def requestGcCheckpoint(): Unit
-
-  def gcCheckpointRequested: Boolean
 }
 
 /** Explicit execution mode replacing the dual-Option (lifecycle, graph) representation. */
@@ -66,13 +62,13 @@ private final class TableGraphController(mode: TableGraphMode) {
   def step(stop: () => Boolean, continuation: Option[BootstrapProgress]): BootstrapStepResult = {
     implicit val graphEc: ExecutionContext = ExecutionContext.parasitic
     mode match {
-      case TableGraphMode.SnapshotWithTail(lifecycle, graph) if lifecycle.state.phase == "STREAMING" && !lifecycle.gcCheckpointRequested =>
+      case TableGraphMode.SnapshotWithTail(lifecycle, graph) if lifecycle.state.phase == "STREAMING" =>
         runStreamingStep(lifecycle, graph, stop)
       case TableGraphMode.SnapshotWithTail(lifecycle, _) =>
-        stopForLifecycleBoundary(lifecycle, stop)
+        if (stop()) stopMaterialized()
         lifecycle.step(stop, continuation)
       case TableGraphMode.SnapshotOnly(lifecycle) =>
-        stopForLifecycleBoundary(lifecycle, stop)
+        if (stop()) stopMaterialized()
         lifecycle.step(stop, continuation)
       case TableGraphMode.GraphOnly(_) =>
         throw new IllegalStateException("table graph lifecycle is unavailable")
@@ -80,14 +76,6 @@ private final class TableGraphController(mode: TableGraphMode) {
   }
 
   def run(stop: () => Boolean): Unit = requireLifecycle.run(stop)
-
-  def requestGcCheckpoint(): Unit = requireLifecycle.requestGcCheckpoint()
-
-  def gcCheckpointRequested: Boolean = mode match {
-    case TableGraphMode.SnapshotOnly(lifecycle)        => lifecycle.gcCheckpointRequested
-    case TableGraphMode.SnapshotWithTail(lifecycle, _) => lifecycle.gcCheckpointRequested
-    case TableGraphMode.GraphOnly(_)                   => false
-  }
 
   def materializedActive: Boolean = materialized.get().nonEmpty
 
@@ -114,10 +102,6 @@ private final class TableGraphController(mode: TableGraphMode) {
     }
     BootstrapStepResult(activeLifecycle.state, didWork = false, releaseConfirmed = true, 250, validationComplete = true)
   }
-
-  private def stopForLifecycleBoundary(activeLifecycle: TableGraphLifecycle, stop: () => Boolean): Unit = {
-    if (activeLifecycle.gcCheckpointRequested || stop()) stopMaterialized()
-  }
 }
 
 /** Stable public facade used by the platform and tests. */
@@ -131,9 +115,6 @@ final class TableCdcGraphRuntime private (controller: TableGraphController) {
 
   def run(stop: () => Boolean = () => false): Unit = controller.run(stop)
 
-  def requestGcCheckpoint(): Unit = controller.requestGcCheckpoint()
-
-  def gcCheckpointRequested: Boolean = controller.gcCheckpointRequested
   /** True while the streaming graph owns the live tail and Journal handoff. */
   def materializedActive: Boolean = controller.materializedActive
   /** Stop the tail graph before cancellation, GC sealing, or owner release. */

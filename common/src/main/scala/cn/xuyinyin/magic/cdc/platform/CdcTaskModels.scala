@@ -54,8 +54,6 @@ final case class CdcTaskPage(items: Vector[CdcTaskView], nextAfter: Option[Strin
 final case class CdcPlatformStatus(enabled: Boolean, ownerState: String, reason: Option[String], activeSteps: Int, maxActiveSteps: Int)
 final case class CdcCaptureView(captureId: String, database: String, readiness: String, runtimeHealth: String, reason: Option[String])
 trait CdcTaskService {
-  def gcStatus(): Future[Vector[JsObject]] = Future.successful(Vector.empty)
-
   def status: CdcPlatformStatus
 
   def captures(): Future[Vector[CdcCaptureView]]
@@ -82,11 +80,8 @@ final case class CdcPlatformLimits(
 final private[cdc] case class CdcTaskRecord(
     view: CdcTaskView,
     definition: CdcTaskRequest,
-    grantId: Option[String],
-    grantOwner: Option[String],
     dueAt: Long,
     continuation: Option[BootstrapProgress],
-    workPool: String,
     schedulable: Boolean,
     wakeSequence: Long)
 private[cdc] object CdcProgressJson extends DefaultJsonProtocol {

@@ -9,11 +9,6 @@ private[cdc] final class CdcJdbcConnections {
   def state(capture: CdcCaptureSettings): Connection =
     open(capture.controlState.jdbcUrl, capture.controlState.username, capture.controlState.password)
 
-  def gc(capture: CdcCaptureSettings): Connection = {
-    val account = capture.gc.get
-    open(capture.controlState.jdbcUrl, account.username, account.password)
-  }
-
   def material(capture: CdcCaptureSettings): Connection = capture.materialState match {
     case Some(account) => open(account.jdbcUrl, account.username, account.password)
     case None          => state(capture)

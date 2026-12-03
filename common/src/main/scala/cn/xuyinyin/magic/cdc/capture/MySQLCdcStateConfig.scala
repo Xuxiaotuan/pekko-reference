@@ -11,7 +11,7 @@ final case class MySQLCdcStateConfig(
     offsetFlushIntervalMillis: Int)
 
 object MySQLCdcStateConfig {
-  private val StateJdbcPath = "pekko.workflow.mysql-cdc.state-jdbc"
+  private val StateJdbcPath = "pekko.cdc.mysql-cdc.state-jdbc"
   private val Identifier    = "[A-Za-z_][A-Za-z0-9_]*".r
 
   def load(config: Config): MySQLCdcStateConfig = {
@@ -22,10 +22,10 @@ object MySQLCdcStateConfig {
     val state   = config.getConfig(StateJdbcPath)
     val jdbcUrl = requiredString(state, "url")
     if (!jdbcUrl.startsWith("jdbc:")) {
-      throw new IllegalArgumentException("pekko.workflow.mysql-cdc.state-jdbc.url must start with jdbc:")
+      throw new IllegalArgumentException("pekko.cdc.mysql-cdc.state-jdbc.url must start with jdbc:")
     }
     if (!jdbcUrl.startsWith("jdbc:mysql:")) {
-      throw new IllegalArgumentException("pekko.workflow.mysql-cdc.state-jdbc.url must use jdbc:mysql:")
+      throw new IllegalArgumentException("pekko.cdc.mysql-cdc.state-jdbc.url must use jdbc:mysql:")
     }
 
     MySQLCdcStateConfig(

@@ -17,8 +17,7 @@ private[cdc] final case class CdcCaptureHandle(settings: CdcCaptureSettings, sto
 private[cdc] final case class CdcTableSession(
     graph: TableCdcGraphRuntime,
     journal: ActorRef[BootstrapJournal.Command],
-    target: BootstrapTarget,
-    pool: String)
+    target: BootstrapTarget)
 
 /** Builds one table's Journal, snapshot runner and materialized tail graph. */
 private[cdc] final class CdcTableSessionFactory(
@@ -34,7 +33,6 @@ private[cdc] final class CdcTableSessionFactory(
   def create(
       task: CdcTaskRequest,
       id: String,
-      pool: String,
       capture: CdcCaptureHandle,
       stopJournal: ActorRef[BootstrapJournal.Command] => Unit): CdcTableSession = {
     val codec   = new BootstrapRowCodec(capture.store.schema(task.table).getOrElse(throw new CdcPlatformException("SCHEMA_NOT_READY")).definition)
@@ -94,7 +92,7 @@ private[cdc] final class CdcTableSessionFactory(
         graphSink,
         graphJournal,
         graphBlockingEc)
-      CdcTableSession(TableCdcGraphRuntime.fromSnapshot(runner, Some(graph)), journal, target, pool)
+      CdcTableSession(TableCdcGraphRuntime.fromSnapshot(runner, Some(graph)), journal, target)
     } catch {
       case e: Throwable => stopJournal(journal)
       throw e

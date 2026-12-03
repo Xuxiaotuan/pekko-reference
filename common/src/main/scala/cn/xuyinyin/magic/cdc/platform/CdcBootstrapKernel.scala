@@ -52,7 +52,7 @@ final class CdcBootstrapKernel(
 
   /** Builds a standalone TableCdcGraph for a sharded TableActor entity. */
   def tableGraphFor(task: CdcTaskRequest, taskId: String): TableCdcGraph = {
-    val session = tableSessionFactory.create(task, taskId, "TAIL", captureRegistry.handle(task.captureId), _ => ())
+    val session = tableSessionFactory.create(task, taskId, captureRegistry.handle(task.captureId), _ => ())
     session.graph.tailGraph.getOrElse(throw new IllegalStateException(s"TableCdcGraph unavailable for task=$taskId"))
   }
 
@@ -70,7 +70,7 @@ final class CdcBootstrapKernel(
     while (!stopping.get() && handle.store.schema(task.table).isEmpty && System.nanoTime() < schemaDeadline) {
       Thread.sleep(250L)
     }
-    val session = tableSessionFactory.create(task, taskId, "SNAPSHOT", handle, _ => ())
+    val session = tableSessionFactory.create(task, taskId, handle, _ => ())
     val runtime: TableCdcGraphRuntime = session.graph
     var current = runtime.state
     if (current.phase == "STREAMING") {

@@ -63,7 +63,7 @@ object CdcRuntime {
     try {
       if (isClusterMode(resolved)) {
         PekkoManagement(system).start()
-        if (resolved.hasPath("pekko.workflow.cluster-bootstrap.enabled") && resolved.getBoolean("pekko.workflow.cluster-bootstrap.enabled")) {
+        if (resolved.hasPath("pekko.cdc.cluster-bootstrap.enabled") && resolved.getBoolean("pekko.cdc.cluster-bootstrap.enabled")) {
           ClusterBootstrap(system).start()
         }
       }

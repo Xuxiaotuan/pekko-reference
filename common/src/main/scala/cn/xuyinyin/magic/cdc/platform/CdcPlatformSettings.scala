@@ -21,8 +21,7 @@ final case class CdcCaptureSettings(
     sourceFenceV2: Boolean = false,
     sourceControllerUsername: Option[String] = None,
     sourceControllerPassword: Option[String] = None,
-    materialState: Option[MySQLCdcStateConfig] = None,
-    gc: Option[CdcGcSettings] = None) {
+    materialState: Option[MySQLCdcStateConfig] = None) {
   override def toString: String = s"CdcCaptureSettings($id,${source.database},<credentials-redacted>)"
   if (sourceObserverUsername.isDefined != sourceObserverPassword.isDefined || sourceObserverUsername.exists(_.isEmpty) || sourceObserverPassword
       .exists(_.isEmpty))
@@ -36,11 +35,6 @@ final case class CdcCaptureSettings(
   if (materialState.exists(m =>
       m.jdbcUrl != controlState.jdbcUrl || m.username.trim.isEmpty || m.password.isEmpty ||
         m.username == controlState.username || m.username == sdkState.username)) throw new CdcPlatformException("INVALID_EXCLUSIVE_MATERIAL_ACCOUNT")
-  if (gc.exists(g => Set(controlState.username, sdkState.username)(g.username) || materialState.exists(_.username == g.username)))
-    throw new CdcPlatformException("INVALID_EXCLUSIVE_GC_ACCOUNT")
-  if (gc.exists(g =>
-      !g.producerAccounts.exists(_.takeWhile(_ != '@') == sdkState.username) ||
-        g.trustedAdmins.exists(_.takeWhile(_ != '@') == sdkState.username))) throw new CdcPlatformException("INVALID_GC_PRODUCER_INVENTORY")
   private val stateUri       = URI.create(controlState.jdbcUrl.stripPrefix("jdbc:"))
   val targetHost: String     = Option(stateUri.getHost).getOrElse(throw new CdcPlatformException("INVALID_STATE_JDBC"))
   val targetPort: Int        = if (stateUri.getPort > 0) stateUri.getPort else 3306
@@ -64,7 +58,7 @@ final case class CdcPlatformSettings(
     duplicate(captures.map(c => (c.stateLineage.toLowerCase(java.util.Locale.ROOT), c.sdkState.username))))
     throw new CdcPlatformException("INVALID_EXCLUSIVE_SDK_ACCOUNT")
   private val stateAccounts =
-    captures.flatMap(c => Vector(c.sdkState.username) ++ c.materialState.toVector.map(_.username) ++ c.gc.toVector.map(_.username))
+    captures.flatMap(c => Vector(c.sdkState.username) ++ c.materialState.toVector.map(_.username))
   if (duplicate(stateAccounts)) throw new CdcPlatformException("INVALID_EXCLUSIVE_MATERIAL_ACCOUNT")
   // The source and state can be the same MySQL instance through different hostnames.
   // Managed startup separately verifies both configured lineages against @@server_uuid.
@@ -89,7 +83,7 @@ final case class CdcPlatformSettings(
 }
 object CdcPlatformSettings {
   def load(root: Config): Option[CdcPlatformSettings] = {
-    val path = "pekko.workflow.cdc-platform"
+    val path = "pekko.cdc.cdc-platform"
     if (!root.hasPath(path + ".enabled") || !root.getBoolean(path + ".enabled")) None
     else {
       val cfg                                  = root.getConfig(path)
@@ -145,8 +139,7 @@ object CdcPlatformSettings {
           if (c.hasPath("source-fence-v2")) c.getBoolean("source-fence-v2") else false,
           if (c.hasPath("source-controller-username")) Some(c.getString("source-controller-username")) else None,
           if (c.hasPath("source-controller-password")) Some(c.getString("source-controller-password")) else None,
-          material,
-          CdcGcSettings.load(c))
+          material)
       }
       val runtimeRole = if (cfg.hasPath("runtime-role")) cfg.getString("runtime-role") else "combined"
       Some(

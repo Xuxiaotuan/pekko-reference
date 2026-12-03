@@ -8,7 +8,6 @@ import org.apache.pekko.actor.typed.scaladsl.Behaviors
 import org.apache.pekko.actor.typed.{ActorSystem, Behavior}
 import org.apache.pekko.cluster.typed.{ClusterSingleton, SingletonActor}
 import org.apache.pekko.util.Timeout
-import spray.json.JsObject
 
 import java.util.concurrent.atomic.AtomicInteger
 import scala.concurrent.{ExecutionContext, Future}
@@ -128,9 +127,6 @@ final class ShardedCdcWorkerService(
       reason = None,
       activeSteps = activeLocalEntities.get(),
       maxActiveSteps = settings.limits.snapshotSteps + settings.limits.tailSteps)
-
-  override def gcStatus(): Future[Vector[JsObject]] =
-    Future.successful(Vector.empty)
 
   override def captures(): Future[Vector[CdcCaptureView]] =
     Future.successful(kernel.captures)

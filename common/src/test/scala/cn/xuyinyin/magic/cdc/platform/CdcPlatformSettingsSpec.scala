@@ -6,11 +6,11 @@ import cn.xuyinyin.magic.cdc.capture.{MySQLCdcSourceConfig, MySQLCdcStateConfig}
 
 class CdcPlatformSettingsSpec extends STSpec {
   private def materialConfig(fields: String) = ConfigFactory.parseString(s"""
-    pekko.workflow.mysql-cdc.state-jdbc {
+    pekko.cdc.mysql-cdc.state-jdbc {
       url="jdbc:mysql://127.0.0.1:14376/state", username="control", password="control-secret",
       offset-table="offsets", history-table="history", offset-flush-interval-ms=0
     }
-    pekko.workflow.cdc-platform {
+    pekko.cdc.cdc-platform {
       enabled=true
       captures=[{id="capture",host="127.0.0.1",port=14375,database="source",username="source_sdk",
         password="source-secret",server-id=4810,source-lineage="11111111-1111-1111-1111-111111111111",
@@ -23,12 +23,12 @@ class CdcPlatformSettingsSpec extends STSpec {
       CdcPlatformSettings.load(ConfigFactory.empty()) shouldBe None
     }
     "accept the capture-only runtime role" in {
-      val cfg = materialConfig("").withValue("pekko.workflow.cdc-platform.runtime-role", ConfigValueFactory.fromAnyRef("capture"))
+      val cfg = materialConfig("").withValue("pekko.cdc.cdc-platform.runtime-role", ConfigValueFactory.fromAnyRef("capture"))
       CdcPlatformSettings.load(cfg).get.runtimeRole shouldBe "capture"
     }
     "reject configuration that reuses the control account as the exclusive SDK account" in {
       val cfg = ConfigFactory.parseString("""
-        pekko.workflow.mysql-cdc.state-jdbc {
+        pekko.cdc.mysql-cdc.state-jdbc {
           url="jdbc:mysql://127.0.0.1:14376/state"
           username="control"
           password="test-state-secret"
@@ -36,7 +36,7 @@ class CdcPlatformSettingsSpec extends STSpec {
           history-table="capture_history"
           offset-flush-interval-ms=0
         }
-        pekko.workflow.cdc-platform {
+        pekko.cdc.cdc-platform {
           enabled=true
           captures=[{
             id="capture"

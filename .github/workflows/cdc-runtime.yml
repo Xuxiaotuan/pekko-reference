@@ -47,15 +47,13 @@ jobs:
           cn.xuyinyin.magic.cdc.bootstrap.BootstrapStepSpec
           cn.xuyinyin.magic.cdc.bootstrap.BootstrapTargetSpec
           cn.xuyinyin.magic.cdc.platform.CdcJdbcSpec
-          cn.xuyinyin.magic.cdc.platform.CdcGcSettingsSpec
           cn.xuyinyin.magic.cdc.platform.CdcConnectionPoolSpec
           cn.xuyinyin.magic.cdc.platform.PekkoCdcE2EComparisonSpec
-          cn.xuyinyin.magic.cdc.schema.CdcSchemaEvolutionSpec
+          cn.xuyinyin.magic.cdc.bootstrap.CdcSchemaEvolutionSpec
           cn.xuyinyin.magic.cdc.stream.PekkoNativeCdcSpec
           cn.xuyinyin.magic.cdc.stream.TableCdcGraphSpec
-          cn.xuyinyin.magic.connectors.mysql.MySQLCdcGroupAssemblerSpec
-          cn.xuyinyin.magic.connectors.mysql.source.capture.SharedCaptureReaderSpec
-          cn.xuyinyin.magic.connectors.mysql.source.capture.SharedCaptureStoreSpec'
+          cn.xuyinyin.magic.cdc.capture.MySQLCdcGroupAssemblerSpec
+          cn.xuyinyin.magic.cdc.capture.SharedCaptureStoreSpec'
 
   image:
     needs: verify
