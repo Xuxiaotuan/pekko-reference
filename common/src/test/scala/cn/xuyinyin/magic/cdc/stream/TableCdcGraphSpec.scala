@@ -1,8 +1,8 @@
 package cn.xuyinyin.magic.cdc.stream
 
-import cn.xuyinyin.magic.cdc.checkpoint.{BatchCheckpoint, Committed}
-import cn.xuyinyin.magic.connectors.mysql.source.{MySQLCdcSourceConfig, MySQLCdcStateConfig}
-import cn.xuyinyin.magic.connectors.mysql.source.capture.{CdcCaptureCursor, CdcCapturedBatch, MySQLCaptureStore, SharedMySQLCapture}
+import cn.xuyinyin.magic.cdc.model.{BatchCheckpoint, Committed}
+import cn.xuyinyin.magic.cdc.capture.{MySQLCdcSourceConfig, MySQLCdcStateConfig}
+import cn.xuyinyin.magic.cdc.capture.{CdcCaptureCursor, CdcCapturedBatch, MySQLCaptureStore, SharedMySQLCapture}
 import org.apache.pekko.actor.typed.ActorSystem
 import org.apache.pekko.actor.typed.scaladsl.Behaviors
 import org.apache.pekko.stream.SystemMaterializer
@@ -38,7 +38,7 @@ class TableCdcGraphSpec extends AnyWordSpec with Matchers {
             subscriptionId: String,
             executionId: String,
             b: CdcCapturedBatch
-          )(implicit ec: ExecutionContext): Future[cn.xuyinyin.magic.cdc.checkpoint.BatchCommitResult] = {
+          )(implicit ec: ExecutionContext): Future[cn.xuyinyin.magic.cdc.model.BatchCommitResult] = {
           order.synchronized(order += "T");
           Future.successful(
             Committed(
@@ -82,7 +82,7 @@ class TableCdcGraphSpec extends AnyWordSpec with Matchers {
             subscriptionId: String,
             executionId: String,
             b: CdcCapturedBatch
-          )(implicit ec: ExecutionContext): Future[cn.xuyinyin.magic.cdc.checkpoint.BatchCommitResult] =
+          )(implicit ec: ExecutionContext): Future[cn.xuyinyin.magic.cdc.model.BatchCommitResult] =
           Future.successful(
             Committed(
               BatchCheckpoint(

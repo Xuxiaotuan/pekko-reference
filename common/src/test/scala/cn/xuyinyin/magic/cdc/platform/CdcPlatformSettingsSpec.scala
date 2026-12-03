@@ -2,7 +2,7 @@ package cn.xuyinyin.magic.cdc.platform
 
 import cn.xuyinyin.magic.testkit.STSpec
 import com.typesafe.config.{ConfigFactory, ConfigValueFactory}
-import cn.xuyinyin.magic.connectors.mysql.source.{MySQLCdcSourceConfig, MySQLCdcStateConfig}
+import cn.xuyinyin.magic.cdc.capture.{MySQLCdcSourceConfig, MySQLCdcStateConfig}
 
 class CdcPlatformSettingsSpec extends STSpec {
   private def materialConfig(fields: String) = ConfigFactory.parseString(s"""

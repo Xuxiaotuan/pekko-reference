@@ -1,7 +1,7 @@
 package cn.xuyinyin.magic.cdc.platform
 
 import cn.xuyinyin.magic.cdc.bootstrap.BootstrapJournal
-import cn.xuyinyin.magic.cdc.recovery.{CdcExecutionException, ExecutionFailure}
+import cn.xuyinyin.magic.cdc.model.{CdcExecutionException, ExecutionFailure}
 import org.apache.pekko.Done
 import org.apache.pekko.actor.typed.{ActorRef, ActorSystem}
 import org.apache.pekko.actor.typed.scaladsl.Behaviors
@@ -18,7 +18,7 @@ import scala.util.control.NonFatal
  * Manages bounded per-table session slots, creation reservations, and
  * confirmed Journal actor shutdowns.
  */
-private[platform] final class CdcTableSessionRegistry(
+private[cdc] final class CdcTableSessionRegistry(
     system: ActorSystem[_],
     limits: CdcPlatformLimits,
     stopping: AtomicBoolean) {
@@ -35,7 +35,9 @@ private[platform] final class CdcTableSessionRegistry(
   def contains(id: String): Boolean = synchronized(sessions.contains(id))
 
   def cachedCount: Int   = synchronized(sessions.size)
+
   def creatingCount: Int = synchronized(reservations.size)
+
   def peakCount: Int     = synchronized(peakSessions)
 
   def admissibleTasks(pool: String): Option[Set[String]] = synchronized {

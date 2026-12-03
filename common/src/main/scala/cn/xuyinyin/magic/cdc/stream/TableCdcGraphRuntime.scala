@@ -14,24 +14,32 @@ import scala.concurrent.duration._
  */
 trait TableGraphLifecycle {
   def state: BootstrapProgress
+
   def step(stop: () => Boolean, continuation: Option[BootstrapProgress]): BootstrapStepResult
+
   def run(stop: () => Boolean): Unit
+
   def requestGcCheckpoint(): Unit
+
   def gcCheckpointRequested: Boolean
+
   def gcPublisher: Option[TableGraphGcPublisher]
 }
 
 /** Narrow capability needed by GC. The runtime no longer exposes BootstrapRunner. */
 trait TableGraphGcPublisher {
   def state: BootstrapProgress
-  private[magic] def publishGcCheckpoint(retention: cn.xuyinyin.magic.connectors.mysql.source.capture.CaptureGcRetention): String
+
+  private[magic] def publishGcCheckpoint(retention: cn.xuyinyin.magic.cdc.capture.CaptureGcRetention): String
 }
 
 /** Explicit execution mode replacing the dual-Option (lifecycle, graph) representation. */
 private sealed trait TableGraphMode
 private object TableGraphMode {
   final case class SnapshotOnly(lifecycle: TableGraphLifecycle)                            extends TableGraphMode
+
   final case class SnapshotWithTail(lifecycle: TableGraphLifecycle, graph: TableCdcGraph)  extends TableGraphMode
+
   final case class GraphOnly(graph: TableCdcGraph)                                         extends TableGraphMode
 }
 
@@ -133,18 +141,26 @@ private final class TableGraphController(mode: TableGraphMode) {
 /** Stable public facade used by the platform and tests. */
 final class TableCdcGraphRuntime private (controller: TableGraphController) {
   private[cdc] def tailGraph: Option[TableCdcGraph] = controller.tailGraph
+
   def gcPublisher: TableGraphGcPublisher = controller.gcPublisher
+
   def state: BootstrapProgress = controller.state
+
   def step(stop: () => Boolean = () => false, continuation: Option[BootstrapProgress] = None): BootstrapStepResult =
     controller.step(stop, continuation)
+
   def run(stop: () => Boolean = () => false): Unit = controller.run(stop)
+
   def requestGcCheckpoint(): Unit = controller.requestGcCheckpoint()
+
   def gcCheckpointRequested: Boolean = controller.gcCheckpointRequested
   /** True while the streaming graph owns the live tail and Journal handoff. */
   def materializedActive: Boolean = controller.materializedActive
   /** Stop the tail graph before cancellation, GC sealing, or owner release. */
   def stopMaterialized(): Unit = controller.stopMaterialized()
+
   def materialize(): TableGraphMaterialized = controller.materialize()
+
   def materializeRecovered()(implicit ec: ExecutionContext): Future[TableGraphMaterialized] = controller.materializeRecovered()
 }
 

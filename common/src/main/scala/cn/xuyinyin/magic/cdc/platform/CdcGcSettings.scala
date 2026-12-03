@@ -25,7 +25,9 @@ final case class CdcGcSettings(
       !trustedAdmins(account) && !producerAccounts(account) && (trustedAdmins intersect producerAccounts).isEmpty &&
       intervalMillis >= 100 && batchFrames >= 1 && batchFrames <= 128 && pageSize >= 1 && pageSize <= 32 && inventoryLimit >= 1 &&
       ackProofGcBatch >= 1 && ackProofGcBatch <= 64 && ackProofChildRows >= 1024 && ackProofChildRows <= 100000)
+
   def account: String           = username + "@" + accountHost
+
   override def toString: String = s"CdcGcSettings($username,<credentials-redacted>)"
 }
 object CdcGcSettings {

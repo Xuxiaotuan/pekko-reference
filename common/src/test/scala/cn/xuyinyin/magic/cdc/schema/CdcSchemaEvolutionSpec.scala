@@ -1,5 +1,7 @@
 package cn.xuyinyin.magic.cdc.schema
 
+import cn.xuyinyin.magic.cdc.bootstrap._
+
 import cn.xuyinyin.magic.cdc.bootstrap.BootstrapSchemaCompatibility
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers

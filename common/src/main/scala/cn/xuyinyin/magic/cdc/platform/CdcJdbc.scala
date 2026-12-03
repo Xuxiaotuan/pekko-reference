@@ -18,7 +18,8 @@ private[cdc] object CdcJdbc {
           case Some((parameter, index)) =>
             val parts = parameter.split("=", -1)
             require(parts.length == 2 && parts(0) == name && parts(1).matches("[0-9]+"))
-            val value = parts(1).toLong; require(value <= Int.MaxValue)
+            val value = parts(1).toLong
+            require(value <= Int.MaxValue)
             if (value == 0) parameters = parameters.updated(index, name + (if (name.equalsIgnoreCase("socketTimeout")) "=30000" else "=5000"))
         }
       }

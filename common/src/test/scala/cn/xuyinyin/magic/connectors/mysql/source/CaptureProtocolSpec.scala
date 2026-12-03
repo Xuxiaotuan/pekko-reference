@@ -1,6 +1,9 @@
 package cn.xuyinyin.magic.connectors.mysql.source
 
-import cn.xuyinyin.magic.connectors.mysql.source.capture.CapturePoint
+import cn.xuyinyin.magic.cdc.capture._
+import cn.xuyinyin.magic.cdc.model._
+
+import cn.xuyinyin.magic.cdc.capture.CapturePoint
 import cn.xuyinyin.magic.testkit.STSpec
 
 class CaptureProtocolSpec extends STSpec {

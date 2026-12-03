@@ -1,5 +1,7 @@
 package cn.xuyinyin.magic.cdc
 
+import cn.xuyinyin.magic.cdc.model._
+
 import cn.xuyinyin.magic.testkit.STSpec
 import io.debezium.data.{Json => DebeziumJson}
 import io.debezium.data.geometry.Geometry

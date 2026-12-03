@@ -6,15 +6,23 @@ import org.apache.pekko.actor.typed.scaladsl.Behaviors
 /** Lightweight control plane for independently materialized table graphs. */
 object TableGraphRegistry {
   sealed trait Command
+
   final case class Add(tableId: String, graph: () => TableCdcGraph, replyTo: ActorRef[Reply]) extends Command
+
   final case class Remove(tableId: String, replyTo: ActorRef[Reply])                          extends Command
+
   final case class Status(tableId: String, replyTo: ActorRef[Reply])                          extends Command
+
   final case class StopAll(replyTo: ActorRef[Reply])                                          extends Command
 
   final private case class Started(tableId: String, actor: ActorRef[TableActor.Command], replyTo: ActorRef[Reply]) extends Command
+
   final private case class StartFailed(tableId: String, replyTo: ActorRef[Reply], reason: String)                  extends Command
+
   final private case class Removed(tableId: String, replyTo: ActorRef[Reply])                                      extends Command
+
   final private case class RemoveFailed(tableId: String, replyTo: ActorRef[Reply], reason: String)                 extends Command
+
   final private case class RemovedForAll(tableId: String)                                                          extends Command
 
   sealed trait Reply
@@ -41,8 +49,10 @@ object TableGraphRegistry {
         val actor = context.spawnAnonymous(TableActor(graph))
         starting += tableId -> actor
         val probe = context.spawnAnonymous(Behaviors.receiveMessage[TableActor.Reply] {
-          case TableActor.Started       => context.self ! Started(tableId, actor, replyTo); Behaviors.stopped
-          case TableActor.Failed(error) => context.self ! StartFailed(tableId, replyTo, error); Behaviors.stopped
+          case TableActor.Started       => context.self ! Started(tableId, actor, replyTo)
+          Behaviors.stopped
+          case TableActor.Failed(error) => context.self ! StartFailed(tableId, replyTo, error)
+          Behaviors.stopped
           case _                        => Behaviors.same
         })
         actor ! TableActor.Start(probe)
@@ -64,8 +74,10 @@ object TableGraphRegistry {
             case None => replyTo ! Absent
             case Some(actor) =>
               val probe = context.spawnAnonymous(Behaviors.receiveMessage[TableActor.Reply] {
-                case TableActor.Stopped       => context.self ! Removed(tableId, replyTo); Behaviors.stopped
-                case TableActor.Failed(error) => context.self ! RemoveFailed(tableId, replyTo, error); Behaviors.stopped
+                case TableActor.Stopped       => context.self ! Removed(tableId, replyTo)
+                Behaviors.stopped
+                case TableActor.Failed(error) => context.self ! RemoveFailed(tableId, replyTo, error)
+                Behaviors.stopped
                 case _                        => Behaviors.same
               })
               actor ! TableActor.Stop(probe)
@@ -84,7 +96,8 @@ object TableGraphRegistry {
           case None => replyTo ! Absent
           case Some(actor) =>
             val probe = context.spawnAnonymous(Behaviors.receiveMessage[TableActor.Reply] {
-              case TableActor.Running(value) => replyTo ! Running(value); Behaviors.stopped
+              case TableActor.Running(value) => replyTo ! Running(value)
+              Behaviors.stopped
               case _                         => Behaviors.same
             })
             actor ! TableActor.Status(probe)
@@ -97,7 +110,8 @@ object TableGraphRegistry {
           stoppingAll = Some(replyTo)
           tables.foreach { case (tableId, actor) =>
             val probe = context.spawnAnonymous(Behaviors.receiveMessage[TableActor.Reply] {
-              case TableActor.Stopped => context.self ! RemovedForAll(tableId); Behaviors.stopped
+              case TableActor.Stopped => context.self ! RemovedForAll(tableId)
+              Behaviors.stopped
               case _                  => Behaviors.same
             })
             actor ! TableActor.Stop(probe)

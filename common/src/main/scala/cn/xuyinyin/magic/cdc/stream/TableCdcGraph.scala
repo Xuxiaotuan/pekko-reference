@@ -1,10 +1,10 @@
 package cn.xuyinyin.magic.cdc.stream
 
 import cn.xuyinyin.magic.cdc.bootstrap.{BootstrapJournal, BootstrapJournalAccess}
-import cn.xuyinyin.magic.cdc.checkpoint.{AlreadyCommitted, BatchCheckpoint, BatchCommitResult, Committed}
-import cn.xuyinyin.magic.cdc.schema.TableGraphSchemaEvolver
-import cn.xuyinyin.magic.connectors.mysql.sink.{MySQLCdcApplyConfig, MySQLCdcApplyEngine}
-import cn.xuyinyin.magic.connectors.mysql.source.capture.CdcCapturedBatch
+import cn.xuyinyin.magic.cdc.model.{AlreadyCommitted, BatchCheckpoint, BatchCommitResult, Committed}
+import cn.xuyinyin.magic.cdc.bootstrap.TableGraphSchemaEvolver
+import cn.xuyinyin.magic.cdc.sink.{MySQLCdcApplyConfig, MySQLCdcApplyEngine}
+import cn.xuyinyin.magic.cdc.capture.CdcCapturedBatch
 import org.apache.pekko.{Done, NotUsed}
 import org.apache.pekko.stream.{KillSwitches, Materializer, UniqueKillSwitch}
 import org.apache.pekko.stream.scaladsl.{Keep, Sink, Source}
@@ -41,10 +41,12 @@ trait TableGraphJournal {
 
   /** The returned revision is the durable Journal revision used by the L projection. */
   def persist(checkpoint: BatchCheckpoint)(implicit ec: ExecutionContext): Future[Long]
+
   def latest: Option[BatchCheckpoint]
   /** Run proof projection only after the Reader ACK has advanced observed L. */
   def afterAck(checkpoint: BatchCheckpoint, revision: Long)(implicit ec: ExecutionContext): Future[Done] =
     Future.successful(Done)
+
   def recover(settings: TableGraphSettings)(implicit ec: ExecutionContext): Future[TableGraphSettings] =
     Future.successful(
       latest.fold(settings)(checkpoint =>
@@ -80,11 +82,14 @@ final class TableCdcGraph(
   )(implicit materializer: Materializer,
     ec: ExecutionContext) {
   require(settings.consumerId.matches("[a-f0-9]{64}"))
+
   def materialize(): TableGraphMaterialized = {
     materialize(settings)
   }
+
   def materializeRecovered()(implicit ec: ExecutionContext): Future[TableGraphMaterialized] =
     journal.recover(settings).map(materialize)
+
   private def materialize(activeSettings: TableGraphSettings): TableGraphMaterialized = {
     val source = capture.tableSource(
       activeSettings.subscriptionId,
@@ -125,6 +130,7 @@ final class TableCdcGraph(
 /** Adapter for the existing transactional MySQL ledger and DML engine. */
 final class MySQLTableGraphSink(config: MySQLCdcApplyConfig) extends TableGraphSink {
   private val engine = new MySQLCdcApplyEngine
+
   override def commit(
       subscriptionId: String,
       executionId: String,
@@ -140,9 +146,12 @@ final class BootstrapJournalTableGraph(
     extends TableGraphJournal {
   private val latestRef                        = new AtomicReference[Option[BatchCheckpoint]](None)
   private val pendingReceipt                  = new AtomicReference[Option[BootstrapJournal.PersistedProgress]](None)
+
   override def latest: Option[BatchCheckpoint] = latestRef.get()
+
   override def recover(settings: TableGraphSettings)(implicit ec: ExecutionContext): Future[TableGraphSettings] =
     journal.read().map(state => settings.copy(after = state.deltaAfter, nextBatchSequence = state.batchSequence + 1L))
+
   override def persist(checkpoint: BatchCheckpoint)(implicit ec: ExecutionContext): Future[Long] = {
     latestRef.set(Some(checkpoint))
     journal
@@ -159,6 +168,7 @@ final class BootstrapJournalTableGraph(
         }
       }
   }
+
   override def afterAck(checkpoint: BatchCheckpoint, revision: Long)(implicit ec: ExecutionContext): Future[Done] = Future {
     pendingReceipt.getAndSet(None).foreach(afterPersist)
     Done

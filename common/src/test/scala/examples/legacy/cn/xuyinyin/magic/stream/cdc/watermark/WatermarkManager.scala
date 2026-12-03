@@ -1,6 +1,6 @@
 package cn.xuyinyin.magic.stream.cdc.watermark
 
-import cn.xuyinyin.magic.common.CborSerializable
+import cn.xuyinyin.magic.cdc.model.CborSerializable
 import cn.xuyinyin.magic.stream.cdc.models.{SyncConfig, WatermarkEvent}
 import com.typesafe.scalalogging.LazyLogging
 

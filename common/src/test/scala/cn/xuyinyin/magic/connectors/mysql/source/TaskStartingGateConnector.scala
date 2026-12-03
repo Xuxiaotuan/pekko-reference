@@ -1,5 +1,8 @@
 package cn.xuyinyin.magic.connectors.mysql.source
 
+import cn.xuyinyin.magic.cdc.capture._
+import cn.xuyinyin.magic.cdc.model._
+
 import io.debezium.config.Configuration
 import io.debezium.connector.mysql.{MySqlConnector, MySqlConnectorTask, MySqlOffsetContext, MySqlPartition}
 import io.debezium.pipeline.ChangeEventSourceCoordinator

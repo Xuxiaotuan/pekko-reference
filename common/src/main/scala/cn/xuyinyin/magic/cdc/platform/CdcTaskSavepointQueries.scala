@@ -1,13 +1,13 @@
 package cn.xuyinyin.magic.cdc.platform
 
-import cn.xuyinyin.magic.cdc.MySQLCdcGroup
+import cn.xuyinyin.magic.cdc.model.MySQLCdcGroup
 import cn.xuyinyin.magic.cdc.bootstrap.BootstrapJdbc
-import cn.xuyinyin.magic.cdc.savepoint.{CdcSavepointTaskPage, TableCheckpointRef}
+import cn.xuyinyin.magic.cdc.platform.{CdcSavepointTaskPage, TableCheckpointRef}
 
 import java.security.MessageDigest
 
 /** Read-only keyset paging and streaming digest queries used by Runtime Savepoint creation. */
-private[platform] final class CdcTaskSavepointQueries(jdbc: BootstrapJdbc) {
+private[cdc] final class CdcTaskSavepointQueries(jdbc: BootstrapJdbc) {
   import jdbc._
 
   private def savepointRef(r: Map[String, String]): TableCheckpointRef = {
@@ -50,7 +50,8 @@ private[platform] final class CdcTaskSavepointQueries(jdbc: BootstrapJdbc) {
       val rows = statement(c, sql, args) { q =>
         val rs = q.executeQuery()
         try {
-          val meta = rs.getMetaData; val out = Vector.newBuilder[Map[String, String]]
+          val meta = rs.getMetaData
+          val out = Vector.newBuilder[Map[String, String]]
           while (rs.next())
             out += (1 to meta.getColumnCount).map(i => meta.getColumnLabel(i).toLowerCase(java.util.Locale.ROOT) -> rs.getString(i)).toMap
           out.result()
@@ -69,7 +70,10 @@ private[platform] final class CdcTaskSavepointQueries(jdbc: BootstrapJdbc) {
     val q = c.prepareStatement(
       "SELECT task_id,generation,phase,control_revision,journal_revision,continuation_json,initialization_evidence,definition_hash,desired_state FROM pekko_cdc_tasks_v1 WHERE capture_id=? ORDER BY task_id,generation")
     q.setString(1, captureId)
-    val rs = q.executeQuery(); val md = MessageDigest.getInstance("SHA-256"); md.update('['.toByte); var first = true
+    val rs = q.executeQuery()
+    val md = MessageDigest.getInstance("SHA-256")
+    md.update('['.toByte)
+    var first = true
     try
       while (rs.next()) {
         val row = (1 to rs.getMetaData.getColumnCount).map(i => rs.getString(i)).toVector
@@ -88,6 +92,7 @@ private[platform] final class CdcTaskSavepointQueries(jdbc: BootstrapJdbc) {
         md.update(ref.canonical.getBytes(java.nio.charset.StandardCharsets.UTF_8))
       }
     finally { rs.close(); q.close() }
-    md.update(']'.toByte); md.digest().map(b => f"${b & 0xFF}%02x").mkString
+    md.update(']'.toByte)
+    md.digest().map(b => f"${b & 0xFF}%02x").mkString
   }
 }

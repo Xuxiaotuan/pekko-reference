@@ -1,6 +1,6 @@
 package cn.xuyinyin.magic.cdc.worker
 
-import cn.xuyinyin.magic.cdc.runtime.CdcRuntime
+import cn.xuyinyin.magic.cdc.stream.CdcRuntime
 
 /** Application module for bounded table-graph execution. */
 object WorkerMain {

@@ -1,5 +1,8 @@
 package cn.xuyinyin.magic.connectors.mysql.source.capture
 
+import cn.xuyinyin.magic.cdc.capture._
+import cn.xuyinyin.magic.cdc.model._
+
 import cn.xuyinyin.magic.tags.ExternalIntegration
 import java.lang.reflect.{InvocationHandler, InvocationTargetException, Method, Proxy}
 import java.sql.{Connection, DriverManager}
@@ -29,7 +32,7 @@ class SourceFenceMarkerWriterMySqlSpec extends AnyWordSpec with Matchers {
           finally r.close()
         } finally q.close()
       }
-      val className = "cn.xuyinyin.magic.connectors.mysql.source.capture.SourceFenceMarkerWriter$"
+      val className = "cn.xuyinyin.magic.cdc.capture.SourceFenceMarkerWriter$"
       val singleton =
         try Some(Class.forName(className).getField("MODULE$").get(null))
         catch { case _: ClassNotFoundException => None }

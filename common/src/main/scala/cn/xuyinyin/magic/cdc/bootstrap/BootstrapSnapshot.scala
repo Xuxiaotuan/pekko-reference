@@ -15,11 +15,14 @@ final class BootstrapSnapshot(
   private val jdbc = new BootstrapJdbc(open, 1)
   import jdbc._
   private val key = s"`${codec.primaryKey}`"
+
   private def one(rows: Vector[Map[String, String]], message: String): Map[String, String] =
     rows.headOption.getOrElse(throw new IllegalArgumentException(message))
+
   private def bounds(lower: Option[String], upper: String): (String, Seq[Any]) =
     lower.fold((s"$key<=?", Seq[Any](new java.math.BigDecimal(upper))))(l =>
       (s"$key>? AND $key<=?", Seq[Any](new java.math.BigDecimal(l), new java.math.BigDecimal(upper))))
+
   def validate(expectedLineage: Option[String] = None): Unit = connection { c =>
     require(
       expectedLineage.forall(_ == one(query(c, "SELECT @@server_uuid AS uuid"), "bootstrap source identity unavailable")("uuid")),
@@ -35,7 +38,8 @@ final class BootstrapSnapshot(
       query(c, "SELECT engine FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name='pekko_capture_control'").headOption.exists(
         _("engine") == "InnoDB"),
       "bootstrap control markers require InnoDB")
-    val columns = c.getMetaData.getColumns(c.getCatalog, null, table, null); val b = Vector.newBuilder[(String, Int)]
+    val columns = c.getMetaData.getColumns(c.getCatalog, null, table, null)
+    val b = Vector.newBuilder[(String, Int)]
     try while (columns.next()) if (columns.getString("TABLE_NAME") == table) b += columns.getString("COLUMN_NAME") -> columns.getInt("DATA_TYPE")
     finally columns.close()
     val expected = codec.schema.parseJson.asJsObject.fields("columns").asInstanceOf[JsArray].elements.map { x =>
@@ -45,24 +49,33 @@ final class BootstrapSnapshot(
         f("jdbcType").asInstanceOf[JsNumber].value.toInt,
         f.get("typeName").collect { case JsString(v) => v }.getOrElse(""))
     }
-    require(BootstrapSchemaCompatibility.columnsCompatible(expected, b.result()), "source schema differs from sealed schema");
+    require(BootstrapSchemaCompatibility.columnsCompatible(expected, b.result()), "source schema differs from sealed schema")
     codec.validateTable(c, table)
   }
+
   def maximum(): Option[String] = connection(c => Option(query(c, s"SELECT MAX($key) AS n FROM `$table`").head("n")))
+
   def nextUpper(lower: Option[String], upper: String, rows: Int): String = connection { c =>
     val (where, args) = bounds(lower, upper)
     val keys          = query(c, s"SELECT $key AS n FROM `$table` WHERE $where ORDER BY $key LIMIT ?", (args :+ rows): _*)
     if (keys.size < rows) upper else keys.last("n")
   }
+
   def scan(window: String, lower: Option[String], upper: String, pageRows: Int, store: BootstrapStore, canceled: () => Boolean): Unit = connection {
     c =>
-      c.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ); c.setReadOnly(true); c.setAutoCommit(false)
-      val q = c.createStatement();
+      c.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ)
+      c.setReadOnly(true)
+      c.setAutoCommit(false)
+      val q = c.createStatement()
       try q.execute("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
       finally q.close()
       val connectionId = one(query(c, "SELECT CONNECTION_ID() AS id"), "bootstrap source connection identity unavailable")("id")
       observe("READ_OPEN", JsObject("window" -> JsString(window), "connectionId" -> JsString(connectionId)))
-      var cursor = lower; var index = 0; var total = 0; var bytes = 0L; var done = false
+      var cursor = lower
+      var index = 0
+      var total = 0
+      var bytes = 0L
+      var done = false
       val start  = System.nanoTime()
       try {
         while (!done) {
@@ -73,12 +86,14 @@ final class BootstrapSnapshot(
             c,
             s"SELECT ${codec.columns.map(x => s"`${x._1}`").mkString(",")} FROM `$table` WHERE $where ORDER BY $key LIMIT ?",
             args :+ pageRows) { p =>
-            val r = p.executeQuery(); val b = Vector.newBuilder[JsObject];
+            val r = p.executeQuery()
+            val b = Vector.newBuilder[JsObject]
             try while (r.next()) b += codec.read(r)
-            finally r.close(); b.result()
+            finally r.close()
+            b.result()
           }
-          total += rows.size;
-          bytes += cn.xuyinyin.magic.cdc.MySQLCdcGroup.canonical(JsArray(rows)).getBytes(java.nio.charset.StandardCharsets.UTF_8).length
+          total += rows.size
+          bytes += cn.xuyinyin.magic.cdc.model.MySQLCdcGroup.canonical(JsArray(rows)).getBytes(java.nio.charset.StandardCharsets.UTF_8).length
           require(total <= maxRows && bytes <= maxBytes, "bootstrap source window capacity exceeded")
           store.rawPage(window, index, rows)
           observe(
@@ -88,7 +103,8 @@ final class BootstrapSnapshot(
               "page"         -> JsNumber(index),
               "rows"         -> JsNumber(rows.size),
               "connectionId" -> JsString(connectionId)))
-          index += 1; done = rows.size < pageRows
+          index += 1
+          done = rows.size < pageRows
           if (rows.nonEmpty) cursor = Some(rows.last.fields(codec.primaryKey).toString.replace("\"", ""))
         }
       } finally { c.rollback(); observe("READ_ROLLED_BACK", JsObject("window" -> JsString(window), "connectionId" -> JsString(connectionId))) }

@@ -1,4 +1,6 @@
 package cn.xuyinyin.magic.cdc.bootstrap
+
+import cn.xuyinyin.magic.cdc.model._
 import org.scalatest.wordspec.AnyWordSpec
 import org.scalatest.matchers.should.Matchers
 import cn.xuyinyin.magic.tags.ExternalIntegration

@@ -50,7 +50,6 @@ jobs:
           cn.xuyinyin.magic.cdc.platform.CdcGcSettingsSpec
           cn.xuyinyin.magic.cdc.platform.CdcConnectionPoolSpec
           cn.xuyinyin.magic.cdc.platform.PekkoCdcE2EComparisonSpec
-          cn.xuyinyin.magic.cdc.runtime.CdcRuntimeLeaseStoreSpec
           cn.xuyinyin.magic.cdc.schema.CdcSchemaEvolutionSpec
           cn.xuyinyin.magic.cdc.stream.PekkoNativeCdcSpec
           cn.xuyinyin.magic.cdc.stream.TableCdcGraphSpec

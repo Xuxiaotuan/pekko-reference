@@ -1,9 +1,9 @@
 package cn.xuyinyin.magic.cdc.bootstrap
 
-import cn.xuyinyin.magic.connectors.mysql.source.capture.{CaptureFence, CaptureSubscription}
+import cn.xuyinyin.magic.cdc.capture.{CaptureFence, CaptureSubscription}
 
 /** Validate the exact F boundary before using it for replay, audit or activation. */
-private[bootstrap] object BootstrapActivationFence {
+private[cdc] object BootstrapActivationFence {
   def verify(
       id: String,
       table: String,
@@ -35,8 +35,11 @@ final case class BootstrapStepResult(
     nextDelayMillis: Long,
     validationComplete: Boolean = true) {
   require(nextDelayMillis >= 0)
+
   def phase: String     = progress.phase
+
   def terminal: Boolean = phase == "PAUSED" || phase == "CANCELED"
+
   def paused: Boolean   = phase == "PAUSED"
 }
 

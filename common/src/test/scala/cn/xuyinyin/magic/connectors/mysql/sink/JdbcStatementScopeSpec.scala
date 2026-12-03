@@ -1,5 +1,8 @@
 package cn.xuyinyin.magic.connectors.mysql.sink
 
+import cn.xuyinyin.magic.cdc.sink._
+import cn.xuyinyin.magic.cdc.model._
+
 import java.lang.reflect.{InvocationHandler, Method, Proxy}
 import java.sql.{Connection, PreparedStatement, SQLException}
 import org.scalatest.matchers.should.Matchers

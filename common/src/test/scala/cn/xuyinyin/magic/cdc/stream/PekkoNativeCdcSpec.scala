@@ -1,10 +1,10 @@
 package cn.xuyinyin.magic.cdc.stream
 
-import cn.xuyinyin.magic.cdc.MySQLCdcGroup
+import cn.xuyinyin.magic.cdc.model.MySQLCdcGroup
 import cn.xuyinyin.magic.cdc.bootstrap.{ChunkRange, ChunkSealResult}
-import cn.xuyinyin.magic.cdc.checkpoint.{BatchCheckpoint, BatchCommitResult, Committed, SourceCursor}
-import cn.xuyinyin.magic.cdc.schema._
-import cn.xuyinyin.magic.connectors.mysql.source.capture.{CdcCaptureCursor, CdcCapturedBatch}
+import cn.xuyinyin.magic.cdc.model.{BatchCheckpoint, BatchCommitResult, Committed, SourceCursor}
+import cn.xuyinyin.magic.cdc.bootstrap._
+import cn.xuyinyin.magic.cdc.capture.{CdcCaptureCursor, CdcCapturedBatch}
 import com.typesafe.config.ConfigFactory
 import org.apache.pekko.{Done, NotUsed}
 import org.apache.pekko.actor.testkit.typed.scaladsl.TestProbe

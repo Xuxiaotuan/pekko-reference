@@ -4,7 +4,7 @@ import cn.xuyinyin.magic.cdc.bootstrap.BootstrapJdbc
 import java.sql.{Connection, DriverManager}
 
 /** Opens the state, source and auxiliary database roles used by one capture. */
-private[platform] final class CdcJdbcConnections {
+private[cdc] final class CdcJdbcConnections {
 
   def state(capture: CdcCaptureSettings): Connection =
     open(capture.controlState.jdbcUrl, capture.controlState.username, capture.controlState.password)

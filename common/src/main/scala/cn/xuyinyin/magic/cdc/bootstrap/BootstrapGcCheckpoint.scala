@@ -1,6 +1,6 @@
 package cn.xuyinyin.magic.cdc.bootstrap
 
-import cn.xuyinyin.magic.cdc.MySQLCdcGroup
+import cn.xuyinyin.magic.cdc.model.MySQLCdcGroup
 import spray.json._
 
 /** A versioned audit result. It grants no deletion permission until state-store activation. */
@@ -28,6 +28,7 @@ private[magic] object BootstrapGcCheckpoint {
         "deltaAfter"     -> JsNumber(state.deltaAfter),
         "completionRoot" -> JsString(state.completionRoot),
         "activation"     -> activation.parseJson))
+
   def validate(proof: String, journalId: String, state: BootstrapProgress, exact: Boolean = true): Unit = {
     val f = proof.parseJson.asJsObject.fields
     require(

@@ -1,13 +1,13 @@
 package cn.xuyinyin.magic.cdc.platform
 
 import cn.xuyinyin.magic.cdc.bootstrap.BootstrapJdbc
-import cn.xuyinyin.magic.cdc.runtime.CdcRuntimeSchemaVersion
-import cn.xuyinyin.magic.cdc.savepoint.CdcSavepointStore
+import cn.xuyinyin.magic.cdc.capture.CdcRuntimeSchemaVersion
+import cn.xuyinyin.magic.cdc.platform.CdcSavepointStore
 
 import java.sql.{Connection, SQLException}
 
 /** Initializes and migrates the control-plane tables owned by CdcTaskStore. */
-private[platform] object CdcTaskStoreSchema {
+private[cdc] object CdcTaskStoreSchema {
 
   private val logger = org.slf4j.LoggerFactory.getLogger(classOf[CdcTaskStore])
 
@@ -104,7 +104,8 @@ private[platform] object CdcTaskStoreSchema {
 
     def hasProofVersion: Boolean = {
       Vector("pekko_cdc_b_recovery_v1", "PEKKO_CDC_B_RECOVERY_V1").exists { table =>
-        val rs = c.getMetaData.getColumns(c.getCatalog, null, table, "%"); var found = false
+        val rs = c.getMetaData.getColumns(c.getCatalog, null, table, "%")
+        var found = false
         try
           while (rs.next())
             if (rs.getString("TABLE_NAME").equalsIgnoreCase("pekko_cdc_b_recovery_v1") && rs
@@ -119,14 +120,16 @@ private[platform] object CdcTaskStoreSchema {
       catch { case e: SQLException => if (!hasProofVersion) throw e }
 
     def index(table: String, name: String, columns: String): Unit = {
-      val rs = c.getMetaData.getIndexInfo(c.getCatalog, null, table, false, false); var found = false
+      val rs = c.getMetaData.getIndexInfo(c.getCatalog, null, table, false, false)
+      var found = false
       try while (rs.next()) if (Option(rs.getString("INDEX_NAME")).exists(_.equalsIgnoreCase(name))) found = true
       finally rs.close()
       if (!found)
         try update(c, s"CREATE INDEX $name ON $table($columns)")
         catch {
           case e: SQLException =>
-            val check = c.getMetaData.getIndexInfo(c.getCatalog, null, table, false, false); var exists = false
+            val check = c.getMetaData.getIndexInfo(c.getCatalog, null, table, false, false)
+            var exists = false
             try while (check.next()) if (Option(check.getString("INDEX_NAME")).exists(_.equalsIgnoreCase(name))) exists = true
             finally check.close()
             if (!exists) throw e

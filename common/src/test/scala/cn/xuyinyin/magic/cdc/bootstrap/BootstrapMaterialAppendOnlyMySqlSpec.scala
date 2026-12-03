@@ -1,5 +1,7 @@
 package cn.xuyinyin.magic.cdc.bootstrap
 
+import cn.xuyinyin.magic.cdc.model._
+
 import cn.xuyinyin.magic.tags.ExternalIntegration
 import java.sql.{Connection, DriverManager, SQLException}
 import java.util.UUID

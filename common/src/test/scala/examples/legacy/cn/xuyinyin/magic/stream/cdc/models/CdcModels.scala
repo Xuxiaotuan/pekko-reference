@@ -1,6 +1,6 @@
 package cn.xuyinyin.magic.stream.cdc.models
 
-import cn.xuyinyin.magic.common.CborSerializable
+import cn.xuyinyin.magic.cdc.model.CborSerializable
 
 import java.time.Instant
 

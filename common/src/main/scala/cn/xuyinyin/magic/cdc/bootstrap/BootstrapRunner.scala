@@ -1,9 +1,8 @@
 package cn.xuyinyin.magic.cdc.bootstrap
 
-import cn.xuyinyin.magic.cdc.{CdcReplaySink, MySQLCdcGroup}
-import cn.xuyinyin.magic.cdc.bootstrap.{CdcReplaySink => WorkflowCdcReplaySink}
-import cn.xuyinyin.magic.connectors.mysql.source.capture._
-import cn.xuyinyin.magic.cdc.recovery.{CdcExecutionException, ExecutionFailure}
+import cn.xuyinyin.magic.cdc.model.{CdcReplaySink, MySQLCdcGroup}
+import cn.xuyinyin.magic.cdc.capture._
+import cn.xuyinyin.magic.cdc.model.{CdcExecutionException, ExecutionFailure}
 import cn.xuyinyin.magic.cdc.stream.{TableGraphGcPublisher, TableGraphLifecycle}
 import java.sql.Connection
 import java.util.concurrent.{Semaphore, TimeUnit}
@@ -15,20 +14,29 @@ import spray.json._
 /** Explicit service admission. Not a 700k-table scheduler or an owner takeover mechanism. */
 final class BootstrapAdmission(readers: Int = 2, writers: Int = 2, runners: Int = 8) {
   require(readers > 0 && writers > 0 && runners > 0)
-  private val read       = new Semaphore(readers); private val write = new Semaphore(writers); private val run = new Semaphore(runners)
+  private val read       = new Semaphore(readers)
+  private val write = new Semaphore(writers)
+  private val run = new Semaphore(runners)
+
   def reserveRun(): Unit = require(run.tryAcquire(), "bootstrap active session budget exhausted; leave request in durable scheduler")
+
   def releaseRun(): Unit = run.release()
+
   def evidence: JsObject = JsObject(
     "readAvailable"  -> JsNumber(read.availablePermits()),
     "writeAvailable" -> JsNumber(write.availablePermits()),
     "runAvailable"   -> JsNumber(run.availablePermits()))
+
   private def use[A](s: Semaphore)(f: => A): A = {
-    require(s.tryAcquire(5, TimeUnit.SECONDS), "bootstrap admission timed out"); var release = true
+    require(s.tryAcquire(5, TimeUnit.SECONDS), "bootstrap admission timed out")
+    var release = true
     try f
     catch { case e: Throwable => if (!ExecutionFailure.from(e, "bootstrap").releaseConfirmed) release = false; throw e }
     finally if (release) s.release()
   }
+
   def reading[A](f: => A): A = use(read)(f)
+
   def writing[A](f: => A): A = use(write)(f)
 }
 final case class BootstrapLimits(
@@ -77,45 +85,6 @@ final class BootstrapRunner(
     journalProgressVerifier: Option[BootstrapJournalProgressVerifier] = None
   )(implicit sinkEc: ExecutionContext)
     extends TableGraphLifecycle {
-
-  /** Retain the pre-separation constructor descriptor for compiled Workflow adapters. */
-  def this(
-      id: String,
-      table: String,
-      generation: String,
-      definition: String,
-      capture: SharedMySQLCapture,
-      logStore: MySQLCaptureStore,
-      spool: BootstrapStore,
-      target: BootstrapTarget,
-      journal: BootstrapJournalAccess,
-      source: BootstrapSnapshot,
-      sink: WorkflowCdcReplaySink,
-      database: String,
-      leaseOpen: () => Connection,
-      admission: BootstrapAdmission,
-      limits: BootstrapLimits,
-      observe: (String, JsObject) => Unit,
-      journalProgressVerifier: Option[BootstrapJournalProgressVerifier]
-    )(implicit sinkEc: ExecutionContext) =
-    this(
-      id,
-      table,
-      generation,
-      definition,
-      capture,
-      logStore,
-      spool,
-      target,
-      journal,
-      source,
-      sink: CdcReplaySink,
-      database,
-      leaseOpen,
-      admission,
-      limits,
-      observe,
-      journalProgressVerifier)(sinkEc)
   require(id.matches("[A-Za-z0-9_-]{1,96}"))
   private val boundDefinition = MySQLCdcGroup.canonical(
     JsObject(
@@ -129,12 +98,15 @@ final class BootstrapRunner(
       "target"     -> JsString(target.table),
       "schema"     -> JsString(source.codec.schemaId)))
   private val log                         = new CapturedLogReader(logStore, database)
+
   private def waitFor[A](f: Future[A]): A = Await.result(f, 40.seconds)
+
   private def waitSink[A](f: Future[A]): A = try waitFor(f)
   catch {
     case e: java.util.concurrent.TimeoutException =>
       throw new CdcExecutionException(ExecutionFailure(ExecutionFailure.ReleaseUnknown, "bootstrap-replay-wait", releaseConfirmed = false), e)
   }
+
   def state: BootstrapProgress           = waitFor(journal.read())
   private val retentionConsumer                         = CaptureConsumerIdentity.bootstrap(logStore.captureId, id, generation)
   private var retentionRegistered                       = false
@@ -165,12 +137,15 @@ final class BootstrapRunner(
     val receipt  = waitFor(journal.persistedProgress()).getOrElse(throw new IllegalStateException("durable GC checkpoint missing"))
     retention.rememberCheckpoint(receipt, verifier)
   }
+
   override def gcCheckpointRequested: Boolean = gcSealRequested
+
   override def gcPublisher: Option[TableGraphGcPublisher] = Some(new TableGraphGcPublisher {
     override def state: BootstrapProgress = BootstrapRunner.this.state
     override private[magic] def publishGcCheckpoint(retention: CaptureGcRetention): String =
       BootstrapRunner.this.publishGcCheckpoint(retention)
   })
+
   private def sealGcUnit(): Unit = {
     val s = state
     if (gcAudit.isEmpty) gcAudit = Some(auditor.newStepAudit(s))
@@ -182,15 +157,20 @@ final class BootstrapRunner(
       require(result.accepted, "GC checkpoint explicitly rejected")
       recordProgress(result.state)
       emit("GC_SEALED", "proof" -> proof.parseJson)
-      gcAudit = None; gcSealRequested = false
+      gcAudit = None
+      gcSealRequested = false
     }
   }
+
   private def registerRetention(current: BootstrapProgress): Unit = if (!retentionRegistered) {
-    logStore.registerConsumer(retentionConsumer, "BOOTSTRAP", id, "bootstrap", current.deltaAfter); retentionRegistered = true
+    logStore.registerConsumer(retentionConsumer, "BOOTSTRAP", id, "bootstrap", current.deltaAfter)
+    retentionRegistered = true
   }
+
   private def update(f: BootstrapProgress => BootstrapProgress): BootstrapProgress = {
     recordProgress(waitFor(journal.update(f)))
   }
+
   private def recordProgress(n: BootstrapProgress): BootstrapProgress = {
     observe("J_COMMITTED", json(n))
     if (retentionRegistered) {
@@ -218,7 +198,9 @@ final class BootstrapRunner(
     }
     n
   }
+
   private def canonical(v: JsValue) = MySQLCdcGroup.canonical(v)
+
   def json(s: BootstrapProgress): JsObject = JsObject(
     "revision"         -> JsNumber(s.revision),
     "phase"            -> JsString(s.phase),
@@ -235,25 +217,37 @@ final class BootstrapRunner(
     "cancelRequested"  -> JsBoolean(s.cancelRequested),
     "failure"          -> s.failure.map(JsString(_)).getOrElse(JsNull),
     "recoveryPermit"   -> s.recoveryPermit.map(JsString(_)).getOrElse(JsNull))
+
   private def healthy(): Unit = capture.failure.foreach(throw _)
+
   private def poll(label: String)(ready: => Boolean): Unit = {
     val deadline = System.nanoTime() + 30000000000L
     while (!ready) { healthy(); require(System.nanoTime() < deadline, "bootstrap wait expired: " + label); Thread.sleep(25) }
   }
+
   private def canceled: Boolean                                    = state.cancelRequested
+
   private def emit(kind: String, fields: (String, JsValue)*): Unit = observe(kind, JsObject(fields.toMap))
+
   private def fence(name: String, action: String, context: String): CaptureFence = {
     capture.requestFence(name, id, action, context)
     poll(action) { logStore.fence(name).exists(_.covered) }
-    val f = logStore.fence(name).get;
-    emit(action + "_COVERED", "fence" -> JsString(name), "point" -> f.point.get.json.parseJson, "sequence" -> JsNumber(f.sequence.get)); f
+    val f = logStore.fence(name).get
+    emit(action + "_COVERED", "fence" -> JsString(name), "point" -> f.point.get.json.parseJson, "sequence" -> JsNumber(f.sequence.get))
+    f
   }
+
   private def number(spec: String, name: String): String = spec.parseJson.asJsObject.fields(name).asInstanceOf[JsString].value
+
   private def lower(spec: String): Option[String] = spec.parseJson.asJsObject.fields("lower") match {
-    case JsString(s) => Some(s); case JsNull => None; case _ => throw new IllegalArgumentException("invalid range")
+    case JsString(s) => Some(s)
+    case JsNull => None
+    case _ => throw new IllegalArgumentException("invalid range")
   }
+
   private def context(window: String): String = canonical(
     JsObject("bootstrap" -> JsString(id), "window" -> JsString(window), "schema" -> JsString(source.codec.schemaId)))
+
   private def activationFence(fenceId: Option[String], sub: CaptureSubscription): CaptureFence = {
     val f = logStore
       .fence(fenceId.getOrElse(throw new IllegalArgumentException("bootstrap activation fence missing")))
@@ -261,13 +255,17 @@ final class BootstrapRunner(
     BootstrapActivationFence.verify(id, table, generation, source.codec.schemaId, context("F"), sub, f)
     f
   }
+
   private def recover(reason: String): Unit = {
     val s = state
     if (s.recoveryAttempts >= 3) update(_.copy(phase = BootstrapPhase.Paused, failure = Some(ExecutionFailure.BudgetExhausted)))
     else update(_.copy(recoveryAttempts = s.recoveryAttempts + 1, failure = Some(reason)))
   }
+
   private def verifyWindow(w: String, m: String): Unit = auditor.verifyWindow(w, m)
+
   private def audit(): String                          = auditor.auditAll(state)
+
   private def scanStep(): Unit = {
     var s = state
     if (s.window.isEmpty && !s.planned) {
@@ -278,8 +276,11 @@ final class BootstrapRunner(
     }
     if (s.window.isEmpty && s.planned && s.nextLower == s.upper) {
       // Empty input has no ranges. Nonempty input finishes exactly at frozen upper U.
-      emit("BEFORE_F"); val f = fence(id + "_F", "F", context("F")); emit("F_READY", "sequence" -> JsNumber(f.sequence.get))
-      update(_.copy(phase = BootstrapPhase.Replaying, fence = Some(f.id), deltaAfter = logStore.subscription(id).get.bSequence.get)); return
+      emit("BEFORE_F")
+      val f = fence(id + "_F", "F", context("F"))
+      emit("F_READY", "sequence" -> JsNumber(f.sequence.get))
+      update(_.copy(phase = BootstrapPhase.Replaying, fence = Some(f.id), deltaAfter = logStore.subscription(id).get.bSequence.get))
+      return
     }
     if (s.window.isEmpty) {
       val u = source.nextUpper(s.nextLower, s.upper.get, limits.chunkRows)
@@ -292,10 +293,12 @@ final class BootstrapRunner(
           "lower"  -> s.nextLower.map(JsString(_)).getOrElse(JsNull),
           "upper"  -> JsString(u),
           "schema" -> JsString(source.codec.schemaId)))
-      spool.register(w, spec); s = update(_.copy(window = Some(w), manifest = None, appliedPage = 0))
+      spool.register(w, spec)
+      s = update(_.copy(window = Some(w), manifest = None, appliedPage = 0))
       emit("WINDOW_REGISTERED", "window" -> JsString(w), "spec" -> spec.parseJson)
     }
-    val w        = s.window.get; val spec = spool.spec(w)
+    val w        = s.window.get
+    val spec = spool.spec(w)
     var manifest = spool.manifest(w)
     if (manifest.isEmpty) {
       // A persisted window from a previous invocation is abandoned before runLoop calls this.
@@ -307,14 +310,22 @@ final class BootstrapRunner(
       val fold      = new BootstrapFold(lower(spec), number(spec, "upper"), limits.windowBytes, source.codec.primaryKey)
       val rawHashes = Vector.newBuilder[JsValue]
       (0 until spool.pageCount(w, "RAW")).foreach { p =>
-        val rows = spool.page(w, "RAW", p); fold.snapshot(rows); rawHashes += JsString(MySQLCdcGroup.hash(canonical(JsArray(rows))))
+        val rows = spool.page(w, "RAW", p)
+        fold.snapshot(rows)
+        rawHashes += JsString(MySQLCdcGroup.hash(canonical(JsArray(rows))))
       }
-      var after = low.sequence.get; var more = true; var count = 0L; var root = ""
+      var after = low.sequence.get
+      var more = true
+      var count = 0L
+      var root = ""
       while (more) {
-        val entries = logStore.readThroughForConsumer(id, after, high.id, limits.groupBatch, retentionConsumer); more = entries.nonEmpty
+        val entries = logStore.readThroughForConsumer(id, after, high.id, limits.groupBatch, retentionConsumer)
+        more = entries.nonEmpty
         entries.foreach { r =>
           r.group.members.foreach { case (_, e) => fold.event(e.op.code, e.key, e.after) }
-          root = MySQLCdcGroup.hash(root + r.group.canonicalJson); count += 1; after = r.sequence;
+          root = MySQLCdcGroup.hash(root + r.group.canonicalJson)
+          count += 1
+          after = r.sequence
           emit("FOLD_GROUP", "window" -> JsString(w), "sequence" -> JsNumber(r.sequence))
         }
       }
@@ -327,7 +338,7 @@ final class BootstrapRunner(
           "rawPages"     -> JsArray(rawHashes.result()),
           "groups"       -> JsNumber(count),
           "groupRoot"    -> JsString(root)))
-      manifest = Some(spool.seal(w, proof, fold.result, limits.pageRows));
+      manifest = Some(spool.seal(w, proof, fold.result, limits.pageRows))
       emit("SEALED", "window" -> JsString(w), "manifest" -> manifest.get.parseJson)
     }
     val m = manifest.get
@@ -340,7 +351,8 @@ final class BootstrapRunner(
       val p    = state.appliedPage
       val rows = if (pages == 0) Vector.empty else spool.verifyFinal(w, p, m)
       admission.writing {
-        val fresh = target.applyPage(w, p, m, rows); emit("BASELINE_T", "window" -> JsString(w), "page" -> JsNumber(p), "new" -> JsBoolean(fresh))
+        val fresh = target.applyPage(w, p, m, rows)
+        emit("BASELINE_T", "window" -> JsString(w), "page" -> JsNumber(p), "new" -> JsBoolean(fresh))
       }
       update(_.copy(appliedPage = p + 1))
     }
@@ -354,10 +366,12 @@ final class BootstrapRunner(
           manifest = None,
           appliedPage = 0,
           attempt = 0,
-          completionRoot = root)); emit("WINDOW_COMPLETE", "window" -> JsString(w));
+          completionRoot = root))
+          emit("WINDOW_COMPLETE", "window" -> JsString(w))
       if (state.nextLower == state.upper) emit("LAST_WINDOW_COMPLETE", "window" -> JsString(w))
     }
   }
+
   private def replay(tail: Boolean): Boolean = {
     val s = state
     val entries =
@@ -370,14 +384,15 @@ final class BootstrapRunner(
       val b = log.readBatch(id, s.deltaAfter, entries.size, "source", s.executionId, s.batchSequence, Some(retentionConsumer)).get
       require(b.rows.size == entries.size, "capture finite replay moved")
       admission.writing {
-        waitSink(sink.commitBatch(id, s.executionId, b, _ => ()));
+        waitSink(sink.commitBatch(id, s.executionId, b, _ => ()))
         emit(
           "REPLAY_T",
           "batchSequence" -> JsNumber(b.batchSequence),
           "groups"        -> JsNumber(b.rows.size),
           "lastSequence"  -> JsNumber(entries.last.sequence))
       }
-      update(_.copy(deltaAfter = entries.last.sequence, batchSequence = s.batchSequence + 1)); true
+      update(_.copy(deltaAfter = entries.last.sequence, batchSequence = s.batchSequence + 1))
+      true
     } else false
   }
 
@@ -408,6 +423,7 @@ final class BootstrapRunner(
         failure = None))
     emit("BASELINE_RESET_AFTER_RESTART", "epoch" -> JsNumber(epoch))
   }
+
   private def cancelStep(): Unit = {
     val s = logStore.subscription(id)
     s.foreach { sub =>
@@ -416,7 +432,8 @@ final class BootstrapRunner(
     }
     val finalSub = logStore.subscription(id)
     if (target.activation.nonEmpty && finalSub.exists(_.k.nonEmpty)) while (replay(tail = true)) {}
-    update(_.copy(phase = BootstrapPhase.Canceled)); emit(BootstrapPhase.Canceled, "K" -> finalSub.flatMap(_.k).map(_.json.parseJson).getOrElse(JsNull))
+    update(_.copy(phase = BootstrapPhase.Canceled))
+    emit(BootstrapPhase.Canceled, "K" -> finalSub.flatMap(_.k).map(_.json.parseJson).getOrElse(JsNull))
   }
 
   // A scheduled step owns no JDBC connection or run permit after a confirmed return.
@@ -446,7 +463,9 @@ final class BootstrapRunner(
     val sub = logStore.subscription(id)
     if (sub.exists(_.status == BootstrapPhase.CaptureReady)) return false
     if (target.activation.nonEmpty && sub.exists(_.k.nonEmpty) && replay(tail = true)) return true
-    update(_.copy(phase = BootstrapPhase.Canceled)); emit(BootstrapPhase.Canceled, "K" -> sub.flatMap(_.k).map(_.json.parseJson).getOrElse(JsNull)); true
+    update(_.copy(phase = BootstrapPhase.Canceled))
+    emit(BootstrapPhase.Canceled, "K" -> sub.flatMap(_.k).map(_.json.parseJson).getOrElse(JsNull))
+    true
   }
 
   private def scheduledScan(): Boolean = {
@@ -454,10 +473,13 @@ final class BootstrapRunner(
     if (s.window.isEmpty && s.planned && s.nextLower == s.upper) {
       val name = id + "_F"
       logStore.fence(name) match {
-        case None => emit("BEFORE_F"); capture.requestFence(name, id, "F", context("F")); true
+        case None => emit("BEFORE_F")
+        capture.requestFence(name, id, "F", context("F"))
+        true
         case Some(f) if f.covered =>
           emit("F_READY", "sequence" -> JsNumber(f.sequence.get))
-          update(_.copy(phase = BootstrapPhase.Replaying, fence = Some(f.id), deltaAfter = logStore.subscription(id).get.bSequence.get)); true
+          update(_.copy(phase = BootstrapPhase.Replaying, fence = Some(f.id), deltaAfter = logStore.subscription(id).get.bSequence.get))
+          true
         case _ => false
       }
     } else { scanStep(); true }
@@ -471,7 +493,8 @@ final class BootstrapRunner(
     proof.foreach(p => require(BootstrapStepContinuation.matches(p, before), "clean bootstrap step no longer matches Journal"))
     if (!stepPrepared) {
       spool.initialize(boundDefinition, before.definition.nonEmpty)
-      source.validate(Some(logStore.lineage)); target.claim()
+      source.validate(Some(logStore.lineage))
+      target.claim()
       if (before.definition.isEmpty)
         update(_.copy(definition = MySQLCdcGroup.hash(boundDefinition), executionId = java.util.UUID.randomUUID().toString))
       else {
@@ -508,20 +531,25 @@ final class BootstrapRunner(
       else {
         val s = state
         if (stepRestoring && BootstrapStepContinuation.needsReadViewRecovery(s, s.window.exists(w => spool.manifest(w).nonEmpty))) {
-          val old = s.window.get; val next = id + "_" + s.index + "_" + (s.attempt + 1)
+          val old = s.window.get
+          val next = id + "_" + s.index + "_" + (s.attempt + 1)
           spool.register(next, spool.spec(old))
           update(_.copy(attempt = s.attempt + 1, window = Some(next), manifest = None, appliedPage = 0))
-          emit("ABANDONED", "window" -> JsString(old)); work.didWork = true
+          emit("ABANDONED", "window" -> JsString(old))
+          work.didWork = true
         }
         if (stepRestoring && state.phase != BootstrapPhase.Streaming) stepRestoring = false
         if (stepRestoring) {
           if (stepAudit.isEmpty) stepAudit = Some(auditor.newStepAudit(state))
           if (stepAudit.get.advance().nonEmpty) { stepAudit = None; stepRestoring = false }
-          work.didWork = true; work.complete = !stepRestoring
+          work.didWork = true
+          work.complete = !stepRestoring
         } else if (logStore.subscription(id).isEmpty) { capture.subscribe(id, table, generation); work.didWork = true }
         else if (logStore.subscription(id).exists(_.b.isEmpty)) work.complete = false
         else if (!state.planned) {
-          val upper = source.maximum(); update(_.copy(phase = BootstrapPhase.Scanning, upper = upper, planned = true)); work.didWork = true
+          val upper = source.maximum()
+          update(_.copy(phase = BootstrapPhase.Scanning, upper = upper, planned = true))
+          work.didWork = true
         } else
           state.phase match {
             case BootstrapPhase.Scanning => work.didWork = scheduledScan()
@@ -534,18 +562,21 @@ final class BootstrapRunner(
               stepAudit.get.advance().foreach { proof =>
                 emit("BEFORE_ACTIVATE", "proof" -> proof.parseJson)
                 if (!canceled && !stop()) {
-                  target.activate(proof); emit("ACTIVATION_T", "proof" -> proof.parseJson)
+                  target.activate(proof)
+                  emit("ACTIVATION_T", "proof" -> proof.parseJson)
                   if (!canceled) {
-                    val accepted = update(_.copy(phase = BootstrapPhase.Streaming));
+                    val accepted = update(_.copy(phase = BootstrapPhase.Streaming))
                     if (accepted.phase == BootstrapPhase.Streaming) emit(BootstrapPhase.Streaming, "proof" -> proof.parseJson)
                   }
                 }
                 stepAudit = None
               }
-              work.didWork = true; work.complete = state.phase == BootstrapPhase.Streaming
+              work.didWork = true
+              work.complete = state.phase == BootstrapPhase.Streaming
             case BootstrapPhase.Streaming if gcSealRequested =>
               sealGcUnit()
-              work.didWork = true; work.complete = !gcSealRequested
+              work.didWork = true
+              work.complete = !gcSealRequested
             case BootstrapPhase.Streaming => work.didWork = replay(true)
             case other       => throw new IllegalArgumentException("unexpected bootstrap phase: " + other)
           }
@@ -567,7 +598,8 @@ final class BootstrapRunner(
     if (stop() || Set(BootstrapPhase.Paused, BootstrapPhase.Canceled).contains(initial.phase))
       return BootstrapStepResult(initial, false, true, 0)
     if (!capture.bootstrapReady) {
-      healthy(); return BootstrapStepResult(initial, false, true, 250, validationComplete = false)
+      healthy()
+      return BootstrapStepResult(initial, false, true, 250, validationComplete = false)
     }
     admission.reserveRun()
     val leaseJdbc = new BootstrapJdbc(leaseOpen, 1)
@@ -588,11 +620,12 @@ final class BootstrapRunner(
             emit("FAILURE", "code" -> JsString(failure.code), "error" -> JsString(e.toString))
             stepAudit = None
             if (failure.releaseConfirmed && ExecutionFailure.Retryable(failure.code) && capture.failure.isEmpty) {
-              recover(failure.code); stepRestoring = true
+              recover(failure.code)
+              stepRestoring = true
             } else { release = failure.releaseConfirmed; update(_.copy(phase = BootstrapPhase.Paused, failure = Some(failure.code))) }
         } finally {
           if (leaseJdbc.query(c, "SELECT RELEASE_LOCK(?) AS released", name).head("released") != "1")
-            throw new cn.xuyinyin.magic.cdc.recovery.CdcExecutionException(
+            throw new cn.xuyinyin.magic.cdc.model.CdcExecutionException(
               ExecutionFailure(ExecutionFailure.ReleaseUnknown, "bootstrap-step-lease", releaseConfirmed = false),
               new IllegalStateException("bootstrap lease release unconfirmed"))
         }

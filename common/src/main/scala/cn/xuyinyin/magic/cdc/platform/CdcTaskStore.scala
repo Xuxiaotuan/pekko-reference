@@ -1,13 +1,12 @@
 package cn.xuyinyin.magic.cdc.platform
 
-import cn.xuyinyin.magic.cdc.bootstrap.{BootstrapJdbc, BootstrapProgress}
-import cn.xuyinyin.magic.cdc.runtime.{CdcRuntimeLeaseStore, TaskLease, WorkerLease}
-import cn.xuyinyin.magic.cdc.savepoint.CdcSavepointTaskPage
+import cn.xuyinyin.magic.cdc.bootstrap.BootstrapJdbc
+import cn.xuyinyin.magic.cdc.platform.CdcSavepointTaskPage
 
 import java.sql.{Connection, SQLException}
 import java.util.UUID
 
-/** Control-plane task, owner, and grant index. Never mutates Journal, L, D, or target receipts. */
+/** Control-plane task and savepoint index. Never mutates Journal, L, D, or target receipts. */
 final class CdcTaskStore(
     val open: () => Connection,
     val limits: CdcPlatformLimits,
@@ -16,21 +15,13 @@ final class CdcTaskStore(
   import jdbc._
 
   private val savepointQueries = new CdcTaskSavepointQueries(jdbc)
-  private val grantStore = new CdcTaskGrantStore(
-    jdbc,
-    limits,
-    requireCaptureReadiness,
-    owner,
-    row,
-    record,
-    syncCaptureSubscription)
 
   def initialize(): Unit = CdcTaskStoreSchema.initialize(jdbc, syncCaptureSubscription)
 
   private def validateId(id: String): Unit =
     if (id == null || !id.matches("[a-f0-9]{64}")) throw new CdcPlatformException("INVALID_TASK_ID")
 
-  /** Projects only the capture-owned fields so CaptureRuntime does not depend on task scheduling columns. */
+  /** Projects only the capture-owned fields so CaptureRuntime stays decoupled from worker scheduling. */
   private def syncCaptureSubscription(c: Connection, id: String, now: Long): Unit = {
     query(
       c,
@@ -101,10 +92,6 @@ final class CdcTaskStore(
   private def owner(c: Connection): Map[String, String] =
     query(c, "SELECT * FROM pekko_cdc_owner_v1 WHERE platform_id='default' FOR UPDATE").head
 
-  private[cdc] def ownerAttempt: Option[(String, String)] = connection(c =>
-    query(c, "SELECT owner_attempt,status FROM pekko_cdc_owner_v1 WHERE platform_id='default'").headOption.flatMap(r =>
-      Option(r("owner_attempt")).map(_ -> r("status"))))
-
   def beginOwner(attempt: String, now: Long): Boolean = transaction { c =>
     require(attempt.matches("[A-Za-z0-9_-]{1,128}"))
     val old    = owner(c)
@@ -173,6 +160,7 @@ final class CdcTaskStore(
   }
 
   def get(id: String): Option[CdcTaskView]                      = { validateId(id); connection(c => row(c, id).map(_.view)) }
+
   private[cdc] def getRecord(id: String): Option[CdcTaskRecord] = { validateId(id); connection(c => row(c, id)) }
 
   def listAfter(after: Option[String], limit: Int): CdcTaskPage = {
@@ -220,56 +208,7 @@ final class CdcTaskStore(
     }
   }
 
-  private[cdc] def claim(attempt: String, pool: String, ready: Set[String], now: Long, onlyTasks: Option[Set[String]] = None): Option[CdcTaskGrant] =
-    grantStore.claim(attempt, pool, ready, now, onlyTasks)
-
-  private[cdc] def claimWithLease(
-      attempt: String,
-      pool: String,
-      ready: Set[String],
-      now: Long,
-      onlyTasks: Option[Set[String]],
-      worker: WorkerLease,
-      leases: CdcRuntimeLeaseStore): Option[(CdcTaskGrant, TaskLease)] =
-    grantStore.claimWithLease(attempt, pool, ready, now, onlyTasks, worker, leases)
-
-  private[cdc] def continuation(grant: CdcTaskGrant): Option[BootstrapProgress] =
-    grantStore.continuation(grant)
-
-  private[cdc] def continuationWithProvenance(grant: CdcTaskGrant): (Option[BootstrapProgress], Boolean) =
-    grantStore.continuationWithProvenance(grant)
-
-  private[cdc] def finish(
-      grant: CdcTaskGrant,
-      progress: BootstrapProgress,
-      initialization: Option[String],
-      readiness: String,
-      didWork: Boolean,
-      validationComplete: Boolean,
-      delay: Long,
-      now: Long,
-      taskLease: Option[TaskLease] = None): Unit =
-    grantStore.finish(grant, progress, initialization, readiness, didWork, validationComplete, delay, now, taskLease)
-
-  private[cdc] def defer(grant: CdcTaskGrant, delay: Long, now: Long, taskLease: Option[TaskLease] = None): Unit =
-    grantStore.defer(grant, delay, now, taskLease)
-
-  private[cdc] def finishFailureReleased(grant: CdcTaskGrant, code: String, now: Long, taskLease: Option[TaskLease] = None): Unit =
-    grantStore.finishFailureReleased(grant, code, now, taskLease)
-
-  private[cdc] def finishPlannedStop(grant: CdcTaskGrant, now: Long, taskLease: Option[TaskLease] = None): Unit =
-    grantStore.finishPlannedStop(grant, now, taskLease)
-
-  private[cdc] def finishUnknown(grant: CdcTaskGrant, code: String, now: Long, taskLease: Option[TaskLease] = None): Unit =
-    grantStore.finishUnknown(grant, code, now, taskLease)
-
-  def dispatch(attempt: String, captures: Set[String], maxFrames: Int, now: Long): CdcDispatchResult =
-    grantStore.dispatch(attempt, captures, maxFrames, now)
-
-  def recoverColdPage(attempt: String, after: Option[String], limit: Int, now: Long): Option[String] =
-    grantStore.recoverColdPage(attempt, after, limit, now)
-
-  def grants: Vector[(String, String, String)] = grantStore.grants
-
-  def counts: Map[String, Long] = grantStore.counts
+  def counts: Map[String, Long] = connection { c =>
+    query(c, "SELECT phase,COUNT(*) AS n FROM pekko_cdc_tasks_v1 GROUP BY phase").map(r => r("phase") -> r("n").toLong).toMap
+  }
 }

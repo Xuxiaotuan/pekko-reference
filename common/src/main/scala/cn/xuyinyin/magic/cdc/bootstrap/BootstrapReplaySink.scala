@@ -1,10 +1,10 @@
 package cn.xuyinyin.magic.cdc.bootstrap
 
-import cn.xuyinyin.magic.connectors.mysql.sink.{MySQLCdcApplyConfig, MySQLCdcApplyEngine}
-import cn.xuyinyin.magic.cdc.{MySQLCdcGroup, MySQLCdcGroupProtocol}
-import cn.xuyinyin.magic.connectors.mysql.source.capture.CdcCapturedBatch
-import cn.xuyinyin.magic.cdc.checkpoint.{BatchCommitResult, SourceBatch}
-import cn.xuyinyin.magic.cdc.recovery.{CdcExecutionException, ExecutionFailure}
+import cn.xuyinyin.magic.cdc.sink.{MySQLCdcApplyConfig, MySQLCdcApplyEngine}
+import cn.xuyinyin.magic.cdc.model.{CdcReplaySink, MySQLCdcGroup, MySQLCdcGroupProtocol}
+import cn.xuyinyin.magic.cdc.capture.CdcCapturedBatch
+import cn.xuyinyin.magic.cdc.model.{BatchCommitResult, SourceBatch}
+import cn.xuyinyin.magic.cdc.model.{CdcExecutionException, ExecutionFailure}
 import java.sql.{Connection, DriverManager}
 import java.lang.reflect.{InvocationHandler, InvocationTargetException, Method, Proxy}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
@@ -26,6 +26,7 @@ final class BootstrapReplaySink(open: MySQLCdcApplyConfig => Connection = Bootst
       )(implicit ec: ExecutionContext): Future[Unit] =
       commitBatchConfigured(config, subscriptionId, executionId, batch.toSourceBatch, batch.rows, log).map(_ => ())
   }
+
   private[magic] def commitBatchConfigured(
       config: MySQLCdcApplyConfig,
       workflow: String,
@@ -34,7 +35,9 @@ final class BootstrapReplaySink(open: MySQLCdcApplyConfig => Connection = Bootst
       rows: Vector[String],
       log: String => Unit
     )(implicit ec: ExecutionContext): Future[BatchCommitResult] = {
-    val opened = new AtomicBoolean(false); val released = new AtomicBoolean(false); val closeError = new AtomicReference[Throwable]()
+    val opened = new AtomicBoolean(false)
+    val released = new AtomicBoolean(false)
+    val closeError = new AtomicReference[Throwable]()
     val delegate = new MySQLCdcApplyEngine {
       override protected[magic] def beforeTargetWrite(c: Connection, config: MySQLCdcApplyConfig, bootstrap: String, b: SourceBatch): Unit = {
         val identity = b.cursor.upperBound.parseJson.asJsObject.fields
@@ -49,7 +52,8 @@ final class BootstrapReplaySink(open: MySQLCdcApplyConfig => Connection = Bootst
         val q = c.prepareStatement("SELECT bootstrap_id,table_name,schema_id FROM pekko_bootstrap_targets WHERE target_key=? FOR UPDATE")
         q.setQueryTimeout(30)
         try {
-          q.setString(1, MySQLCdcGroup.hash(config.table)); val r = q.executeQuery();
+          q.setString(1, MySQLCdcGroup.hash(config.table))
+          val r = q.executeQuery()
           try {
             require(
               r.next() && r.getString(1) == bootstrap && r.getString(2) == config.table && r.getString(3) == schema && !r.next(),
@@ -58,7 +62,8 @@ final class BootstrapReplaySink(open: MySQLCdcApplyConfig => Connection = Bootst
         } finally q.close()
       }
       override def openConnection(config: MySQLCdcApplyConfig): Connection = {
-        val c = open(config); opened.set(true)
+        val c = open(config)
+        opened.set(true)
         Proxy
           .newProxyInstance(
             classOf[Connection].getClassLoader,

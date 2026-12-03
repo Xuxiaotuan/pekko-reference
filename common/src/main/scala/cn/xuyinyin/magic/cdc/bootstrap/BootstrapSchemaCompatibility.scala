@@ -1,6 +1,6 @@
 package cn.xuyinyin.magic.cdc.bootstrap
 
-import cn.xuyinyin.magic.cdc.schema.{CdcSchemaEvolution, CdcTableSchema, SchemaEvolutionPolicy, SchemaEvolutionResult}
+import cn.xuyinyin.magic.cdc.bootstrap.{CdcSchemaEvolution, CdcTableSchema, SchemaEvolutionPolicy, SchemaEvolutionResult}
 import java.sql.Types
 
 /**

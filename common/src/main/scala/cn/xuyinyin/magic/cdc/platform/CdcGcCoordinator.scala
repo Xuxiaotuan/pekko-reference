@@ -2,8 +2,8 @@ package cn.xuyinyin.magic.cdc.platform
 
 import cn.xuyinyin.magic.cdc.bootstrap.{BootstrapJdbc, BootstrapProgress}
 import cn.xuyinyin.magic.cdc.stream.TableGraphGcPublisher
-import cn.xuyinyin.magic.connectors.mysql.source.MySQLDebeziumConnector
-import cn.xuyinyin.magic.connectors.mysql.source.capture._
+import cn.xuyinyin.magic.cdc.capture.MySQLDebeziumConnector
+import cn.xuyinyin.magic.cdc.capture._
 import java.sql.Connection
 import java.util.UUID
 import org.apache.pekko.actor.typed.ActorSystem
@@ -21,7 +21,8 @@ final private[cdc] class CdcGcCoordinator(
     captures: Set[String],
     observe: (String, JsObject) => Unit) {
   private val settings                                  = cfg.gc.get
-  private val jdbc                                      = new BootstrapJdbc(open); import jdbc._
+  private val jdbc                                      = new BootstrapJdbc(open)
+  import jdbc._
   private var permit: Option[CaptureGcNamespace.Permit] = None
   private var retention: CaptureGcRetention             = null
   private var physicalReclaimer: CaptureLogPhysicalReclaimer = null
@@ -29,6 +30,7 @@ final private[cdc] class CdcGcCoordinator(
   private val capture                                   = cfg.id
   private var nextWorkNanos                             = 0L
   private val offset                                    = MySQLDebeziumConnector.connectorStateTables(cfg.sdkState, capture)._1
+
   def initialize(owner: String, stop: () => Boolean): Unit = try {
     new CaptureGcRetention(open, store, offset).initialize()
     connection { c =>
@@ -74,9 +76,11 @@ final private[cdc] class CdcGcCoordinator(
       try connection(c => update(c, "UPDATE pekko_capture_gc_schedule_v1 SET phase='BLOCKED',reason=? WHERE capture_id=?", disabled.get, capture))
       catch { case NonFatal(_) => () }
       observe("GC_NAMESPACE_BLOCKED", JsObject("captureId" -> JsString(capture), "reason" -> JsString(disabled.get)))
-      if (!cn.xuyinyin.magic.cdc.recovery.ExecutionFailure.from(e, "gc-namespace").releaseConfirmed) throw e
+      if (!cn.xuyinyin.magic.cdc.model.ExecutionFailure.from(e, "gc-namespace").releaseConfirmed) throw e
   }
+
   def ready: Boolean = disabled.isEmpty && retention != null
+
   def requested(id: String): Option[Long] = if (!ready) None
   else
     connection { c =>
@@ -86,6 +90,7 @@ final private[cdc] class CdcGcCoordinator(
         capture,
         id).headOption.map(_("required_floor").toLong)
     }
+
   def covered(p: BootstrapProgress, floor: Long): Boolean = p.gcCheckpoint.exists(x =>
     scala.util
       .Try {
@@ -110,6 +115,7 @@ final private[cdc] class CdcGcCoordinator(
         id))
     observe("GC_PROOF_ACTIVE", JsObject("captureId" -> JsString(capture), "taskId" -> JsString(id), "proofId" -> JsString(proof)))
   }
+
   private def wake(owner: String, now: Long): Unit = transaction { c =>
     require(
       query(c, "SELECT status FROM pekko_cdc_owner_v1 WHERE platform_id='default' AND owner_attempt=? FOR UPDATE", owner).head("status") == "ACTIVE",
@@ -167,6 +173,7 @@ final private[cdc] class CdcGcCoordinator(
       observe("GC_REPLAN", JsObject("captureId" -> JsString(capture), "reason" -> JsString("AUTO_REPLAN_NO_GAIN")))
     }
   }
+
   def tick(owner: String, stop: () => Boolean): Unit = if (ready && !stop() && System.nanoTime() >= nextWorkNanos) try {
     nextWorkNanos = System.nanoTime() + math.min(settings.intervalMillis, 1000L) * 1000000L
     reopenNoGainSchedule()
@@ -245,8 +252,9 @@ final private[cdc] class CdcGcCoordinator(
       val message = Option(e.getMessage).getOrElse(e.getClass.getSimpleName).take(128)
       connection(c => update(c, "UPDATE pekko_capture_gc_schedule_v1 SET phase='BLOCKED',reason=? WHERE capture_id=?", message, capture))
       observe("GC_BLOCKED", JsObject("captureId" -> JsString(capture), "reason" -> JsString(message)))
-      if (!cn.xuyinyin.magic.cdc.recovery.ExecutionFailure.from(e, "gc-maintenance").releaseConfirmed) throw e
+      if (!cn.xuyinyin.magic.cdc.model.ExecutionFailure.from(e, "gc-maintenance").releaseConfirmed) throw e
   }
+
   def status: JsObject = try
     connection { c =>
       val row = query(c, "SELECT * FROM pekko_capture_gc_schedule_v1 WHERE capture_id=?", capture).headOption

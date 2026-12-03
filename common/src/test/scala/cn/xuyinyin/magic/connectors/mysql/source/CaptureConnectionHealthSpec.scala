@@ -1,6 +1,9 @@
 package cn.xuyinyin.magic.connectors.mysql.source
 
-import cn.xuyinyin.magic.connectors.mysql.source.capture.CaptureSnapshotMonitor
+import cn.xuyinyin.magic.cdc.capture._
+import cn.xuyinyin.magic.cdc.model._
+
+import cn.xuyinyin.magic.cdc.capture.CaptureSnapshotMonitor
 import cn.xuyinyin.magic.testkit.STSpec
 import java.lang.management.ManagementFactory
 import java.util.UUID

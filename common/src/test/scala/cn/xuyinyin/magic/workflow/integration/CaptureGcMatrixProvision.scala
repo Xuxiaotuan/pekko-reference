@@ -1,8 +1,8 @@
 package cn.xuyinyin.magic.workflow.integration
 
-import cn.xuyinyin.magic.connectors.mysql.source.capture._
+import cn.xuyinyin.magic.cdc.capture._
 import java.sql.{Connection,DriverManager}
-import cn.xuyinyin.magic.cdc.MySQLCdcGroup
+import cn.xuyinyin.magic.cdc.model.MySQLCdcGroup
 import spray.json._
 
 /** Fixture provisioning only. Birth and ledger guards themselves are production implementations. */

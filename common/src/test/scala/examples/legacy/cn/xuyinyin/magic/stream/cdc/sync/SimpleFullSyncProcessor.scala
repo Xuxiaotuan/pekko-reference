@@ -1,6 +1,6 @@
 package cn.xuyinyin.magic.stream.cdc.sync
 
-import cn.xuyinyin.magic.common.CborSerializable
+import cn.xuyinyin.magic.cdc.model.CborSerializable
 import cn.xuyinyin.magic.stream.cdc.models.{SyncConfig, SyncResult}
 import cn.xuyinyin.magic.stream.cdc.simulator.CdcDataSimulator
 import cn.xuyinyin.magic.stream.cdc.watermark.WatermarkManager

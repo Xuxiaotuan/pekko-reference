@@ -1,10 +1,13 @@
 package cn.xuyinyin.magic.cdc.bootstrap
 
-import cn.xuyinyin.magic.cdc.{CdcOperation, MySQLCdcEnvelope, MySQLCdcGroup, MySQLCdcGroupProtocol, MySQLCdcSourcePosition}
+import cn.xuyinyin.magic.cdc.model._
+
+import cn.xuyinyin.magic.cdc.model.{MySQLCdcEnvelope, MySQLCdcGroup, MySQLCdcGroupProtocol}
+import cn.xuyinyin.magic.cdc.model.{CdcOperation, MySQLCdcSourcePosition}
 import cn.xuyinyin.magic.tags.ExternalIntegration
-import cn.xuyinyin.magic.cdc.checkpoint.{AlreadyCommitted, BatchId, Committed, SourceBatch, SourceCursor}
-import cn.xuyinyin.magic.cdc.recovery.{CdcExecutionException, ExecutionFailure}
-import cn.xuyinyin.magic.connectors.mysql.sink.MySQLCdcApplyConfig
+import cn.xuyinyin.magic.cdc.model.{AlreadyCommitted, BatchId, Committed, SourceBatch, SourceCursor}
+import cn.xuyinyin.magic.cdc.model.{CdcExecutionException, ExecutionFailure}
+import cn.xuyinyin.magic.cdc.sink.MySQLCdcApplyConfig
 import java.lang.reflect.{InvocationHandler, InvocationTargetException, Method, Proxy}
 import java.sql.{Connection, DriverManager, SQLException, SQLRecoverableException}
 import java.util.concurrent.{CountDownLatch, TimeUnit}

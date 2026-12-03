@@ -1,14 +1,14 @@
 package cn.xuyinyin.magic.cdc.bootstrap
 
-import cn.xuyinyin.magic.cdc.MySQLCdcGroup
-import cn.xuyinyin.magic.connectors.mysql.source.capture._
+import cn.xuyinyin.magic.cdc.model.MySQLCdcGroup
+import cn.xuyinyin.magic.cdc.capture._
 import spray.json._
 
 /**
  * Verifies sealed LOW/HIGH snapshot windows, completed baseline chains,
  * finite B->F replay coverage, and streaming Journal proofs for BootstrapRunner.
  */
-private[bootstrap] final class BootstrapAuditor(
+private[cdc] final class BootstrapAuditor(
     id: String,
     boundDefinition: String,
     schemaId: String,
@@ -22,8 +22,10 @@ private[bootstrap] final class BootstrapAuditor(
     activationFence: (Option[String], CaptureSubscription) => CaptureFence) {
 
   private def canonical(v: JsValue): String = MySQLCdcGroup.canonical(v)
+
   private def number(spec: String, name: String): String =
     spec.parseJson.asJsObject.fields(name).asInstanceOf[JsString].value
+
   private def lower(spec: String): Option[String] =
     spec.parseJson.asJsObject.fields("lower") match {
       case JsNull      => None
@@ -35,7 +37,8 @@ private[bootstrap] final class BootstrapAuditor(
     val manifest = m.parseJson.asJsObject.fields
     require(manifest("spec") == spool.spec(w).parseJson, "sealed window spec changed")
     val proof = manifest("proof").asJsObject.fields
-    val lo    = logStore.fence(w + "_L").get; val hi = logStore.fence(w + "_H").get
+    val lo    = logStore.fence(w + "_L").get
+    val hi = logStore.fence(w + "_H").get
     require(
       lo.covered && hi.covered && lo.subscriptionId == id && hi.subscriptionId == id &&
         lo.context == windowContext(w) && hi.context == windowContext(w),
@@ -49,9 +52,13 @@ private[bootstrap] final class BootstrapAuditor(
     raw.zipWithIndex.foreach { case (h, i) =>
       require(h == JsString(MySQLCdcGroup.hash(canonical(JsArray(spool.page(w, "RAW", i))))), "sealed input page proof changed")
     }
-    var after = lo.sequence.get; var root = ""; var count = 0L; var more = true
+    var after = lo.sequence.get
+    var root = ""
+    var count = 0L
+    var more = true
     while (more) {
-      val rows = logStore.readThroughForConsumer(id, after, hi.id, limits.groupBatch, retentionConsumer); more = rows.nonEmpty
+      val rows = logStore.readThroughForConsumer(id, after, hi.id, limits.groupBatch, retentionConsumer)
+      more = rows.nonEmpty
       rows.foreach { r => root = MySQLCdcGroup.hash(root + r.group.canonicalJson); count += 1; after = r.sequence }
     }
     require(proof("groupRoot") == JsString(root) && proof("groups") == JsNumber(count), "sealed input L proof changed")
@@ -66,8 +73,10 @@ private[bootstrap] final class BootstrapAuditor(
       root: String,
       bound: Option[String]): String = {
     require(i == ordinal && parent == root, "bootstrap completed index has gaps")
-    val spec     = spool.spec(w); require(lower(spec) == bound, "bootstrap completed ranges have gaps/overlaps")
-    val manifest = spool.manifest(w).get; verifyWindow(w, manifest)
+    val spec     = spool.spec(w)
+    require(lower(spec) == bound, "bootstrap completed ranges have gaps/overlaps")
+    val manifest = spool.manifest(w).get
+    verifyWindow(w, manifest)
     val digest   = MySQLCdcGroup.hash(parent + "|" + i + "|" + w + "|" + MySQLCdcGroup.hash(manifest))
     require(expected == digest, "bootstrap completion root corrupted")
     val pages = manifest.parseJson.asJsObject.fields("pages").asInstanceOf[JsArray].elements.size
@@ -91,23 +100,32 @@ private[bootstrap] final class BootstrapAuditor(
         "schema"        -> JsString(schemaId)))
 
   def auditAll(s: BootstrapProgress): String = {
-    var ordinal = 0L; var root = ""; var bound: Option[String] = None; var done = false
+    var ordinal = 0L
+    var root = ""
+    var bound: Option[String] = None
+    var done = false
     while (!done) {
-      val rows = spool.completed(ordinal - 1, 128); done = rows.isEmpty
+      val rows = spool.completed(ordinal - 1, 128)
+      done = rows.isEmpty
       rows.foreach { case (i, w, parent, expected) =>
         val upper = verifyCompletedWindow(i, w, parent, expected, ordinal, root, bound)
-        root = expected; bound = Some(upper); ordinal += 1
+        root = expected
+        bound = Some(upper)
+        ordinal += 1
       }
     }
     require(ordinal == s.index && root == s.completionRoot && bound == s.upper, "bootstrap baseline coverage proof incomplete")
     val sub   = logStore.subscription(id).get
     val f     = activationFence(s.fence, sub)
-    var after = sub.bSequence.get; var more = true
+    var after = sub.bSequence.get
+    var more = true
     while (more) {
-      val entries = logStore.readThroughForConsumer(id, after, f.id, limits.groupBatch, retentionConsumer); more = entries.nonEmpty
+      val entries = logStore.readThroughForConsumer(id, after, f.id, limits.groupBatch, retentionConsumer)
+      more = entries.nonEmpty
       if (entries.nonEmpty) {
         val b = log.readBatch(id, after, entries.size, "source", s.executionId, 0, Some(retentionConsumer)).get
-        b.rows.foreach(g => target.verifyGroup(g, b.cursor.upperBound)); after = entries.last.sequence
+        b.rows.foreach(g => target.verifyGroup(g, b.cursor.upperBound))
+        after = entries.last.sequence
       }
     }
     activationProof(root, ordinal, sub, f)
@@ -133,7 +151,9 @@ private[bootstrap] final class BootstrapAuditor(
         if (rows.nonEmpty) {
           val (i, w, parent, expected) = rows.head
           val upper                    = verifyCompletedWindow(i, w, parent, expected, ordinal, root, bound)
-          root = expected; bound = Some(upper); ordinal += 1
+          root = expected
+          bound = Some(upper)
+          ordinal += 1
         } else {
           require(
             ordinal == accepted.index && root == accepted.completionRoot && bound == accepted.upper,
@@ -145,11 +165,14 @@ private[bootstrap] final class BootstrapAuditor(
         val entries = logStore.readThroughForConsumer(id, after, f.id, limits.groupBatch, retentionConsumer)
         if (entries.nonEmpty) {
           val b = log.readBatch(id, after, entries.size, "source", accepted.executionId, 0, Some(retentionConsumer)).get
-          b.rows.foreach(g => target.verifyGroup(g, b.cursor.upperBound)); after = entries.last.sequence
+          b.rows.foreach(g => target.verifyGroup(g, b.cursor.upperBound))
+          after = entries.last.sequence
           None
         } else {
           val p = activationProof(root, ordinal, sub, f)
-          proof = Some(p); finite = false; after = f.sequence.get
+          proof = Some(p)
+          finite = false
+          after = f.sequence.get
           if (accepted.phase == "STREAMING") {
             require(target.activation.contains(p), "durable STREAMING has no target activation proof")
             if (after == accepted.deltaAfter) proof else None
@@ -159,7 +182,8 @@ private[bootstrap] final class BootstrapAuditor(
         val entries = logStore.readForConsumer(id, after, limits.groupBatch, retentionConsumer).takeWhile(_.sequence <= accepted.deltaAfter)
         if (entries.nonEmpty) {
           val b = log.readBatch(id, after, entries.size, "source", accepted.executionId, 0, Some(retentionConsumer)).get
-          b.rows.foreach(g => target.verifyGroup(g, b.cursor.upperBound)); after = entries.last.sequence
+          b.rows.foreach(g => target.verifyGroup(g, b.cursor.upperBound))
+          after = entries.last.sequence
           if (after == accepted.deltaAfter) proof else None
         } else {
           require(after == accepted.deltaAfter, "streaming Journal cursor is not retained in L")

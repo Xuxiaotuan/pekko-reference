@@ -1,5 +1,8 @@
 package cn.xuyinyin.magic.connectors.mysql.source.capture
 
+import cn.xuyinyin.magic.cdc.capture._
+import cn.xuyinyin.magic.cdc.model._
+
 import cn.xuyinyin.magic.tags.ExternalIntegration
 import cn.xuyinyin.magic.cdc._
 import spray.json._

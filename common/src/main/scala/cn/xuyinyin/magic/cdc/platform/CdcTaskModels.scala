@@ -1,8 +1,8 @@
 package cn.xuyinyin.magic.cdc.platform
 
-import cn.xuyinyin.magic.cdc.MySQLCdcGroup
+import cn.xuyinyin.magic.cdc.model.MySQLCdcGroup
 import cn.xuyinyin.magic.cdc.bootstrap.BootstrapProgress
-import cn.xuyinyin.magic.cdc.savepoint.{CdcSavepointHeader, TableCheckpointRef}
+import cn.xuyinyin.magic.cdc.platform.{CdcSavepointHeader, TableCheckpointRef}
 import scala.concurrent.Future
 import spray.json._
 
@@ -14,6 +14,7 @@ final case class CdcTaskRequest(requestId: String, captureId: String, table: Str
       !valid(generation, "[A-Za-z0-9_-]{1,128}") || !valid(table, "[A-Za-z_][A-Za-z0-9_]{0,127}") ||
       !valid(targetTable, "[A-Za-z_][A-Za-z0-9_]{0,127}")) throw new CdcPlatformException("INVALID_DEFINITION")
   }
+
   def canonical: String = MySQLCdcGroup.canonical(
     JsObject(
       "version"     -> JsNumber(1),
@@ -22,7 +23,9 @@ final case class CdcTaskRequest(requestId: String, captureId: String, table: Str
       "table"       -> JsString(table),
       "generation"  -> JsString(generation),
       "targetTable" -> JsString(targetTable)))
+
   def fingerprint: String = MySQLCdcGroup.hash(canonical)
+
   def taskId: String      = MySQLCdcGroup.hash(captureId + "|" + requestId)
 }
 final case class CdcTaskView(
@@ -53,14 +56,22 @@ final case class CdcPlatformStatus(enabled: Boolean, ownerState: String, reason:
 final case class CdcCaptureView(captureId: String, database: String, readiness: String, runtimeHealth: String, reason: Option[String])
 trait CdcTaskService {
   def gcStatus(): Future[Vector[JsObject]] = Future.successful(Vector.empty)
+
   def status: CdcPlatformStatus
+
   def captures(): Future[Vector[CdcCaptureView]]
+
   def submit(request: CdcTaskRequest): Future[CdcTaskAcceptance]
+
   def get(taskId: String): Future[Option[CdcTaskView]]
+
   def listAfter(after: Option[String], limit: Int): Future[CdcTaskPage]
+
   def cancel(taskId: String): Future[CdcTaskView]
+
   def createSavepoint(captureId: String, savepointId: String): Future[CdcSavepointHeader] =
     Future.failed(new CdcPlatformException("SAVEPOINT_UNAVAILABLE"))
+
   def restoreSavepoint(savepointId: String): Future[Option[(CdcSavepointHeader, Vector[TableCheckpointRef])]] =
     Future.failed(new CdcPlatformException("SAVEPOINT_UNAVAILABLE"))
 }
@@ -88,8 +99,63 @@ final private[cdc] case class CdcTaskRecord(
 final private[cdc] case class CdcTaskGrant(id: String, owner: String, pool: String, task: CdcTaskRecord)
 private[cdc] object CdcProgressJson extends DefaultJsonProtocol {
   implicit val progressFormat: RootJsonFormat[BootstrapProgress] = jsonFormat22(BootstrapProgress.apply)
+
   def encode(progress: BootstrapProgress): String                = progress.toJson.compactPrint
+
   def decode(value: String): BootstrapProgress                   = value.parseJson.convertTo[BootstrapProgress]
 }
 
 final case class CdcDispatchResult(frames: Int, caughtUp: Boolean)
+
+final case class CdcKernelOutcome(
+    progress: BootstrapProgress,
+    releaseConfirmed: Boolean,
+    didWork: Boolean,
+    validationComplete: Boolean,
+    nextDelayMillis: Long,
+    initializationEvidence: Option[String])
+
+final private[cdc] class CdcKernelDeferred extends IllegalStateException("bounded validation cache occupied")
+
+trait CdcPlatformKernel {
+  def gcEnabled: Boolean                                   = false
+
+  def gcViews: Vector[spray.json.JsObject]                 = Vector.empty
+
+  def maintainGc(owner: String, stop: () => Boolean): Unit = ()
+
+  def start(): Unit
+
+  def captures: Vector[CdcCaptureView]
+
+  def run(
+      task: CdcTaskRequest,
+      id: String,
+      cancel: Boolean,
+      continuation: Option[BootstrapProgress],
+      stop: () => Boolean,
+      workPool: String): CdcKernelOutcome
+
+  def runWithContinuation(
+      task: CdcTaskRequest,
+      id: String,
+      cancel: Boolean,
+      continuation: Option[BootstrapProgress],
+      sameOwner: Boolean,
+      stop: () => Boolean,
+      workPool: String): CdcKernelOutcome = run(task, id, cancel, continuation, stop, workPool)
+
+  def requestStop(): Unit = ()
+
+  def closeAndVerify(): Boolean
+
+  def admissibleTasks(pool: String): Option[Set[String]] = None
+
+  def dispatchCaptureIds: Set[String]                    = Set.empty
+
+  def createSavepoint(captureId: String, savepointId: String, ownerEpoch: String): CdcSavepointHeader =
+    throw new CdcPlatformException("SAVEPOINT_UNAVAILABLE")
+
+  def restoreSavepoint(savepointId: String): Option[(CdcSavepointHeader, Vector[TableCheckpointRef])] =
+    throw new CdcPlatformException("SAVEPOINT_UNAVAILABLE")
+}

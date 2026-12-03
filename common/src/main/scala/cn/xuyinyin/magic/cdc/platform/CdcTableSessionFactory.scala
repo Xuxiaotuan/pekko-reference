@@ -1,9 +1,9 @@
 package cn.xuyinyin.magic.cdc.platform
 
 import cn.xuyinyin.magic.cdc.bootstrap._
-import cn.xuyinyin.magic.cdc.checkpoint.{BatchCheckpoint, Committed}
+import cn.xuyinyin.magic.cdc.model.{BatchCheckpoint, Committed}
 import cn.xuyinyin.magic.cdc.stream.{BootstrapJournalTableGraph, TableCdcGraph, TableCdcGraphRuntime, TableGraphSettings, TableGraphSink}
-import cn.xuyinyin.magic.connectors.mysql.source.capture._
+import cn.xuyinyin.magic.cdc.capture._
 import org.apache.pekko.actor.typed.{ActorRef, ActorSystem}
 import org.apache.pekko.stream.SystemMaterializer
 import spray.json._
@@ -12,16 +12,16 @@ import java.sql.DriverManager
 import java.util.UUID
 import scala.concurrent.ExecutionContext
 
-private[platform] final case class CdcCaptureHandle(settings: CdcCaptureSettings, store: MySQLCaptureStore, reader: SharedMySQLCapture)
+private[cdc] final case class CdcCaptureHandle(settings: CdcCaptureSettings, store: MySQLCaptureStore, reader: SharedMySQLCapture)
 
-private[platform] final case class CdcTableSession(
+private[cdc] final case class CdcTableSession(
     graph: TableCdcGraphRuntime,
     journal: ActorRef[BootstrapJournal.Command],
     target: BootstrapTarget,
     pool: String)
 
 /** Builds one table's Journal, snapshot runner and materialized tail graph. */
-private[platform] final class CdcTableSessionFactory(
+private[cdc] final class CdcTableSessionFactory(
     system: ActorSystem[_],
     jdbc: CdcJdbcConnections,
     admission: BootstrapAdmission,
@@ -76,7 +76,7 @@ private[platform] final class CdcTableSessionFactory(
       val graphSink = new TableGraphSink {
         override def commit(subscriptionId: String, executionId: String, batch: CdcCapturedBatch)(implicit ec: ExecutionContext) =
           sink.commitBatch(subscriptionId, executionId, batch, _ => ())(ec).map { _ =>
-            val cursor = cn.xuyinyin.magic.cdc.checkpoint.SourceCursor(batch.cursor.kind, batch.cursor.value, batch.cursor.upperBound)
+            val cursor = cn.xuyinyin.magic.cdc.model.SourceCursor(batch.cursor.kind, batch.cursor.value, batch.cursor.upperBound)
             Committed(BatchCheckpoint(batch.sourceNodeId, batch.partitionId, batch.batchSequence, batch.batchId, cursor, batch.rows.size, batch.rows.size))
           }(ExecutionContext.parasitic)
       }
@@ -89,7 +89,8 @@ private[platform] final class CdcTableSessionFactory(
       val graph = new TableCdcGraph(capture.reader, TableGraphSettings(id, "bootstrap", id, consumerId), graphSink, graphJournal, graphBlockingEc)
       CdcTableSession(TableCdcGraphRuntime.fromSnapshot(runner, Some(graph)), journal, target, pool)
     } catch {
-      case e: Throwable => stopJournal(journal); throw e
+      case e: Throwable => stopJournal(journal)
+      throw e
     }
   }
 

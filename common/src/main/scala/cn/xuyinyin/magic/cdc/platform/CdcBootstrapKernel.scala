@@ -1,10 +1,10 @@
 package cn.xuyinyin.magic.cdc.platform
 
 import cn.xuyinyin.magic.cdc.bootstrap._
-import cn.xuyinyin.magic.cdc.recovery.ExecutionFailure
-import cn.xuyinyin.magic.cdc.savepoint.{CdcSavepointCoordinator, CdcSavepointHeader, CdcSavepointStore, TableCheckpointRef}
-import cn.xuyinyin.magic.connectors.mysql.source.DebeziumEngineFactory
-import cn.xuyinyin.magic.connectors.mysql.source.capture._
+import cn.xuyinyin.magic.cdc.model.ExecutionFailure
+import cn.xuyinyin.magic.cdc.platform.{CdcSavepointCoordinator, CdcSavepointHeader, CdcSavepointStore, TableCheckpointRef}
+import cn.xuyinyin.magic.cdc.capture.DebeziumEngineFactory
+import cn.xuyinyin.magic.cdc.capture._
 import org.apache.pekko.actor.typed.ActorSystem
 import spray.json._
 
@@ -68,10 +68,15 @@ final class CdcBootstrapKernel(
   def captureReleaseEvidence: Vector[(String, CaptureReleaseEvidence)] = captureRegistry.releaseEvidence
 
   override def gcEnabled: Boolean                                     = captureRegistry.gcEnabled
+
   override def gcViews: Vector[JsObject]                              = captureRegistry.gcViews
+
   override def maintainGc(attempt: String, stop: () => Boolean): Unit = captureRegistry.maintainGc(attempt, stop)
+
   override def start(): Unit                                          = captureRegistry.start()
+
   override def dispatchCaptureIds: Set[String]                        = captureRegistry.dispatchCaptureIds
+
   override def admissibleTasks(pool: String): Option[Set[String]]     = sessionRegistry.admissibleTasks(pool)
 
   /** Builds a standalone TableCdcGraph for a sharded TableActor entity. */

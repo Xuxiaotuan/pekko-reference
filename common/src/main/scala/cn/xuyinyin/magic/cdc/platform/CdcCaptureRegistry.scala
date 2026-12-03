@@ -1,8 +1,8 @@
 package cn.xuyinyin.magic.cdc.platform
 
 import cn.xuyinyin.magic.cdc.bootstrap.BootstrapJdbc
-import cn.xuyinyin.magic.connectors.mysql.source.DebeziumEngineFactory
-import cn.xuyinyin.magic.connectors.mysql.source.capture._
+import cn.xuyinyin.magic.cdc.capture.DebeziumEngineFactory
+import cn.xuyinyin.magic.cdc.capture._
 import org.apache.pekko.actor.typed.ActorSystem
 import spray.json._
 
@@ -16,7 +16,7 @@ import scala.util.control.NonFatal
  * Owns capture domain lifecycle: Reader/GC initialization, periodic health/evidence
  * refresh, and release verification.
  */
-private[platform] final class CdcCaptureRegistry(
+private[cdc] final class CdcCaptureRegistry(
     settings: CdcPlatformSettings,
     system: ActorSystem[_],
     jdbcConnections: CdcJdbcConnections,

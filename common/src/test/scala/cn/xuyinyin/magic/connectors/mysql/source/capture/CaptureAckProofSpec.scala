@@ -1,6 +1,9 @@
 package cn.xuyinyin.magic.connectors.mysql.source.capture
 
-import cn.xuyinyin.magic.cdc.MySQLCdcGroup
+import cn.xuyinyin.magic.cdc.capture._
+import cn.xuyinyin.magic.cdc.model._
+
+import cn.xuyinyin.magic.cdc.model.MySQLCdcGroup
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
 import spray.json._

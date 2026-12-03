@@ -1,5 +1,8 @@
 package cn.xuyinyin.magic.connectors.mysql.source
 
+import cn.xuyinyin.magic.cdc.capture._
+import cn.xuyinyin.magic.cdc.model._
+
 import io.debezium.engine.{DebeziumEngine, RecordChangeEvent}
 import org.apache.kafka.connect.source.SourceRecord
 import org.apache.pekko.Done

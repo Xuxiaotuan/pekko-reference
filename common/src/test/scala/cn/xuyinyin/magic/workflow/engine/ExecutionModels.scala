@@ -1,6 +1,6 @@
 package cn.xuyinyin.magic.workflow.engine
 
-import cn.xuyinyin.magic.cdc.recovery.ExecutionFailure
+import cn.xuyinyin.magic.cdc.model.ExecutionFailure
 
 final case class NodeExecutionResult(
     nodeId: String,

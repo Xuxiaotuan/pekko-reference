@@ -1,7 +1,9 @@
 package cn.xuyinyin.magic.cdc.bootstrap
 
-import cn.xuyinyin.magic.cdc.MySQLCdcGroup
-import cn.xuyinyin.magic.connectors.mysql.source.capture.{CapturePoint, MySQLCaptureStore}
+import cn.xuyinyin.magic.cdc.model._
+
+import cn.xuyinyin.magic.cdc.model.MySQLCdcGroup
+import cn.xuyinyin.magic.cdc.capture.{CapturePoint, MySQLCaptureStore}
 import cn.xuyinyin.magic.tags.ExternalIntegration
 import java.sql.{Connection, DriverManager}
 import java.util.UUID

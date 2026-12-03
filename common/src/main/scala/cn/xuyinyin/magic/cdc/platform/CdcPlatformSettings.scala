@@ -1,6 +1,6 @@
 package cn.xuyinyin.magic.cdc.platform
 
-import cn.xuyinyin.magic.connectors.mysql.source.{MySQLCdcSourceConfig, MySQLCdcStateConfig}
+import cn.xuyinyin.magic.cdc.capture.{MySQLCdcSourceConfig, MySQLCdcStateConfig}
 import cn.xuyinyin.magic.cdc.bootstrap.BootstrapLimits
 import com.typesafe.config.Config
 import java.net.URI
@@ -56,6 +56,7 @@ final case class CdcPlatformSettings(
   require(
     captures.nonEmpty && captures.size <= 32 && captures.map(_.id).distinct.size == captures.size &&
       captures.map(_.controlState.jdbcUrl).distinct.size == 1 && pollIntervalMillis > 0)
+
   private def duplicate[A](values: Vector[A]) = values.distinct.size != values.size
   if (duplicate(captures.map(c => (c.source.host.toLowerCase(java.util.Locale.ROOT), c.source.port, c.source.username))) ||
     duplicate(captures.map(c => (c.sourceLineage.toLowerCase(java.util.Locale.ROOT), c.source.username))) ||
@@ -77,6 +78,7 @@ final case class CdcPlatformSettings(
         }
       }
     }) throw new CdcPlatformException("INVALID_EXCLUSIVE_MATERIAL_ACCOUNT")
+
   private[cdc] def requireMaterialInfrastructureIsolation(accounts: Vector[(String, String)]): Unit = {
     if (captures.exists(c =>
         c.materialState.exists(m =>
@@ -90,13 +92,16 @@ object CdcPlatformSettings {
     val path = "pekko.workflow.cdc-platform"
     if (!root.hasPath(path + ".enabled") || !root.getBoolean(path + ".enabled")) None
     else {
-      val cfg                                  = root.getConfig(path); val control = MySQLCdcStateConfig.load(root)
+      val cfg                                  = root.getConfig(path)
+      val control = MySQLCdcStateConfig.load(root)
       def number(c: Config, k: String, d: Int) = if (c.hasPath(k)) c.getInt(k) else d
       def long(c: Config, k: String, d: Long)  = if (c.hasPath(k)) c.getLong(k) else d
       val captures = cfg.getConfigList("captures").asScala.toVector.map { c =>
         val id = c.getString("id")
         def uuid(k: String): String = {
-          val v = c.getString(k); if (!v.matches("[a-fA-F0-9-]{36}")) throw new CdcPlatformException("INVALID_SOURCE_LINEAGE"); v
+          val v = c.getString(k)
+          if (!v.matches("[a-fA-F0-9-]{36}")) throw new CdcPlatformException("INVALID_SOURCE_LINEAGE")
+          v
         }
         val sdkUser = c.getString("sdk-state-username")
         if (!c.hasPath("exclusive-sdk-accounts") || !c.getBoolean("exclusive-sdk-accounts") || sdkUser == control.username)

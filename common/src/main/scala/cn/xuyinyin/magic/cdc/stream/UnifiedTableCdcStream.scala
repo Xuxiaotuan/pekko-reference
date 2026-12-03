@@ -1,9 +1,9 @@
 package cn.xuyinyin.magic.cdc.stream
 
 import cn.xuyinyin.magic.cdc.bootstrap.{ChunkRange, ChunkSealResult, ParallelChunkSnapshotExecutor}
-import cn.xuyinyin.magic.cdc.checkpoint.{AlreadyCommitted, BatchCheckpoint, Committed}
-import cn.xuyinyin.magic.cdc.schema.TableGraphSchemaEvolver
-import cn.xuyinyin.magic.connectors.mysql.source.capture.CdcCapturedBatch
+import cn.xuyinyin.magic.cdc.model.{AlreadyCommitted, BatchCheckpoint, Committed}
+import cn.xuyinyin.magic.cdc.bootstrap.TableGraphSchemaEvolver
+import cn.xuyinyin.magic.cdc.capture.CdcCapturedBatch
 import org.apache.pekko.{Done, NotUsed}
 import org.apache.pekko.stream.{KillSwitches, Materializer, UniqueKillSwitch}
 import org.apache.pekko.stream.scaladsl.{Keep, Sink, Source}
@@ -16,8 +16,11 @@ import scala.util.{Failure, Success}
 sealed trait UnifiedTableElement
 object UnifiedTableElement {
   final case class SnapshotChunk(chunk: ChunkSealResult)      extends UnifiedTableElement
+
   final case class PhaseEntered(phase: TablePhase)            extends UnifiedTableElement
+
   final case class ReplayBatch(batch: CdcCapturedBatch)       extends UnifiedTableElement
+
   final case class StreamingBatch(batch: CdcCapturedBatch)    extends UnifiedTableElement
 }
 

@@ -1,6 +1,6 @@
 package cn.xuyinyin.magic.workflow.scheduler
 
-import cn.xuyinyin.magic.common.CborSerializable
+import cn.xuyinyin.magic.cdc.model.CborSerializable
 import cron4s.Cron
 import cron4s.datetime.{DateTimeCron, IsDateTime}
 import cron4s.expr.CronExpr

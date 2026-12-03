@@ -1,6 +1,6 @@
 package cn.xuyinyin.magic.workflow.integration
 
-import cn.xuyinyin.magic.cdc.runtime.CdcRuntimeMain
+import cn.xuyinyin.magic.cdc.stream.CdcRuntimeMain
 import com.typesafe.config.ConfigFactory
 import scala.jdk.CollectionConverters._
 import scala.concurrent.Await

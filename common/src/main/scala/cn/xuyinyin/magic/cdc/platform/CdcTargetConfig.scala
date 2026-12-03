@@ -1,6 +1,6 @@
 package cn.xuyinyin.magic.cdc.platform
 
-import cn.xuyinyin.magic.connectors.mysql.sink.MySQLCdcApplyConfig
+import cn.xuyinyin.magic.cdc.sink.MySQLCdcApplyConfig
 
 /** CDC runtime settings without a Workflow Node. */
 private[cdc] object CdcTargetConfig {

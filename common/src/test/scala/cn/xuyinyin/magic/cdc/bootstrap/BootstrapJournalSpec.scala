@@ -1,4 +1,6 @@
 package cn.xuyinyin.magic.cdc.bootstrap
+
+import cn.xuyinyin.magic.cdc.model._
 import org.scalatest.wordspec.AnyWordSpec
 import org.scalatest.matchers.should.Matchers
 import org.apache.pekko.actor.testkit.typed.scaladsl.ActorTestKit
@@ -34,7 +36,7 @@ pekko.persistence.snapshot-store.local.dir="target/bootstrap-receipt-binding-sna
         val evidence = Await.result(a.persistedRecoveryReceipt(), 10.seconds).get
         evidence.persistenceId shouldBe "bootstrap-v1-" + id; evidence.receiptDigest shouldBe digest; evidence.permitId shouldBe "permit"
         evidence.phase shouldBe "RECOVERY_PENDING"
-        intercept[cn.xuyinyin.magic.cdc.recovery.CdcExecutionException](Await.result(a.update(_.copy(recoveryReceiptDigest = None)), 10.seconds))
+        intercept[cn.xuyinyin.magic.cdc.model.CdcExecutionException](Await.result(a.update(_.copy(recoveryReceiptDigest = None)), 10.seconds))
         kit.stop(first)
         val b = new BootstrapJournalAccess(actor()); Await.result(b.persistedRecoveryReceipt(), 10.seconds).get.receiptDigest shouldBe digest
         Await.result(b.cancel(), 10.seconds).phase shouldBe "RECOVERY_PENDING"
@@ -71,7 +73,7 @@ pekko.persistence.snapshot-store.local.dir="target/bootstrap-permit-binding-snap
         Await.result(access.resumePendingB(paused.revision, "execution", "sealed", "permit-1"), 10.seconds) shouldBe "ACCEPTED"
         val accepted = Await.result(access.read(), 10.seconds)
         binding(accepted) shouldBe Some("permit-1")
-        val tampered = intercept[cn.xuyinyin.magic.cdc.recovery.CdcExecutionException] {
+        val tampered = intercept[cn.xuyinyin.magic.cdc.model.CdcExecutionException] {
           Await.result(access.update(_.copy(recoveryPermit = None)), 10.seconds)
         }
         tampered.failure.code shouldBe "checkpoint_rejected"
@@ -129,16 +131,16 @@ pekko.persistence.snapshot-store.local.dir="target/bootstrap-journal-snapshots""
       implicit val scheduler: org.apache.pekko.actor.typed.Scheduler = kit.system.scheduler
       try {
         val ref = kit.spawn(BootstrapJournal("unit-" + System.nanoTime())); val access = new BootstrapJournalAccess(ref)
-        val e = intercept[cn.xuyinyin.magic.cdc.recovery.CdcExecutionException](Await.result(access.update(_.copy(phase = "STREAMING")), 10.seconds))
+        val e = intercept[cn.xuyinyin.magic.cdc.model.CdcExecutionException](Await.result(access.update(_.copy(phase = "STREAMING")), 10.seconds))
         e.failure.code shouldBe "checkpoint_rejected"
         Await.result(access.read(), 10.seconds).recoveryAttempts shouldBe 0
         Await.result(access.update(_.copy(phase = "SCANNING", definition = "sealed", executionId = "execution")), 10.seconds)
         Await.result(access.update(_.copy(recoveryAttempts = 2)), 10.seconds)
-        intercept[cn.xuyinyin.magic.cdc.recovery.CdcExecutionException](Await.result(access.update(_.copy(recoveryAttempts = 0)), 10.seconds))
+        intercept[cn.xuyinyin.magic.cdc.model.CdcExecutionException](Await.result(access.update(_.copy(recoveryAttempts = 0)), 10.seconds))
         Await.result(access.cancel(), 10.seconds).phase shouldBe "CANCELING"
         Await.result(access.update(_.copy(phase = "SCANNING")), 10.seconds).phase shouldBe "CANCELING"
         Await.result(access.update(_.copy(phase = "CANCELED")), 10.seconds).phase shouldBe "CANCELED"
-        intercept[cn.xuyinyin.magic.cdc.recovery.CdcExecutionException](Await.result(access.update(_.copy(phase = "STREAMING")), 10.seconds))
+        intercept[cn.xuyinyin.magic.cdc.model.CdcExecutionException](Await.result(access.update(_.copy(phase = "STREAMING")), 10.seconds))
       } finally kit.shutdownTestKit()
     }
     "allow a slow durable validation to finish within the recovery ask budget" in {

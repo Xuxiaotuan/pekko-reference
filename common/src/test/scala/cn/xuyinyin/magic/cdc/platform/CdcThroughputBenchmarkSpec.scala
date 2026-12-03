@@ -1,9 +1,9 @@
 package cn.xuyinyin.magic.cdc.platform
 
 import cn.xuyinyin.magic.cdc.bootstrap.BootstrapJdbc
-import cn.xuyinyin.magic.cdc.checkpoint.{BatchCheckpoint, BatchCommitResult, Committed, SourceCursor}
+import cn.xuyinyin.magic.cdc.model.{BatchCheckpoint, BatchCommitResult, Committed, SourceCursor}
 import cn.xuyinyin.magic.cdc.stream.{TableCdcGraph, TableGraphCapture, TableGraphJournal, TableGraphSettings, TableGraphSink}
-import cn.xuyinyin.magic.connectors.mysql.source.capture._
+import cn.xuyinyin.magic.cdc.capture._
 import org.apache.pekko.{Done, NotUsed}
 import org.apache.pekko.actor.typed.ActorSystem
 import org.apache.pekko.actor.typed.scaladsl.Behaviors

@@ -1,6 +1,6 @@
 package cn.xuyinyin.magic.cdc.stream
 
-import cn.xuyinyin.magic.common.CborSerializable
+import cn.xuyinyin.magic.cdc.model.CborSerializable
 import org.apache.pekko.Done
 import org.apache.pekko.actor.typed.{ActorRef, Behavior}
 import org.apache.pekko.actor.typed.scaladsl.{ActorContext, Behaviors, TimerScheduler}
@@ -30,12 +30,19 @@ object TablePhase {
  */
 object TableActor {
   sealed trait Command extends CborSerializable
+
   final case class Start(replyTo: ActorRef[Reply])                                           extends Command
+
   final case class StartRecovered(replyTo: ActorRef[Reply])                                  extends Command
+
   final case class Stop(replyTo: ActorRef[Reply])                                            extends Command
+
   final case class Status(replyTo: ActorRef[Reply])                                          extends Command
+
   final case class GetPhase(replyTo: ActorRef[PhaseReply])                                   extends Command
+
   final case class Pause(reason: String, replyTo: ActorRef[Reply])                           extends Command
+
   final case class Resume(replyTo: ActorRef[Reply])                                          extends Command
   case object Passivate                                                                      extends Command
 
@@ -43,16 +50,24 @@ object TableActor {
   case object Started                                                   extends Reply
   case object Stopped                                                   extends Reply
   final case class Running(value: Boolean)                              extends Reply
+
   final case class PausedReply(reason: String)                          extends Reply
+
   final case class Failed(error: String)                                extends Reply
+
   final case class PhaseReply(phase: TablePhase, reason: Option[String]) extends Reply
 
   // Internal async completion messages delivered via context.pipeToSelf
   final private case class RecoveryStarted(materialized: TableGraphMaterialized, replyTo: ActorRef[Reply]) extends Command
+
   final private case class RecoveryFailed(replyTo: ActorRef[Reply], error: String)                         extends Command
+
   final private case class StreamCompleted(result: Either[String, Done])                                   extends Command
+
   final private case class StopCompleted(replyTo: Option[ActorRef[Reply]], terminate: Boolean)             extends Command
+
   final private case class PhaseAdvanced(next: TablePhase, replyTo: Option[ActorRef[Reply]])               extends Command
+
   final private case class PhaseFailed(reason: String, replyTo: Option[ActorRef[Reply]])                   extends Command
   private case object IdleTimeout                                                                          extends Command
   private case object IdleTimerKey

@@ -1,7 +1,9 @@
 package cn.xuyinyin.magic.cdc.bootstrap
 
-import cn.xuyinyin.magic.connectors.mysql.source.{MySQLCdcSourceConfig, MySQLCdcStateConfig}
-import cn.xuyinyin.magic.connectors.mysql.source.capture._
+import cn.xuyinyin.magic.cdc.model._
+
+import cn.xuyinyin.magic.cdc.capture.{MySQLCdcSourceConfig, MySQLCdcStateConfig}
+import cn.xuyinyin.magic.cdc.capture._
 import com.typesafe.config.ConfigFactory
 import org.apache.pekko.actor.testkit.typed.scaladsl.ActorTestKit
 import org.scalatest.wordspec.AnyWordSpec
@@ -76,7 +78,7 @@ pekko.persistence.snapshot-store.local.dir="target/bootstrap-step-snapshots"""")
       new BootstrapTarget(() => forbidden(), "target_rows", codec, "step-unit"),
       access,
       new BootstrapSnapshot(() => forbidden(), "rows", codec, 32, 1048576),
-      new cn.xuyinyin.magic.cdc.CdcReplaySink {
+      new cn.xuyinyin.magic.cdc.model.CdcReplaySink {
         def commitBatch(
             subscriptionId: String,
             executionId: String,

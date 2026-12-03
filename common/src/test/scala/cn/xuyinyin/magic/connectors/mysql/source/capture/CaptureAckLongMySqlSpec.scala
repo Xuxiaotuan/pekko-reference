@@ -1,6 +1,6 @@
 package cn.xuyinyin.magic.workflow.integration
 
-import cn.xuyinyin.magic.connectors.mysql.source.capture._
+import cn.xuyinyin.magic.cdc.capture._
 import cn.xuyinyin.magic.tags.ExternalIntegration
 import java.io.File
 import java.net.URLClassLoader

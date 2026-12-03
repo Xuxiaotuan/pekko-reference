@@ -1,6 +1,6 @@
 package cn.xuyinyin.magic.cdc.bootstrap
 
-import cn.xuyinyin.magic.cdc.MySQLCdcGroup
+import cn.xuyinyin.magic.cdc.model.MySQLCdcGroup
 import java.sql.Connection
 import spray.json._
 
@@ -9,9 +9,12 @@ final class BootstrapTarget(open: () => Connection, val table: String, codec: Bo
   require(table.matches("[A-Za-z_][A-Za-z0-9_]*"))
   private val jdbc = new BootstrapJdbc(open)
   import jdbc._
+
   private def canonical(v: JsValue) = MySQLCdcGroup.canonical(v)
+
   private def hash(s: String)       = MySQLCdcGroup.hash(s)
   private val targetKey             = hash(table)
+
   def claim(): Unit = {
     connection { c =>
       Vector(
@@ -38,14 +41,16 @@ final class BootstrapTarget(open: () => Connection, val table: String, codec: Bo
         query(c, "SELECT COUNT(*) AS n FROM information_schema.triggers WHERE event_object_schema=DATABASE() AND event_object_table=?", table).head(
           "n") == "0",
         "bootstrap v1 forbids target business triggers")
-      val keys = c.getMetaData.getImportedKeys(c.getCatalog, null, table);
+      val keys = c.getMetaData.getImportedKeys(c.getCatalog, null, table)
       try require(!keys.next(), "bootstrap v1 forbids target foreign keys")
       finally keys.close()
-      val rs = c.getMetaData.getPrimaryKeys(c.getCatalog, null, table); val names = Vector.newBuilder[String]
+      val rs = c.getMetaData.getPrimaryKeys(c.getCatalog, null, table)
+      val names = Vector.newBuilder[String]
       try { while (rs.next()) names += rs.getString("COLUMN_NAME") }
       finally rs.close()
       require(names.result() == Vector(codec.primaryKey), "bootstrap target key mismatch")
-      val metadata = c.getMetaData.getColumns(c.getCatalog, null, table, null); val cols = Vector.newBuilder[(String, Int)]
+      val metadata = c.getMetaData.getColumns(c.getCatalog, null, table, null)
+      val cols = Vector.newBuilder[(String, Int)]
       try {
         while (metadata.next())
           if (metadata.getString("TABLE_NAME") == table) cols += metadata.getString("COLUMN_NAME") -> metadata.getInt("DATA_TYPE")
@@ -57,7 +62,7 @@ final class BootstrapTarget(open: () => Connection, val table: String, codec: Bo
           f("jdbcType").asInstanceOf[JsNumber].value.toInt,
           f.get("typeName").collect { case JsString(v) => v }.getOrElse(""))
       }
-      require(BootstrapSchemaCompatibility.columnsCompatible(expected, cols.result()), "bootstrap target columns differ from source");
+      require(BootstrapSchemaCompatibility.columnsCompatible(expected, cols.result()), "bootstrap target columns differ from source")
       codec.validateTable(c, table)
     }
     transaction { c =>
@@ -69,6 +74,7 @@ final class BootstrapTarget(open: () => Connection, val table: String, codec: Bo
       if (inserted) require(query(c, s"SELECT COUNT(*) AS n FROM `$table`").head("n") == "0", "bootstrap requires an initially empty target")
     }
   }
+
   private def payload(window: String, index: Int, manifest: String, rows: Vector[JsObject]): String = canonical(
     JsObject(
       "version"  -> JsNumber(1),
@@ -78,6 +84,7 @@ final class BootstrapTarget(open: () => Connection, val table: String, codec: Bo
       "page"     -> JsNumber(index),
       "manifest" -> JsString(hash(manifest)),
       "rows"     -> JsArray(rows)))
+
   private def receipt(c: Connection, operation: String, proof: String)(effect: => Unit): Boolean = {
     query(c, "SELECT bootstrap_id,table_name,schema_id FROM pekko_bootstrap_targets WHERE target_key=? FOR UPDATE", targetKey).headOption match {
       case Some(r) =>
@@ -85,16 +92,21 @@ final class BootstrapTarget(open: () => Connection, val table: String, codec: Bo
       case None => throw new IllegalArgumentException("target not claimed")
     }
     query(c, "SELECT payload,digest FROM pekko_bootstrap_receipts WHERE bootstrap_id=? AND operation_id=?", id, operation).headOption match {
-      case Some(r) => require(r("payload") == proof && r("digest") == hash(proof), "bootstrap target receipt conflict"); false
-      case None    => effect; update(c, "INSERT INTO pekko_bootstrap_receipts VALUES(?,?,?,?)", id, operation, proof, hash(proof)); true
+      case Some(r) => require(r("payload") == proof && r("digest") == hash(proof), "bootstrap target receipt conflict")
+      false
+      case None    => effect
+      update(c, "INSERT INTO pekko_bootstrap_receipts VALUES(?,?,?,?)", id, operation, proof, hash(proof))
+      true
     }
   }
+
   def applyPage(window: String, index: Int, manifest: String, rows: Vector[JsObject]): Boolean = transaction { c =>
     val names = codec.columns.map(x => s"`${x._1}`")
     receipt(c, window + ":" + index, payload(window, index, manifest, rows)) {
       val sql = s"INSERT INTO `$table` (${names
           .mkString(",")}) VALUES (${names.map(_ => "?").mkString(",")}) ON DUPLICATE KEY UPDATE ${names.map(n => s"$n=VALUES($n)").mkString(",")}"
-      val q = c.prepareStatement(sql); q.setQueryTimeout(30)
+      val q = c.prepareStatement(sql)
+      q.setQueryTimeout(30)
       try rows.foreach { row => codec.bind(q, row); q.executeUpdate() }
       finally q.close()
     }
@@ -106,23 +118,30 @@ final class BootstrapTarget(open: () => Connection, val table: String, codec: Bo
     receipt(c, "RESET:" + epoch, proof) { update(c, s"DELETE FROM `$table`") }
     ()
   }
+
   def verifyPage(window: String, index: Int, manifest: String, rows: Vector[JsObject]): Unit = connection { c =>
     val expected = payload(window, index, manifest, rows)
     val r = query(c, "SELECT payload,digest FROM pekko_bootstrap_receipts WHERE bootstrap_id=? AND operation_id=?", id, window + ":" + index).head
     require(r("payload") == expected && r("digest") == hash(expected), "bootstrap target proof missing/corrupted")
   }
+
   def activate(proof: String): Unit = transaction(c => { receipt(c, "ACTIVATE", proof)(()); () })
+
   def activation: Option[String] = connection(c =>
     query(c, "SELECT payload,digest FROM pekko_bootstrap_receipts WHERE bootstrap_id=? AND operation_id='ACTIVATE'", id).headOption.map { r =>
-      require(hash(r("payload")) == r("digest")); r("payload")
+      require(hash(r("payload")) == r("digest"))
+      r("payload")
     })
+
   def verifyGroup(group: String, identity: String): Unit = connection { c =>
-    val g = group.parseJson.asJsObject; val gid = g.fields("groupId").asInstanceOf[JsString].value
+    val g = group.parseJson.asJsObject
+    val gid = g.fields("groupId").asInstanceOf[JsString].value
     val r = query(c, "SELECT evidence FROM pekko_sync_cdc_group_ledger WHERE group_id=?", gid).head
     require(
       r("evidence") == canonical(JsObject("identity" -> identity.parseJson, "targetTable" -> JsString(table), "group" -> g)),
       "replay target group proof missing/conflicting")
   }
+
   def evidence: JsArray = connection(c =>
     JsArray(query(c, "SELECT * FROM pekko_bootstrap_receipts WHERE bootstrap_id=? ORDER BY operation_id", id).map(r =>
       JsObject(r.map { case (k, v) => k -> JsString(v) }))))

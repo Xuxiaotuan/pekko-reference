@@ -1,5 +1,7 @@
 package cn.xuyinyin.magic.cdc.savepoint
 
+import cn.xuyinyin.magic.cdc.platform._
+
 import cn.xuyinyin.magic.testkit.STSpec
 import cn.xuyinyin.magic.cdc.platform.{CdcPlatformLimits, CdcTaskRequest, CdcTaskStore}
 import java.sql.DriverManager

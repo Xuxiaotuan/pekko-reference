@@ -1,5 +1,5 @@
 /* Pekko CDC runtime: Source, snapshot, Journal, checkpoint, guardian and HTTP.
- * Production main: cn.xuyinyin.magic.cdc.runtime.CdcRuntimeMain; Scala 2.13 / Java 17.
+ * Production main: cn.xuyinyin.magic.cdc.stream.CdcRuntimeMain; Scala 2.13 / Java 17.
  * Historical Actor/CDC/CRDT examples live in Test and are excluded from release JARs.
  * Commands: runServer, testAll, dockerBuild, checkDeps.
  */
@@ -157,7 +157,7 @@ lazy val cdcCommon = Project(id = "pekko-server", base = file("common"))
       // ================================
       // The distributable is CDC-only. The runtime entry is explicit and
       // legacy Workflow launchers are not part of the production image.
-      Compile / mainClass := Some("cn.xuyinyin.magic.cdc.runtime.CdcRuntimeMain"),
+      Compile / mainClass := Some("cn.xuyinyin.magic.cdc.stream.CdcRuntimeMain"),
 
       // ================================
       // Universal JVM memory defaults
@@ -324,7 +324,7 @@ lazy val root = (project in file("."))
     // ================================
     addCommandAlias("runServer", "pekko-server/run"),
     addCommandAlias("runCdcRuntime", "pekko-server/run"),
-    addCommandAlias("runCdcStandalone", "pekko-server/runMain cn.xuyinyin.magic.cdc.runtime.CdcRuntimeMain"),
+    addCommandAlias("runCdcStandalone", "pekko-server/runMain cn.xuyinyin.magic.cdc.stream.CdcRuntimeMain"),
     addCommandAlias("runCdcCapture", "pekko-cdc-capture/run"),
     addCommandAlias("runCdcWorker", "pekko-cdc-worker/run"),
     addCommandAlias("testAll", "test"),

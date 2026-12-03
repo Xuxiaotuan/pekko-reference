@@ -1,8 +1,8 @@
 package cn.xuyinyin.magic.cdc.platform
 
-import cn.xuyinyin.magic.cdc.MySQLCdcGroup
+import cn.xuyinyin.magic.cdc.model.MySQLCdcGroup
 import cn.xuyinyin.magic.cdc.bootstrap.{BootstrapJdbc, BootstrapJournal}
-import cn.xuyinyin.magic.connectors.mysql.source.capture._
+import cn.xuyinyin.magic.cdc.capture._
 import java.sql.Connection
 import org.apache.pekko.actor.typed.ActorSystem
 import org.apache.pekko.serialization.SerializationExtension
@@ -18,24 +18,27 @@ private[cdc] object CdcGcNamespace {
       finally ddl.close()
     def tableExists(name: String): Boolean = {
       val q = c.prepareStatement("SELECT 1 FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name=? LIMIT 1")
-      q.setQueryTimeout(30); q.setString(1, name)
+      q.setQueryTimeout(30)
+      q.setString(1, name)
       try {
-        val r = q.executeQuery();
+        val r = q.executeQuery()
         try r.next()
         finally r.close()
       } finally q.close()
     }
     def indexExists(name: String): Boolean = {
       val q = c.prepareStatement("SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE() AND index_name=? LIMIT 1")
-      q.setQueryTimeout(30); q.setString(1, name)
+      q.setQueryTimeout(30)
+      q.setString(1, name)
       try {
-        val r = q.executeQuery();
+        val r = q.executeQuery()
         try r.next()
         finally r.close()
       } finally q.close()
     }
     def exec(sql: String): Unit = {
-      val q = c.createStatement(); q.setQueryTimeout(30);
+      val q = c.createStatement()
+      q.setQueryTimeout(30)
       try q.executeUpdate(sql)
       finally q.close()
     }
@@ -46,6 +49,7 @@ private[cdc] object CdcGcNamespace {
     exec(
       "CREATE TABLE IF NOT EXISTS pekko_capture_gc_namespace_v1(capture_id VARCHAR(64) PRIMARY KEY,config_json LONGTEXT NOT NULL,config_digest CHAR(64) NOT NULL,phase VARCHAR(24) NOT NULL,owner_attempt VARCHAR(128) NOT NULL,inventory_root CHAR(64) NOT NULL,inventory_count BIGINT NOT NULL,reason VARCHAR(128) NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin")
   }
+
   def configuration(store: MySQLCaptureStore, g: CdcGcSettings, captures: Set[String]): String = {
     val (uuid, db) = store.location
     MySQLCdcGroup.canonical(
@@ -105,6 +109,7 @@ private[cdc] object CdcGcNamespace {
       require(protectedPrivileges.subsetOf(Set("SELECT")), "GC namespace Journal, target evidence or permit is mutable by a producer")
     }
   }
+
   def load(c: Connection, store: MySQLCaptureStore, g: CdcGcSettings, captures: Set[String]): CaptureGcNamespace.Permit = {
     CaptureGcNamespace.load(c, store.captureId, configuration(store, g, captures))
   }
@@ -119,12 +124,15 @@ private[cdc] object CdcGcNamespace {
       system: ActorSystem[_],
       stop: () => Boolean,
       observe: (String, JsObject) => Unit = (_, _) => ()): CaptureGcNamespace.Permit = {
-    val jdbc = new BootstrapJdbc(open); import jdbc._
-    val body = configuration(store, g, captures); val db = store.location._2
+    val jdbc = new BootstrapJdbc(open)
+    import jdbc._
+    val body = configuration(store, g, captures)
+    val db = store.location._2
     connection { c => initialize(c); accounts(c, g, db, jdbc) }
     val ready = connection(c => query(c, "SELECT * FROM pekko_capture_gc_namespace_v1 WHERE capture_id=?", store.captureId).headOption)
     require(ready.exists(_("phase") == "COMPLETE") || g.enableLegacy, "old namespace requires explicit enable-legacy")
-    val lease = open(); var acquired = false
+    val lease = open()
+    var acquired = false
     try {
       acquired = query(lease, "SELECT GET_LOCK(?,0) AS acquired", "pekko_capture_" + store.captureId).head("acquired") == "1"
       require(acquired, "old Reader still owns namespace")
@@ -164,10 +172,12 @@ private[cdc] object CdcGcNamespace {
           owner)
         update(c, "UPDATE pekko_capture_gc_state_v1 SET barrier_status='GC_ENABLING' WHERE capture_id=?", store.captureId)
         val serialization = SerializationExtension(system.classicSystem)
-        var root          = ""; var count = 0
+        var root          = ""
+        var count = 0
         def record(s: String): Unit = {
-          count += 1; require(count <= g.inventoryLimit && !stop(), "GC inventory budget exhausted or stopping");
-          root = MySQLCdcGroup.hash(root + "|" + s);
+          count += 1
+          require(count <= g.inventoryLimit && !stop(), "GC inventory budget exhausted or stopping")
+          root = MySQLCdcGroup.hash(root + "|" + s)
           observe("GC_NAMESPACE_ITEM", JsObject("captureId" -> JsString(store.captureId), "count" -> JsNumber(count)))
         }
         def task(id: String): Map[String, String] = {
@@ -178,7 +188,8 @@ private[cdc] object CdcGcNamespace {
         def pin(id: String, kind: String): Unit = {
           update(c, "INSERT IGNORE INTO pekko_capture_gc_pins_v1 VALUES(?,?,?,1,0)", store.captureId, id, kind)
         }
-        var cursor = ""; var more = true
+        var cursor = ""
+        var more = true
         while (more) {
           val page = query(
             c,
@@ -187,15 +198,18 @@ private[cdc] object CdcGcNamespace {
             cursor,
             g.pageSize)
           page.foreach { r =>
-            val t = task(r("request_id"));
+            val t = task(r("request_id"))
             require(
               t("capture_id") == store.captureId && t("table_name") == r("table_name") && t("generation") == r("generation"),
               "subscription registry definition mismatch")
-            record(r("request_id") + "|" + r("schema_id")); pin("subscription:" + r("request_id"), "RECOVERY")
+            record(r("request_id") + "|" + r("schema_id"))
+            pin("subscription:" + r("request_id"), "RECOVERY")
           }
-          more = page.nonEmpty; if (more) cursor = page.last("request_id")
+          more = page.nonEmpty
+          if (more) cursor = page.last("request_id")
         }
-        cursor = ""; more = true
+        cursor = ""
+        more = true
         while (more) {
           val page = query(
             c,
@@ -204,16 +218,19 @@ private[cdc] object CdcGcNamespace {
             cursor,
             g.pageSize)
           page.foreach { r =>
-            val t = task(r("subscription_id"));
+            val t = task(r("subscription_id"))
             require(
               r("consumer_kind") == "BOOTSTRAP" && r("source_node") == "bootstrap" &&
                 r("consumer_id") == CaptureConsumerIdentity.bootstrap(store.captureId, r("subscription_id"), t("generation")),
               "unsupported consumer protocol")
-            record(r("consumer_id")); pin("consumer:" + r("consumer_id"), "CONSUMER")
+            record(r("consumer_id"))
+            pin("consumer:" + r("consumer_id"), "CONSUMER")
           }
-          more = page.nonEmpty; if (more) cursor = page.last("consumer_id")
+          more = page.nonEmpty
+          if (more) cursor = page.last("consumer_id")
         }
-        cursor = ""; more = true
+        cursor = ""
+        more = true
         while (more) {
           val page = query(
             c,
@@ -225,7 +242,8 @@ private[cdc] object CdcGcNamespace {
             val prefix = "bootstrap-v1-" + store.captureId + "-"
             require(captures.exists(x => cursor.startsWith("bootstrap-v1-" + x + "-")), "unsupported foreign Journal in namespace")
             if (cursor.startsWith(prefix)) {
-              val id = cursor.stripPrefix(prefix); val t = task(id)
+              val id = cursor.stripPrefix(prefix)
+              val t = task(id)
               val e  = query(c, "SELECT * FROM event_journal WHERE persistence_id=? ORDER BY sequence_number DESC LIMIT 1 FOR SHARE", cursor).head
               require(Set("0", "false")(e("deleted").toLowerCase), "latest Journal is deleted")
               val bytes = java.util.HexFormat

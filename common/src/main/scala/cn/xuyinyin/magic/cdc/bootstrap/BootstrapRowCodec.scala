@@ -1,6 +1,6 @@
 package cn.xuyinyin.magic.cdc.bootstrap
 
-import cn.xuyinyin.magic.cdc.MySQLCdcGroup
+import cn.xuyinyin.magic.cdc.model.MySQLCdcGroup
 import java.sql.{PreparedStatement, ResultSet, Types}
 import java.time.LocalDateTime
 import spray.json._
@@ -19,7 +19,8 @@ final class BootstrapRowCodec(val schema: String) {
     .asInstanceOf[JsArray]
     .elements
     .map { x =>
-      val f = x.asJsObject.fields; f("name").asInstanceOf[JsString].value -> f("jdbcType").asInstanceOf[JsNumber].value.toInt
+      val f = x.asJsObject.fields
+      f("name").asInstanceOf[JsString].value -> f("jdbcType").asInstanceOf[JsNumber].value.toInt
     }
     .toVector
   val primaryKey = fields("primaryKeyColumnNames").asInstanceOf[JsArray].elements match {
@@ -36,6 +37,7 @@ final class BootstrapRowCodec(val schema: String) {
     },
     "unsupported bootstrap schema type")
   val schemaId = MySQLCdcGroup.hash(MySQLCdcGroup.canonical(schema.parseJson))
+
   def validateTable(c: java.sql.Connection, table: String): Unit = {
     val jdbc = new BootstrapJdbc(() => throw new IllegalStateException("existing connection only"))
     val actual = jdbc.query(
@@ -44,7 +46,8 @@ final class BootstrapRowCodec(val schema: String) {
       table)
     require(actual.map(_("name")) == columns.map(_._1), "bootstrap columns changed")
     descriptors.zip(actual).foreach { case (d, a) =>
-      val f = d.fields; val t = f("jdbcType").asInstanceOf[JsNumber].value.toInt
+      val f = d.fields
+      val t = f("jdbcType").asInstanceOf[JsNumber].value.toInt
       def matches(field: String, value: String): Unit =
         f.get(field).filter(_ != JsNull).foreach(x => require(x.toString == value, "bootstrap column " + field + " differs"))
       f.get("optional").foreach(v => require(v == JsBoolean(a("nullable") == "YES"), "bootstrap nullability differs"))
@@ -52,18 +55,20 @@ final class BootstrapRowCodec(val schema: String) {
         !a("type_value").toUpperCase(java.util.Locale.ROOT).contains("UNSIGNED") && !a("extra_value").contains("GENERATED"),
         "bootstrap unsupported physical column")
       if (strings(t)) {
-        matches("length", a("chars"));
+        matches("length", a("chars"))
         f.get("charsetName").filter(_ != JsNull).foreach(v => require(v == JsString(a("charset_value")), "bootstrap charset differs"))
       }
       if (t == Types.DECIMAL || t == Types.NUMERIC) { matches("length", a("precision_value")); matches("scale", a("scale_value")) }
       if (t == Types.TIMESTAMP) {
         require(
           f.get("typeName").forall(_ == JsString("DATETIME")) && a("type_value").takeWhile(_ != '(').equalsIgnoreCase("datetime"),
-          "bootstrap v1 supports DATETIME, not zoned TIMESTAMP"); matches("length", a("temporal_precision"))
+          "bootstrap v1 supports DATETIME, not zoned TIMESTAMP")
+          matches("length", a("temporal_precision"))
       }
       if (t == Types.BIT) require(a("type_value") == "bit(1)", "bootstrap supports BIT(1) only")
     }
   }
+
   def read(r: ResultSet): JsObject = JsObject(columns.zipWithIndex.map { case ((n, t), i) =>
     val value: JsValue =
       if (r.getObject(i + 1) == null) JsNull
@@ -77,6 +82,7 @@ final class BootstrapRowCodec(val schema: String) {
         }
     n -> value
   }.toMap)
+
   def bind(q: PreparedStatement, row: JsObject): Unit = {
     require(row.fields.keySet == columns.map(_._1).toSet, "bootstrap image must contain every sealed column")
     columns.zipWithIndex.foreach { case ((name, t), i) =>
@@ -84,8 +90,11 @@ final class BootstrapRowCodec(val schema: String) {
         case JsNull => q.setNull(i + 1, t)
         case value if integers(t) =>
           val n = BigDecimal(value match {
-            case JsNumber(v) => v.toString; case JsString(v) => v; case _ => throw new IllegalArgumentException("invalid integral value")
-          }); q.setBigDecimal(i + 1, n.bigDecimal)
+            case JsNumber(v) => v.toString
+            case JsString(v) => v
+            case _ => throw new IllegalArgumentException("invalid integral value")
+          })
+          q.setBigDecimal(i + 1, n.bigDecimal)
         case JsString(s) if strings(t)                               => q.setString(i + 1, s)
         case JsString(s) if t == Types.DECIMAL || t == Types.NUMERIC => q.setBigDecimal(i + 1, new java.math.BigDecimal(s))
         case JsString(s) if t == Types.TIMESTAMP                     => q.setObject(i + 1, LocalDateTime.parse(s))

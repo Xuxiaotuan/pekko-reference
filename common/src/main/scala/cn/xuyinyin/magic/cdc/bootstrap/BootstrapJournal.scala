@@ -1,7 +1,7 @@
 package cn.xuyinyin.magic.cdc.bootstrap
 
-import cn.xuyinyin.magic.cdc.recovery.{CdcExecutionException, ExecutionFailure}
-import cn.xuyinyin.magic.common.CborSerializable
+import cn.xuyinyin.magic.cdc.model.{CdcExecutionException, ExecutionFailure}
+import cn.xuyinyin.magic.cdc.model.CborSerializable
 import org.apache.pekko.actor.typed.{ActorRef, Behavior, Scheduler}
 import org.apache.pekko.actor.typed.scaladsl.Behaviors
 import org.apache.pekko.persistence.typed.PersistenceId
@@ -13,13 +13,19 @@ import scala.concurrent.duration._
 
 object BootstrapJournal {
   sealed trait Command
+
   final case class Read(reply: ActorRef[BootstrapProgress])                                                    extends Command
+
   final case class Write(expected: Long, value: BootstrapProgress, reply: ActorRef[Result])                    extends Command
+
   final case class Cancel(reply: ActorRef[BootstrapProgress])                                                  extends Command
-  final private[bootstrap] case class SealGcCheckpoint(expected: Long, proof: String, reply: ActorRef[Result]) extends Command
-  final private[bootstrap] case class ResumePendingB(expected: Long, executionId: String, definition: String, permit: String, reply: ActorRef[String])
+
+  final private[cdc] case class SealGcCheckpoint(expected: Long, proof: String, reply: ActorRef[Result]) extends Command
+
+  final private[cdc] case class ResumePendingB(expected: Long, executionId: String, definition: String, permit: String, reply: ActorRef[String])
       extends Command
-  final private[bootstrap] case class ResumePendingBWithReceipt(
+
+  final private[cdc] case class ResumePendingBWithReceipt(
       expected: Long,
       executionId: String,
       definition: String,
@@ -27,9 +33,13 @@ object BootstrapJournal {
       digest: String,
       reply: ActorRef[String])
       extends Command
-  final private[bootstrap] case class CompleteRecoveryReceipt(expected: Long, permit: String, digest: String, reply: ActorRef[String]) extends Command
-  final private[bootstrap] case class ReadPersistedRecoveryReceipt(reply: ActorRef[Option[PersistedRecoveryReceipt]])                  extends Command
-  final private[bootstrap] case class ReadPersistedProgress(reply: ActorRef[Option[PersistedProgress]])                                extends Command
+
+  final private[cdc] case class CompleteRecoveryReceipt(expected: Long, permit: String, digest: String, reply: ActorRef[String]) extends Command
+
+  final private[cdc] case class ReadPersistedRecoveryReceipt(reply: ActorRef[Option[PersistedRecoveryReceipt]])                  extends Command
+
+  final private[cdc] case class ReadPersistedProgress(reply: ActorRef[Option[PersistedProgress]])                                extends Command
+
   final private case class ResumeChecked(
       expected: Long,
       executionId: String,
@@ -38,6 +48,7 @@ object BootstrapJournal {
       accepted: Option[Boolean],
       reply: ActorRef[String])
       extends Command
+
   final private case class ResumeReceiptChecked(
       expected: Long,
       executionId: String,
@@ -47,8 +58,10 @@ object BootstrapJournal {
       accepted: Option[Boolean],
       reply: ActorRef[String])
       extends Command
+
   final private case class CompletionChecked(expected: Long, permit: String, digest: String, accepted: Option[Boolean], reply: ActorRef[String])
       extends Command
+
   final class PersistedRecoveryReceipt private[BootstrapJournal] (
       val persistenceId: String,
       val sequenceNr: Long,
@@ -57,15 +70,18 @@ object BootstrapJournal {
       val permitId: String,
       val receiptDigest: String,
       val phase: String)
+
   final class PersistedProgress private[BootstrapJournal] (val persistenceId: String, val sequenceNr: Long, val state: BootstrapProgress)
   // Receipt identity is a process-local capability, not a serialized state or a JVM constructor guarantee.
   private val issuedProgress = new java.util.WeakHashMap[PersistedProgress, java.lang.Boolean]()
   private val issuedRecovery = new java.util.WeakHashMap[PersistedRecoveryReceipt, java.lang.Boolean]()
+
   private def issueProgress(persistenceId: String, sequenceNr: Long, state: BootstrapProgress): PersistedProgress = {
     val receipt = new PersistedProgress(persistenceId, sequenceNr, state)
     issuedProgress.synchronized { issuedProgress.put(receipt, java.lang.Boolean.TRUE) }
     receipt
   }
+
   private def issueRecovery(
       persistenceId: String,
       sequenceNr: Long,
@@ -78,12 +94,17 @@ object BootstrapJournal {
     issuedRecovery.synchronized { issuedRecovery.put(receipt, java.lang.Boolean.TRUE) }
     receipt
   }
+
   private[magic] def isActorIssuedProgress(receipt: PersistedProgress): Boolean =
     receipt != null && issuedProgress.synchronized { issuedProgress.containsKey(receipt) }
+
   private[magic] def isActorIssuedRecovery(receipt: PersistedRecoveryReceipt): Boolean =
     receipt != null && issuedRecovery.synchronized { issuedRecovery.containsKey(receipt) }
+
   final case class Result(accepted: Boolean, state: BootstrapProgress)
+
   final case class Advanced(state: BootstrapProgress) extends CborSerializable
+
   def apply(
       id: String,
       validatePendingB: (String, BootstrapProgress) => Future[Boolean] = (_, _) => Future.successful(false),
@@ -193,12 +214,17 @@ final class BootstrapJournalAccess(ref: ActorRef[BootstrapJournal.Command], requ
     implicit ec: ExecutionContext,
     scheduler: Scheduler) {
   implicit private val timeout: Timeout   = requestTimeout
+
   def read(): Future[BootstrapProgress]   = ref.ask(BootstrapJournal.Read)
+
   def cancel(): Future[BootstrapProgress] = ref.ask(BootstrapJournal.Cancel)
-  private[bootstrap] def sealGcCheckpoint(expected: Long, proof: String): Future[BootstrapJournal.Result] =
+
+  private[cdc] def sealGcCheckpoint(expected: Long, proof: String): Future[BootstrapJournal.Result] =
     ref.ask(r => BootstrapJournal.SealGcCheckpoint(expected, proof, r))
+
   private[magic] def resumePendingB(expected: Long, executionId: String, definition: String, permit: String): Future[String] =
     ref.ask(r => BootstrapJournal.ResumePendingB(expected, executionId, definition, permit, r))
+
   private[magic] def resumePendingBWithReceipt(
       expected: Long,
       executionId: String,
@@ -206,12 +232,16 @@ final class BootstrapJournalAccess(ref: ActorRef[BootstrapJournal.Command], requ
       permit: String,
       digest: String): Future[String] =
     ref.ask(r => BootstrapJournal.ResumePendingBWithReceipt(expected, executionId, definition, permit, digest, r))
+
   private[magic] def persistedRecoveryReceipt(): Future[Option[BootstrapJournal.PersistedRecoveryReceipt]] =
     ref.ask(BootstrapJournal.ReadPersistedRecoveryReceipt)
+
   private[magic] def persistedProgress(): Future[Option[BootstrapJournal.PersistedProgress]] =
     ref.ask(BootstrapJournal.ReadPersistedProgress)
+
   private[magic] def completeRecoveryReceipt(expected: Long, permit: String, digest: String): Future[String] =
     ref.ask(r => BootstrapJournal.CompleteRecoveryReceipt(expected, permit, digest, r))
+
   def update(f: BootstrapProgress => BootstrapProgress): Future[BootstrapProgress] = {
     def loop(left: Int): Future[BootstrapProgress] = read().flatMap { s =>
       val proposed = f(s)

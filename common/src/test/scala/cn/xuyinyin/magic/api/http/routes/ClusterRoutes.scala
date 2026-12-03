@@ -1,5 +1,7 @@
 package cn.xuyinyin.magic.api.http.routes
 
+import cn.xuyinyin.magic.cdc.platform._
+
 import org.apache.pekko.actor.typed.ActorSystem
 import org.apache.pekko.cluster.typed.Cluster
 import org.apache.pekko.http.scaladsl.marshallers.sprayjson.SprayJsonSupport._

@@ -1,6 +1,6 @@
 package cn.xuyinyin.magic.cdc.persistence
 
-import cn.xuyinyin.magic.cdc.checkpoint.BatchCheckpoint
+import cn.xuyinyin.magic.cdc.model.BatchCheckpoint
 
 /** Process-local proof handle. Fields and constructors alone do not establish authenticity. */
 final class JournalCheckpointReceipt private[cdc] (

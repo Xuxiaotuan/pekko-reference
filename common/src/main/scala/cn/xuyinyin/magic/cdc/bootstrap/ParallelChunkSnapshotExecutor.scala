@@ -1,6 +1,6 @@
 package cn.xuyinyin.magic.cdc.bootstrap
 
-import cn.xuyinyin.magic.cdc.MySQLCdcGroup
+import cn.xuyinyin.magic.cdc.model.MySQLCdcGroup
 
 import java.util.concurrent.Semaphore
 import java.util.concurrent.atomic.AtomicBoolean

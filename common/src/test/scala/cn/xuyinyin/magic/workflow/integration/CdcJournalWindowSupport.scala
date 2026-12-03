@@ -1,6 +1,6 @@
 package cn.xuyinyin.magic.workflow.integration
 
-import cn.xuyinyin.magic.cdc.checkpoint.{BatchCheckpoint, SourceBatch}
+import cn.xuyinyin.magic.cdc.model.{BatchCheckpoint, SourceBatch}
 import spray.json._
 import java.io.{BufferedWriter, OutputStreamWriter}
 import java.nio.charset.StandardCharsets.UTF_8
