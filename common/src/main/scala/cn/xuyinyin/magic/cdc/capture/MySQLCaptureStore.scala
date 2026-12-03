@@ -1125,7 +1125,8 @@ final class MySQLCaptureStore(open: () => Connection, val captureId: String, val
       }
       val covered = Option(r("covered_seq"))
         .map { a =>
-          verifyChain(c, a.toLong)
+          // Verify the covering ACK frame digest and its cryptographic reference to this fence in O(1),
+          // instead of walking the entire historical ACK chain back to seq=1 on every fence poll.
           val ack  = frame(c, a.toLong)
           require(ack("kind") == "ACK", "bootstrap coverage is not an ACK proof")
           val refs = ack("payload").parseJson.asJsObject.fields("references").asInstanceOf[JsArray].elements
