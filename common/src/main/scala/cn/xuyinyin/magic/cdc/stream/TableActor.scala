@@ -246,6 +246,10 @@ object TableActor {
         replyTo ! Failed("table graph is initializing")
         Behaviors.same
 
+      case StartRecovered(replyTo) =>
+        replyTo ! Failed("table graph is initializing")
+        Behaviors.same
+
       case Stop(replyTo) =>
         replyTo ! Failed("table graph is initializing")
         Behaviors.same
@@ -277,6 +281,10 @@ object TableActor {
         paused(reason)
 
       case Start(replyTo) =>
+        replyTo ! Failed("table graph is catching up")
+        Behaviors.same
+
+      case StartRecovered(replyTo) =>
         replyTo ! Failed("table graph is catching up")
         Behaviors.same
 
@@ -430,6 +438,10 @@ object TableActor {
         materializeDirect(replyTo)
 
       case Start(replyTo) =>
+        replyTo ! Failed(s"table graph is paused: $reason")
+        Behaviors.same
+
+      case StartRecovered(replyTo) =>
         replyTo ! Failed(s"table graph is paused: $reason")
         Behaviors.same
 
