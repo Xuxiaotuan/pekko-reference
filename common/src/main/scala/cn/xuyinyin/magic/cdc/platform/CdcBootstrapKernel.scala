@@ -2,13 +2,14 @@ package cn.xuyinyin.magic.cdc.platform
 
 import cn.xuyinyin.magic.cdc.bootstrap._
 import cn.xuyinyin.magic.cdc.capture._
-import cn.xuyinyin.magic.cdc.stream.TableCdcGraph
+import cn.xuyinyin.magic.cdc.stream.{TableCdcGraph, TableCdcGraphRuntime}
+import org.apache.pekko.Done
 import org.apache.pekko.actor.typed.ActorSystem
 import spray.json._
 
 import java.util.concurrent.{Executors, ThreadFactory}
 import java.util.concurrent.atomic.AtomicBoolean
-import scala.concurrent.ExecutionContext
+import scala.concurrent.{ExecutionContext, Future}
 
 /**
  * Kernel factory assembling per-table `TableCdcGraph` sessions and capture log access.
@@ -23,6 +24,7 @@ final class CdcBootstrapKernel(
     engineFactory: DebeziumEngineFactory = DebeziumEngineFactory.real,
     private[cdc] val captureEnabled: Boolean = true) {
 
+  private val logger   = org.slf4j.LoggerFactory.getLogger(getClass)
   private val stopping = new AtomicBoolean()
 
   private val graphBlockingExecutor = Executors.newFixedThreadPool(
@@ -53,6 +55,70 @@ final class CdcBootstrapKernel(
     val session = tableSessionFactory.create(task, taskId, "TAIL", captureRegistry.handle(task.captureId), _ => ())
     session.graph.tailGraph.getOrElse(throw new IllegalStateException(s"TableCdcGraph unavailable for task=$taskId"))
   }
+
+  /**
+   * Drives a table's BootstrapRunner (`B -> LOW/HIGH snapshot windows -> F finite replay -> ACTIVATING -> STREAMING`)
+   * on the dedicated blocking executor pool before handing off to the materialized `TableCdcGraph` tail stream.
+   */
+  def runBootstrapUntilStreaming(
+      task: CdcTaskRequest,
+      taskId: String,
+      onPhase: (String, Option[String]) => Unit = (_, _) => ()): Future[Done] = Future {
+    val handle = captureRegistry.handle(task.captureId)
+    // Wait up to 30s for pekko-cdc-capture to discover schema and register subscription B
+    val schemaDeadline = System.nanoTime() + 30000000000L
+    while (!stopping.get() && handle.store.schema(task.table).isEmpty && System.nanoTime() < schemaDeadline) {
+      Thread.sleep(250L)
+    }
+    val session = tableSessionFactory.create(task, taskId, "SNAPSHOT", handle, _ => ())
+    val runtime: TableCdcGraphRuntime = session.graph
+    var current = runtime.state
+    if (current.phase == "STREAMING") {
+      logger.info("Bootstrap already STREAMING taskId={} table={} target={} deltaAfter={}", taskId.take(12), task.table, task.targetTable, Long.box(current.deltaAfter))
+      onPhase("STREAMING", None)
+      Done
+    } else {
+      logger.info("Bootstrap starting taskId={} table={} target={} initialPhase={}", taskId.take(12), task.table, task.targetTable, current.phase)
+      var continuation: Option[BootstrapProgress] = None
+      var lastPhase = current.phase
+      while (!stopping.get() && current.phase != "STREAMING" && current.phase != "PAUSED" && current.phase != "CANCELED") {
+        val result = runtime.step(() => stopping.get(), continuation)
+        current = result.progress
+        if (result.releaseConfirmed) continuation = Some(current)
+        if (current.phase != lastPhase) {
+          logger.info(
+            "Bootstrap phase transition taskId={} table={} {} -> {} windowIndex={} deltaAfter={}",
+            taskId.take(12),
+            task.table,
+            lastPhase,
+            current.phase,
+            Long.box(current.index),
+            Long.box(current.deltaAfter))
+          lastPhase = current.phase
+          onPhase(current.phase, current.failure)
+        }
+        if (!result.didWork && current.phase != "STREAMING" && current.phase != "PAUSED" && current.phase != "CANCELED") {
+          Thread.sleep(math.max(50L, math.min(result.nextDelayMillis, 250L)))
+        }
+      }
+      if (current.phase == "STREAMING") {
+        logger.info(
+          "Bootstrap completed -> STREAMING taskId={} table={} target={} windows={} deltaAfter={}",
+          taskId.take(12),
+          task.table,
+          task.targetTable,
+          Long.box(current.index),
+          Long.box(current.deltaAfter))
+        onPhase("STREAMING", None)
+        Done
+      } else {
+        val reason = current.failure.getOrElse(s"bootstrap ended in phase=${current.phase}")
+        logger.warn("Bootstrap halted taskId={} table={} phase={} reason={}", taskId.take(12), task.table, current.phase, reason)
+        onPhase(current.phase, Some(reason))
+        throw new IllegalStateException(s"bootstrap halted in phase=${current.phase}: $reason")
+      }
+    }
+  }(graphBlockingEc)
 
   def requestStop(): Unit = {
     stopping.set(true)

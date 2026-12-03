@@ -72,8 +72,13 @@ object CdcRuntime {
       val openControl = () =>
         DriverManager.getConnection(CdcJdbc.withTimeouts(state.jdbcUrl), state.username, state.password)
 
-      val store   = new CdcTaskStore(openControl, settings.limits, requireCaptureReadiness = true)
-      val kernel  = new CdcBootstrapKernel(settings, system, captureEnabled = false)
+      val store = new CdcTaskStore(openControl, settings.limits, requireCaptureReadiness = true)
+      val observe: (String, spray.json.JsObject) => Unit = {
+        case (kind, data) if Set("WINDOW_REGISTERED", "BASELINE_T", "WINDOW_COMPLETE", "F_READY", "REPLAY_T", "ACTIVATION_T", "STREAMING", "FAILURE").contains(kind) =>
+          logger.info("CDC event={} detail={}", kind, data.compactPrint)
+        case _ => ()
+      }
+      val kernel  = new CdcBootstrapKernel(settings, system, observe = observe, captureEnabled = false)
       val service = new ShardedCdcWorkerService(system, store, kernel, settings)
 
       CoordinatedShutdown(system).addTask(CoordinatedShutdown.PhaseBeforeActorSystemTerminate, "stop-sharded-cdc-worker") { () =>

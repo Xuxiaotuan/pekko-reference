@@ -168,6 +168,24 @@ final class CdcTaskStore(
 
   private[cdc] def getRecord(id: String): Option[CdcTaskRecord] = { validateId(id); connection(c => row(c, id)) }
 
+  private[cdc] def updatePhase(
+      id: String,
+      phase: String,
+      runtimeHealth: String,
+      failureCode: Option[String],
+      now: Long): Unit = transaction { c =>
+    update(
+      c,
+      "UPDATE pekko_cdc_tasks_v1 SET phase=?,runtime_health=?,failure_code=?,observed_at=?,last_verified_at=? WHERE task_id=?",
+      phase,
+      runtimeHealth,
+      failureCode.orNull,
+      now,
+      now,
+      id)
+    ()
+  }
+
   def listAfter(after: Option[String], limit: Int): CdcTaskPage = {
     if (limit < 1 || limit > 100 || after.exists(x => !x.matches("[a-f0-9]{64}"))) throw new CdcPlatformException("INVALID_PAGE")
     connection { c =>

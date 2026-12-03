@@ -86,7 +86,14 @@ private[cdc] final class CdcTableSessionFactory(
           capture.store.projectBootstrapVerified(consumerId, id, task.generation, runner.state.definition, receipt, verifier)
         })
       implicit val materializer: org.apache.pekko.stream.Materializer = SystemMaterializer(system).materializer
-      val graph = new TableCdcGraph(capture.reader, TableGraphSettings(id, "bootstrap", id, consumerId), graphSink, graphJournal, graphBlockingEc)
+      val currentState = runner.state
+      val activeExecId = if (currentState.executionId.nonEmpty) currentState.executionId else id
+      val graph = new TableCdcGraph(
+        capture.reader,
+        TableGraphSettings(id, "bootstrap", activeExecId, consumerId, after = currentState.deltaAfter, nextBatchSequence = currentState.batchSequence),
+        graphSink,
+        graphJournal,
+        graphBlockingEc)
       CdcTableSession(TableCdcGraphRuntime.fromSnapshot(runner, Some(graph)), journal, target, pool)
     } catch {
       case e: Throwable => stopJournal(journal)

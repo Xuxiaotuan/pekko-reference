@@ -56,6 +56,18 @@ final class ShardedCdcWorkerService(
       kernel.tableGraphFor(record.definition, taskId)
     },
     idlePassivateAfter = Some(30.minutes),
+    snapshotForTable = { taskId =>
+      Some(() => {
+        val record = store.getRecord(taskId).getOrElse(throw new CdcPlatformException("NOT_FOUND"))
+        kernel.runBootstrapUntilStreaming(
+          record.definition,
+          taskId,
+          onPhase = (phase, failure) => {
+            val health = if (phase == "STREAMING") "HEALTHY" else if (phase == "PAUSED") "PAUSED" else "VERIFYING"
+            store.updatePhase(taskId, phase, health, failure, System.currentTimeMillis())
+          })
+      })
+    },
     role = Some("worker"))
 
   // ClusterSingleton reconciler: routes RUNNING non-PAUSED tasks into Cluster Sharding
@@ -72,8 +84,11 @@ final class ShardedCdcWorkerService(
               .filter(t => t.desiredState == "RUNNING" && t.phase != "PAUSED" && t.phase != "CANCELED")
               .foreach { task =>
                 val ref = TableCdcSharding.entityRef(system, task.taskId)
-                ref.ask[TableActor.Reply](replyTo => TableActor.StartRecovered(replyTo)).onComplete { res =>
-                  logger.info("Sharded TableActor StartRecovered taskId={} table={} result={}", task.taskId, task.table, res)
+                val cmd: org.apache.pekko.actor.typed.ActorRef[TableActor.Reply] => TableActor.Command =
+                  if (task.phase == "STREAMING") replyTo => TableActor.StartRecovered(replyTo)
+                  else replyTo => TableActor.Start(replyTo)
+                ref.ask[TableActor.Reply](cmd).onComplete { res =>
+                  logger.info("Sharded TableActor reconcile taskId={} table={} phase={} result={}", task.taskId.take(12), task.table, task.phase, res)
                 }
                 routed += 1
               }

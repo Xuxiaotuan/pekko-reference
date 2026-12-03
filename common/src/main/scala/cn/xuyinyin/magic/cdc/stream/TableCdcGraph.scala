@@ -90,6 +90,7 @@ final class TableCdcGraph(
   )(implicit materializer: Materializer,
     ec: ExecutionContext) {
   require(settings.consumerId.matches("[a-f0-9]{64}"))
+  private val logger = org.slf4j.LoggerFactory.getLogger(getClass)
 
   def materialize(): TableGraphMaterialized = {
     materialize(settings)
@@ -119,7 +120,16 @@ final class TableCdcGraph(
             journal.persist(checkpoint).flatMap { revision =>
               capture
                 .acknowledgeTableBatch(activeSettings.subscriptionId, activeSettings.sourceNodeId, activeSettings.consumerId, batch, revision)
-                .flatMap(_ => journal.afterAck(checkpoint, revision))
+                .flatMap { _ =>
+                  logger.info(
+                    "CDC tail batch applied subscription={} batchSeq={} groups={} cursor={} journalRev={}",
+                    activeSettings.subscriptionId.take(12),
+                    Long.box(checkpoint.batchSequence),
+                    Int.box(batch.rows.size),
+                    checkpoint.cursor.upperBound,
+                    Long.box(revision))
+                  journal.afterAck(checkpoint, revision)
+                }
             }
           }
         }
