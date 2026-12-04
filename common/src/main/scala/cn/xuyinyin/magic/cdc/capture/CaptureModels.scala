@@ -54,3 +54,17 @@ final case class CaptureFence(
     sequence: Option[Long],
     covered: Boolean,
     obsolete: Boolean = false)
+
+/**
+ * In-memory fast-path push message sent from Capture to the sharded TableActor over Pekko Cluster.
+ * `prevSubscriptionSeq` forms a per-subscription causal link so Workers detect any gap across
+ * interleaved tables/ACKs and transparently fall back to durable `pekko_capture_log`.
+ */
+final case class PushedCaptureGroup(
+    subscriptionId: String,
+    table: String,
+    schemaId: String,
+    sequence: Long,
+    prevSubscriptionSeq: Long,
+    payload: String)
+    extends cn.xuyinyin.magic.cdc.model.CborSerializable

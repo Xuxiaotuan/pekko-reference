@@ -21,8 +21,15 @@ spec:
           command: ["/opt/docker/bin/pekko-cdc-capture"]
           envFrom: [{secretRef: {name: pekko-cdc-runtime-config}}]
           env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
             - name: JAVA_OPTS
               value: "-Dconfig.file=/opt/docker/conf/application-cdc-runtime.conf"
+          ports:
+            - {name: artery, containerPort: 2551}
+            - {name: management, containerPort: 8558}
           volumeMounts:
             - {name: config, mountPath: /opt/docker/conf/application-cdc-runtime.conf, subPath: application-cdc-runtime.conf, readOnly: true}
           resources:

@@ -19,7 +19,11 @@ object CdcCaptureRuntime {
 }
 
 /** Capture-only runtime. It owns source readers and L, never task grants. */
-final class CdcCaptureRuntime(settings: CdcPlatformSettings, leases: CdcRuntimeLeaseStore)(implicit ec: ExecutionContext)
+final class CdcCaptureRuntime(
+    settings: CdcPlatformSettings,
+    leases: CdcRuntimeLeaseStore,
+    onGroupsAppended: Vector[PushedCaptureGroup] => Unit = _ => ()
+  )(implicit ec: ExecutionContext)
     extends CaptureRuntimeControl with AutoCloseable {
   import CdcCaptureRuntime.Entry
   private val logger         = org.slf4j.LoggerFactory.getLogger(getClass)
@@ -29,6 +33,12 @@ final class CdcCaptureRuntime(settings: CdcPlatformSettings, leases: CdcRuntimeL
     thread.setDaemon(true)
     thread
   })
+  private val gcScheduler: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor(r => {
+    val thread = new Thread(r, "cdc-capture-gc")
+    thread.setDaemon(true)
+    thread
+  })
+  private val lastPhysicalReclaimAt = mutable.Map.empty[String, Long]
   private val entries       = mutable.Map.empty[String, Entry]
   private val reconcileBusy = mutable.Set.empty[String]
   private val incarnation   = UUID.randomUUID().toString
@@ -289,7 +299,8 @@ final class CdcCaptureRuntime(settings: CdcPlatformSettings, leases: CdcRuntimeL
           config.sdkState,
           store,
           DebeziumEngineFactory.real,
-          ownerLockName = Some(s"pekko_capture_${config.id}_${lease.ownerAttempt}"))
+          ownerLockName = Some(s"pekko_capture_${config.id}_${lease.ownerAttempt}"),
+          onGroupsAppended = onGroupsAppended)
         reader.start()
         require(leases.markCaptureActive(lease), "capture owner activation was fenced")
         entries += config.id -> Entry(config, lease, store, reader)
@@ -307,6 +318,66 @@ final class CdcCaptureRuntime(settings: CdcPlatformSettings, leases: CdcRuntimeL
       1000L,
       1000L,
       TimeUnit.MILLISECONDS)
+    gcScheduler.scheduleWithFixedDelay(
+      () => try runBackgroundGc()
+      catch {
+        case error: Throwable => logger.warn("CDC capture background GC failed", error)
+      },
+      10L,
+      15L,
+      TimeUnit.SECONDS)
+  }
+
+  private def runBackgroundGc(): Unit = {
+    val snapshot = synchronized(entries.values.toVector)
+    snapshot.foreach { entry =>
+      var totalDeleted = 0
+      var totalFreed   = 0L
+      var remaining    = 0L
+      var round        = 0
+      var more         = true
+      while (more && round < 4) {
+        val (deleted, freed, used) = entry.store.reclaimConsumedGroups(maxDeleteRows = 5000)
+        totalDeleted += deleted
+        totalFreed += freed
+        remaining = used
+        round += 1
+        more = deleted >= 5000
+      }
+      if (totalDeleted > 0) {
+        logger.info(
+          "CDC capture log GC reclaimed capture={} deletedGroups={} freedBytes={} remainingUsedBytes={}",
+          entry.config.id,
+          Int.box(totalDeleted),
+          Long.box(totalFreed),
+          Long.box(remaining))
+      }
+      val now      = System.currentTimeMillis()
+      val lastPhys = lastPhysicalReclaimAt.getOrElse(entry.config.id, 0L)
+      if (now - lastPhys >= 10L * 60L * 1000L) {
+        lastPhysicalReclaimAt.update(entry.config.id, now)
+        try {
+          val reclaimer = new CaptureLogPhysicalReclaimer(
+            () => openState(entry.config),
+            entry.config.id,
+            PhysicalReclaimPolicy(minReclaimedBytes = 0L, minFreeBytes = 32L * 1024 * 1024, minFragmentationRatio = 0.25))
+          reclaimer.initialize()
+          val res = reclaimer.reclaim(now)
+          if (res.status != "SKIPPED") {
+            logger.info(
+              "CDC capture physical tablespace reclaim capture={} status={} reason={} beforeFree={} afterFree={}",
+              entry.config.id,
+              res.status,
+              res.reason,
+              Long.box(res.beforeMetrics.freeBytes),
+              Long.box(res.afterMetrics.freeBytes))
+          }
+        } catch {
+          case error: Throwable =>
+            logger.warn("CDC capture physical reclaim deferred capture={} reason={}", entry.config.id, error.getMessage)
+        }
+      }
+    }
   }
 
   def status: Vector[(String, String)] = synchronized {
@@ -323,6 +394,7 @@ final class CdcCaptureRuntime(settings: CdcPlatformSettings, leases: CdcRuntimeL
 
   def stop(): Future[Boolean] = synchronized {
     heartbeat.shutdown()
+    gcScheduler.shutdown()
     val closing = entries.values.toVector.map { entry =>
       entry.reader.requestClose().flatMap { evidence =>
         val state = if (evidence.reusable) "STOPPED" else "UNKNOWN"
@@ -341,6 +413,7 @@ final class CdcCaptureRuntime(settings: CdcPlatformSettings, leases: CdcRuntimeL
     import scala.concurrent.Await
     import scala.concurrent.duration.Duration
     heartbeat.shutdownNow()
+    gcScheduler.shutdownNow()
     Await.result(stop(), Duration.Inf)
     ()
   }

@@ -4,7 +4,7 @@ import cn.xuyinyin.magic.cdc.bootstrap.{BootstrapJournal, BootstrapJournalAccess
 import cn.xuyinyin.magic.cdc.model.{AlreadyCommitted, BatchCheckpoint, BatchCommitResult, Committed}
 import cn.xuyinyin.magic.cdc.bootstrap.TableGraphSchemaEvolver
 import cn.xuyinyin.magic.cdc.sink.{MySQLCdcApplyConfig, MySQLCdcApplyEngine}
-import cn.xuyinyin.magic.cdc.capture.CdcCapturedBatch
+import cn.xuyinyin.magic.cdc.capture.{CdcCapturedBatch, PushedCaptureGroup}
 import org.apache.pekko.{Done, NotUsed}
 import org.apache.pekko.stream.{KillSwitches, Materializer, UniqueKillSwitch}
 import org.apache.pekko.stream.scaladsl.{Keep, Sink, Source}
@@ -36,6 +36,16 @@ trait TableGraphCapture {
       sequence: Long,
       batchSize: Int,
       consumerId: String)(implicit ec: ExecutionContext): Source[CdcCapturedBatch, NotUsed]
+
+  def tableSourceWithPush(
+      subscriptionId: String,
+      sourceNodeId: String,
+      executionId: String,
+      after: Long,
+      sequence: Long,
+      batchSize: Int,
+      consumerId: String)(implicit ec: ExecutionContext): (Source[CdcCapturedBatch, NotUsed], Vector[PushedCaptureGroup] => Unit) =
+    (tableSource(subscriptionId, sourceNodeId, executionId, after, sequence, batchSize, consumerId), _ => ())
 
   def acknowledgeTableBatch(
       subscriptionId: String,
@@ -76,7 +86,8 @@ final case class TableGraphMaterialized(
     killSwitch: UniqueKillSwitch,
     completion: Future[Done],
     latestCheckpoint: () => Option[BatchCheckpoint],
-    failure: () => Option[Throwable] = () => None) {
+    failure: () => Option[Throwable] = () => None,
+    offerPushed: Vector[PushedCaptureGroup] => Unit = _ => ()) {
   def stop(): Future[Done] = { killSwitch.shutdown(); completion }
 }
 
@@ -100,7 +111,7 @@ final class TableCdcGraph(
     journal.recover(settings).map(materialize)
 
   private def materialize(activeSettings: TableGraphSettings): TableGraphMaterialized = {
-    val source = capture.tableSource(
+    val (source, offerPushed) = capture.tableSourceWithPush(
       activeSettings.subscriptionId,
       activeSettings.sourceNodeId,
       activeSettings.executionId,
@@ -141,7 +152,7 @@ final class TableCdcGraph(
       case Failure(error) => failureRef.set(Some(error))
       case Success(_)     => ()
     }(ExecutionContext.parasitic)
-    TableGraphMaterialized(kill, done, () => journal.latest, () => failureRef.get())
+    TableGraphMaterialized(kill, done, () => journal.latest, () => failureRef.get(), offerPushed)
   }
 }
 

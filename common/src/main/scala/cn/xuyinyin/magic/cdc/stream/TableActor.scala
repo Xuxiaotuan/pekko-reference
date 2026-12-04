@@ -1,5 +1,6 @@
 package cn.xuyinyin.magic.cdc.stream
 
+import cn.xuyinyin.magic.cdc.capture.PushedCaptureGroup
 import cn.xuyinyin.magic.cdc.model.CborSerializable
 import org.apache.pekko.Done
 import org.apache.pekko.actor.typed.{ActorRef, Behavior}
@@ -44,6 +45,7 @@ object TableActor {
   final case class Pause(reason: String, replyTo: ActorRef[Reply])                           extends Command
 
   final case class Resume(replyTo: ActorRef[Reply])                                          extends Command
+  final case class PushCapturedGroups(subscriptionId: String, groups: Vector[PushedCaptureGroup]) extends Command
   case object Passivate                                                                      extends Command
 
   sealed trait Reply extends CborSerializable
@@ -372,6 +374,11 @@ object TableActor {
 
         case StartRecovered(replyTo) =>
           replyTo ! Started
+          Behaviors.same
+
+        case PushCapturedGroups(_, groups) =>
+          scheduleIdlePassivation()
+          materialized.offerPushed(groups)
           Behaviors.same
 
         case Pause(reason, replyTo) =>

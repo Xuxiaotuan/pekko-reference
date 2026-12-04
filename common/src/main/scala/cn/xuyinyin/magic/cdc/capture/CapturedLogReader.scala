@@ -20,7 +20,46 @@ final case class CdcCapturedBatch(
 
 /** Bounded reads from L without depending on the workflow node or execution SPI. */
 final class CapturedLogReader(store: MySQLCaptureStore, database: String) {
-  private val kind = "mysql.capture.groups.v1"
+  private val kind          = "mysql.capture.groups.v1"
+  private val identityCache = new java.util.concurrent.ConcurrentHashMap[String, (CaptureSubscription, MySQLCdcGroupProtocol, String)]()
+
+  private def cachedMeta(id: String): (CaptureSubscription, MySQLCdcGroupProtocol, String) =
+    identityCache.computeIfAbsent(
+      id,
+      _ => {
+        val sub = store.subscription(id).getOrElse(throw new IllegalArgumentException("unknown capture subscription"))
+        require(sub.b.nonEmpty, "subscription not capture-ready")
+        val protocol = MySQLCdcGroupProtocol(id, sub.generation, store.lineage)
+        (sub, protocol, identity(id))
+      })
+
+  /** Builds a CdcCapturedBatch directly from cluster-pushed groups without querying pekko_capture_log. */
+  def batchFromPushed(
+      id: String,
+      pushed: Vector[PushedCaptureGroup],
+      sourceNodeId: String,
+      executionId: String,
+      sequence: Long): CdcCapturedBatch = {
+    require(pushed.nonEmpty, "pushed batch must be non-empty")
+    val (sub, protocol, idJson) = cachedMeta(id)
+    val groups = pushed.map { p =>
+      require(p.schemaId == sub.schemaId, "pushed capture row schema mismatch")
+      val parsed = MySQLCdcGroup.parse(p.payload, store.protocol)
+      MySQLCdcGroup(MySQLCdcGroup.id(protocol, parsed.members.head._2), parsed.members).canonicalJson
+    }
+    val cursor = CdcCaptureCursor(
+      kind,
+      MySQLCdcGroup.canonical(
+        JsObject(
+          "version"        -> JsNumber(1),
+          "captureId"      -> JsString(store.captureId),
+          "subscriptionId" -> JsString(id),
+          "sequence"       -> JsNumber(pushed.last.sequence))),
+      idJson)
+    val part    = s"mysql-cdc:${store.captureId}"
+    val batchId = MySQLCdcGroup.hash(s"$executionId|$sourceNodeId|$part|$sequence")
+    CdcCapturedBatch(sourceNodeId, part, sequence, batchId, cursor, groups)
+  }
 
   def identity(id: String): String = {
     val s = store.subscription(id).getOrElse(throw new IllegalArgumentException("unknown capture subscription"))
@@ -47,7 +86,7 @@ final class CapturedLogReader(store: MySQLCaptureStore, database: String) {
   }
 
   def resumePosition(id: String, cursor: CdcCaptureCursor): Long = {
-    require(cursor.kind == kind && cursor.upperBound == identity(id), "capture checkpoint identity mismatch")
+    require(cursor.kind == kind && cursor.upperBound == cachedMeta(id)._3, "capture checkpoint identity mismatch")
     val f = cursor.value.parseJson.asJsObject.fields
     require(
       f("captureId") == JsString(store.captureId) && f("subscriptionId") == JsString(id) && f("version") == JsNumber(1),

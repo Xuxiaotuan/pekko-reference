@@ -5,9 +5,19 @@ import org.apache.pekko.{Done, NotUsed}
 import org.apache.pekko.stream.scaladsl.Source
 import spray.json._
 
+import java.util.concurrent.{LinkedBlockingQueue, TimeUnit}
 import scala.concurrent.{ExecutionContext, Future}
 
-/** Table-level view of the durable capture log used by one materialized Graph. */
+/**
+ * Table-level view of the durable capture log used by one materialized Graph.
+ *
+ * Supports hybrid Cluster-Push + Log-Fallback delivery:
+ *   - Fast path: `PushCapturedGroups` delivered over Pekko Artery TCP wakes `poll(50ms)` immediately,
+ *     verifies per-subscription causal continuity (`prevSubscriptionSeq == current`), coalesces up to
+ *     `batchSize` contiguous groups, and emits without reading `pekko_capture_log`.
+ *   - Fallback path: on startup, rebalance, gap, or non-cluster mode, transparently reads from durable
+ *     `pekko_capture_log` (`CapturedLogReader.readBatch`) so zero events are ever lost or skipped.
+ */
 private[cdc] final class CaptureTableGraphAccess(store: MySQLCaptureStore, database: String) extends TableGraphCapture {
 
   override def tableSource(
@@ -17,28 +27,94 @@ private[cdc] final class CaptureTableGraphAccess(store: MySQLCaptureStore, datab
       after: Long,
       sequence: Long,
       batchSize: Int,
-      consumerId: String)(implicit ec: ExecutionContext): Source[CdcCapturedBatch, NotUsed] = {
+      consumerId: String)(implicit ec: ExecutionContext): Source[CdcCapturedBatch, NotUsed] =
+    tableSourceWithPush(subscriptionId, sourceNodeId, executionId, after, sequence, batchSize, consumerId)._1
+
+  override def tableSourceWithPush(
+      subscriptionId: String,
+      sourceNodeId: String,
+      executionId: String,
+      after: Long,
+      sequence: Long,
+      batchSize: Int,
+      consumerId: String)(implicit ec: ExecutionContext): (Source[CdcCapturedBatch, NotUsed], Vector[PushedCaptureGroup] => Unit) = {
     require(subscriptionId.nonEmpty && sourceNodeId.nonEmpty && executionId.nonEmpty && consumerId.matches("[a-f0-9]{64}"))
     require(batchSize > 0 && batchSize <= 1000 && after >= 0 && sequence >= 0)
     val consumerKind = if (sourceNodeId == "bootstrap") "BOOTSTRAP" else "WORKFLOW"
     store.registerConsumer(consumerId, consumerKind, subscriptionId, sourceNodeId, after)
-    val reader = new CapturedLogReader(store, database)
-    // Opt 3: Zero-sleep continuous drain when batches are available; only back off 50ms when idle.
-    Source
+    val reader    = new CapturedLogReader(store, database)
+    val pushQueue = new LinkedBlockingQueue[PushedCaptureGroup](8192)
+    val offerPushed: Vector[PushedCaptureGroup] => Unit = { groups =>
+      groups.foreach { g =>
+        if (g.subscriptionId == subscriptionId) pushQueue.offer(g)
+      }
+    }
+
+    val source = Source
       .unfoldAsync((after, sequence)) { case (current, nextSequence) =>
         Future {
-          reader.readBatch(subscriptionId, current, batchSize, sourceNodeId, executionId, nextSequence, Some(consumerId)) match {
-            case Some(batch) =>
-              val nextAfter = batch.cursor.value.parseJson.asJsObject.fields("sequence").asInstanceOf[JsNumber].value.toLongExact
-              Some(((nextAfter, nextSequence + 1L), Some(batch)))
-            case None =>
-              Thread.sleep(50L)
-              Some(((current, nextSequence), None))
+          // Wait up to 50ms for an in-memory cluster push (wakes in <0.1ms when Capture pushes).
+          val first = pushQueue.poll(50L, TimeUnit.MILLISECONDS)
+          if (first != null) {
+            val contiguous = Vector.newBuilder[PushedCaptureGroup]
+            var expected   = current
+            var gapFound   = false
+
+            def consider(g: PushedCaptureGroup): Unit = {
+              if (g.sequence <= expected) {
+                () // already applied; ignore duplicate push
+              } else if (g.prevSubscriptionSeq == expected) {
+                contiguous += g
+                expected = g.sequence
+              } else {
+                gapFound = true
+              }
+            }
+
+            consider(first)
+            var count = if (expected > current) 1 else 0
+            while (!gapFound && count < batchSize) {
+              val next = pushQueue.poll()
+              if (next == null) {
+                count = batchSize // break
+              } else {
+                val before = expected
+                consider(next)
+                if (expected > before) count += 1
+              }
+            }
+
+            val fastGroups = contiguous.result()
+            if (fastGroups.nonEmpty) {
+              val batch = reader.batchFromPushed(subscriptionId, fastGroups, sourceNodeId, executionId, nextSequence)
+              Some(((fastGroups.last.sequence, nextSequence + 1L), Some(batch)))
+            } else {
+              // Gap or stale push: fall back immediately to durable pekko_capture_log
+              pushQueue.clear()
+              reader.readBatch(subscriptionId, current, batchSize, sourceNodeId, executionId, nextSequence, Some(consumerId)) match {
+                case Some(batch) =>
+                  val nextAfter = batch.cursor.value.parseJson.asJsObject.fields("sequence").asInstanceOf[JsNumber].value.toLongExact
+                  Some(((nextAfter, nextSequence + 1L), Some(batch)))
+                case None =>
+                  Some(((current, nextSequence), None))
+              }
+            }
+          } else {
+            // No push within 50ms: poll durable pekko_capture_log (handles catch-up & non-cluster mode)
+            reader.readBatch(subscriptionId, current, batchSize, sourceNodeId, executionId, nextSequence, Some(consumerId)) match {
+              case Some(batch) =>
+                val nextAfter = batch.cursor.value.parseJson.asJsObject.fields("sequence").asInstanceOf[JsNumber].value.toLongExact
+                Some(((nextAfter, nextSequence + 1L), Some(batch)))
+              case None =>
+                Some(((current, nextSequence), None))
+            }
           }
         }
       }
       .collect { case Some(batch) => batch }
       .mapMaterializedValue(_ => NotUsed)
+
+    (source, offerPushed)
   }
 
   override def acknowledgeTableBatch(

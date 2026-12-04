@@ -38,7 +38,8 @@ class SharedMySQLCapture(
     resourceObserver: Option[CaptureResourceObserver] = None,
     closeBudget: CaptureCloseBudget = CaptureCloseBudget(),
     authorizePendingB: Option[(String, Vector[String]) => Boolean] = None,
-    ownerLockName: Option[String] = None)
+    ownerLockName: Option[String] = None,
+    onGroupsAppended: Vector[PushedCaptureGroup] => Unit = _ => ())
     extends AutoCloseable with TableGraphCapture {
   require(source.connectorId == store.captureId, "capture namespace mismatch")
   private lazy val tableGraphAccess = new CaptureTableGraphAccess(store, source.database)
@@ -111,6 +112,21 @@ class SharedMySQLCapture(
    * Source only reads immutable GROUP frames from L, so a slow table cannot
    * block the Reader callback or another table graph.
    */
+  private val lastPushedSeqBySub = mutable.Map.empty[String, Long]
+
+  override def tableSourceWithPush(
+      subscriptionId: String,
+      sourceNodeId: String,
+      executionId: String,
+      after: Long,
+      sequence: Long,
+      batchSize: Int,
+      consumerId: String)(implicit ec: ExecutionContext): (Source[CdcCapturedBatch, NotUsed], Vector[PushedCaptureGroup] => Unit) =
+    if (getClass == classOf[SharedMySQLCapture])
+      tableGraphAccess.tableSourceWithPush(subscriptionId, sourceNodeId, executionId, after, sequence, batchSize, consumerId)
+    else
+      super.tableSourceWithPush(subscriptionId, sourceNodeId, executionId, after, sequence, batchSize, consumerId)
+
   def tableSource(
       subscriptionId: String,
       sourceNodeId: String,
@@ -527,11 +543,20 @@ class SharedMySQLCapture(
         def flushStagedGroups(): Unit = if (stagedGroups.nonEmpty) {
           val batch = stagedGroups.toVector
           stagedGroups.clear()
-          val appended = store.appendBatch(batch.map(_._1))
-          batch.zip(appended).foreach { case ((_, onCovered), (_, seqOpt)) =>
-            val seq = seqOpt.getOrElse(throw new IllegalArgumentException("group lost its durable route"))
-            p.references += seq
+          val appended = store.appendBatchWithMeta(batch.map(_._1))
+          val pushed   = Vector.newBuilder[PushedCaptureGroup]
+          batch.zip(appended).foreach { case ((_, onCovered), (_, metaOpt)) =>
+            val meta = metaOpt.getOrElse(throw new IllegalArgumentException("group lost its durable route"))
+            val prev = lastPushedSeqBySub.getOrElse(meta.subscriptionId, 0L)
+            lastPushedSeqBySub.update(meta.subscriptionId, meta.sequence)
+            pushed += meta.copy(prevSubscriptionSeq = prev)
+            p.references += meta.sequence
             onCovered()
+          }
+          val toPush = pushed.result()
+          if (toPush.nonEmpty) {
+            try onGroupsAppended(toPush)
+            catch { case scala.util.control.NonFatal(_) => () }
           }
         }
         records.foreach(r => processCallbackRecord(r, p, stagedGroups, routeCache, flushStagedGroups))
