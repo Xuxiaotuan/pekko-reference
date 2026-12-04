@@ -80,7 +80,8 @@ final case class TableGraphSettings(
     consumerId: String,
     after: Long = 0L,
     nextBatchSequence: Long = 0L,
-    batchSize: Int = 128)
+    batchSize: Int = 128,
+    coalesceAckBatches: Int = 1)
 
 final case class TableGraphMaterialized(
     killSwitch: UniqueKillSwitch,
@@ -119,6 +120,9 @@ final class TableCdcGraph(
       activeSettings.nextBatchSequence,
       activeSettings.batchSize,
       activeSettings.consumerId)(blockingEc)
+    val coalesceEvery = math.max(1, activeSettings.coalesceAckBatches)
+    var batchesSinceAck = 0
+    var lastAckFlushMs  = 0L
     val (kill, done) = source
       .viaMat(KillSwitches.single)(Keep.right)
       .mapAsync(1) { batch =>
@@ -129,18 +133,27 @@ final class TableCdcGraph(
               case AlreadyCommitted(value) => value
             }
             journal.persist(checkpoint).flatMap { revision =>
-              capture
-                .acknowledgeTableBatch(activeSettings.subscriptionId, activeSettings.sourceNodeId, activeSettings.consumerId, batch, revision)
-                .flatMap { _ =>
-                  logger.info(
-                    "CDC tail batch applied subscription={} batchSeq={} groups={} cursor={} journalRev={}",
-                    activeSettings.subscriptionId.take(12),
-                    Long.box(checkpoint.batchSequence),
-                    Int.box(batch.rows.size),
-                    checkpoint.cursor.upperBound,
-                    Long.box(revision))
-                  journal.afterAck(checkpoint, revision)
-                }
+              batchesSinceAck += 1
+              val now       = System.currentTimeMillis()
+              val shouldAck = coalesceEvery <= 1 || batchesSinceAck >= coalesceEvery || (now - lastAckFlushMs) >= 500L
+              if (!shouldAck) {
+                Future.successful(Done)
+              } else {
+                batchesSinceAck = 0
+                lastAckFlushMs = now
+                capture
+                  .acknowledgeTableBatch(activeSettings.subscriptionId, activeSettings.sourceNodeId, activeSettings.consumerId, batch, revision)
+                  .flatMap { _ =>
+                    logger.info(
+                      "CDC tail batch applied subscription={} batchSeq={} groups={} cursor={} journalRev={}",
+                      activeSettings.subscriptionId.take(12),
+                      Long.box(checkpoint.batchSequence),
+                      Int.box(batch.rows.size),
+                      checkpoint.cursor.upperBound,
+                      Long.box(revision))
+                    journal.afterAck(checkpoint, revision)
+                  }
+              }
             }
           }
         }

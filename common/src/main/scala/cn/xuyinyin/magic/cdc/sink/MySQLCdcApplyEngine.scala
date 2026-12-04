@@ -203,6 +203,7 @@ class MySQLCdcApplyEngine {
           safeLog(
             onLog,
             s"CDC complete groups covered batchId=${batch.batchId} newGroups=$appliedGroups replayedGroups=${groups.get.size - appliedGroups}")
+          maybeTrimGroupLedger(config)
           if (appliedGroups > 0) Committed(checkpoint) else AlreadyCommitted(checkpoint)
         } else
           findLedger(connection, batch.batchId) match {
@@ -253,7 +254,51 @@ class MySQLCdcApplyEngine {
 
   private val targetCache      = new java.util.concurrent.ConcurrentHashMap[String, (Long, TargetTable)]()
   private val groupLedgerCache = new java.util.concurrent.ConcurrentHashMap[String, java.lang.Long]()
+  private val ledgerIndexReady = java.util.concurrent.ConcurrentHashMap.newKeySet[String]()
+  private val lastLedgerTrimAt = new java.util.concurrent.ConcurrentHashMap[String, java.lang.Long]()
   private val MetadataCacheTtlMs = 30000L
+  private val LedgerTrimIntervalMs = 60000L
+
+  /**
+   * Phase 2 Architecture Optimization: Sliding-window automatic trimming for `pekko_sync_cdc_group_ledger`.
+   * Bounds ledger size to O(active retention window) instead of growing unboundedly with historical CDC rows.
+   */
+  private def maybeTrimGroupLedger(config: MySQLCdcApplyConfig): Unit = {
+    if (config.ledgerRetentionMinutes <= 0) return
+    val dbKey = s"${config.host}:${config.port}/${config.database}"
+    val now   = System.currentTimeMillis()
+    val prev  = lastLedgerTrimAt.get(dbKey)
+    if (prev != null && (now - prev.longValue()) < LedgerTrimIntervalMs) return
+    lastLedgerTrimAt.put(dbKey, java.lang.Long.valueOf(now))
+    var trimConn: Connection = null
+    try {
+      trimConn = openConnection(config)
+      trimConn.setAutoCommit(true)
+      if (!ledgerIndexReady.contains(dbKey)) {
+        try {
+          using(trimConn.prepareStatement(
+            "SELECT COUNT(*) FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='pekko_sync_cdc_group_ledger' AND index_name='idx_group_ledger_committed_at'")) { q =>
+            val hasIdx = using(q.executeQuery())(rs => rs.next() && rs.getInt(1) > 0)
+            if (!hasIdx) {
+              using(trimConn.createStatement()) { s =>
+                s.execute("ALTER TABLE pekko_sync_cdc_group_ledger ADD INDEX idx_group_ledger_committed_at (committed_at), ALGORITHM=INPLACE, LOCK=NONE")
+              }
+            }
+          }
+          ledgerIndexReady.add(dbKey)
+        } catch {
+          case NonFatal(_) => ledgerIndexReady.add(dbKey)
+        }
+      }
+      using(trimConn.prepareStatement(
+        "DELETE FROM pekko_sync_cdc_group_ledger WHERE committed_at < (UTC_TIMESTAMP(6) - INTERVAL ? MINUTE) LIMIT 5000")) { del =>
+        del.setInt(1, config.ledgerRetentionMinutes)
+        del.executeUpdate()
+      }
+    } catch {
+      case NonFatal(_) => ()
+    } finally close(trimConn)
+  }
 
   private def invalidateMetadataCache(key: String): Unit = {
     targetCache.remove(key)

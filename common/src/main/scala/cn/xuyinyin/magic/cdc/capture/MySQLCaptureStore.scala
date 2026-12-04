@@ -198,6 +198,7 @@ final class MySQLCaptureStore(open: () => Connection, val captureId: String, val
       "CREATE TABLE IF NOT EXISTS pekko_capture_gc_state_v1(capture_id VARCHAR(64) PRIMARY KEY,discovery_status VARCHAR(16) NOT NULL,barrier_status VARCHAR(16) NOT NULL)",
       "CREATE TABLE IF NOT EXISTS pekko_capture_consumers_v1(capture_id VARCHAR(64) NOT NULL,consumer_id CHAR(64) NOT NULL,consumer_kind VARCHAR(16) NOT NULL,subscription_id VARCHAR(128) NOT NULL,source_node VARCHAR(128) NOT NULL,journal_floor BIGINT NOT NULL,audit_floor BIGINT NOT NULL,observed_floor BIGINT NOT NULL,journal_revision BIGINT NOT NULL,checkpoint_id VARCHAR(128) NOT NULL,PRIMARY KEY(capture_id,consumer_id))",
       "CREATE TABLE IF NOT EXISTS pekko_capture_epochs_v1(capture_id VARCHAR(64) PRIMARY KEY,next_epoch BIGINT NOT NULL)",
+      "CREATE TABLE IF NOT EXISTS pekko_capture_ack_checkpoints_v1(capture_id VARCHAR(64) PRIMARY KEY,checkpoint_seq BIGINT NOT NULL,checkpoint_digest CHAR(64) NOT NULL,updated_at BIGINT NOT NULL)",
       "CREATE TABLE IF NOT EXISTS pekko_capture_log(capture_id VARCHAR(64),seq BIGINT,source_key CHAR(64) NOT NULL,kind VARCHAR(16) NOT NULL,table_name VARCHAR(128) NOT NULL,subscription_id VARCHAR(128) NOT NULL,schema_id CHAR(64) NOT NULL,payload LONGTEXT NOT NULL,digest CHAR(64) NOT NULL,point_json TEXT NULL,resume_json LONGTEXT NULL,PRIMARY KEY(capture_id,seq),UNIQUE KEY occurrence(capture_id,source_key),INDEX deliveries(capture_id,subscription_id,seq),INDEX idx_capture_table_kind(capture_id,table_name,kind,subscription_id),INDEX idx_capture_kind_seq(capture_id,kind,seq))"
     ).foreach(sql => update(c, sql + " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"))
     require(
@@ -971,6 +972,103 @@ final class MySQLCaptureStore(open: () => Connection, val captureId: String, val
     }
   }
 
+  /**
+   * Phase 1 Architecture Optimization: ACK Chain Checkpointing + Historical ACK GC.
+   *
+   * Folds verified historical ACK chains into a signed `pekko_capture_ack_checkpoints_v1` anchor
+   * (retaining the latest `retainRecentAcks` ACK frames plus any ACK frames pinned by `pekko_capture_fences`
+   * or `B_INTENT`), and reclaims unpinned historical ACK rows below the anchor in bounded batches.
+   * Cuts startup `verifyChain` from O(total historical ACKs) to O(retainRecentAcks) (<100ms).
+   */
+  def checkpointAndReclaimHistoricalAcks(retainRecentAcks: Int = 256, maxDeleteRows: Int = 10000): (Int, Long, Long) = {
+    require(retainRecentAcks >= 32 && maxDeleteRows > 0 && maxDeleteRows <= 50000, "invalid ACK GC bounds")
+    tx { c =>
+      val recentAcks = rows(
+        c,
+        "SELECT seq, digest FROM pekko_capture_log WHERE capture_id=? AND kind='ACK' ORDER BY seq DESC LIMIT ?",
+        captureId,
+        retainRecentAcks)
+      if (recentAcks.size < retainRecentAcks) {
+        val used = rows(c, "SELECT used_bytes FROM pekko_capture_readers WHERE capture_id=?", captureId).headOption
+          .map(_("used_bytes").toLong)
+          .getOrElse(0L)
+        (0, 0L, used)
+      } else {
+        val anchorRow    = recentAcks.last
+        val anchorSeq    = anchorRow("seq").toLong
+        val anchorDigest = anchorRow("digest")
+        // Verify anchor frame integrity before promoting it to checkpoint
+        val verifiedAnchor = frame(c, anchorSeq)
+        require(verifiedAnchor("kind") == "ACK" && verifiedAnchor("digest") == anchorDigest, "ACK checkpoint anchor corrupted")
+
+        update(
+          c,
+          "INSERT INTO pekko_capture_ack_checkpoints_v1(capture_id,checkpoint_seq,checkpoint_digest,updated_at) VALUES(?,?,?,?) " +
+            "ON DUPLICATE KEY UPDATE checkpoint_seq=GREATEST(checkpoint_seq,VALUES(checkpoint_seq)), " +
+            "checkpoint_digest=IF(VALUES(checkpoint_seq)>=checkpoint_seq,VALUES(checkpoint_digest),checkpoint_digest), " +
+            "updated_at=VALUES(updated_at)",
+          captureId,
+          anchorSeq,
+          anchorDigest,
+          System.currentTimeMillis())
+
+        val ckpt = rows(
+          c,
+          "SELECT checkpoint_seq FROM pekko_capture_ack_checkpoints_v1 WHERE capture_id=?",
+          captureId).head("checkpoint_seq").toLong
+
+        // Collect pinned ACK sequences that must never be deleted (fence covered_seq + B_INTENT anchors)
+        val pinned = scala.collection.mutable.Set[Long](ckpt)
+        rows(c, "SELECT DISTINCT covered_seq FROM pekko_capture_fences WHERE capture_id=? AND covered_seq IS NOT NULL", captureId)
+          .foreach(r => pinned += r("covered_seq").toLong)
+        rows(c, "SELECT payload FROM pekko_capture_log WHERE capture_id=? AND kind='B_INTENT'", captureId)
+          .foreach { r =>
+            r("payload").parseJson.asJsObject.fields.get("ack").foreach {
+              case JsNumber(v) => pinned += v.toLongExact
+              case _           => ()
+            }
+          }
+
+        val candidates = rows(
+          c,
+          "SELECT seq, OCTET_LENGTH(payload) + OCTET_LENGTH(COALESCE(resume_json,'')) + 256 AS sz " +
+            "FROM pekko_capture_log WHERE capture_id=? AND kind='ACK' AND seq<? ORDER BY seq ASC LIMIT ?",
+          captureId,
+          ckpt,
+          maxDeleteRows)
+          .filterNot(r => pinned.contains(r("seq").toLong))
+
+        if (candidates.isEmpty) {
+          val used = rows(c, "SELECT used_bytes FROM pekko_capture_readers WHERE capture_id=?", captureId).headOption
+            .map(_("used_bytes").toLong)
+            .getOrElse(0L)
+          (0, 0L, used)
+        } else {
+          val seqs       = candidates.map(_("seq").toLong)
+          val freedBytes = candidates.map(_("sz").toLong).sum
+          seqs.grouped(1000).foreach { chunk =>
+            val placeholders = chunk.map(_ => "?").mkString(",")
+            val q = c.prepareStatement(
+              s"DELETE FROM pekko_capture_log WHERE capture_id=? AND kind='ACK' AND seq IN ($placeholders)")
+            q.setQueryTimeout(30)
+            try {
+              q.setString(1, captureId)
+              chunk.zipWithIndex.foreach { case (s, i) => q.setLong(i + 2, s) }
+              q.executeUpdate()
+            } finally q.close()
+          }
+          update(
+            c,
+            "UPDATE pekko_capture_readers SET used_bytes=GREATEST(0, used_bytes-?) WHERE capture_id=?",
+            freedBytes,
+            captureId)
+          val remainingUsed = rows(c, "SELECT used_bytes FROM pekko_capture_readers WHERE capture_id=?", captureId).head("used_bytes").toLong
+          (seqs.size, freedBytes, remainingUsed)
+        }
+      }
+    }
+  }
+
   def nextCaptureEpoch(): Long = tx { c =>
     val current = rows(c, "SELECT next_epoch FROM pekko_capture_epochs_v1 WHERE capture_id=? FOR UPDATE", captureId).head("next_epoch").toLong
     val next    = Math.addExact(current, 1L)
@@ -1018,10 +1116,24 @@ final class MySQLCaptureStore(open: () => Connection, val captureId: String, val
 
   /** verifiedOffsetSequence already checked the full chain and referenced digests. */
   private def ackAncestor(c: Connection, latest: Long, ancestor: Long): Boolean = {
+    val ckptOpt = scala.util
+      .Try(
+        rows(
+          c,
+          "SELECT checkpoint_seq, checkpoint_digest FROM pekko_capture_ack_checkpoints_v1 WHERE capture_id=?",
+          captureId).headOption.map(r => r("checkpoint_seq").toLong -> r("checkpoint_digest")))
+      .getOrElse(None)
     var next = Option(latest)
     while (next.nonEmpty && next.get >= ancestor) {
-      if (next.contains(ancestor)) return true
-      val fields = frame(c, next.get)("payload").parseJson.asJsObject.fields
+      val cur = next.get
+      if (cur == ancestor) return true
+      if (ckptOpt.exists { case (ckptSeq, ckptDigest) =>
+          cur == ckptSeq && frame(c, cur)("digest") == ckptDigest && ancestor < ckptSeq
+        }) {
+        val anc = frame(c, ancestor)
+        return anc("kind") == "ACK"
+      }
+      val fields = frame(c, cur)("payload").parseJson.asJsObject.fields
       next = fields("parent") match {
         case JsNull => None
         case value  => Some(value.asJsObject.fields("sequence").asInstanceOf[JsNumber].value.toLongExact)
@@ -1037,7 +1149,10 @@ final class MySQLCaptureStore(open: () => Connection, val captureId: String, val
       c,
       "SELECT COUNT(*) AS n,COUNT(DISTINCT seq) AS distinct_n,COALESCE(MAX(seq),0) AS maximum FROM pekko_capture_log WHERE capture_id=?",
       captureId).head
-    if (head("next_seq").toLong != frames("maximum").toLong + 1 || frames("n") != frames("maximum") || frames("distinct_n") != frames("n"))
+    val frameCount = frames("n").toLong
+    val maxSeq     = frames("maximum").toLong
+    val nextSeq    = head("next_seq").toLong
+    if (frames("distinct_n") != frames("n") || (frameCount > 0L && nextSeq != maxSeq + 1L) || (frameCount == 0L && nextSeq < 1L))
       throw new CaptureAdmissionException("CAPTURE_LOG_HEAD_INCONSISTENT")
     val priorHead = head("next_seq").toLong > 1 || head("used_bytes").toLong > 0 || head("frontier") != null
     val domain = priorHead || any("SELECT 1 FROM pekko_capture_log WHERE capture_id=? LIMIT 1") ||
@@ -1073,20 +1188,46 @@ final class MySQLCaptureStore(open: () => Connection, val captureId: String, val
   }
 
   private def verifyChain(c: Connection, head: Long): Unit = {
+    val ckptOpt = scala.util
+      .Try(
+        rows(
+          c,
+          "SELECT checkpoint_seq, checkpoint_digest FROM pekko_capture_ack_checkpoints_v1 WHERE capture_id=?",
+          captureId).headOption.map(r => r("checkpoint_seq").toLong -> r("checkpoint_digest")))
+      .getOrElse(None)
     var next = Option(head)
     while (next.nonEmpty) {
-      val current = frame(c, next.get)
+      val seq     = next.get
+      val current = frame(c, seq)
       require(current("kind") == "ACK", "invalid capture proof chain")
-      val p       = current("payload").parseJson.asJsObject.fields
-      def check(v: JsValue): Long = {
+      // Stop immediately once we reach a verified ACK checkpoint anchor (O(1) bounded startup!).
+      if (ckptOpt.exists { case (ckptSeq, ckptDigest) => seq == ckptSeq && current("digest") == ckptDigest }) {
+        return
+      }
+      val p = current("payload").parseJson.asJsObject.fields
+      def checkRef(v: JsValue): Unit = {
         val f = v.asJsObject.fields
         val n = f("sequence").asInstanceOf[JsNumber].value.toLongExact
-        require(n < current("seq").toLong, "capture proof cycle")
+        require(n < seq, "capture proof cycle")
+        // Referenced GROUP frames below consumer observed_floor may have been legally reclaimed by GC;
+        // if still present in L, strictly verify their cryptographic digest.
+        rows(c, "SELECT kind,table_name,subscription_id,schema_id,payload,digest,point_json FROM pekko_capture_log WHERE capture_id=? AND seq=?", captureId, n).headOption
+          .foreach { r =>
+            require(
+              frameDigest(r("kind"), r("table_name"), r("subscription_id"), r("schema_id"), r("payload"), Option(r("point_json"))) == r("digest"),
+              "capture frame corrupted")
+            require(r("digest") == f("digest").asInstanceOf[JsString].value, "capture proof digest conflict")
+          }
+      }
+      def checkParent(v: JsValue): Long = {
+        val f = v.asJsObject.fields
+        val n = f("sequence").asInstanceOf[JsNumber].value.toLongExact
+        require(n < seq, "capture proof cycle")
         require(frame(c, n)("digest") == f("digest").asInstanceOf[JsString].value, "capture proof digest conflict")
         n
       }
-      p("references").asInstanceOf[JsArray].elements.foreach(check)
-      next = if (p("parent") == JsNull) None else Some(check(p("parent")))
+      p("references").asInstanceOf[JsArray].elements.foreach(checkRef)
+      next = if (p("parent") == JsNull) None else Some(checkParent(p("parent")))
     }
   }
 

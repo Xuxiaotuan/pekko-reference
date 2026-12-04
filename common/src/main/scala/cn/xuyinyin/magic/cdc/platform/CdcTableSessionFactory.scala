@@ -94,7 +94,8 @@ private[cdc] final class CdcTableSessionFactory(
           consumerId,
           after = currentState.deltaAfter,
           nextBatchSequence = currentState.batchSequence,
-          batchSize = capture.settings.bootstrapLimits.groupBatch),
+          batchSize = capture.settings.bootstrapLimits.groupBatch,
+          coalesceAckBatches = capture.settings.bootstrapLimits.coalesceAckBatches),
         graphSink,
         graphJournal,
         graphBlockingEc)

@@ -13,5 +13,7 @@ private[cdc] object CdcTargetConfig {
         table,
         settings.controlState.username,
         settings.controlState.password)
-      .copy(applyParallelism = settings.bootstrapLimits.applyParallelism)
+      .copy(
+        applyParallelism = settings.bootstrapLimits.applyParallelism,
+        ledgerRetentionMinutes = settings.bootstrapLimits.ledgerRetentionMinutes)
 }

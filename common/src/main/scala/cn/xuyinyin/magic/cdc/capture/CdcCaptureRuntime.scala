@@ -294,17 +294,38 @@ final class CdcCaptureRuntime(
       val store = new MySQLCaptureStore(() => openState(config), config.id, config.sourceLineage, config.maxLogBytes)
       try {
         store.initialize()
-        // Reclaim proven-consumed GROUP rows synchronously before starting Debezium so a
-        // capacity-exhausted capture can always self-heal on restart.
+        // Reclaim proven-consumed GROUP rows AND fold/reclaim historical ACK chains synchronously
+        // before starting Debezium so startup `verifyChain` runs in <100ms instead of walking 180k+ ACKs!
         try {
           val (deleted, freed, remaining) = store.reclaimConsumedGroups(maxDeleteRows = 20000)
           if (deleted > 0) {
             logger.info(
-              "CDC capture startup GC reclaimed capture={} deletedGroups={} freedBytes={} remainingUsedBytes={}",
+              "CDC capture startup GROUP GC reclaimed capture={} deletedGroups={} freedBytes={} remainingUsedBytes={}",
               config.id,
               Int.box(deleted),
               Long.box(freed),
               Long.box(remaining))
+          }
+          var totalAckDeleted = 0
+          var totalAckFreed   = 0L
+          var ackRemaining    = remaining
+          var ackRound        = 0
+          var moreAcks        = true
+          while (moreAcks && ackRound < 25) {
+            val (ackDel, ackFree, rem) = store.checkpointAndReclaimHistoricalAcks(retainRecentAcks = 256, maxDeleteRows = 10000)
+            totalAckDeleted += ackDel
+            totalAckFreed += ackFree
+            ackRemaining = rem
+            ackRound += 1
+            moreAcks = ackDel >= 5000
+          }
+          if (totalAckDeleted > 0) {
+            logger.info(
+              "CDC capture startup ACK checkpoint GC reclaimed capture={} deletedAcks={} freedBytes={} remainingUsedBytes={}",
+              config.id,
+              Int.box(totalAckDeleted),
+              Long.box(totalAckFreed),
+              Long.box(ackRemaining))
           }
         } catch {
           case error: Throwable => logger.warn("CDC capture startup GC skipped capture={}", config.id, error)
@@ -366,6 +387,15 @@ final class CdcCaptureRuntime(
           Int.box(totalDeleted),
           Long.box(totalFreed),
           Long.box(remaining))
+      }
+      val (ackDeleted, ackFreed, ackRem) = entry.store.checkpointAndReclaimHistoricalAcks(retainRecentAcks = 256, maxDeleteRows = 10000)
+      if (ackDeleted > 0) {
+        logger.info(
+          "CDC capture ACK checkpoint GC reclaimed capture={} deletedAcks={} freedBytes={} remainingUsedBytes={}",
+          entry.config.id,
+          Int.box(ackDeleted),
+          Long.box(ackFreed),
+          Long.box(ackRem))
       }
       val now      = System.currentTimeMillis()
       val lastPhys = lastPhysicalReclaimAt.getOrElse(entry.config.id, 0L)

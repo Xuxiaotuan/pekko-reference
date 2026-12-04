@@ -9,10 +9,12 @@ final case class MySQLCdcApplyConfig(
     table: String,
     username: String,
     password: String,
-    applyParallelism: Int = 1) {
+    applyParallelism: Int = 1,
+    ledgerRetentionMinutes: Int = 0) {
   require(applyParallelism >= 1 && applyParallelism <= 16, "applyParallelism must be within [1, 16]")
+  require(ledgerRetentionMinutes >= 0, "ledgerRetentionMinutes must be non-negative")
   override def toString: String =
-    s"MySQLCdcApplyConfig($host,$port,$database,$table,$username,<redacted>,parallelism=$applyParallelism)"
+    s"MySQLCdcApplyConfig($host,$port,$database,$table,$username,<redacted>,parallelism=$applyParallelism,ledgerRetentionMin=$ledgerRetentionMinutes)"
 }
 
 object MySQLCdcApplyConfig {

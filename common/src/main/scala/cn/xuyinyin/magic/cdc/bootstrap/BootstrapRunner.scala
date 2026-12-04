@@ -47,10 +47,13 @@ final case class BootstrapLimits(
     windowBytes: Long = 8L * 1024 * 1024,
     snapshotParallelism: Int = 1,
     fastSnapshot: Boolean = false,
-    applyParallelism: Int = 1) {
+    applyParallelism: Int = 1,
+    ledgerRetentionMinutes: Int = 0,
+    coalesceAckBatches: Int = 1) {
   require(
     chunkRows > 0 && pageRows > 0 && groupBatch > 0 && groupBatch <= 1000 && windowRows >= chunkRows && windowBytes > 0 &&
-      snapshotParallelism >= 1 && snapshotParallelism <= 16 && applyParallelism >= 1 && applyParallelism <= 16)
+      snapshotParallelism >= 1 && snapshotParallelism <= 16 && applyParallelism >= 1 && applyParallelism <= 16 &&
+      ledgerRetentionMinutes >= 0 && coalesceAckBatches >= 1 && coalesceAckBatches <= 64)
 }
 
 /** Persisted phase names. Keeping them in one place makes transitions readable without changing the wire values. */
