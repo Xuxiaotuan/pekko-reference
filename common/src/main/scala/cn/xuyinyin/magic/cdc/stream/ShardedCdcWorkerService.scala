@@ -61,7 +61,19 @@ final class ShardedCdcWorkerService(
         taskId,
         record.definition.table,
         record.definition.targetTable)
-      kernel.tableGraphFor(record.definition, taskId)
+      try {
+        kernel.tableGraphFor(
+          record.definition,
+          taskId,
+          onClosed = () => {
+            activeLocalEntities.updateAndGet(v => math.max(0, v - 1))
+            ()
+          })
+      } catch {
+        case e: Throwable =>
+          activeLocalEntities.updateAndGet(v => math.max(0, v - 1))
+          throw e
+      }
     },
     idlePassivateAfter = Some(30.minutes),
     snapshotForTable = { taskId =>

@@ -40,16 +40,15 @@ object MySQLCdcGroupProtocol {
  *     same logical changes always yields the exact same `groupId` (`I_g`) and `payloadDigest`.
  */
 final case class MySQLCdcGroup(groupId: String, members: Vector[(String, MySQLCdcEnvelope)]) {
-  def canonicalJson: String = MySQLCdcGroup.canonical(
-    JsObject(
-      "version" -> JsNumber(1),
-      "groupId" -> JsString(groupId),
-      "members" -> JsArray(members.map { case (role, envelope) =>
-        JsObject(
-          "eventId"  -> JsString(MySQLCdcGroup.eventId(groupId, role)),
-          "role"     -> JsString(role),
-          "envelope" -> envelope.canonicalJson.parseJson)
-      })))
+  lazy val canonicalJson: String = {
+    val quotedGroupId = JsString(groupId).compactPrint
+    val memberJson = members.map { case (role, envelope) =>
+      val eid        = MySQLCdcGroup.eventId(groupId, role)
+      val quotedRole = JsString(role).compactPrint
+      s"""{"envelope":${envelope.canonicalJson},"eventId":"$eid","role":$quotedRole}"""
+    }
+    s"""{"groupId":$quotedGroupId,"members":[${memberJson.mkString(",")}],"version":1}"""
+  }
 }
 
 object MySQLCdcGroup extends DefaultJsonProtocol {
@@ -99,5 +98,7 @@ object MySQLCdcGroup extends DefaultJsonProtocol {
     case v           => v.compactPrint
   }
 
-  def hash(value: String): String = MessageDigest.getInstance("SHA-256").digest(value.getBytes(UTF_8)).map(b => f"${b & 0xFF}%02x").mkString
+  private val Hex = java.util.HexFormat.of()
+
+  def hash(value: String): String = Hex.formatHex(MessageDigest.getInstance("SHA-256").digest(value.getBytes(UTF_8)))
 }

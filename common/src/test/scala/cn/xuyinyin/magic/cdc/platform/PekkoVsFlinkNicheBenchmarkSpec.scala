@@ -7,7 +7,6 @@ import cn.xuyinyin.magic.cdc.stream._
 import com.typesafe.config.ConfigFactory
 import org.apache.pekko.{Done, NotUsed}
 import org.apache.pekko.actor.typed.ActorSystem
-import org.apache.pekko.actor.typed.scaladsl.AskPattern._
 import org.apache.pekko.actor.typed.scaladsl.Behaviors
 import org.apache.pekko.cluster.typed.{Cluster, Join}
 import org.apache.pekko.stream.SystemMaterializer
@@ -146,7 +145,6 @@ final class PekkoVsFlinkNicheBenchmarkSpec extends AnyWordSpec with Matchers {
 
       val system = ActorSystem[Nothing](Behaviors.empty, "niche-10k-sharding", shardingConfig())
       try {
-        implicit val scheduler = system.scheduler
         implicit val timeout: Timeout = Timeout(5.seconds)
         val cluster = Cluster(system)
         cluster.manager ! Join(cluster.selfMember.address)
@@ -187,7 +185,6 @@ final class PekkoVsFlinkNicheBenchmarkSpec extends AnyWordSpec with Matchers {
     "isolate unsafe-DDL failure on 1 bad table with 0% blast radius on 20 healthy streaming tables" in {
       val system = ActorSystem[Nothing](Behaviors.empty, "niche-fault-isolation", shardingConfig())
       try {
-        implicit val ec: ExecutionContext = system.executionContext
         val healthyCommits   = new ConcurrentHashMap[String, AtomicInteger]()
         val healthyLatencies = ArrayBuffer.empty[Long]
         val badTableFailed   = new AtomicBoolean(false)

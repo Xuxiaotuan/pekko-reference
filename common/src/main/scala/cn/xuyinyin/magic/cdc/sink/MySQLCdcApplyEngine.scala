@@ -91,7 +91,8 @@ class MySQLCdcApplyEngine {
       executionId: String,
       batch: SourceBatch,
       transformedRows: Vector[String],
-      onLog: String => Unit
+      onLog: String => Unit,
+      closeTracker: Option[ConnectionCloseTracker] = None
     )(implicit blockingEc: ExecutionContext): Future[BatchCommitResult] = {
     Future {
       if (transformedRows.size != batch.rows.size) {
@@ -106,7 +107,7 @@ class MySQLCdcApplyEngine {
       var connection: Connection = null
       val cacheKey = s"${config.host}:${config.port}/${config.database}/${config.table}/${identity.schemaFingerprint}"
       try {
-        connection = openConnection(config)
+        connection = openTracked(config, closeTracker)
         val target = resolveTargetCached(connection, config, cacheKey)
         validateCompatibility(identity, target)
         // Validate every event before any ledger claim, including replayed groups.
@@ -126,13 +127,11 @@ class MySQLCdcApplyEngine {
         beforeTargetWrite(connection, config, workflowId, batch)
         val result = if (groups.nonEmpty) {
           validateGroupLedgerCached(connection, target.name, cacheKey)
-          val plannedList = plannedGroups.get
+          val plannedList       = plannedGroups.get
+          val canonicalIdentity = MySQLCdcGroup.canonical(batch.cursor.upperBound.parseJson)
+          val quotedTargetTable = JsString(target.name).compactPrint
           val expectedByGroup: Vector[(MySQLCdcGroup, String, Vector[PlannedEvent])] = plannedList.map { case (group, events) =>
-            val evidence = MySQLCdcGroup.canonical(
-              JsObject(
-                "identity"    -> batch.cursor.upperBound.parseJson,
-                "targetTable" -> JsString(target.name),
-                "group"       -> group.canonicalJson.parseJson))
+            val evidence = groupEvidenceCanonical(group.canonicalJson, canonicalIdentity, quotedTargetTable)
             (group, evidence, events)
           }
           val existingMap = fetchExistingGroupLedger(connection, expectedByGroup.map(_._1.groupId))
@@ -167,7 +166,7 @@ class MySQLCdcApplyEngine {
                 Future {
                   var bucketConn: Connection = null
                   try {
-                    bucketConn = openConnection(config)
+                    bucketConn = openTracked(config, closeTracker)
                     bucketConn.setAutoCommit(false)
                     using(new JdbcStatementScope(bucketConn)) { statements =>
                       insertGroupLedgerBatch(statements, bucket)
@@ -179,7 +178,7 @@ class MySQLCdcApplyEngine {
                     case NonFatal(err) =>
                       rollback(bucketConn)
                       throw err
-                  } finally close(bucketConn)
+                  } finally closeTracked(bucketConn, closeTracker)
                 }(blockingEc)
               }
               try scala.concurrent.Await.result(Future.sequence(bucketFutures), scala.concurrent.duration.Duration(60, "seconds")).sum
@@ -203,7 +202,7 @@ class MySQLCdcApplyEngine {
           safeLog(
             onLog,
             s"CDC complete groups covered batchId=${batch.batchId} newGroups=$appliedGroups replayedGroups=${groups.get.size - appliedGroups}")
-          maybeTrimGroupLedger(config)
+          maybeTrimGroupLedger(config, closeTracker)
           if (appliedGroups > 0) Committed(checkpoint) else AlreadyCommitted(checkpoint)
         } else
           findLedger(connection, batch.batchId) match {
@@ -248,22 +247,15 @@ class MySQLCdcApplyEngine {
           invalidateMetadataCache(cacheKey)
           rollback(connection)
           throw new IllegalStateException("MySQL CDC batch apply failed", error)
-      } finally close(connection)
+      } finally closeTracked(connection, closeTracker)
     }(blockingEc)
   }
-
-  private val targetCache      = new java.util.concurrent.ConcurrentHashMap[String, (Long, TargetTable)]()
-  private val groupLedgerCache = new java.util.concurrent.ConcurrentHashMap[String, java.lang.Long]()
-  private val ledgerIndexReady = java.util.concurrent.ConcurrentHashMap.newKeySet[String]()
-  private val lastLedgerTrimAt = new java.util.concurrent.ConcurrentHashMap[String, java.lang.Long]()
-  private val MetadataCacheTtlMs = 30000L
-  private val LedgerTrimIntervalMs = 60000L
 
   /**
    * Phase 2 Architecture Optimization: Sliding-window automatic trimming for `pekko_sync_cdc_group_ledger`.
    * Bounds ledger size to O(active retention window) instead of growing unboundedly with historical CDC rows.
    */
-  private def maybeTrimGroupLedger(config: MySQLCdcApplyConfig): Unit = {
+  private def maybeTrimGroupLedger(config: MySQLCdcApplyConfig, closeTracker: Option[ConnectionCloseTracker]): Unit = {
     if (config.ledgerRetentionMinutes <= 0) return
     val dbKey = s"${config.host}:${config.port}/${config.database}"
     val now   = System.currentTimeMillis()
@@ -272,7 +264,7 @@ class MySQLCdcApplyEngine {
     lastLedgerTrimAt.put(dbKey, java.lang.Long.valueOf(now))
     var trimConn: Connection = null
     try {
-      trimConn = openConnection(config)
+      trimConn = openTracked(config, closeTracker)
       trimConn.setAutoCommit(true)
       if (!ledgerIndexReady.contains(dbKey)) {
         try {
@@ -297,8 +289,25 @@ class MySQLCdcApplyEngine {
       }
     } catch {
       case NonFatal(_) => ()
-    } finally close(trimConn)
+    } finally closeTracked(trimConn, closeTracker)
   }
+
+  private def openTracked(config: MySQLCdcApplyConfig, tracker: Option[ConnectionCloseTracker]): Connection = {
+    val c = openConnection(config)
+    tracker.foreach(_.openCount.incrementAndGet())
+    c
+  }
+
+  private def closeTracked(connection: Connection, tracker: Option[ConnectionCloseTracker]): Unit =
+    if (connection != null) {
+      try {
+        connection.close()
+        tracker.foreach(_.closeCount.incrementAndGet())
+      } catch {
+        case NonFatal(err) =>
+          tracker.foreach(_.closeError.compareAndSet(null, err))
+      }
+    }
 
   private def invalidateMetadataCache(key: String): Unit = {
     targetCache.remove(key)
@@ -989,7 +998,40 @@ class MySQLCdcApplyEngine {
 }
 
 object MySQLCdcApplyEngine {
-  private val UtcTimeZone = TimeZone.getTimeZone("UTC")
+  private val UtcTimeZone          = TimeZone.getTimeZone("UTC")
+  private val targetCache          = new java.util.concurrent.ConcurrentHashMap[String, (Long, TargetTable)]()
+  private val groupLedgerCache     = new java.util.concurrent.ConcurrentHashMap[String, java.lang.Long]()
+  private val ledgerIndexReady     = java.util.concurrent.ConcurrentHashMap.newKeySet[String]()
+  private val lastLedgerTrimAt     = new java.util.concurrent.ConcurrentHashMap[String, java.lang.Long]()
+  private val MetadataCacheTtlMs   = 30000L
+  private val LedgerTrimIntervalMs = 60000L
+
+  final private[magic] class ConnectionCloseTracker {
+    val openCount  = new java.util.concurrent.atomic.AtomicInteger(0)
+    val closeCount = new java.util.concurrent.atomic.AtomicInteger(0)
+    val closeError = new java.util.concurrent.atomic.AtomicReference[Throwable]()
+    def hasUnconfirmedClose: Boolean =
+      openCount.get() > 0 && (closeCount.get() < openCount.get() || closeError.get() != null)
+  }
+
+  /**
+   * Builds byte-identical canonical JSON for `pekko_sync_cdc_group_ledger` evidence in O(1)
+   * without per-row `.parseJson` AST roundtrips (`"group" < "identity" < "targetTable"`).
+   */
+  private[cdc] def groupEvidenceCanonical(
+      groupCanonicalJson: String,
+      canonicalIdentity: String,
+      quotedTargetTable: String): String =
+    s"""{"group":$groupCanonicalJson,"identity":$canonicalIdentity,"targetTable":$quotedTargetTable}"""
+
+  private[cdc] def cachedTargetCount: Int = targetCache.size()
+
+  private[cdc] def clearMetadataCaches(): Unit = {
+    targetCache.clear()
+    groupLedgerCache.clear()
+    ledgerIndexReady.clear()
+    lastLedgerTrimAt.clear()
+  }
 
   private[cdc] def jdbcUrl(config: MySQLCdcApplyConfig): String =
     s"jdbc:mysql://${config.host}:${config.port}/${config.database}" +

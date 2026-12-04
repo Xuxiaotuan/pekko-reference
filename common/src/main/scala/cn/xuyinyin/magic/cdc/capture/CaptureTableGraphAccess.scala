@@ -19,6 +19,7 @@ import scala.concurrent.{ExecutionContext, Future}
  *     `pekko_capture_log` (`CapturedLogReader.readBatch`) so zero events are ever lost or skipped.
  */
 private[cdc] final class CaptureTableGraphAccess(store: MySQLCaptureStore, database: String) extends TableGraphCapture {
+  private val readersBySub = new java.util.concurrent.ConcurrentHashMap[String, CapturedLogReader]()
 
   override def tableSource(
       subscriptionId: String,
@@ -43,6 +44,7 @@ private[cdc] final class CaptureTableGraphAccess(store: MySQLCaptureStore, datab
     val consumerKind = if (sourceNodeId == "bootstrap") "BOOTSTRAP" else "WORKFLOW"
     store.registerConsumer(consumerId, consumerKind, subscriptionId, sourceNodeId, after)
     val reader    = new CapturedLogReader(store, database)
+    readersBySub.put(subscriptionId, reader)
     val pushQueue = new LinkedBlockingQueue[PushedCaptureGroup](8192)
     val offerPushed: Vector[PushedCaptureGroup] => Unit = { groups =>
       groups.foreach { g =>
@@ -138,7 +140,7 @@ private[cdc] final class CaptureTableGraphAccess(store: MySQLCaptureStore, datab
       batch: CdcCapturedBatch,
       journalRevision: Long)(implicit ec: ExecutionContext): Future[Done] = Future {
     require(consumerId.matches("[a-f0-9]{64}") && journalRevision >= 0)
-    val reader       = new CapturedLogReader(store, database)
+    val reader       = readersBySub.computeIfAbsent(subscriptionId, _ => new CapturedLogReader(store, database))
     val floor        = reader.resumePosition(subscriptionId, batch.cursor)
     val consumerKind = if (sourceNodeId == "bootstrap") "BOOTSTRAP" else "WORKFLOW"
     store.projectConsumerJournal(consumerId, consumerKind, subscriptionId, sourceNodeId, floor, journalRevision, batch.batchId)

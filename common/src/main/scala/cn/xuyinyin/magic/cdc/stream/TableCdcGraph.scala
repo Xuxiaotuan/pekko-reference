@@ -62,10 +62,10 @@ trait TableGraphJournal {
 
   def latest: Option[BatchCheckpoint]
   /** Run proof projection only after the Reader ACK has advanced observed L. */
-  def afterAck(checkpoint: BatchCheckpoint, revision: Long)(implicit ec: ExecutionContext): Future[Done] =
+  def afterAck(checkpoint: BatchCheckpoint, revision: Long)(implicit @scala.annotation.unused ec: ExecutionContext): Future[Done] =
     Future.successful(Done)
 
-  def recover(settings: TableGraphSettings)(implicit ec: ExecutionContext): Future[TableGraphSettings] =
+  def recover(settings: TableGraphSettings)(implicit @scala.annotation.unused ec: ExecutionContext): Future[TableGraphSettings] =
     Future.successful(
       latest.fold(settings)(checkpoint =>
         settings.copy(
@@ -98,18 +98,34 @@ final class TableCdcGraph(
     sink: TableGraphSink,
     journal: TableGraphJournal,
     blockingEc: ExecutionContext = ExecutionContext.global,
-    schemaEvolver: TableGraphSchemaEvolver = TableGraphSchemaEvolver.NoOp
+    schemaEvolver: TableGraphSchemaEvolver = TableGraphSchemaEvolver.NoOp,
+    onClosed: () => Unit = () => ()
   )(implicit materializer: Materializer,
     ec: ExecutionContext) {
   require(settings.consumerId.matches("[a-f0-9]{64}"))
-  private val logger = org.slf4j.LoggerFactory.getLogger(getClass)
+  private val logger     = org.slf4j.LoggerFactory.getLogger(getClass)
+  private val closedOnce = new java.util.concurrent.atomic.AtomicBoolean(false)
+
+  private def runOnClosedOnce(): Unit =
+    if (closedOnce.compareAndSet(false, true)) {
+      try onClosed()
+      catch { case _: Throwable => () }
+    }
 
   def materialize(): TableGraphMaterialized = {
-    materialize(settings)
+    try materialize(settings)
+    catch {
+      case e: Throwable =>
+        runOnClosedOnce()
+        throw e
+    }
   }
 
   def materializeRecovered()(implicit ec: ExecutionContext): Future[TableGraphMaterialized] =
-    journal.recover(settings).map(materialize)
+    journal.recover(settings).map(materialize).transform { res =>
+      if (res.isFailure) runOnClosedOnce()
+      res
+    }
 
   private def materialize(activeSettings: TableGraphSettings): TableGraphMaterialized = {
     val (source, offerPushed) = capture.tableSourceWithPush(
@@ -182,9 +198,12 @@ final class TableCdcGraph(
       }
     }
     val failureRef = new AtomicReference[Option[Throwable]](None)
-    done.onComplete {
-      case Failure(error) => failureRef.set(Some(error))
-      case Success(_)     => ()
+    done.onComplete { result =>
+      result match {
+        case Failure(error) => failureRef.set(Some(error))
+        case Success(_)     => ()
+      }
+      runOnClosedOnce()
     }(ExecutionContext.parasitic)
     TableGraphMaterialized(kill, done, () => journal.latest, () => failureRef.get(), offerPushed)
   }

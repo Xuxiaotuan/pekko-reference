@@ -1,7 +1,7 @@
 package cn.xuyinyin.magic.cdc.stream
 
 import cn.xuyinyin.magic.cdc.platform.CdcTaskRoutes
-import cn.xuyinyin.magic.cdc.platform.{CdcBootstrapKernel, CdcJdbc, CdcPlatformSettings, CdcTaskService, CdcTaskStore}
+import cn.xuyinyin.magic.cdc.platform.{CdcBootstrapKernel, CdcConnectionPool, CdcJdbc, CdcPlatformSettings, CdcPoolSettings, CdcTaskService, CdcTaskStore}
 import cn.xuyinyin.magic.cdc.capture.MySQLCdcStateConfig
 import com.typesafe.config.{Config, ConfigFactory}
 import com.typesafe.scalalogging.Logger
@@ -13,7 +13,6 @@ import org.apache.pekko.http.scaladsl.server.Route
 import org.apache.pekko.management.cluster.bootstrap.ClusterBootstrap
 import org.apache.pekko.management.scaladsl.PekkoManagement
 
-import java.sql.DriverManager
 import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.concurrent.duration._
 import scala.util.control.NonFatal
@@ -68,9 +67,9 @@ object CdcRuntime {
         }
       }
 
-      val state = MySQLCdcStateConfig.load(resolved)
-      val openControl = () =>
-        DriverManager.getConnection(CdcJdbc.withTimeouts(state.jdbcUrl), state.username, state.password)
+      val state       = MySQLCdcStateConfig.load(resolved)
+      val controlPool = new CdcConnectionPool(CdcPoolSettings(maxPoolSize = 8, minIdle = 1, poolNamePrefix = "cdc-worker-control"))
+      val openControl = controlPool.provider("control", CdcJdbc.withTimeouts(state.jdbcUrl), state.username, state.password)
 
       val store = new CdcTaskStore(openControl, settings.limits, requireCaptureReadiness = true)
       val observe: (String, spray.json.JsObject) => Unit = {
@@ -82,14 +81,19 @@ object CdcRuntime {
       val service = new ShardedCdcWorkerService(system, store, kernel, settings)
 
       CoordinatedShutdown(system).addTask(CoordinatedShutdown.PhaseBeforeActorSystemTerminate, "stop-sharded-cdc-worker") { () =>
-        service.stop()
+        service.stop().andThen { case _ => controlPool.close() }
       }
 
       Http()
         .newServerAt(host, port)
         .bind(routes(service))
         .map(binding => Running(system, service, binding.addToCoordinatedShutdown(grace)))
-        .recoverWith { case NonFatal(error) => system.terminate(); Future.failed(error) }
+        .recoverWith {
+          case NonFatal(error) =>
+            controlPool.close()
+            system.terminate()
+            Future.failed(error)
+        }
     } catch {
       case NonFatal(error) =>
         system.terminate()

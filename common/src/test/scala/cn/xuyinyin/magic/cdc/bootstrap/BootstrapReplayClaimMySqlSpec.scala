@@ -1,7 +1,5 @@
 package cn.xuyinyin.magic.cdc.bootstrap
 
-import cn.xuyinyin.magic.cdc.model._
-
 import cn.xuyinyin.magic.cdc.model.{MySQLCdcEnvelope, MySQLCdcGroup, MySQLCdcGroupProtocol}
 import cn.xuyinyin.magic.cdc.model.{CdcOperation, MySQLCdcSourcePosition}
 import cn.xuyinyin.magic.tags.ExternalIntegration

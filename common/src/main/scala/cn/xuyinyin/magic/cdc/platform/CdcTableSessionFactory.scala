@@ -28,13 +28,15 @@ private[cdc] final class CdcTableSessionFactory(
 
   private implicit val actorEc: ExecutionContext                         = system.executionContext
   private implicit val scheduler: org.apache.pekko.actor.typed.Scheduler = system.scheduler
+  private val verifierCache                                              = new java.util.concurrent.ConcurrentHashMap[String, BootstrapJournalProgressVerifier]()
 
   def create(
       task: CdcTaskRequest,
       id: String,
       capture: CdcCaptureHandle,
       stopJournal: ActorRef[BootstrapJournal.Command] => Unit,
-      extraObserve: (String, JsObject) => Unit = (_, _) => ()): CdcTableSession = {
+      extraObserve: (String, JsObject) => Unit = (_, _) => (),
+      onGraphClosed: () => Unit = () => ()): CdcTableSession = {
     val codec   = new BootstrapRowCodec(capture.store.schema(task.table).getOrElse(throw new CdcPlatformException("SCHEMA_NOT_READY")).definition)
     val journal = system.systemActorOf(BootstrapJournal(task.captureId + "-" + id), "cdc-journal-" + UUID.randomUUID().toString)
 
@@ -156,7 +158,11 @@ private[cdc] final class CdcTableSessionFactory(
         graphSink,
         graphJournal,
         graphBlockingEc,
-        onlineEvolver)
+        onlineEvolver,
+        onClosed = () => {
+          stopJournal(journal)
+          onGraphClosed()
+        })
       CdcTableSession(TableCdcGraphRuntime.fromSnapshot(runner, Some(graph)), journal, target)
     } catch {
       case e: Throwable => stopJournal(journal)
@@ -167,15 +173,19 @@ private[cdc] final class CdcTableSessionFactory(
   private def createProgressVerifier(capture: CdcCaptureHandle): Option[BootstrapJournalProgressVerifier] = {
     if (!capture.store.discoveryComplete) None
     else {
-      val journal = system.settings.config.getConfig("pekko-persistence-jdbc.shared-databases.slick.db")
-      val jUrl    = journal.getString("url")
-      val jUser   = journal.getString("user")
-      val jPass   = journal.getString("password")
       Some(
-        BootstrapJournalProgressVerifier.create(
-          system,
-          () => jdbc.state(capture.settings),
-          () => jdbc.journal(jUrl, jUser, jPass)))
+        verifierCache.computeIfAbsent(
+          capture.store.captureId,
+          _ => {
+            val journal = system.settings.config.getConfig("pekko-persistence-jdbc.shared-databases.slick.db")
+            val jUrl    = journal.getString("url")
+            val jUser   = journal.getString("user")
+            val jPass   = journal.getString("password")
+            BootstrapJournalProgressVerifier.create(
+              system,
+              () => jdbc.state(capture.settings),
+              () => jdbc.journal(jUrl, jUser, jPass))
+          }))
     }
   }
 }

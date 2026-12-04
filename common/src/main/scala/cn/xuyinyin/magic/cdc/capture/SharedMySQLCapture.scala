@@ -157,7 +157,6 @@ class SharedMySQLCapture(
   // its transaction has ended, even after the local JDBC handle has failed.
   private val sourceReleaseUncertain = new AtomicBoolean(false)
   private val localCloseSignal       = scala.concurrent.Promise[Unit]()
-  private val groupCoverage          = mutable.Map.empty[String, Long]
   private val stagedBuffer           = mutable.Map.empty[String, MySQLCdcGroup]
 
   /** Per-table scheduling reads this cache; only the capture coordinator refreshes full D/L evidence. */
@@ -559,7 +558,7 @@ class SharedMySQLCapture(
             catch { case scala.util.control.NonFatal(_) => () }
           }
         }
-        records.foreach(r => processCallbackRecord(r, p, stagedGroups, routeCache, flushStagedGroups))
+        records.foreach(r => processCallbackRecord(r, p, stagedGroups, routeCache, () => flushStagedGroups()))
         flushStagedGroups()
         acknowledgeCoveredCallbacks()
       } catch {
@@ -757,60 +756,64 @@ class SharedMySQLCapture(
   }
 
   def subscribe(id: String, table: String, generation: String): CaptureSubscription = commandLock.synchronized {
-    if (sharedLogOnly.get())
-      return store
+    if (sharedLogOnly.get()) {
+      store
         .subscription(id)
         .map { existing =>
           require(existing.table == table && existing.generation == generation, "subscription request conflict")
           existing
         }
         .getOrElse(throw new CaptureAdmissionException("CAPTURE_SUBSCRIPTION_NOT_READY"))
-    active()
-    assertOwner()
-    require(!ignoreInternalSchema(table), "internal source control table cannot be subscribed")
-    store.subscription(id).foreach { existing =>
-      require(existing.table == table && existing.generation == generation, "subscription request conflict")
-      return existing // Query/idempotency never rewrites an existing B, including B_PENDING.
+    } else {
+      active()
+      assertOwner()
+      require(!ignoreInternalSchema(table), "internal source control table cannot be subscribed")
+      store.subscription(id) match {
+        case Some(existing) =>
+          require(existing.table == table && existing.generation == generation, "subscription request conflict")
+          existing // Query/idempotency never rewrites an existing B, including B_PENDING.
+        case None =>
+          requireAdmission()
+          val schema   = store.schema(table).getOrElse(throw new IllegalArgumentException("BLOCKED_SCHEMA: Reader schema not ready"))
+          val expected = schema.definition.parseJson.asJsObject.fields
+          withSourceConnection { c =>
+            val cols   = c.getMetaData.getColumns(source.database, null, table, null)
+            val actual = Vector.newBuilder[(String, Int)]
+            try {
+              while (cols.next())
+                if (cols.getString("TABLE_NAME") == table && cols.getString("TABLE_CAT") == source.database)
+                  actual += cols.getString("COLUMN_NAME") -> cols.getInt("DATA_TYPE")
+            } finally cols.close()
+            val wanted = expected("columns")
+              .asInstanceOf[JsArray]
+              .elements
+              .map { x =>
+                val f = x.asJsObject.fields
+                (
+                  f("name").asInstanceOf[JsString].value,
+                  f("jdbcType").asInstanceOf[JsNumber].value.toInt,
+                  f.get("typeName").collect { case JsString(v) => v }.getOrElse(""))
+              }
+              .toVector
+            require(BootstrapSchemaCompatibility.columnsCompatible(wanted, actual.result()), "BLOCKED_SCHEMA: JDBC and Reader schema differ")
+            require(expected("primaryKeyColumnNames").asInstanceOf[JsArray].elements.nonEmpty, "at least one primary key required")
+            val keys       = c.getMetaData.getPrimaryKeys(source.database, null, table)
+            val actualKeys = Vector.newBuilder[(Int, String)]
+            try { while (keys.next()) if (keys.getString("TABLE_NAME") == table) actualKeys += keys.getInt("KEY_SEQ") -> keys.getString("COLUMN_NAME") }
+            finally keys.close()
+            require(
+              actualKeys.result().sortBy(_._1).map(x => JsString(x._2)) == expected("primaryKeyColumnNames").asInstanceOf[JsArray].elements,
+              "BLOCKED_SCHEMA: Reader and JDBC primary keys differ")
+          }
+          requireAdmission() // The admitted in-flight command may finish while close waits for commandLock.
+          observe("SUBSCRIBE_ADMITTED", JsObject("requestId" -> JsString(id)))
+          val checkpoint = readCheckpoint()
+          require(checkpoint.status == "COMPLETE" && checkpoint.value.nonEmpty, "completed checkpoint required for marker intent")
+          val s = store.registerAnchored(id, table, generation, schema.id, checkpoint.value.get)
+          if (s.status == "B_PENDING") writeMarker(s, stop = false)
+          s
+      }
     }
-    requireAdmission()
-    val schema   = store.schema(table).getOrElse(throw new IllegalArgumentException("BLOCKED_SCHEMA: Reader schema not ready"))
-    val expected = schema.definition.parseJson.asJsObject.fields
-    withSourceConnection { c =>
-      val cols   = c.getMetaData.getColumns(source.database, null, table, null)
-      val actual = Vector.newBuilder[(String, Int)]
-      try {
-        while (cols.next())
-          if (cols.getString("TABLE_NAME") == table && cols.getString("TABLE_CAT") == source.database)
-            actual += cols.getString("COLUMN_NAME") -> cols.getInt("DATA_TYPE")
-      } finally cols.close()
-      val wanted = expected("columns")
-        .asInstanceOf[JsArray]
-        .elements
-        .map { x =>
-          val f = x.asJsObject.fields
-          (
-            f("name").asInstanceOf[JsString].value,
-            f("jdbcType").asInstanceOf[JsNumber].value.toInt,
-            f.get("typeName").collect { case JsString(v) => v }.getOrElse(""))
-        }
-        .toVector
-      require(BootstrapSchemaCompatibility.columnsCompatible(wanted, actual.result()), "BLOCKED_SCHEMA: JDBC and Reader schema differ")
-      require(expected("primaryKeyColumnNames").asInstanceOf[JsArray].elements.nonEmpty, "at least one primary key required")
-      val keys       = c.getMetaData.getPrimaryKeys(source.database, null, table)
-      val actualKeys = Vector.newBuilder[(Int, String)]
-      try { while (keys.next()) if (keys.getString("TABLE_NAME") == table) actualKeys += keys.getInt("KEY_SEQ") -> keys.getString("COLUMN_NAME") }
-      finally keys.close()
-      require(
-        actualKeys.result().sortBy(_._1).map(x => JsString(x._2)) == expected("primaryKeyColumnNames").asInstanceOf[JsArray].elements,
-        "BLOCKED_SCHEMA: Reader and JDBC primary keys differ")
-    }
-    requireAdmission() // The admitted in-flight command may finish while close waits for commandLock.
-    observe("SUBSCRIBE_ADMITTED", JsObject("requestId" -> JsString(id)))
-    val checkpoint = readCheckpoint()
-    require(checkpoint.status == "COMPLETE" && checkpoint.value.nonEmpty, "completed checkpoint required for marker intent")
-    val s = store.registerAnchored(id, table, generation, schema.id, checkpoint.value.get)
-    if (s.status == "B_PENDING") writeMarker(s, stop = false)
-    s
   }
 
   def unsubscribe(id: String): Unit = commandLock.synchronized {
@@ -832,19 +835,21 @@ class SharedMySQLCapture(
   def requestFence(id: String, subscriptionId: String, action: String, context: String): CaptureFence = commandLock.synchronized {
     active()
     assertOwner()
-    store.fence(id).filter(_.sequence.nonEmpty).foreach { f =>
-      require(
-        f.subscriptionId == subscriptionId && f.action == action && f.context == MySQLCdcGroup.canonical(context.parseJson),
-        "fence request conflict")
-      return f
+    store.fence(id).filter(_.sequence.nonEmpty) match {
+      case Some(f) =>
+        require(
+          f.subscriptionId == subscriptionId && f.action == action && f.context == MySQLCdcGroup.canonical(context.parseJson),
+          "fence request conflict")
+        f
+      case None =>
+        requireAdmission()
+        val f = store.registerFence(id, subscriptionId, action, context)
+        if (f.sequence.isEmpty) {
+          val sub = store.subscription(subscriptionId).get
+          writeControl(store.fenceOperation(id), action, sub.table, sub.generation)
+        }
+        f
     }
-    requireAdmission()
-    val f = store.registerFence(id, subscriptionId, action, context)
-    if (f.sequence.isEmpty) {
-      val sub = store.subscription(subscriptionId).get
-      writeControl(store.fenceOperation(id), action, sub.table, sub.generation)
-    }
-    f
   }
 
   private def writeMarker(s: CaptureSubscription, stop: Boolean): Unit =

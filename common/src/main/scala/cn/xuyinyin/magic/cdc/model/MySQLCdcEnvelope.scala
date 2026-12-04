@@ -49,7 +49,7 @@ final case class MySQLCdcEnvelope(
     before: Option[JsObject],
     after: Option[JsObject],
     source: MySQLCdcSourcePosition) {
-  def canonicalJson: String = MySQLCdcEnvelope.canonicalJson(
+  lazy val canonicalJson: String = MySQLCdcEnvelope.canonicalJson(
     JsObject(
       "version" -> JsNumber(version),
       "op"      -> JsString(op.code),

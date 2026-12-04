@@ -194,4 +194,110 @@ final class V4ProductionHardeningSpec extends AnyWordSpec with Matchers with Sca
       } finally verifyConn.close()
     }
   }
+
+  "V4-8 Hot-path canonical JSON, SHA-256 HexFormat, and lifecycle leak guards" should {
+    "produce byte-for-byte identical canonical JSON and SHA-256 digests without per-row AST roundtrips" in {
+      val sample = "pekko-cdc:\"quote\"\\slash\nutf8-中文"
+      val legacyHex = java.security.MessageDigest
+        .getInstance("SHA-256")
+        .digest(sample.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+        .map(b => f"${b & 0xFF}%02x")
+        .mkString
+      MySQLCdcGroup.hash(sample) shouldBe legacyHex
+
+      val protocol = MySQLCdcGroupProtocol("sub-1", "gen-1", "uuid-1")
+      val env = MySQLCdcEnvelope(
+        1,
+        CdcOperation.Create,
+        JsObject("id" -> JsNumber(42)),
+        None,
+        Some(JsObject("id" -> JsNumber(42), "note" -> JsString("hello \"world\"\nline2"))),
+        MySQLCdcSourcePosition("cap-1", "db_1", "orders", snapshot = false, Some("mysql-bin.000003"), Some(8192L), Some(0), Some(1700000000000L)))
+      val gid   = MySQLCdcGroup.id(protocol, env)
+      val group = MySQLCdcGroup(gid, Vector("single.c" -> env))
+
+      val legacyGroupJson = MySQLCdcGroup.canonical(
+        JsObject(
+          "version" -> JsNumber(1),
+          "groupId" -> JsString(gid),
+          "members" -> JsArray(Vector(
+            JsObject(
+              "eventId"  -> JsString(MySQLCdcGroup.eventId(gid, "single.c")),
+              "role"     -> JsString("single.c"),
+              "envelope" -> env.canonicalJson.parseJson)))))
+      group.canonicalJson shouldBe legacyGroupJson
+      MySQLCdcGroup.parse(group.canonicalJson, protocol) shouldBe group
+
+      val rawIdentity       = """{"zKey":1,"aKey":"val","nested":{"b":2,"a":1}}"""
+      val targetTable       = "target_orders_v1"
+      val canonicalIdentity = MySQLCdcGroup.canonical(rawIdentity.parseJson)
+      val fastEvidence = cn.xuyinyin.magic.cdc.sink.MySQLCdcApplyEngine.groupEvidenceCanonical(
+        group.canonicalJson,
+        canonicalIdentity,
+        JsString(targetTable).compactPrint)
+      val legacyEvidence = MySQLCdcGroup.canonical(
+        JsObject(
+          "identity"    -> rawIdentity.parseJson,
+          "targetTable" -> JsString(targetTable),
+          "group"       -> group.canonicalJson.parseJson))
+      fastEvidence shouldBe legacyEvidence
+    }
+
+    "track unconfirmed closes via ConnectionCloseTracker without dynamic Proxy reflection" in {
+      val tracker = new cn.xuyinyin.magic.cdc.sink.MySQLCdcApplyEngine.ConnectionCloseTracker
+      tracker.hasUnconfirmedClose shouldBe false
+      tracker.openCount.incrementAndGet()
+      tracker.hasUnconfirmedClose shouldBe true
+      tracker.closeCount.incrementAndGet()
+      tracker.hasUnconfirmedClose shouldBe false
+      tracker.closeError.set(new java.sql.SQLException("close failed"))
+      tracker.hasUnconfirmedClose shouldBe true
+    }
+
+    "invoke TableCdcGraph onClosed callback exactly once when stream completes or stops" in {
+      import org.apache.pekko.Done
+      import org.apache.pekko.stream.scaladsl.Source
+      import cn.xuyinyin.magic.cdc.stream._
+      import cn.xuyinyin.magic.cdc.capture.CdcCapturedBatch
+      import scala.concurrent.Await
+      import scala.concurrent.duration._
+
+      val closedCount = new java.util.concurrent.atomic.AtomicInteger(0)
+      val dummyCapture = new TableGraphCapture {
+        override def tableSource(
+            subId: String,
+            nodeId: String,
+            execId: String,
+            after: Long,
+            seq: Long,
+            batchSize: Int,
+            consumerId: String)(implicit ec: scala.concurrent.ExecutionContext) = Source.empty[CdcCapturedBatch]
+        override def acknowledgeTableBatch(
+            subId: String,
+            nodeId: String,
+            consumerId: String,
+            batch: CdcCapturedBatch,
+            rev: Long)(implicit ec: scala.concurrent.ExecutionContext) = Future.successful(Done)
+      }
+      val dummySink = new TableGraphSink {
+        override def commit(subId: String, execId: String, batch: CdcCapturedBatch)(implicit ec: scala.concurrent.ExecutionContext) =
+          Future.failed(new UnsupportedOperationException)
+      }
+      val dummyJournal = new TableGraphJournal {
+        override def persist(checkpoint: BatchCheckpoint)(implicit ec: scala.concurrent.ExecutionContext) = Future.successful(1L)
+        override def latest = None
+      }
+
+      val graph = new TableCdcGraph(
+        dummyCapture,
+        TableGraphSettings("sub-1", "bootstrap", "exec-1", "a" * 64),
+        dummySink,
+        dummyJournal,
+        onClosed = () => { closedCount.incrementAndGet(); () })(materializer, executor)
+      val running = graph.materialize()
+      Await.result(running.completion, 5.seconds) shouldBe Done
+      Await.result(running.stop(), 5.seconds) shouldBe Done
+      closedCount.get() shouldBe 1
+    }
+  }
 }

@@ -51,10 +51,19 @@ final class CdcBootstrapKernel(
 
   def start(): Unit = captureRegistry.start()
 
-  /** Builds a standalone TableCdcGraph for a sharded TableActor entity. */
-  def tableGraphFor(task: CdcTaskRequest, taskId: String): TableCdcGraph = {
-    val session = tableSessionFactory.create(task, taskId, captureRegistry.handle(task.captureId), _ => ())
-    session.graph.tailGraph.getOrElse(throw new IllegalStateException(s"TableCdcGraph unavailable for task=$taskId"))
+  /** Builds a standalone TableCdcGraph for a sharded TableActor entity, stopping its BootstrapJournal when the stream closes. */
+  def tableGraphFor(task: CdcTaskRequest, taskId: String, onClosed: () => Unit = () => ()): TableCdcGraph = {
+    val session = tableSessionFactory.create(
+      task,
+      taskId,
+      captureRegistry.handle(task.captureId),
+      stopJournal = _ ! BootstrapJournal.Stop,
+      onGraphClosed = onClosed)
+    session.graph.tailGraph.getOrElse {
+      session.journal ! BootstrapJournal.Stop
+      onClosed()
+      throw new IllegalStateException(s"TableCdcGraph unavailable for task=$taskId")
+    }
   }
 
   /**
@@ -117,65 +126,70 @@ final class CdcBootstrapKernel(
       task,
       taskId,
       handle,
-      _ => (),
+      stopJournal = _ ! BootstrapJournal.Stop,
       extraObserve = (ev: String, payload: JsObject) => {
         if (ev == "FAILURE") {
           payload.fields.get("error").collect { case JsString(err) => err }.foreach(err => lastErrorSummary = Some(err))
         }
       })
-    val runtime: TableCdcGraphRuntime = session.graph
-    var current = runtime.state
-    if (current.phase == "STREAMING") {
-      logger.info("Bootstrap already STREAMING taskId={} table={} target={} deltaAfter={}", taskId.take(12), task.table, task.targetTable, Long.box(current.deltaAfter))
-      onPhase("STREAMING", None)
-      Done
-    } else {
-      logger.info("Bootstrap starting taskId={} table={} target={} initialPhase={}", taskId.take(12), task.table, task.targetTable, current.phase)
-      var continuation: Option[BootstrapProgress] = None
-      var lastPhase = current.phase
-      while (!stopping.get() && current.phase != "STREAMING" && current.phase != "PAUSED" && current.phase != "CANCELED") {
-        val result = runtime.step(() => stopping.get(), continuation)
-        current = result.progress
-        if (result.releaseConfirmed) continuation = Some(current)
-        if (current.phase != lastPhase) {
-          logger.info(
-            "Bootstrap phase transition taskId={} table={} {} -> {} windowIndex={} deltaAfter={}",
-            taskId.take(12),
-            task.table,
-            lastPhase,
-            current.phase,
-            Long.box(current.index),
-            Long.box(current.deltaAfter))
-          lastPhase = current.phase
-          onPhase(current.phase, current.failure)
-        }
-        if (!result.didWork && current.phase != "STREAMING" && current.phase != "PAUSED" && current.phase != "CANCELED") {
-          Thread.sleep(math.max(50L, math.min(result.nextDelayMillis, 250L)))
-        }
-      }
+    try {
+      val runtime: TableCdcGraphRuntime = session.graph
+      var current = runtime.state
       if (current.phase == "STREAMING") {
-        logger.info(
-          "Bootstrap completed -> STREAMING taskId={} table={} target={} windows={} deltaAfter={}",
-          taskId.take(12),
-          task.table,
-          task.targetTable,
-          Long.box(current.index),
-          Long.box(current.deltaAfter))
+        logger.info("Bootstrap already STREAMING taskId={} table={} target={} deltaAfter={}", taskId.take(12), task.table, task.targetTable, Long.box(current.deltaAfter))
         onPhase("STREAMING", None)
-        onPhaseDetail("STREAMING", None, None)
         Done
       } else {
-        val reason = current.failure.getOrElse(s"bootstrap ended in phase=${current.phase}")
-        val detail = lastErrorSummary.getOrElse(reason)
-        val richCode =
-          if (reason == cn.xuyinyin.magic.cdc.model.ExecutionFailure.Unclassified)
-            cn.xuyinyin.magic.cdc.model.ExecutionFailure.classifyMessage(detail)
-          else reason
-        logger.warn("Bootstrap halted taskId={} table={} phase={} code={} detail={}", taskId.take(12), task.table, current.phase, richCode, detail)
-        onPhase(current.phase, Some(richCode))
-        onPhaseDetail(current.phase, Some(richCode), Some(detail))
-        throw new IllegalStateException(s"bootstrap halted in phase=${current.phase} code=$richCode: $detail")
+        logger.info("Bootstrap starting taskId={} table={} target={} initialPhase={}", taskId.take(12), task.table, task.targetTable, current.phase)
+        var continuation: Option[BootstrapProgress] = None
+        var lastPhase = current.phase
+        while (!stopping.get() && current.phase != "STREAMING" && current.phase != "PAUSED" && current.phase != "CANCELED") {
+          val result = runtime.step(() => stopping.get(), continuation)
+          current = result.progress
+          if (result.releaseConfirmed) continuation = Some(current)
+          if (current.phase != lastPhase) {
+            logger.info(
+              "Bootstrap phase transition taskId={} table={} {} -> {} windowIndex={} deltaAfter={}",
+              taskId.take(12),
+              task.table,
+              lastPhase,
+              current.phase,
+              Long.box(current.index),
+              Long.box(current.deltaAfter))
+            lastPhase = current.phase
+            onPhase(current.phase, current.failure)
+          }
+          if (!result.didWork && current.phase != "STREAMING" && current.phase != "PAUSED" && current.phase != "CANCELED") {
+            Thread.sleep(math.max(50L, math.min(result.nextDelayMillis, 250L)))
+          }
+        }
+        if (current.phase == "STREAMING") {
+          logger.info(
+            "Bootstrap completed -> STREAMING taskId={} table={} target={} windows={} deltaAfter={}",
+            taskId.take(12),
+            task.table,
+            task.targetTable,
+            Long.box(current.index),
+            Long.box(current.deltaAfter))
+          onPhase("STREAMING", None)
+          onPhaseDetail("STREAMING", None, None)
+          Done
+        } else {
+          val reason = current.failure.getOrElse(s"bootstrap ended in phase=${current.phase}")
+          val detail = lastErrorSummary.getOrElse(reason)
+          val richCode =
+            if (reason == cn.xuyinyin.magic.cdc.model.ExecutionFailure.Unclassified)
+              cn.xuyinyin.magic.cdc.model.ExecutionFailure.classifyMessage(detail)
+            else reason
+          logger.warn("Bootstrap halted taskId={} table={} phase={} code={} detail={}", taskId.take(12), task.table, current.phase, richCode, detail)
+          onPhase(current.phase, Some(richCode))
+          onPhaseDetail(current.phase, Some(richCode), Some(detail))
+          throw new IllegalStateException(s"bootstrap halted in phase=${current.phase} code=$richCode: $detail")
+        }
       }
+    } finally {
+      // Stop the temporary bootstrap EventSourced actor immediately so `tableGraphFor` never coexists on the same persistenceId.
+      session.journal ! BootstrapJournal.Stop
     }
   }(graphBlockingEc)
 

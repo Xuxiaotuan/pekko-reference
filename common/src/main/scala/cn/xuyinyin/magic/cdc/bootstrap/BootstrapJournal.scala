@@ -28,6 +28,8 @@ object BootstrapJournal {
 
   final case class Cancel(reply: ActorRef[BootstrapProgress])                                                  extends Command
 
+  private[cdc] case object Stop                                                                                extends Command
+
   final private[cdc] case class SealGcCheckpoint(expected: Long, proof: String, reply: ActorRef[Result]) extends Command
 
   final private[cdc] case class ResumePendingB(expected: Long, executionId: String, definition: String, permit: String, reply: ActorRef[String])
@@ -156,6 +158,8 @@ object BootstrapJournal {
             case Cancel(r) =>
               if (s.cancelRequested || s.phase == "CANCELED" || s.phase == "PAUSED" || s.phase == "RECOVERY_PENDING") Effect.reply(r)(s)
               else Effect.persist(Advanced(s.copy(revision = s.revision + 1, phase = "CANCELING", cancelRequested = true))).thenReply(r)(identity)
+            case Stop =>
+              Effect.stop()
             case ResumePendingB(expected, execution, definition, permit, r) =>
               if (!eligible(s, expected, execution, definition) || s.recoveryReceiptDigest.nonEmpty || !permit.matches("[A-Za-z0-9_-]{1,128}"))
                 Effect.reply(r)("REJECTED")
