@@ -294,6 +294,21 @@ final class CdcCaptureRuntime(
       val store = new MySQLCaptureStore(() => openState(config), config.id, config.sourceLineage, config.maxLogBytes)
       try {
         store.initialize()
+        // Reclaim proven-consumed GROUP rows synchronously before starting Debezium so a
+        // capacity-exhausted capture can always self-heal on restart.
+        try {
+          val (deleted, freed, remaining) = store.reclaimConsumedGroups(maxDeleteRows = 20000)
+          if (deleted > 0) {
+            logger.info(
+              "CDC capture startup GC reclaimed capture={} deletedGroups={} freedBytes={} remainingUsedBytes={}",
+              config.id,
+              Int.box(deleted),
+              Long.box(freed),
+              Long.box(remaining))
+          }
+        } catch {
+          case error: Throwable => logger.warn("CDC capture startup GC skipped capture={}", config.id, error)
+        }
         val reader = new SharedMySQLCapture(
           config.source,
           config.sdkState,
