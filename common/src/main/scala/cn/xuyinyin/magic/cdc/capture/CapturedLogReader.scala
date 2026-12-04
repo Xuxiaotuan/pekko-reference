@@ -1,13 +1,12 @@
 package cn.xuyinyin.magic.cdc.capture
 
-import cn.xuyinyin.magic.cdc.model.{SourceBatch, SourceCursor}
-import cn.xuyinyin.magic.cdc.model.{MySQLCdcGroup, MySQLCdcGroupProtocol}
+import cn.xuyinyin.magic.cdc.model.{MySQLCdcGroup, MySQLCdcGroupProtocol, SourceBatch, SourceCursor}
 import spray.json._
 
-/** Runtime-only CDC values. Persisted checkpoint types remain in their original package. */
 final case class CdcCaptureCursor(kind: String, value: String, upperBound: String) {
   def toSourceCursor: SourceCursor = SourceCursor(kind, value, upperBound)
 }
+
 final case class CdcCapturedBatch(
     sourceNodeId: String,
     partitionId: String,
@@ -18,19 +17,45 @@ final case class CdcCapturedBatch(
   def toSourceBatch: SourceBatch = SourceBatch(sourceNodeId, partitionId, batchSequence, batchId, cursor.toSourceCursor, rows)
 }
 
-/** Bounded reads from L without depending on the workflow node or execution SPI. */
+/** Bounded reads from L supporting dynamic schema evolution (`schemaId` per batch) and composite PKs. */
 final class CapturedLogReader(store: MySQLCaptureStore, database: String) {
   private val kind          = "mysql.capture.groups.v1"
-  private val identityCache = new java.util.concurrent.ConcurrentHashMap[String, (CaptureSubscription, MySQLCdcGroupProtocol, String)]()
+  private val subCache      = new java.util.concurrent.ConcurrentHashMap[String, (CaptureSubscription, MySQLCdcGroupProtocol)]()
+  private val identityCache = new java.util.concurrent.ConcurrentHashMap[String, String]() // key: s"$id|$schemaId"
 
-  private def cachedMeta(id: String): (CaptureSubscription, MySQLCdcGroupProtocol, String) =
-    identityCache.computeIfAbsent(
+  private def cachedSub(id: String): (CaptureSubscription, MySQLCdcGroupProtocol) =
+    subCache.computeIfAbsent(
       id,
       _ => {
         val sub = store.subscription(id).getOrElse(throw new IllegalArgumentException("unknown capture subscription"))
         require(sub.b.nonEmpty, "subscription not capture-ready")
         val protocol = MySQLCdcGroupProtocol(id, sub.generation, store.lineage)
-        (sub, protocol, identity(id))
+        (sub, protocol)
+      })
+
+  private def identityForSchema(id: String, sub: CaptureSubscription, schemaId: String): String =
+    identityCache.computeIfAbsent(
+      s"$id|$schemaId",
+      _ => {
+        val schema = store.schemaVersion(sub.table, schemaId)
+        val f      = schema.definition.parseJson.asJsObject.fields
+        val pk     = f("primaryKeyColumnNames").asInstanceOf[JsArray].elements
+        require(pk.nonEmpty, "at least one primary key required")
+        val columns = JsArray(
+          f("columns")
+            .asInstanceOf[JsArray]
+            .elements
+            .map(c => JsObject(c.asJsObject.fields.filter { case (k, _) => Set("name", "jdbcType", "typeName").contains(k) })))
+        MySQLCdcGroup.canonical(
+          JsObject(
+            "version"           -> JsNumber(2),
+            "connectorId"       -> JsString(store.captureId),
+            "database"          -> JsString(database),
+            "table"             -> JsString(sub.table),
+            "primaryKey"        -> pk.head,
+            "columns"           -> columns,
+            "schemaFingerprint" -> JsString(schemaId),
+            "groupProtocol"     -> MySQLCdcGroupProtocol(id, sub.generation, store.lineage).json))
       })
 
   /** Builds a CdcCapturedBatch directly from cluster-pushed groups without querying pekko_capture_log. */
@@ -41,11 +66,12 @@ final class CapturedLogReader(store: MySQLCaptureStore, database: String) {
       executionId: String,
       sequence: Long): CdcCapturedBatch = {
     require(pushed.nonEmpty, "pushed batch must be non-empty")
-    val (sub, protocol, idJson) = cachedMeta(id)
+    val (sub, protocol) = cachedSub(id)
+    val batchSchemaId   = pushed.head.schemaId
+    require(pushed.forall(_.schemaId == batchSchemaId), "mixed-schema pushed batch must be split at schema boundary")
+    val idJson = identityForSchema(id, sub, batchSchemaId)
     val groups = pushed.map { p =>
-      require(p.schemaId == sub.schemaId, "pushed capture row schema mismatch")
       if (p.prebound) {
-        // Phase 6 zero-parse fast path: groupId & eventId were already bound to subscription protocol on Capture!
         p.payload
       } else {
         val parsed = MySQLCdcGroup.parse(p.payload, store.protocol)
@@ -67,31 +93,18 @@ final class CapturedLogReader(store: MySQLCaptureStore, database: String) {
   }
 
   def identity(id: String): String = {
-    val s = store.subscription(id).getOrElse(throw new IllegalArgumentException("unknown capture subscription"))
-    require(s.b.nonEmpty, "subscription not capture-ready")
-    val schema = store.schemaVersion(s.table, s.schemaId)
-    val f      = schema.definition.parseJson.asJsObject.fields
-    val pk     = f("primaryKeyColumnNames").asInstanceOf[JsArray].elements
-    require(pk.size == 1, "one primary key required")
-    val columns = JsArray(
-      f("columns")
-        .asInstanceOf[JsArray]
-        .elements
-        .map(c => JsObject(c.asJsObject.fields.filter { case (k, _) => Set("name", "jdbcType", "typeName").contains(k) })))
-    MySQLCdcGroup.canonical(
-      JsObject(
-        "version"           -> JsNumber(2),
-        "connectorId"       -> JsString(store.captureId),
-        "database"          -> JsString(database),
-        "table"             -> JsString(s.table),
-        "primaryKey"        -> pk.head,
-        "columns"           -> columns,
-        "schemaFingerprint" -> JsString(s.schemaId),
-        "groupProtocol"     -> MySQLCdcGroupProtocol(id, s.generation, store.lineage).json))
+    val (sub, _) = cachedSub(id)
+    val currentSchemaId = store.schema(sub.table).map(_.id).getOrElse(sub.schemaId)
+    identityForSchema(id, sub, currentSchemaId)
   }
 
   def resumePosition(id: String, cursor: CdcCaptureCursor): Long = {
-    require(cursor.kind == kind && cursor.upperBound == cachedMeta(id)._3, "capture checkpoint identity mismatch")
+    val (sub, _) = cachedSub(id)
+    val cursorSchemaId = cursor.upperBound.parseJson.asJsObject.fields
+      .get("schemaFingerprint")
+      .collect { case JsString(s) => s }
+      .getOrElse(sub.schemaId)
+    require(cursor.kind == kind && cursor.upperBound == identityForSchema(id, sub, cursorSchemaId), "capture checkpoint identity mismatch")
     val f = cursor.value.parseJson.asJsObject.fields
     require(
       f("captureId") == JsString(store.captureId) && f("subscriptionId") == JsString(id) && f("version") == JsNumber(1),
@@ -110,13 +123,15 @@ final class CapturedLogReader(store: MySQLCaptureStore, database: String) {
       executionId: String,
       sequence: Long,
       consumer: Option[String] = None): Option[CdcCapturedBatch] = {
-    val sub     = store.subscription(id).get
-    val entries = consumer.map(store.readForConsumer(id, after, limit, _)).getOrElse(store.read(id, after, limit))
-    if (entries.isEmpty) None
+    val (sub, protocol) = cachedSub(id)
+    val allEntries      = consumer.map(store.readForConsumer(id, after, limit, _)).getOrElse(store.read(id, after, limit))
+    if (allEntries.isEmpty) None
     else {
-      val protocol = MySQLCdcGroupProtocol(id, sub.generation, store.lineage)
+      // Split cleanly at schema boundaries so OnlineDdlTableGraphEvolver evolves target DDL right before the new-schema batch!
+      val batchSchemaId = allEntries.head.schemaId
+      val entries       = allEntries.takeWhile(_.schemaId == batchSchemaId)
+      val idJson        = identityForSchema(id, sub, batchSchemaId)
       val groups = entries.map { r =>
-        require(r.schemaId == sub.schemaId, "capture row schema mismatch")
         MySQLCdcGroup(MySQLCdcGroup.id(protocol, r.group.members.head._2), r.group.members).canonicalJson
       }
       val cursor = CdcCaptureCursor(
@@ -127,7 +142,7 @@ final class CapturedLogReader(store: MySQLCaptureStore, database: String) {
             "captureId"      -> JsString(store.captureId),
             "subscriptionId" -> JsString(id),
             "sequence"       -> JsNumber(entries.last.sequence))),
-        identity(id))
+        idJson)
       val part    = s"mysql-cdc:${store.captureId}"
       val batchId = MySQLCdcGroup.hash(s"$executionId|$sourceNodeId|$part|$sequence")
       Some(CdcCapturedBatch(sourceNodeId, part, sequence, batchId, cursor, groups))

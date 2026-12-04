@@ -29,6 +29,8 @@ final class CdcTaskRoutes(service: Option[CdcTaskService])(implicit ec: Executio
     "runtimeHealth"          -> JsString(task.runtimeHealth),
     "releaseStatus"          -> JsString(task.releaseStatus),
     "failureCode"            -> optional(task.failureCode),
+    "failureDetail"          -> optional(task.failureDetail),
+    "retryCount"             -> JsNumber(task.retryCount),
     "observedAt"             -> JsNumber(task.observedAt),
     "lastVerifiedAt"         -> task.lastVerifiedAt.map(JsNumber(_)).getOrElse(JsNull),
     "cancelAllowed"          -> JsBoolean(task.cancelAllowed),
@@ -103,10 +105,51 @@ final class CdcTaskRoutes(service: Option[CdcTaskService])(implicit ec: Executio
   }
 
   val routes: Route = handleExceptions(ExceptionHandler { case NonFatal(error) => complete(failure(error)) }) {
-    pathPrefix("api" / "v1") {
-      concat(
-        path("cdc-status") { get { withService(s => complete(StatusCodes.OK -> status(s.status))) } },
-        path("cdc-captures") {
+    concat(
+      path("metrics") {
+        get {
+          service match {
+            case Some(s) if s.status.enabled =>
+              onSuccess(s.phaseCounts().recover { case _ => Map.empty[String, Long] }) { counts =>
+                complete(
+                  org.apache.pekko.http.scaladsl.model.HttpEntity(
+                    org.apache.pekko.http.scaladsl.model.ContentTypes.`text/plain(UTF-8)`,
+                    CdcMetricsRegistry.renderPrometheus(counts)))
+              }
+            case _ =>
+              complete(
+                org.apache.pekko.http.scaladsl.model.HttpEntity(
+                  org.apache.pekko.http.scaladsl.model.ContentTypes.`text/plain(UTF-8)`,
+                  CdcMetricsRegistry.renderPrometheus()))
+          }
+        }
+      },
+      pathPrefix("api" / "v1") {
+        concat(
+          path("cdc-status") { get { withService(s => complete(StatusCodes.OK -> status(s.status))) } },
+          path("cdc-metrics") {
+            get {
+              withService { s =>
+                completeResult {
+                  s.phaseCounts().map(counts => StatusCodes.OK -> CdcMetricsRegistry.renderJson(counts))
+                }
+              }
+            }
+          },
+          path("cdc-admin" / "reclaim-legacy-tables") {
+            post {
+              withService { s =>
+                completeResult {
+                  s.reclaimLegacyTables().map { dropped =>
+                    StatusCodes.OK -> JsObject(
+                      "droppedCount"  -> JsNumber(dropped.size),
+                      "droppedTables" -> JsArray(dropped.map(JsString(_))))
+                  }
+                }
+              }
+            }
+          },
+          path("cdc-captures") {
           get { withService(s => completeResult(s.captures().map(rows => StatusCodes.OK -> JsObject("items" -> JsArray(rows.map(capture)))))) }
         },
         pathPrefix("cdc-tasks") {
@@ -144,6 +187,14 @@ final class CdcTaskRoutes(service: Option[CdcTaskService])(implicit ec: Executio
                   }
                 }
               },
+              path(Segment / "resume") { id =>
+                post {
+                  completeResult {
+                    identifier(id)
+                    runtime.resume(id).map(task => StatusCodes.Accepted -> view(task))
+                  }
+                }
+              },
               path(Segment) { id =>
                 get {
                   completeResult {
@@ -157,8 +208,9 @@ final class CdcTaskRoutes(service: Option[CdcTaskService])(implicit ec: Executio
               }
             )
           }
-        }
-      )
-    }
+          }
+        )
+      }
+    )
   }
 }

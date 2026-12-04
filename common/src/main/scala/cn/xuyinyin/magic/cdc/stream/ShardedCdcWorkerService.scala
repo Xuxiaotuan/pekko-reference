@@ -70,13 +70,31 @@ final class ShardedCdcWorkerService(
         kernel.runBootstrapUntilStreaming(
           record.definition,
           taskId,
-          onPhase = (phase, failure) => {
+          onPhaseDetail = (phase, failureCode, failureDetail) => {
             val health = if (phase == "STREAMING") "HEALTHY" else if (phase == "PAUSED") "PAUSED" else "VERIFYING"
-            store.updatePhase(taskId, phase, health, failure, System.currentTimeMillis())
+            val resetRetry = if (phase == "STREAMING") Some(0) else None
+            store.updatePhase(taskId, phase, health, failureCode, System.currentTimeMillis(), failureDetail, resetRetry)
           })
       })
     },
-    role = Some("worker"))
+    role = Some("worker"),
+    onTransientRetry = (taskId, attempt, code, detail) => {
+      try {
+        cn.xuyinyin.magic.cdc.platform.CdcMetricsRegistry.recordTransientRetry()
+        store.incrementRetry(taskId, code, detail, System.currentTimeMillis())
+        // If BootstrapRunner paused the DB row on a transient error, reset DB phase to allow clean retry continuation
+        store.get(taskId).foreach { v =>
+          if (v.phase == "PAUSED") {
+            val resumePhase = if (v.initializationEvidence.nonEmpty) "STREAMING" else "QUEUED"
+            store.updatePhase(taskId, resumePhase, "RETRYING", Some(code), System.currentTimeMillis(), Some(detail), Some(attempt))
+          }
+        }
+      } catch { case NonFatal(e) => logger.debug("Failed to record retry for taskId={}: {}", taskId, e.getMessage) }
+    },
+    onPermanentPause = (taskId, code, detail) => {
+      try store.updatePhase(taskId, "PAUSED", "PAUSED", Some(code), System.currentTimeMillis(), Some(detail))
+      catch { case NonFatal(e) => logger.debug("Failed to record permanent pause for taskId={}: {}", taskId, e.getMessage) }
+    })
 
   // ClusterSingleton reconciler: routes RUNNING non-PAUSED tasks into Cluster Sharding
   private val activatorBehavior: Behavior[String] = Behaviors.setup { ctx =>
@@ -180,6 +198,21 @@ final class ShardedCdcWorkerService(
     }
     view
   }
+
+  override def resume(taskId: String): Future[CdcTaskView] = Future {
+    val view = store.resume(taskId, System.currentTimeMillis())
+    val ref  = TableCdcSharding.entityRef(system, taskId)
+    ref.ask[TableActor.Reply](replyTo => TableActor.Resume(replyTo)).foreach { reply =>
+      logger.info("Resume routed to sharded TableActor taskId={} reply={}", taskId, reply)
+    }
+    view
+  }
+
+  override def phaseCounts(): Future[Map[String, Long]] =
+    Future(store.counts)
+
+  override def reclaimLegacyTables(): Future[Vector[String]] =
+    Future(cn.xuyinyin.magic.cdc.platform.CdcLegacySchemaReclaimer.reclaimRetiredTables(store.open))
 
   def stop(): Future[Done] = Future {
     stopping = true

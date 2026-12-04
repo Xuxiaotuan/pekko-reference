@@ -2,6 +2,7 @@ package cn.xuyinyin.magic.cdc.bootstrap
 
 import cn.xuyinyin.magic.cdc.capture.CdcCapturedBatch
 import org.apache.pekko.Done
+import spray.json._
 
 import java.util.concurrent.atomic.AtomicReference
 import scala.concurrent.{ExecutionContext, Future}
@@ -39,7 +40,8 @@ final class OnlineDdlTableGraphEvolver(
     executor: CdcSchemaEvolutionExecutor,
     policy: SchemaEvolutionPolicy = SchemaEvolutionPolicy(),
     mysqlDialect: Boolean = true,
-    onEvolved: (CdcTableSchema, CdcTableSchema, SchemaEvolutionAudit) => Unit = (_, _, _) => ())
+    onEvolved: (CdcTableSchema, CdcTableSchema, SchemaEvolutionAudit) => Unit = (_, _, _) => (),
+    resolveSchemaById: String => Option[CdcTableSchema] = _ => None)
     extends TableGraphSchemaEvolver {
 
   private val activeSchema = new AtomicReference[CdcTableSchema](initialSchema)
@@ -47,7 +49,17 @@ final class OnlineDdlTableGraphEvolver(
   def currentSchema: CdcTableSchema = activeSchema.get()
 
   override def ensureSchema(subscriptionId: String, batch: CdcCapturedBatch)(implicit ec: ExecutionContext): Future[Done] = Future {
-    resolveLatestSchema() match {
+    val batchSchemaOpt = scala.util
+      .Try(
+        batch.cursor.upperBound.parseJson.asJsObject.fields
+          .get("schemaFingerprint")
+          .collect { case JsString(id) => id })
+      .toOption
+      .flatten
+      .flatMap(resolveSchemaById)
+      .orElse(resolveLatestSchema())
+
+    batchSchemaOpt match {
       case None => Done
       case Some(latest) =>
         val current = activeSchema.get()

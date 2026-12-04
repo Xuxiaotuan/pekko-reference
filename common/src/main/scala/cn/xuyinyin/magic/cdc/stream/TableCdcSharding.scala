@@ -27,7 +27,9 @@ object TableCdcSharding {
       idlePassivateAfter: Option[FiniteDuration] = None,
       snapshotForTable: String => Option[() => Future[Done]] = _ => None,
       catchUpForTable: String => Option[() => Future[Done]] = _ => None,
-      role: Option[String] = None): ActorRef[ShardingEnvelope[TableActor.Command]] = {
+      role: Option[String] = None,
+      onTransientRetry: (String, Int, String, String) => Unit = (_, _, _, _) => (),
+      onPermanentPause: (String, String, String) => Unit = (_, _, _) => ()): ActorRef[ShardingEnvelope[TableActor.Command]] = {
     val sharding = ClusterSharding(system)
     val baseEntity = Entity(TypeKey) { entityContext =>
       val tableId = entityContext.entityId
@@ -37,7 +39,9 @@ object TableCdcSharding {
         graph = () => graphForTable(tableId),
         idlePassivateAfter = idlePassivateAfter,
         runSnapshot = snapshotForTable(tableId),
-        runCatchUp = catchUpForTable(tableId))
+        runCatchUp = catchUpForTable(tableId),
+        onTransientRetry = (attempt, code, detail) => onTransientRetry(tableId, attempt, code, detail),
+        onPermanentPause = (code, detail) => onPermanentPause(tableId, code, detail))
     }.withStopMessage(TableActor.Passivate)
 
     val configured = role.fold(baseEntity)(baseEntity.withRole)

@@ -1,7 +1,7 @@
 package cn.xuyinyin.magic.cdc.stream
 
 import cn.xuyinyin.magic.cdc.capture.{CapturePayloadCodec, CompressedPushBatch, PushedCaptureGroup}
-import cn.xuyinyin.magic.cdc.model.CborSerializable
+import cn.xuyinyin.magic.cdc.model.{CborSerializable, ExecutionFailure}
 import org.apache.pekko.Done
 import org.apache.pekko.actor.typed.{ActorRef, Behavior}
 import org.apache.pekko.actor.typed.scaladsl.{ActorContext, Behaviors, TimerScheduler}
@@ -72,8 +72,10 @@ object TableActor {
   final private case class PhaseAdvanced(next: TablePhase, replyTo: Option[ActorRef[Reply]])               extends Command
 
   final private case class PhaseFailed(reason: String, replyTo: Option[ActorRef[Reply]])                   extends Command
+  final private case class AutoRetryTick(wasStreaming: Boolean)                                            extends Command
   private case object IdleTimeout                                                                          extends Command
   private case object IdleTimerKey
+  private case object AutoRetryTimerKey
 
   /** Direct table graph lifecycle actor (preserves compatibility with TableGraphRegistry). */
   def apply(graph: () => TableCdcGraph): Behavior[Command] =
@@ -92,7 +94,8 @@ object TableActor {
 
   /**
    * Full Pekko-native sharded table entity supporting explicit Initializing/CatchingUp/Streaming
-   * transitions, fail-closed Paused state, and automatic idle Passivation.
+   * transitions, exponential-backoff transient fault self-healing, fail-closed Paused state,
+   * and automatic idle Passivation.
    */
   def sharded(
       tableId: String,
@@ -100,7 +103,10 @@ object TableActor {
       graph: () => TableCdcGraph,
       idlePassivateAfter: Option[FiniteDuration] = None,
       runSnapshot: Option[() => Future[Done]] = None,
-      runCatchUp: Option[() => Future[Done]] = None): Behavior[Command] =
+      runCatchUp: Option[() => Future[Done]] = None,
+      maxTransientRetries: Int = 8,
+      onTransientRetry: (Int, String, String) => Unit = (_, _, _) => (),
+      onPermanentPause: (String, String) => Unit = (_, _) => ()): Behavior[Command] =
     Behaviors.setup { context =>
       Behaviors.withTimers { timers =>
         context.log.debug("Starting sharded TableActor entity tableId={}", tableId)
@@ -111,7 +117,10 @@ object TableActor {
           runSnapshot = runSnapshot,
           runCatchUp = runCatchUp,
           shard = Some(shard),
-          idlePassivateAfter = idlePassivateAfter).idle()
+          idlePassivateAfter = idlePassivateAfter,
+          maxTransientRetries = maxTransientRetries,
+          onTransientRetry = onTransientRetry,
+          onPermanentPause = onPermanentPause).idle()
       }
     }
 
@@ -122,7 +131,40 @@ object TableActor {
       runSnapshot: Option[() => Future[Done]],
       runCatchUp: Option[() => Future[Done]],
       shard: Option[ActorRef[ClusterSharding.ShardCommand]],
-      idlePassivateAfter: Option[FiniteDuration]) {
+      idlePassivateAfter: Option[FiniteDuration],
+      maxTransientRetries: Int = 0,
+      onTransientRetry: (Int, String, String) => Unit = (_, _, _) => (),
+      onPermanentPause: (String, String) => Unit = (_, _) => ()) {
+
+    private var retryAttempt: Int = 0
+
+    private def handleFailureOrRetry(
+        reason: String,
+        wasStreaming: Boolean,
+        replyTo: Option[ActorRef[Reply]]): Behavior[Command] = {
+      replyTo.foreach(_ ! Failed(reason))
+      val code = ExecutionFailure.classifyMessage(reason)
+      if (retryAttempt < maxTransientRetries && ExecutionFailure.Retryable.contains(code)) {
+        retryAttempt += 1
+        val backoffSec = math.min(30L, 1L << math.min(retryAttempt - 1, 5))
+        context.log.warn(
+          "TableActor scheduling transient self-heal retry={}/{} in {}s code={} reason={}",
+          Int.box(retryAttempt),
+          Int.box(maxTransientRetries),
+          Long.box(backoffSec),
+          code,
+          reason.take(240))
+        try onTransientRetry(retryAttempt, code, reason)
+        catch { case _: Throwable => () }
+        timers.startSingleTimer(AutoRetryTimerKey, AutoRetryTick(wasStreaming), backoffSec.seconds)
+        retrying(reason)
+      } else {
+        val finalCode = if (retryAttempt >= maxTransientRetries && ExecutionFailure.Retryable.contains(code)) ExecutionFailure.BudgetExhausted else code
+        try onPermanentPause(finalCode, reason)
+        catch { case _: Throwable => () }
+        paused(reason)
+      }
+    }
 
     private def scheduleIdlePassivation(): Unit =
       idlePassivateAfter.foreach(d => timers.startSingleTimer(IdleTimerKey, IdleTimeout, d))
@@ -242,8 +284,7 @@ object TableActor {
         }
 
       case PhaseFailed(reason, replyTo) =>
-        replyTo.foreach(_ ! Failed(reason))
-        paused(reason)
+        handleFailureOrRetry(reason, wasStreaming = false, replyTo)
 
       case Start(replyTo) =>
         replyTo ! Failed("table graph is initializing")
@@ -280,8 +321,7 @@ object TableActor {
         }
 
       case PhaseFailed(reason, replyTo) =>
-        replyTo.foreach(_ ! Failed(reason))
-        paused(reason)
+        handleFailureOrRetry(reason, wasStreaming = false, replyTo)
 
       case Start(replyTo) =>
         replyTo ! Failed("table graph is catching up")
@@ -312,13 +352,17 @@ object TableActor {
 
     private def recovering(): Behavior[Command] = Behaviors.receiveMessage {
       case RecoveryStarted(materialized, replyTo) =>
+        retryAttempt = 0
         watchCompletion(materialized)
         replyTo ! Started
         streaming(materialized)
 
       case RecoveryFailed(replyTo, error) =>
-        replyTo ! Failed(error)
-        idle()
+        if (maxTransientRetries > 0) handleFailureOrRetry(error, wasStreaming = true, Some(replyTo))
+        else {
+          replyTo ! Failed(error)
+          idle()
+        }
 
       case Start(replyTo) =>
         replyTo ! Failed("table graph is recovering")
@@ -367,6 +411,7 @@ object TableActor {
       }
 
     private def streaming(materialized: TableGraphMaterialized): Behavior[Command] = {
+      retryAttempt = 0
       scheduleIdlePassivation()
       Behaviors.receiveMessage {
         case Start(replyTo) =>
@@ -417,7 +462,7 @@ object TableActor {
 
         case StreamCompleted(Left(error)) =>
           cancelIdlePassivation()
-          paused(error)
+          handleFailureOrRetry(error, wasStreaming = true, None)
 
         case Status(replyTo) =>
           replyTo ! Running(true)
@@ -446,9 +491,70 @@ object TableActor {
         Behaviors.same
     }
 
+    private def retrying(lastReason: String): Behavior[Command] = Behaviors.receiveMessage {
+      case AutoRetryTick(wasStreaming) =>
+        if (wasStreaming) {
+          try {
+            val noop = context.system.ignoreRef[Reply]
+            context.pipeToSelf(graph().materializeRecovered()(context.executionContext)) {
+              case Success(value) => RecoveryStarted(value, noop)
+              case Failure(error) => RecoveryFailed(noop, Option(error.getMessage).getOrElse(error.toString))
+            }
+            recovering()
+          } catch {
+            case error: Throwable =>
+              handleFailureOrRetry(Option(error.getMessage).getOrElse(error.toString), wasStreaming = true, None)
+          }
+        } else {
+          runSnapshot match {
+            case Some(snapshotFn) => startSnapshot(snapshotFn, None)
+            case None             => materializeQuiet()
+          }
+        }
+
+      case Resume(replyTo) =>
+        timers.cancel(AutoRetryTimerKey)
+        retryAttempt = 0
+        runSnapshot match {
+          case Some(snapshotFn) => startSnapshot(snapshotFn, Some(replyTo))
+          case None             => materializeDirect(replyTo)
+        }
+
+      case Stop(replyTo) =>
+        timers.cancel(AutoRetryTimerKey)
+        retryAttempt = 0
+        replyTo ! Stopped
+        idle()
+
+      case Pause(reason, replyTo) =>
+        timers.cancel(AutoRetryTimerKey)
+        replyTo ! PausedReply(reason)
+        paused(reason)
+
+      case Status(replyTo) =>
+        replyTo ! Running(false)
+        Behaviors.same
+
+      case GetPhase(replyTo) =>
+        replyTo ! PhaseReply(TablePhase.Initializing, Some(lastReason))
+        Behaviors.same
+
+      case Passivate =>
+        timers.cancel(AutoRetryTimerKey)
+        Behaviors.stopped
+
+      case _ =>
+        Behaviors.same
+    }
+
     private def paused(reason: String): Behavior[Command] = Behaviors.receiveMessage {
       case Resume(replyTo) =>
-        materializeDirect(replyTo)
+        timers.cancel(AutoRetryTimerKey)
+        retryAttempt = 0
+        runSnapshot match {
+          case Some(snapshotFn) => startSnapshot(snapshotFn, Some(replyTo))
+          case None             => materializeDirect(replyTo)
+        }
 
       case Start(replyTo) =>
         replyTo ! Failed(s"table graph is paused: $reason")

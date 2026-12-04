@@ -45,10 +45,11 @@ final class BootstrapTarget(open: () => Connection, val table: String, codec: Bo
       try require(!keys.next(), "bootstrap v1 forbids target foreign keys")
       finally keys.close()
       val rs = c.getMetaData.getPrimaryKeys(c.getCatalog, null, table)
-      val names = Vector.newBuilder[String]
-      try { while (rs.next()) names += rs.getString("COLUMN_NAME") }
+      val pkSeqAndName = Vector.newBuilder[(Int, String)]
+      try { while (rs.next()) pkSeqAndName += (rs.getInt("KEY_SEQ") -> rs.getString("COLUMN_NAME")) }
       finally rs.close()
-      require(names.result() == Vector(codec.primaryKey), "bootstrap target key mismatch")
+      val orderedTargetPks = pkSeqAndName.result().sortBy(_._1).map(_._2)
+      require(orderedTargetPks == codec.primaryKeyColumns, "bootstrap target key mismatch")
       val metadata = c.getMetaData.getColumns(c.getCatalog, null, table, null)
       val cols = Vector.newBuilder[(String, Int)]
       try {

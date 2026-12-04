@@ -41,7 +41,28 @@ private[cdc] object CdcTaskStoreSchema {
             if (!exists) throw e
         }
     }
+    def ensureColumn(table: String, column: String, ddlType: String): Unit = {
+      val rs    = c.getMetaData.getColumns(c.getCatalog, null, table, null)
+      var found = false
+      try while (rs.next()) if (Option(rs.getString("COLUMN_NAME")).exists(_.equalsIgnoreCase(column))) found = true
+      finally rs.close()
+      if (!found) {
+        try update(c, s"ALTER TABLE $table ADD COLUMN $column $ddlType")
+        catch {
+          case e: SQLException =>
+            val check  = c.getMetaData.getColumns(c.getCatalog, null, table, null)
+            var exists = false
+            try while (check.next()) if (Option(check.getString("COLUMN_NAME")).exists(_.equalsIgnoreCase(column))) exists = true
+            finally check.close()
+            if (!exists) throw e
+        }
+      }
+    }
+    ensureColumn("pekko_cdc_tasks_v1", "failure_detail", "TEXT NULL")
+    ensureColumn("pekko_cdc_tasks_v1", "retry_count", "INT NOT NULL DEFAULT 0")
+
     index("pekko_cdc_tasks_v1", "cdc_task_ready_v1", "capture_id,work_pool,schedulable,due_at,task_id")
+    index("pekko_cdc_capture_subscription_v1", "idx_sub_capture_updated", "capture_id,updated_at")
 
     val projectionNow = System.currentTimeMillis()
     query(c, "SELECT task_id FROM pekko_cdc_tasks_v1 ORDER BY task_id").foreach(r => syncCaptureSubscription(c, r("task_id"), projectionNow))

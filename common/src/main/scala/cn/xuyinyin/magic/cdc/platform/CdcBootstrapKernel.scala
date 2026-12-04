@@ -85,6 +85,7 @@ final class CdcBootstrapKernel(
       }
     }
     val elapsedMs = math.max(1L, (System.nanoTime() - t0) / 1000000L)
+    CdcMetricsRegistry.recordSnapshotRows(scanned)
     val digest    = cn.xuyinyin.magic.cdc.model.MySQLCdcGroup.hash(s"$windowId|${lower.getOrElse("")}|$upper|$scanned")
     logger.info(
       "Distributed snapshot chunk completed on this Worker taskId={} table={} window={} rows={} elapsedMs={}",
@@ -103,14 +104,25 @@ final class CdcBootstrapKernel(
   def runBootstrapUntilStreaming(
       task: CdcTaskRequest,
       taskId: String,
-      onPhase: (String, Option[String]) => Unit = (_, _) => ()): Future[Done] = Future {
+      onPhase: (String, Option[String]) => Unit = (_, _) => (),
+      onPhaseDetail: (String, Option[String], Option[String]) => Unit = (_, _, _) => ()): Future[Done] = Future {
     val handle = captureRegistry.handle(task.captureId)
     // Wait up to 30s for pekko-cdc-capture to discover schema and register subscription B
     val schemaDeadline = System.nanoTime() + 30000000000L
     while (!stopping.get() && handle.store.schema(task.table).isEmpty && System.nanoTime() < schemaDeadline) {
       Thread.sleep(250L)
     }
-    val session = tableSessionFactory.create(task, taskId, handle, _ => ())
+    var lastErrorSummary: Option[String] = None
+    val session = tableSessionFactory.create(
+      task,
+      taskId,
+      handle,
+      _ => (),
+      extraObserve = (ev: String, payload: JsObject) => {
+        if (ev == "FAILURE") {
+          payload.fields.get("error").collect { case JsString(err) => err }.foreach(err => lastErrorSummary = Some(err))
+        }
+      })
     val runtime: TableCdcGraphRuntime = session.graph
     var current = runtime.state
     if (current.phase == "STREAMING") {
@@ -150,12 +162,19 @@ final class CdcBootstrapKernel(
           Long.box(current.index),
           Long.box(current.deltaAfter))
         onPhase("STREAMING", None)
+        onPhaseDetail("STREAMING", None, None)
         Done
       } else {
         val reason = current.failure.getOrElse(s"bootstrap ended in phase=${current.phase}")
-        logger.warn("Bootstrap halted taskId={} table={} phase={} reason={}", taskId.take(12), task.table, current.phase, reason)
-        onPhase(current.phase, Some(reason))
-        throw new IllegalStateException(s"bootstrap halted in phase=${current.phase}: $reason")
+        val detail = lastErrorSummary.getOrElse(reason)
+        val richCode =
+          if (reason == cn.xuyinyin.magic.cdc.model.ExecutionFailure.Unclassified)
+            cn.xuyinyin.magic.cdc.model.ExecutionFailure.classifyMessage(detail)
+          else reason
+        logger.warn("Bootstrap halted taskId={} table={} phase={} code={} detail={}", taskId.take(12), task.table, current.phase, richCode, detail)
+        onPhase(current.phase, Some(richCode))
+        onPhaseDetail(current.phase, Some(richCode), Some(detail))
+        throw new IllegalStateException(s"bootstrap halted in phase=${current.phase} code=$richCode: $detail")
       }
     }
   }(graphBlockingEc)

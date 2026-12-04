@@ -14,14 +14,25 @@ final class BootstrapSnapshot(
   require(table.matches("[A-Za-z_][A-Za-z0-9_]*") && maxRows > 0 && maxBytes > 0)
   private val jdbc = new BootstrapJdbc(open, 1)
   import jdbc._
-  private val key = s"`${codec.primaryKey}`"
+  private val keyColsSql  = codec.primaryKeyColumns.map(k => s"`$k`").mkString(",")
+  private val keyTupleSql = if (codec.isCompositeKey) s"($keyColsSql)" else keyColsSql
 
   private def one(rows: Vector[Map[String, String]], message: String): Map[String, String] =
     rows.headOption.getOrElse(throw new IllegalArgumentException(message))
 
-  private def bounds(lower: Option[String], upper: String): (String, Seq[Any]) =
-    lower.fold((s"$key<=?", Seq[Any](new java.math.BigDecimal(upper))))(l =>
-      (s"$key>? AND $key<=?", Seq[Any](new java.math.BigDecimal(l), new java.math.BigDecimal(upper))))
+  private def placeholderTuple: String =
+    if (codec.isCompositeKey) "(" + codec.primaryKeyColumns.map(_ => "?").mkString(",") + ")" else "?"
+
+  private def bounds(lower: Option[String], upper: String): (String, Seq[Any]) = {
+    val upperArgs = codec.decodeCursorJdbcArgs(upper)
+    lower match {
+      case None =>
+        (s"$keyTupleSql<=$placeholderTuple", upperArgs)
+      case Some(l) =>
+        val lowerArgs = codec.decodeCursorJdbcArgs(l)
+        (s"$keyTupleSql>$placeholderTuple AND $keyTupleSql<=$placeholderTuple", lowerArgs ++ upperArgs)
+    }
+  }
 
   def validate(expectedLineage: Option[String] = None): Unit = connection { c =>
     require(
@@ -53,12 +64,19 @@ final class BootstrapSnapshot(
     codec.validateTable(c, table)
   }
 
-  def maximum(): Option[String] = connection(c => Option(query(c, s"SELECT MAX($key) AS n FROM `$table`").head("n")))
+  def maximum(): Option[String] = connection { c =>
+    if (!codec.isCompositeKey) {
+      Option(query(c, s"SELECT MAX($keyColsSql) AS n FROM `$table`").head("n"))
+    } else {
+      val descOrder = codec.primaryKeyColumns.map(k => s"`$k` DESC").mkString(",")
+      query(c, s"SELECT $keyColsSql FROM `$table` ORDER BY $descOrder LIMIT 1").headOption.map(codec.encodeCursorFromMap)
+    }
+  }
 
   def nextUpper(lower: Option[String], upper: String, rows: Int): String = connection { c =>
     val (where, args) = bounds(lower, upper)
-    val keys          = query(c, s"SELECT $key AS n FROM `$table` WHERE $where ORDER BY $key LIMIT ?", (args :+ rows): _*)
-    if (keys.size < rows) upper else keys.last("n")
+    val keys          = query(c, s"SELECT $keyColsSql FROM `$table` WHERE $where ORDER BY $keyColsSql LIMIT ?", (args :+ rows): _*)
+    if (keys.size < rows) upper else codec.encodeCursorFromMap(keys.last)
   }
 
   def scan(window: String, lower: Option[String], upper: String, pageRows: Int, store: BootstrapStore, canceled: () => Boolean): Unit = connection {
@@ -84,7 +102,7 @@ final class BootstrapSnapshot(
           val (where, args) = bounds(cursor, upper)
           val rows = statement(
             c,
-            s"SELECT ${codec.columns.map(x => s"`${x._1}`").mkString(",")} FROM `$table` WHERE $where ORDER BY $key LIMIT ?",
+            s"SELECT ${codec.columns.map(x => s"`${x._1}`").mkString(",")} FROM `$table` WHERE $where ORDER BY $keyColsSql LIMIT ?",
             args :+ pageRows) { p =>
             val r = p.executeQuery()
             val b = Vector.newBuilder[JsObject]
@@ -105,7 +123,7 @@ final class BootstrapSnapshot(
               "connectionId" -> JsString(connectionId)))
           index += 1
           done = rows.size < pageRows
-          if (rows.nonEmpty) cursor = Some(rows.last.fields(codec.primaryKey).toString.replace("\"", ""))
+          if (rows.nonEmpty) cursor = Some(codec.encodeCursorFromRow(rows.last))
         }
       } finally { c.rollback(); observe("READ_ROLLED_BACK", JsObject("window" -> JsString(window), "connectionId" -> JsString(connectionId))) }
   }
@@ -124,9 +142,11 @@ final class BootstrapSnapshot(
     c.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ)
     c.setReadOnly(true)
     c.setAutoCommit(false)
-    val q = c.createStatement()
-    try q.execute("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
-    finally q.close()
+    if (c.getMetaData.getDatabaseProductName.toLowerCase(java.util.Locale.ROOT).contains("mysql")) {
+      val q = c.createStatement()
+      try q.execute("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
+      finally q.close()
+    }
     var cursor = lower
     var index  = 0
     var total  = 0
@@ -139,7 +159,7 @@ final class BootstrapSnapshot(
         val (where, args) = bounds(cursor, upper)
         val rows = statement(
           c,
-          s"SELECT ${codec.columns.map(x => s"`${x._1}`").mkString(",")} FROM `$table` WHERE $where ORDER BY $key LIMIT ?",
+          s"SELECT ${codec.columns.map(x => s"`${x._1}`").mkString(",")} FROM `$table` WHERE $where ORDER BY $keyColsSql LIMIT ?",
           args :+ pageRows) { p =>
           val r = p.executeQuery()
           val b = Vector.newBuilder[JsObject]
@@ -150,7 +170,7 @@ final class BootstrapSnapshot(
         if (rows.nonEmpty) {
           onPage(index, rows)
           total += rows.size
-          cursor = Some(rows.last.fields(codec.primaryKey).toString.replace("\"", ""))
+          cursor = Some(codec.encodeCursorFromRow(rows.last))
         }
         index += 1
         done = rows.size < pageRows

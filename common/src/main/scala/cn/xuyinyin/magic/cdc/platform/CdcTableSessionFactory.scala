@@ -33,7 +33,8 @@ private[cdc] final class CdcTableSessionFactory(
       task: CdcTaskRequest,
       id: String,
       capture: CdcCaptureHandle,
-      stopJournal: ActorRef[BootstrapJournal.Command] => Unit): CdcTableSession = {
+      stopJournal: ActorRef[BootstrapJournal.Command] => Unit,
+      extraObserve: (String, JsObject) => Unit = (_, _) => ()): CdcTableSession = {
     val codec   = new BootstrapRowCodec(capture.store.schema(task.table).getOrElse(throw new CdcPlatformException("SCHEMA_NOT_READY")).definition)
     val journal = system.systemActorOf(BootstrapJournal(task.captureId + "-" + id), "cdc-journal-" + UUID.randomUUID().toString)
 
@@ -41,7 +42,11 @@ private[cdc] final class CdcTableSessionFactory(
       val access = new BootstrapJournalAccess(journal)
       val spool  = new BootstrapStore(() => jdbc.material(capture.settings), id, capture.settings.maxSpoolBytes)
       val target = new BootstrapTarget(() => jdbc.state(capture.settings), task.targetTable, codec, id)
-      val onEvent: (String, JsObject) => Unit = (kind, data) => observe(kind, JsObject(data.fields + ("taskId" -> JsString(id))))
+      val onEvent: (String, JsObject) => Unit = (kind, data) => {
+        val enriched = JsObject(data.fields + ("taskId" -> JsString(id)))
+        observe(kind, enriched)
+        extraObserve(kind, enriched)
+      }
       val source = new BootstrapSnapshot(
         () => jdbc.source(capture.settings),
         task.table,
@@ -102,6 +107,41 @@ private[cdc] final class CdcTableSessionFactory(
       implicit val materializer: org.apache.pekko.stream.Materializer = SystemMaterializer(system).materializer
       val currentState = runner.state
       val activeExecId = if (currentState.executionId.nonEmpty) currentState.executionId else id
+      // V4-5: Wire OnlineDdlTableGraphEvolver into production streaming graph so lossless ADD COLUMN / type widening
+      // evolves target DDL online and updates `pekko_bootstrap_targets.schema_id` with zero downtime!
+      val initialSubSchemaJson = capture.store
+        .subscription(id)
+        .flatMap(sub => scala.util.Try(capture.store.schemaVersion(task.table, sub.schemaId).definition).toOption)
+        .orElse(capture.store.schema(task.table).map(_.definition))
+        .getOrElse(codec.schema)
+      val ddlExecutor = new CdcSchemaEvolutionExecutor(() => jdbc.state(capture.settings))
+      ddlExecutor.initialize()
+      val onlineEvolver = new OnlineDdlTableGraphEvolver(
+        captureId = task.captureId,
+        targetTable = task.targetTable,
+        initialSchema = CdcTableSchema.parse(initialSubSchemaJson),
+        resolveLatestSchema = () => capture.store.schema(task.table).map(s => CdcTableSchema.parse(s.definition)),
+        executor = ddlExecutor,
+        onEvolved = (from, to, audit) => {
+          CdcMetricsRegistry.recordOnlineDdlEvolution()
+          val c = jdbc.state(capture.settings)
+          try {
+            val q = c.prepareStatement("UPDATE pekko_bootstrap_targets SET schema_id=? WHERE bootstrap_id=?")
+            try {
+              q.setString(1, to.schemaId)
+              q.setString(2, id)
+              q.executeUpdate()
+            } finally q.close()
+          } finally c.close()
+          onEvent(
+            "ONLINE_DDL_EVOLVED",
+            JsObject(
+              "fromSchema" -> JsString(from.schemaId),
+              "toSchema"   -> JsString(to.schemaId),
+              "ddls"       -> JsArray(audit.ddlStatements.map(JsString(_)))))
+        },
+        resolveSchemaById = sid => scala.util.Try(CdcTableSchema.parse(capture.store.schemaVersion(task.table, sid).definition)).toOption)
+
       val graph = new TableCdcGraph(
         capture.reader,
         TableGraphSettings(
@@ -115,7 +155,8 @@ private[cdc] final class CdcTableSessionFactory(
           coalesceAckBatches = capture.settings.bootstrapLimits.coalesceAckBatches),
         graphSink,
         graphJournal,
-        graphBlockingEc)
+        graphBlockingEc,
+        onlineEvolver)
       CdcTableSession(TableCdcGraphRuntime.fromSnapshot(runner, Some(graph)), journal, target)
     } catch {
       case e: Throwable => stopJournal(journal)

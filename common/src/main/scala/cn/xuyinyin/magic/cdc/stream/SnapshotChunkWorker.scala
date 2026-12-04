@@ -108,28 +108,53 @@ object SnapshotChunkWorker {
       val chunkTimeout         = Timeout(180.seconds)
       implicit val mat: org.apache.pekko.stream.Materializer = org.apache.pekko.stream.SystemMaterializer(system).materializer
 
-      // Pure non-blocking Pekko Streams fan-out (`mapAsync`) across all discovered Worker Pods:
-      // never blocks `graphBlockingEc` threads while waiting for remote/local chunk replies!
-      val completedFuture = org.apache.pekko.stream.scaladsl.Source(ranges)
-        .mapAsync(effectiveParallelism) { range =>
-          if (canceled()) Future.failed(new IllegalStateException("distributed chunk snapshot canceled"))
-          else {
-            val worker   = workers(Math.floorMod(rr.getAndIncrement(), workers.size))
-            val windowId = cn.xuyinyin.magic.cdc.bootstrap.BootstrapStepContinuation.windowId(taskId, revision, range.index, 0)
-            worker
-              .ask[Reply](replyTo =>
-                ExecuteChunk(taskId, windowId, range.index, range.lower, range.upper, pageRows, replyTo))(chunkTimeout, scheduler)
-              .map {
-                case ChunkSucceeded(_, wId, digest, rows, addr, elapsedMs) =>
-                  ChunkSealResult(range, wId, digest, rows, elapsedMs) -> addr
-                case ChunkFailed(_, wId, err) =>
-                  throw new IllegalStateException(s"distributed snapshot chunk failed window=$wId: $err")
-              }(ExecutionContext.parasitic)
-          }
+      def discoverLiveWorkers(): Vector[ActorRef[Command]] =
+        try {
+          val l = Await.result(
+            system.receptionist.ask[Receptionist.Listing](replyTo => Receptionist.Find(Key, replyTo))(Timeout(3.seconds), scheduler),
+            3.seconds)
+          val inst = l.serviceInstances(Key).toVector
+          if (inst.nonEmpty) inst else workers
+        } catch {
+          case _: Throwable => workers
         }
+
+      def executeRangeWithFailover(range: ChunkRange, attempt: Int, pool: Vector[ActorRef[Command]]): Future[(ChunkSealResult, String)] = {
+        if (canceled()) Future.failed(new IllegalStateException("distributed chunk snapshot canceled"))
+        else {
+          val activePool = if (pool.nonEmpty) pool else workers
+          val worker     = activePool(Math.floorMod(rr.getAndIncrement(), activePool.size))
+          val windowId   = cn.xuyinyin.magic.cdc.bootstrap.BootstrapStepContinuation.windowId(taskId, revision, range.index, 0)
+          worker
+            .ask[Reply](replyTo => ExecuteChunk(taskId, windowId, range.index, range.lower, range.upper, pageRows, replyTo))(chunkTimeout, scheduler)
+            .flatMap {
+              case ChunkSucceeded(_, wId, digest, rows, addr, elapsedMs) =>
+                Future.successful(ChunkSealResult(range, wId, digest, rows, elapsedMs) -> addr)
+              case ChunkFailed(_, wId, err) =>
+                if (attempt < 3 && !canceled()) {
+                  org.apache.pekko.pattern.after(1.second, system.classicSystem.scheduler) {
+                    executeRangeWithFailover(range, attempt + 1, discoverLiveWorkers())
+                  }(system.executionContext)
+                } else {
+                  Future.failed(new IllegalStateException(s"distributed snapshot chunk failed window=$wId after ${attempt + 1} attempts: $err"))
+                }
+            }(system.executionContext)
+            .recoverWith {
+              case err: Throwable if attempt < 3 && !canceled() =>
+                org.apache.pekko.pattern.after(1.second, system.classicSystem.scheduler) {
+                  executeRangeWithFailover(range, attempt + 1, discoverLiveWorkers())
+                }(system.executionContext)
+            }(system.executionContext)
+        }
+      }
+
+      // Pure non-blocking Pekko Streams fan-out (`mapAsync`) across all discovered Worker Pods with per-chunk failover retry
+      // and no artificial 10-minute whole-table wall-clock cap (supports 100M+ row multi-hour tables).
+      val completedFuture = org.apache.pekko.stream.scaladsl.Source(ranges)
+        .mapAsync(effectiveParallelism)(range => executeRangeWithFailover(range, 0, workers))
         .runWith(org.apache.pekko.stream.scaladsl.Sink.seq)
 
-      val completed = Await.result(completedFuture, 10.minutes).toVector
+      val completed = Await.result(completedFuture, Duration.Inf).toVector
       val sorted    = completed.map(_._1).sortBy(_.range.index)
       val nodes     = completed.map(_._2).toSet
       (sorted, nodes)

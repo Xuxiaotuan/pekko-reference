@@ -21,7 +21,8 @@ final case class CdcCaptureSettings(
     sourceFenceV2: Boolean = false,
     sourceControllerUsername: Option[String] = None,
     sourceControllerPassword: Option[String] = None,
-    materialState: Option[MySQLCdcStateConfig] = None) {
+    materialState: Option[MySQLCdcStateConfig] = None,
+    perTableMaxLogBytes: Long = 128L * 1024 * 1024) {
   override def toString: String = s"CdcCaptureSettings($id,${source.database},<credentials-redacted>)"
   if (sourceObserverUsername.isDefined != sourceObserverPassword.isDefined || sourceObserverUsername.exists(_.isEmpty) || sourceObserverPassword
       .exists(_.isEmpty))
@@ -147,7 +148,8 @@ object CdcPlatformSettings {
           if (c.hasPath("source-fence-v2")) c.getBoolean("source-fence-v2") else false,
           if (c.hasPath("source-controller-username")) Some(c.getString("source-controller-username")) else None,
           if (c.hasPath("source-controller-password")) Some(c.getString("source-controller-password")) else None,
-          material)
+          material,
+          long(c, "per-table-max-log-bytes", 128L * 1024 * 1024))
       }
       val runtimeRole = if (cfg.hasPath("runtime-role")) cfg.getString("runtime-role") else "combined"
       Some(

@@ -353,15 +353,32 @@ final class MySQLCaptureStore(open: () => Connection, val captureId: String, val
 
   def rememberSchema(table: String, definition: String): CaptureSchema = tx { c =>
     val canonical = MySQLCdcGroup.canonical(definition.parseJson)
-    val id = MySQLCdcGroup.hash(canonical)
-    val old       = rows(c, "SELECT schema_id FROM pekko_capture_schemas WHERE capture_id=? AND table_name=?", captureId, table).headOption
-    if (old.exists(_("schema_id") != id)) {
-      val active = rows(
+    val id        = MySQLCdcGroup.hash(canonical)
+    val old       = rows(c, "SELECT schema_id, definition FROM pekko_capture_schemas WHERE capture_id=? AND table_name=?", captureId, table).headOption
+    old.filter(_("schema_id") != id).foreach { prev =>
+      val pendingB = rows(
         c,
-        "SELECT request_id FROM pekko_capture_subscriptions WHERE capture_id=? AND table_name=? AND status IN ('B_PENDING','CAPTURE_READY')",
+        "SELECT request_id FROM pekko_capture_subscriptions WHERE capture_id=? AND table_name=? AND status='B_PENDING'",
         captureId,
         table)
-      require(active.isEmpty, "active capture schema changed; pause required")
+      require(pendingB.isEmpty, "active B_PENDING capture schema changed; pause required")
+      val activeReady = rows(
+        c,
+        "SELECT request_id FROM pekko_capture_subscriptions WHERE capture_id=? AND table_name=? AND status='CAPTURE_READY'",
+        captureId,
+        table)
+      if (activeReady.nonEmpty) {
+        // V4-5: Allow lossless online DDL (ADD COLUMN nullable/default, safe type widening, relax nullability)
+        // while still failing closed on destructive schema mutations!
+        val fromSchema = cn.xuyinyin.magic.cdc.bootstrap.CdcTableSchema.parse(prev("definition"))
+        val toSchema   = cn.xuyinyin.magic.cdc.bootstrap.CdcTableSchema.parse(canonical)
+        cn.xuyinyin.magic.cdc.bootstrap.CdcSchemaEvolution.plan(table, fromSchema, toSchema) match {
+          case cn.xuyinyin.magic.cdc.bootstrap.SchemaEvolutionResult.NoChange(_)           => ()
+          case cn.xuyinyin.magic.cdc.bootstrap.SchemaEvolutionResult.EvolutionPlanned(_)   => ()
+          case cn.xuyinyin.magic.cdc.bootstrap.SchemaEvolutionResult.EvolutionRejected(rs) =>
+            throw new IllegalArgumentException("SCHEMA_EVOLUTION_REJECTED: " + rs.mkString("; "))
+        }
+      }
     }
     appendRaw(c, "schema:" + table + ":" + id, "SCHEMA", table, "", id, canonical)
     update(
@@ -423,7 +440,7 @@ final class MySQLCaptureStore(open: () => Connection, val captureId: String, val
           "point"      -> point.json.parseJson,
           "stop"       -> JsBoolean(stop)))
       require(
-        f("kind") == "BARRIER" && f("table_name") == s.table && f("subscription_id") == s.requestId && f("schema_id") == s.schemaId && f(
+        f("kind") == "BARRIER" && f("table_name") == s.table && f("subscription_id") == s.requestId && (stop || f("schema_id") == s.schemaId) && f(
           "payload") == expected && f("point_json") == point.json,
         "subscription barrier binding conflict")
       if (!stop) require(s.bSequence.contains(record("seq").toLong), "subscription B sequence conflict")
@@ -585,13 +602,15 @@ final class MySQLCaptureStore(open: () => Connection, val captureId: String, val
     else if (previous.nonEmpty) { require(previous.contains(point), "barrier changed"); s }
     else {
       require(if (stop) s.status == "CAPTURE_READY" else s.status == "B_PENDING", "invalid barrier state")
-      require(
-        rows(c, "SELECT schema_id FROM pekko_capture_schemas WHERE capture_id=? AND table_name=?", captureId, s.table).head(
-          "schema_id") == s.schemaId,
-        "barrier schema changed")
+      val currentSchemaId = rows(c, "SELECT schema_id FROM pekko_capture_schemas WHERE capture_id=? AND table_name=?", captureId, s.table).headOption
+        .map(_("schema_id"))
+        .getOrElse(s.schemaId)
+      if (!stop) {
+        require(currentSchemaId == s.schemaId, "barrier schema changed")
+      }
       val payload = MySQLCdcGroup.canonical(
         JsObject("requestId" -> JsString(id), "generation" -> JsString(s.generation), "point" -> point.json.parseJson, "stop" -> JsBoolean(stop)))
-      val seq = appendRaw(c, (if (stop) "K:" else "B:") + id, "BARRIER", s.table, id, s.schemaId, payload, Some(point), resume)
+      val seq = appendRaw(c, (if (stop) "K:" else "B:") + id, "BARRIER", s.table, id, if (stop) currentSchemaId else s.schemaId, payload, Some(point), resume)
       if (stop)
         update(
           c,
@@ -637,7 +656,10 @@ final class MySQLCaptureStore(open: () => Connection, val captureId: String, val
     val selected = routes(c, e.source.table).filter(_.accepts(p))
     require(selected.size <= 1, "overlapping capture intervals")
     selected.headOption.map { s =>
-      appendRaw(c, "group:" + group.groupId, "GROUP", s.table, s.requestId, s.schemaId, group.canonicalJson, Some(p))
+      val currentSchemaId = rows(c, "SELECT schema_id FROM pekko_capture_schemas WHERE capture_id=? AND table_name=?", captureId, s.table).headOption
+        .map(_("schema_id"))
+        .getOrElse(s.schemaId)
+      appendRaw(c, "group:" + group.groupId, "GROUP", s.table, s.requestId, currentSchemaId, group.canonicalJson, Some(p))
     }
   }
 
@@ -652,10 +674,12 @@ final class MySQLCaptureStore(open: () => Connection, val captureId: String, val
     if (groups.isEmpty) Vector.empty
     else
       tx { c =>
-        val routeCache = scala.collection.mutable.Map.empty[String, Vector[CaptureSubscription]]
+        val routeCache  = scala.collection.mutable.Map.empty[String, Vector[CaptureSubscription]]
+        val schemaCache = scala.collection.mutable.Map.empty[String, String]
         case class RoutedGroup(
             groupId: String,
             sub: CaptureSubscription,
+            effectiveSchemaId: String,
             point: CapturePoint,
             sourceKeyHash: String,
             payload: String,
@@ -673,6 +697,11 @@ final class MySQLCaptureStore(open: () => Connection, val captureId: String, val
           val selected    = tableRoutes.filter(_.accepts(p))
           require(selected.size <= 1, "overlapping capture intervals")
           val routed = selected.headOption.map { s =>
+            val effectiveSchemaId = schemaCache.getOrElseUpdate(
+              s.table,
+              rows(c, "SELECT schema_id FROM pekko_capture_schemas WHERE capture_id=? AND table_name=?", captureId, s.table).headOption
+                .map(_("schema_id"))
+                .getOrElse(s.schemaId))
             val payload       = group.canonicalJson
             val storedPayload = CapturePayloadCodec.encodeStoredPayload("GROUP", payload)
             val subProto = subProtocolCache.getOrElseUpdate(
@@ -680,9 +709,9 @@ final class MySQLCaptureStore(open: () => Connection, val captureId: String, val
               cn.xuyinyin.magic.cdc.model.MySQLCdcGroupProtocol(s.requestId, s.generation, lineage))
             val preboundPayload = MySQLCdcGroup(MySQLCdcGroup.id(subProto, e), group.members).canonicalJson
             val sourceKeyHash   = MySQLCdcGroup.hash("group:" + group.groupId)
-            val digest          = frameDigest("GROUP", s.table, s.requestId, s.schemaId, payload, Some(p.json))
+            val digest          = frameDigest("GROUP", s.table, s.requestId, effectiveSchemaId, payload, Some(p.json))
             val bytes           = storedPayload.getBytes(java.nio.charset.StandardCharsets.UTF_8).length.toLong + 256L
-            RoutedGroup(group.groupId, s, p, sourceKeyHash, payload, storedPayload, preboundPayload, digest, bytes)
+            RoutedGroup(group.groupId, s, effectiveSchemaId, p, sourceKeyHash, payload, storedPayload, preboundPayload, digest, bytes)
           }
           group.groupId -> routed
         }
@@ -752,7 +781,7 @@ final class MySQLCaptureStore(open: () => Connection, val captureId: String, val
                   q.setString(idx, "GROUP"); idx += 1
                   q.setString(idx, item.sub.table); idx += 1
                   q.setString(idx, item.sub.requestId); idx += 1
-                  q.setString(idx, item.sub.schemaId); idx += 1
+                  q.setString(idx, item.effectiveSchemaId); idx += 1
                   q.setString(idx, item.storedPayload); idx += 1
                   q.setString(idx, item.digest); idx += 1
                   q.setString(idx, item.point.json); idx += 1
@@ -767,7 +796,7 @@ final class MySQLCaptureStore(open: () => Connection, val captureId: String, val
           resolved.map { case (gid, opt) =>
             gid -> opt.map { item =>
               val seq = assigned(item.sourceKeyHash)
-              PushedCaptureGroup(item.sub.requestId, item.sub.table, item.sub.schemaId, seq, 0L, item.preboundPayload, prebound = true)
+              PushedCaptureGroup(item.sub.requestId, item.sub.table, item.effectiveSchemaId, seq, 0L, item.preboundPayload, prebound = true)
             }
           }
         }
@@ -980,6 +1009,38 @@ final class MySQLCaptureStore(open: () => Connection, val captureId: String, val
         (seqs.size, totalFreedBytes, remainingUsed)
       }
     }
+  }
+
+  /**
+   * V4-1: Identifies active `CAPTURE_READY` subscriptions whose unconsumed `GROUP` backlog in
+   * `pekko_capture_log` exceeds `perTableMaxBytes`, preventing a single paused/slow table from
+   * exhausting the shared `max-log-bytes` pool and halting healthy tables.
+   */
+  def overQuotaSubscriptions(perTableMaxBytes: Long): Vector[(String, String, Long)] = {
+    if (perTableMaxBytes <= 0L) Vector.empty
+    else
+      connection { c =>
+        val active = rows(
+          c,
+          "SELECT s.request_id, s.table_name, COALESCE(MIN(con.observed_floor), 0) AS floor_seq " +
+            "FROM pekko_capture_subscriptions s " +
+            "LEFT JOIN pekko_capture_consumers_v1 con ON con.capture_id=s.capture_id AND con.subscription_id=s.request_id " +
+            "WHERE s.capture_id=? AND s.status='CAPTURE_READY' GROUP BY s.request_id, s.table_name",
+          captureId)
+        active.flatMap { r =>
+          val subId    = r("request_id")
+          val tbl      = r("table_name")
+          val floorSeq = r("floor_seq").toLong
+          val backlogBytes = rows(
+            c,
+            "SELECT COALESCE(SUM(OCTET_LENGTH(payload) + OCTET_LENGTH(COALESCE(resume_json,'')) + 256), 0) AS bytes " +
+              "FROM pekko_capture_log WHERE capture_id=? AND subscription_id=? AND kind='GROUP' AND seq>=?",
+            captureId,
+            subId,
+            floorSeq).headOption.map(_("bytes").toLong).getOrElse(0L)
+          if (backlogBytes > perTableMaxBytes) Some((subId, tbl, backlogBytes)) else None
+        }
+      }
   }
 
   /**

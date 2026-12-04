@@ -48,7 +48,9 @@ final case class CdcTaskView(
     observedAt: Long,
     lastVerifiedAt: Option[Long],
     cancelAllowed: Boolean,
-    cancellationEvidence: Option[String] = None)
+    cancellationEvidence: Option[String] = None,
+    failureDetail: Option[String] = None,
+    retryCount: Int = 0)
 final case class CdcTaskAcceptance(task: CdcTaskView, created: Boolean)
 final case class CdcTaskPage(items: Vector[CdcTaskView], nextAfter: Option[String])
 final case class CdcPlatformStatus(enabled: Boolean, ownerState: String, reason: Option[String], activeSteps: Int, maxActiveSteps: Int)
@@ -65,6 +67,15 @@ trait CdcTaskService {
   def listAfter(after: Option[String], limit: Int): Future[CdcTaskPage]
 
   def cancel(taskId: String): Future[CdcTaskView]
+
+  def resume(taskId: String): Future[CdcTaskView] =
+    Future.failed(new CdcPlatformException("CDC_PLATFORM_DISABLED"))
+
+  def phaseCounts(): Future[Map[String, Long]] =
+    Future.successful(Map.empty)
+
+  def reclaimLegacyTables(): Future[Vector[String]] =
+    Future.successful(Vector.empty)
 }
 final case class CdcPlatformLimits(
     snapshotSteps: Int = 2,

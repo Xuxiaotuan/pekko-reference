@@ -489,7 +489,7 @@ class SharedMySQLCapture(
       props.setProperty("offset.flush.timeout.ms", "2000")
       props.setProperty("max.queue.size.in.bytes", (16L * 1024 * 1024).toString)
       props.setProperty("schema.history.internal.store.only.captured.databases.ddl", "true")
-      props.setProperty("heartbeat.interval.ms", "30000")
+      props.setProperty("heartbeat.interval.ms", "3000")
       props.setProperty("connect.keep.alive.interval.ms", "5000")
       if (stopping.get()) throw new CaptureAdmissionException("CAPTURE_STOPPING")
       engine = factory.create(props)
@@ -849,6 +849,28 @@ class SharedMySQLCapture(
 
   private def writeMarker(s: CaptureSubscription, stop: Boolean): Unit =
     writeControl(store.markerId(s.requestId, stop), if (stop) "STOP" else "SUBSCRIBE", s.table, s.generation)
+
+  /**
+   * V4-3: Emits a bounded, idempotent `WAKE` control marker when the source database is idle at startup
+   * (`durableAck == ackFloor`), advancing a real binlog transaction + ACK proof so `ADMISSION_READY`
+   * unlocks within ~2s even during zero-traffic night windows.
+   */
+  def pulseStartupWake(bootId: String, slot: Int): Boolean = commandLock.synchronized {
+    if (!started.get() || stopping.get() || closed.get() || sharedLogOnly.get() || failure.nonEmpty) false
+    else if (startupEvidence.phase != "STARTING" || slot < 0 || slot >= CaptureWake.MaxAttempts) false
+    else {
+      val cleanBoot = bootId.replaceAll("[^A-Za-z0-9-]", "").take(64)
+      if (cleanBoot.isEmpty) false
+      else {
+        writeControl(
+          CaptureWake.operation(store.captureId, cleanBoot, slot),
+          "WAKE",
+          CaptureWake.table(store.captureId),
+          CaptureWake.generation(cleanBoot, slot))
+        true
+      }
+    }
+  }
 
   private def writeControl(operation: String, action: String, table: String, generation: String): Unit = {
     var stage = "NOT_STARTED"

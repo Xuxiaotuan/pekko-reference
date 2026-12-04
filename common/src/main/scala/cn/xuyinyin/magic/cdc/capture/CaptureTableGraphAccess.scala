@@ -56,36 +56,48 @@ private[cdc] final class CaptureTableGraphAccess(store: MySQLCaptureStore, datab
           // Wait up to 50ms for an in-memory cluster push (wakes in <0.1ms when Capture pushes).
           val first = pushQueue.poll(50L, TimeUnit.MILLISECONDS)
           if (first != null) {
-            val contiguous = Vector.newBuilder[PushedCaptureGroup]
-            var expected   = current
-            var gapFound   = false
+            val contiguous  = Vector.newBuilder[PushedCaptureGroup]
+            var expected    = current
+            var gapFound    = false
+            var batchSchema = Option.empty[String]
 
-            def consider(g: PushedCaptureGroup): Unit = {
+            def consider(g: PushedCaptureGroup): Boolean = {
               if (g.sequence <= expected) {
-                () // already applied; ignore duplicate push
+                true // already applied; ignore duplicate push and keep draining
+              } else if (batchSchema.exists(_ != g.schemaId)) {
+                false // schema boundary (Online DDL); leave in queue for next batch!
               } else if (g.prevSubscriptionSeq == expected) {
+                if (batchSchema.isEmpty) batchSchema = Some(g.schemaId)
                 contiguous += g
                 expected = g.sequence
+                true
               } else {
                 gapFound = true
+                false
               }
             }
 
             consider(first)
             var count = if (expected > current) 1 else 0
             while (!gapFound && count < batchSize) {
-              val next = pushQueue.poll()
-              if (next == null) {
+              val peeked = pushQueue.peek()
+              if (peeked == null) {
                 count = batchSize // break
+              } else if (peeked.sequence > expected && batchSchema.exists(_ != peeked.schemaId)) {
+                count = batchSize // stop cleanly before Online DDL schema transition
               } else {
+                val next   = pushQueue.poll()
                 val before = expected
-                consider(next)
-                if (expected > before) count += 1
+                if (next != null) {
+                  consider(next)
+                  if (expected > before) count += 1
+                }
               }
             }
 
             val fastGroups = contiguous.result()
             if (fastGroups.nonEmpty) {
+              cn.xuyinyin.magic.cdc.platform.CdcMetricsRegistry.recordBatchSource(fromDirectPush = true)
               val batch = reader.batchFromPushed(subscriptionId, fastGroups, sourceNodeId, executionId, nextSequence)
               Some(((fastGroups.last.sequence, nextSequence + 1L), Some(batch)))
             } else {
@@ -93,6 +105,7 @@ private[cdc] final class CaptureTableGraphAccess(store: MySQLCaptureStore, datab
               pushQueue.clear()
               reader.readBatch(subscriptionId, current, batchSize, sourceNodeId, executionId, nextSequence, Some(consumerId)) match {
                 case Some(batch) =>
+                  cn.xuyinyin.magic.cdc.platform.CdcMetricsRegistry.recordBatchSource(fromDirectPush = false)
                   val nextAfter = batch.cursor.value.parseJson.asJsObject.fields("sequence").asInstanceOf[JsNumber].value.toLongExact
                   Some(((nextAfter, nextSequence + 1L), Some(batch)))
                 case None =>
@@ -103,6 +116,7 @@ private[cdc] final class CaptureTableGraphAccess(store: MySQLCaptureStore, datab
             // No push within 50ms: poll durable pekko_capture_log (handles catch-up & non-cluster mode)
             reader.readBatch(subscriptionId, current, batchSize, sourceNodeId, executionId, nextSequence, Some(consumerId)) match {
               case Some(batch) =>
+                cn.xuyinyin.magic.cdc.platform.CdcMetricsRegistry.recordBatchSource(fromDirectPush = false)
                 val nextAfter = batch.cursor.value.parseJson.asJsObject.fields("sequence").asInstanceOf[JsNumber].value.toLongExact
                 Some(((nextAfter, nextSequence + 1L), Some(batch)))
               case None =>

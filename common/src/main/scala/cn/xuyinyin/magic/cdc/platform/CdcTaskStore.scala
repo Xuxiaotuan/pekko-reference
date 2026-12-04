@@ -72,8 +72,10 @@ final class CdcTaskStore(
       Option(r("failure_code")),
       r("observed_at").toLong,
       Option(r("last_verified_at")).map(_.toLong),
-      !Set("PAUSED", "CANCELED").contains(phase) && r("release_status") != "UNKNOWN",
-      Option(r.getOrElse("cancel_evidence", null)))
+      r("phase") != "CANCELED" && r("release_status") != "UNKNOWN",
+      Option(r.getOrElse("cancel_evidence", null)),
+      Option(r.getOrElse("failure_detail", null)),
+      Option(r.getOrElse("retry_count", null)).flatMap(s => scala.util.Try(s.toInt).toOption).getOrElse(0))
     CdcTaskRecord(
       view,
       request,
@@ -133,17 +135,46 @@ final class CdcTaskStore(
       phase: String,
       runtimeHealth: String,
       failureCode: Option[String],
-      now: Long): Unit = transaction { c =>
+      now: Long,
+      failureDetail: Option[String] = None,
+      retryCount: Option[Int] = None): Unit = transaction { c =>
+    retryCount match {
+      case Some(rc) =>
+        update(
+          c,
+          "UPDATE pekko_cdc_tasks_v1 SET phase=?,runtime_health=?,failure_code=?,failure_detail=?,retry_count=?,observed_at=?,last_verified_at=? WHERE task_id=?",
+          phase,
+          runtimeHealth,
+          failureCode.orNull,
+          failureDetail.map(_.take(1024)).orNull,
+          rc,
+          now,
+          now,
+          id)
+      case None =>
+        update(
+          c,
+          "UPDATE pekko_cdc_tasks_v1 SET phase=?,runtime_health=?,failure_code=?,failure_detail=?,observed_at=?,last_verified_at=? WHERE task_id=?",
+          phase,
+          runtimeHealth,
+          failureCode.orNull,
+          failureDetail.map(_.take(1024)).orNull,
+          now,
+          now,
+          id)
+    }
+    ()
+  }
+
+  def incrementRetry(id: String, failureCode: String, failureDetail: String, now: Long): Int = transaction { c =>
     update(
       c,
-      "UPDATE pekko_cdc_tasks_v1 SET phase=?,runtime_health=?,failure_code=?,observed_at=?,last_verified_at=? WHERE task_id=?",
-      phase,
-      runtimeHealth,
-      failureCode.orNull,
-      now,
+      "UPDATE pekko_cdc_tasks_v1 SET retry_count=retry_count+1,runtime_health='RETRYING',failure_code=?,failure_detail=?,observed_at=? WHERE task_id=?",
+      failureCode,
+      Option(failureDetail).map(_.take(1024)).orNull,
       now,
       id)
-    ()
+    row(c, id).map(_.view.retryCount).getOrElse(1)
   }
 
   def listAfter(after: Option[String], limit: Int): CdcTaskPage = {
@@ -163,20 +194,50 @@ final class CdcTaskStore(
     transaction { c =>
       val task = row(c, id, lock = true).getOrElse(throw new CdcPlatformException("NOT_FOUND"))
       val v    = task.view
-      if (v.phase == "PAUSED" || v.releaseStatus == "UNKNOWN") throw new CdcPlatformException("CANCEL_NOT_PERMITTED")
+      if (v.releaseStatus == "UNKNOWN") throw new CdcPlatformException("CANCEL_NOT_PERMITTED")
       if (v.desiredState != "CANCELED" && v.phase != "CANCELED") {
-        val preexec = v.executionId.isEmpty && v.phase == "QUEUED"
+        val immediate = (v.executionId.isEmpty && v.phase == "QUEUED") || v.phase == "PAUSED"
         update(
           c,
           "UPDATE pekko_cdc_tasks_v1 SET desired_state='CANCELED',control_revision=control_revision+1,phase=?,cancel_evidence=?,observed_at=?,due_at=?,schedulable=? WHERE task_id=?",
-          if (preexec) "CANCELED" else "CANCELING",
-          if (preexec) "PREEXEC_CANCEL" else v.cancellationEvidence.orNull,
+          if (immediate) "CANCELED" else "CANCELING",
+          if (immediate) "PREEXEC_CANCEL" else v.cancellationEvidence.orNull,
           now,
           now,
-          !preexec,
+          !immediate,
           id)
+        if (v.initializationEvidence.isEmpty) {
+          // Release unactivated target table lock so the same target table can be re-used cleanly!
+          try update(c, "DELETE FROM pekko_bootstrap_targets WHERE bootstrap_id=?", id)
+          catch { case _: Throwable => () }
+        }
         syncCaptureSubscription(c, id, now)
       }
+      row(c, id).get.view
+    }
+  }
+
+  def resume(id: String, now: Long): CdcTaskView = {
+    validateId(id)
+    transaction { c =>
+      val task = row(c, id, lock = true).getOrElse(throw new CdcPlatformException("NOT_FOUND"))
+      val v    = task.view
+      if (v.desiredState == "CANCELED" || v.phase == "CANCELED") throw new CdcPlatformException("CONFLICT")
+      if (v.releaseStatus == "UNKNOWN") throw new CdcPlatformException("OWNER_RELEASE_UNPROVEN")
+      val targetPhase = if (v.initializationEvidence.nonEmpty) "STREAMING" else "QUEUED"
+      update(
+        c,
+        "UPDATE pekko_cdc_tasks_v1 SET desired_state='RUNNING',control_revision=control_revision+1,phase=?,runtime_health='WAITING',failure_code=NULL,failure_detail=NULL,retry_count=0,observed_at=?,due_at=?,schedulable=TRUE WHERE task_id=?",
+        targetPhase,
+        now,
+        now,
+        id)
+      // Also unpause capture subscription projection if it was paused transiently
+      update(
+        c,
+        "UPDATE pekko_cdc_capture_subscription_v1 SET desired_state='RUNNING',state=CASE WHEN state='PAUSED' THEN 'QUEUED' ELSE state END,capture_readiness=CASE WHEN capture_readiness='PAUSED' THEN 'UNKNOWN' ELSE capture_readiness END,control_revision=control_revision+1,updated_at=? WHERE task_id=?",
+        now,
+        id)
       row(c, id).get.view
     }
   }

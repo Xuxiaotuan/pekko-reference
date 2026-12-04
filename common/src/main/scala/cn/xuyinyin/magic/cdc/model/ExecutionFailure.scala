@@ -4,7 +4,12 @@ import cn.xuyinyin.magic.cdc.model.CborSerializable
 import java.sql.SQLException
 
 /** Safe control data, never a Throwable, SQL text, credential or row payload. */
-final case class ExecutionFailure(code: String, stage: String, batchId: Option[String] = None, releaseConfirmed: Boolean = true)
+final case class ExecutionFailure(
+    code: String,
+    stage: String,
+    batchId: Option[String] = None,
+    releaseConfirmed: Boolean = true,
+    detail: Option[String] = None)
     extends CborSerializable
 
 object ExecutionFailure {
@@ -12,11 +17,63 @@ object ExecutionFailure {
   val ProgressUnknown        = "progress_outcome_unknown"
   val Transient              = "transient_infrastructure"
   val ProtocolConflict       = "protocol_conflict"
+  val SchemaIncompatible     = "schema_incompatible"
+  val TargetConflict         = "target_owner_conflict"
+  val QuotaExceeded          = "subscription_log_quota_exceeded"
+  val CaptureNotReady        = "capture_not_ready"
   val Unclassified           = "unclassified_failure"
   val ReleaseUnknown         = "local_release_unconfirmed"
   val BudgetExhausted        = "automatic_recovery_exhausted"
   val Interrupted            = "execution_interrupted"
-  val Retryable: Set[String] = Set(CommitUnknown, ProgressUnknown, Transient, Interrupted)
+  val Retryable: Set[String] = Set(CommitUnknown, ProgressUnknown, Transient, CaptureNotReady, Interrupted)
+
+  private val transientMessageFragments: Vector[String] = Vector(
+    "CAPTURE_STARTING",
+    "CAPTURE_SUBSCRIPTION_NOT_READY",
+    "No operations allowed after",
+    "Connection is closed",
+    "Communications link failure",
+    "Connection reset",
+    "Connect timed out",
+    "Read timed out",
+    "SocketTimeoutException",
+    "AskTimeoutException",
+    "Ask timed out",
+    "Failed to persist event type",
+    "TransientConnectionException",
+    "Lock wait timeout exceeded",
+    "Deadlock found when trying to get lock"
+  )
+
+  def sanitizeDetail(error: Throwable): String = {
+    val raw = Option(error)
+      .map { e =>
+        val root = Iterator.iterate(Option(e))(_.flatMap(x => Option(x.getCause))).take(16).takeWhile(_.nonEmpty).flatten.toVector.lastOption.getOrElse(e)
+        val cls  = root.getClass.getSimpleName
+        val msg  = Option(root.getMessage).orElse(Option(e.getMessage)).getOrElse(cls)
+        s"$cls: $msg"
+      }
+      .getOrElse("unknown")
+    raw.replaceAll("(?i)(password=)[^&\\s;]*", "$1<redacted>").take(512)
+  }
+
+  def isTransientMessage(message: String): Boolean =
+    message != null && transientMessageFragments.exists(frag => message.contains(frag))
+
+  def classifyMessage(message: String): String =
+    if (message == null) Unclassified
+    else if (message.contains("CAPTURE_STARTING") || message.contains("CAPTURE_SUBSCRIPTION_NOT_READY")) CaptureNotReady
+    else if (isTransientMessage(message)) Transient
+    else if (message.contains("target already belongs to another initialization")) TargetConflict
+    else if (message.contains("SUBSCRIPTION_LOG_QUOTA_EXCEEDED")) QuotaExceeded
+    else if (
+      message.contains("schema") ||
+      message.contains("DDL") ||
+      message.contains("bootstrap key") ||
+      message.contains("bootstrap columns") ||
+      message.contains("SCHEMA_EVOLUTION_REJECTED")
+    ) SchemaIncompatible
+    else Unclassified
 
   def from(error: Throwable, stage: String): ExecutionFailure = {
     val chain = Iterator
@@ -25,11 +82,19 @@ object ExecutionFailure {
       .takeWhile(_.nonEmpty)
       .flatten
       .toVector
-    chain.collectFirst { case e: CdcExecutionException => e.failure }.getOrElse {
-      val transient = chain.collect { case s: SQLException => s }.exists { s =>
-        Option(s.getSQLState).exists(v => v.startsWith("08") || v == "40001") || Set(1205, 1213).contains(s.getErrorCode)
+    val summary = sanitizeDetail(error)
+    chain.collectFirst { case e: CdcExecutionException =>
+      if (e.failure.detail.nonEmpty) e.failure else e.failure.copy(detail = Some(summary))
+    }.getOrElse {
+      val sqlTransient = chain.collect { case s: SQLException => s }.exists { s =>
+        Option(s.getSQLState).exists(v => v.startsWith("08") || v.startsWith("40")) ||
+        Set(1040, 1158, 1159, 1160, 1161, 1205, 1213).contains(s.getErrorCode)
       }
-      ExecutionFailure(if (transient) Transient else Unclassified, stage)
+      val msgCombined = chain.flatMap(e => Option(e.getMessage)).mkString(" | ")
+      val code =
+        if (sqlTransient) Transient
+        else classifyMessage(msgCombined + " | " + summary)
+      ExecutionFailure(code, stage, detail = Some(summary))
     }
   }
 }

@@ -1,42 +1,118 @@
 package cn.xuyinyin.magic.cdc.bootstrap
 
 import cn.xuyinyin.magic.cdc.model.MySQLCdcGroup
-import java.sql.{PreparedStatement, ResultSet, Types}
-import java.time.LocalDateTime
+import java.sql.{Date, PreparedStatement, ResultSet, Time, Timestamp, Types}
+import java.time.{Instant, LocalDate, LocalDateTime, LocalTime}
+import java.util.Base64
 import spray.json._
 
-/** Deliberately narrow v1 type profile. Unsupported types fail before reading/writing data. */
+/**
+ * V4 Production Row Codec supporting:
+ *   - Signed & UNSIGNED integral types (`TINYINT`..`BIGINT UNSIGNED` via exact `BigDecimal`)
+ *   - Exact & floating numerics (`DECIMAL`, `NUMERIC`, `FLOAT`, `DOUBLE`, `REAL`)
+ *   - Strings, `TEXT`/`LONGTEXT`/`CLOB`, and `JSON`
+ *   - Temporal types (`DATETIME`, `TIMESTAMP`, `DATE`, `TIME`)
+ *   - Binary / `BLOB` types (lossless Base64 encoding)
+ *   - Single integral PK, single string (`VARCHAR`/`CHAR`) PK, AND multi-column composite PKs!
+ */
 final class BootstrapRowCodec(val schema: String) {
   private val fields      = schema.parseJson.asJsObject.fields
-  private val descriptors = fields("columns").asInstanceOf[JsArray].elements.map(_.asJsObject)
+  private val descriptors = fields("columns").asInstanceOf[JsArray].elements.map(_.asJsObject).toVector
   require(
-    descriptors.forall(c =>
-      !c.fields
-        .get("generated")
-        .contains(JsBoolean(true)) && !c.fields.get("typeName").exists(_.toString.toUpperCase(java.util.Locale.ROOT).contains("UNSIGNED"))),
-    "bootstrap forbids generated/unsigned columns")
-  val columns: Vector[(String, Int)] = fields("columns")
-    .asInstanceOf[JsArray]
-    .elements
-    .map { x =>
-      val f = x.asJsObject.fields
-      f("name").asInstanceOf[JsString].value -> f("jdbcType").asInstanceOf[JsNumber].value.toInt
-    }
-    .toVector
-  val primaryKey = fields("primaryKeyColumnNames").asInstanceOf[JsArray].elements match {
-    case Vector(JsString(s)) => s
-    case _                   => throw new IllegalArgumentException("bootstrap requires a single integral primary key")
+    descriptors.forall(c => !c.fields.get("generated").contains(JsBoolean(true))),
+    "bootstrap forbids virtual/stored generated columns")
+
+  val columns: Vector[(String, Int)] = descriptors.map { c =>
+    val f = c.fields
+    f("name").asInstanceOf[JsString].value -> f("jdbcType").asInstanceOf[JsNumber].value.toInt
   }
+
+  private val typeNamesByCol: Map[String, String] = descriptors.map { c =>
+    val f = c.fields
+    val n = f("name").asInstanceOf[JsString].value
+    val tn = f.get("typeName").collect { case JsString(v) => v.toUpperCase(java.util.Locale.ROOT) }.getOrElse("")
+    n -> tn
+  }.toMap
+
+  val primaryKeyColumns: Vector[String] = {
+    val pks = fields("primaryKeyColumnNames").asInstanceOf[JsArray].elements.collect { case JsString(s) if s.nonEmpty => s }.toVector
+    require(pks.nonEmpty, "bootstrap requires at least one primary key column")
+    pks
+  }
+
+  /** Backward-compatible accessor returning the leading primary key column. */
+  val primaryKey: String = primaryKeyColumns.head
+
   private val integers = Set(Types.BIGINT, Types.INTEGER, Types.SMALLINT, Types.TINYINT)
-  private val strings  = Set(Types.VARCHAR, Types.CHAR, Types.LONGVARCHAR)
-  require(integers.contains(columns.find(_._1 == primaryKey).get._2), "bootstrap key must be integral")
+  private val floats   = Set(Types.FLOAT, Types.DOUBLE, Types.REAL)
+  private val strings  = Set(Types.VARCHAR, Types.CHAR, Types.LONGVARCHAR, Types.NVARCHAR, Types.NCHAR, Types.LONGNVARCHAR, Types.CLOB)
+  private val binaries = Set(Types.BINARY, Types.VARBINARY, Types.LONGVARBINARY, Types.BLOB)
+  private val temporals = Set(Types.TIMESTAMP, Types.TIMESTAMP_WITH_TIMEZONE, Types.DATE, Types.TIME)
+
+  private val colTypeMap: Map[String, Int] = columns.toMap
+
+  require(
+    primaryKeyColumns.forall { pk =>
+      colTypeMap.get(pk).exists(t => integers.contains(t) || strings.contains(t) || t == Types.DECIMAL || t == Types.NUMERIC)
+    },
+    "bootstrap primary key columns must be integral, decimal, or character types")
+
   require(
     columns.forall { case (n, t) =>
       n.matches("[A-Za-z_][A-Za-z0-9_]*") &&
-      (integers.contains(t) || strings.contains(t) || Set(Types.DECIMAL, Types.NUMERIC, Types.TIMESTAMP, Types.BOOLEAN, Types.BIT).contains(t))
+      (integers.contains(t) || floats.contains(t) || strings.contains(t) || binaries.contains(t) || temporals.contains(t) ||
+        Set(Types.DECIMAL, Types.NUMERIC, Types.BOOLEAN, Types.BIT).contains(t))
     },
     "unsupported bootstrap schema type")
-  val schemaId = MySQLCdcGroup.hash(MySQLCdcGroup.canonical(schema.parseJson))
+
+  val schemaId: String = MySQLCdcGroup.hash(MySQLCdcGroup.canonical(schema.parseJson))
+
+  def isCompositeKey: Boolean = primaryKeyColumns.size > 1
+
+  def encodeCursorFromRow(row: JsObject): String =
+    if (!isCompositeKey) {
+      row.fields(primaryKey) match {
+        case JsString(s) => s
+        case JsNumber(n) => n.toString
+        case other       => other.compactPrint
+      }
+    } else {
+      JsArray(primaryKeyColumns.map(pk => row.fields(pk))).compactPrint
+    }
+
+  def encodeCursorFromMap(r: Map[String, String]): String =
+    if (!isCompositeKey) {
+      r(primaryKey)
+    } else {
+      JsArray(primaryKeyColumns.map { pk =>
+        val raw = r(pk)
+        val t   = colTypeMap(pk)
+        if (integers.contains(t)) JsNumber(BigDecimal(raw))
+        else JsString(raw)
+      }).compactPrint
+    }
+
+  def decodeCursorJdbcArgs(cursor: String): Seq[Any] =
+    if (!isCompositeKey) {
+      Seq(toJdbcKeyParam(primaryKey, cursor))
+    } else {
+      val elems = cursor.parseJson.asInstanceOf[JsArray].elements
+      require(elems.size == primaryKeyColumns.size, "composite cursor arity mismatch")
+      primaryKeyColumns.zip(elems).map { case (pk, jsVal) =>
+        val str = jsVal match {
+          case JsString(s) => s
+          case JsNumber(n) => n.toString
+          case other       => other.compactPrint
+        }
+        toJdbcKeyParam(pk, str)
+      }
+    }
+
+  private def toJdbcKeyParam(colName: String, raw: String): Any = {
+    val t = colTypeMap(colName)
+    if (integers.contains(t) || t == Types.DECIMAL || t == Types.NUMERIC) new java.math.BigDecimal(raw)
+    else raw
+  }
 
   def validateTable(c: java.sql.Connection, table: String): Unit = {
     val jdbc = new BootstrapJdbc(() => throw new IllegalStateException("existing connection only"))
@@ -51,34 +127,49 @@ final class BootstrapRowCodec(val schema: String) {
       def matches(field: String, value: String): Unit =
         f.get(field).filter(_ != JsNull).foreach(x => require(x.toString == value, "bootstrap column " + field + " differs"))
       f.get("optional").foreach(v => require(v == JsBoolean(a("nullable") == "YES"), "bootstrap nullability differs"))
-      require(
-        !a("type_value").toUpperCase(java.util.Locale.ROOT).contains("UNSIGNED") && !a("extra_value").contains("GENERATED"),
-        "bootstrap unsupported physical column")
-      if (strings(t)) {
+      require(!a("extra_value").toUpperCase(java.util.Locale.ROOT).contains("GENERATED"), "bootstrap unsupported generated physical column")
+      val sealedUnsigned = f.get("typeName").exists(_.toString.toUpperCase(java.util.Locale.ROOT).contains("UNSIGNED"))
+      val actualUnsigned = a("type_value").toUpperCase(java.util.Locale.ROOT).contains("UNSIGNED")
+      if (f.contains("typeName")) {
+        require(sealedUnsigned == actualUnsigned, "bootstrap column unsigned attribute differs")
+      }
+      if (strings(t) && !a("type_value").equalsIgnoreCase("json")) {
         matches("length", a("chars"))
         f.get("charsetName").filter(_ != JsNull).foreach(v => require(v == JsString(a("charset_value")), "bootstrap charset differs"))
       }
       if (t == Types.DECIMAL || t == Types.NUMERIC) { matches("length", a("precision_value")); matches("scale", a("scale_value")) }
-      if (t == Types.TIMESTAMP) {
-        require(
-          f.get("typeName").forall(_ == JsString("DATETIME")) && a("type_value").takeWhile(_ != '(').equalsIgnoreCase("datetime"),
-          "bootstrap v1 supports DATETIME, not zoned TIMESTAMP")
-          matches("length", a("temporal_precision"))
+      if (t == Types.TIMESTAMP || t == Types.TIMESTAMP_WITH_TIMEZONE) {
+        val physicalBase = a("type_value").takeWhile(_ != '(').toLowerCase(java.util.Locale.ROOT)
+        f.get("typeName").collect { case JsString(tn) => tn.toLowerCase(java.util.Locale.ROOT) }.foreach { expectedBase =>
+          if (expectedBase.startsWith("datetime")) require(physicalBase == "datetime", "bootstrap DATETIME/TIMESTAMP physical mismatch")
+          else if (expectedBase.startsWith("timestamp")) require(physicalBase == "timestamp", "bootstrap TIMESTAMP/DATETIME physical mismatch")
+        }
+        matches("length", a("temporal_precision"))
       }
-      if (t == Types.BIT) require(a("type_value") == "bit(1)", "bootstrap supports BIT(1) only")
+      if (t == Types.BIT) require(a("type_value").toLowerCase(java.util.Locale.ROOT).startsWith("bit"), "bootstrap invalid BIT column")
     }
   }
+
+  private def isTimestampZoneType(colName: String, jdbcType: Int): Boolean =
+    jdbcType == Types.TIMESTAMP_WITH_TIMEZONE ||
+      (jdbcType == Types.TIMESTAMP && typeNamesByCol.get(colName).exists(_.startsWith("TIMESTAMP")))
 
   def read(r: ResultSet): JsObject = JsObject(columns.zipWithIndex.map { case ((n, t), i) =>
     val value: JsValue =
       if (r.getObject(i + 1) == null) JsNull
       else if (integers(t)) JsNumber(BigDecimal(r.getBigDecimal(i + 1)))
+      else if (floats(t)) JsNumber(BigDecimal.decimal(r.getDouble(i + 1)))
       else if (strings(t)) JsString(r.getString(i + 1))
+      else if (binaries(t)) JsString(Base64.getEncoder.encodeToString(r.getBytes(i + 1)))
       else
         t match {
           case Types.DECIMAL | Types.NUMERIC => JsString(r.getBigDecimal(i + 1).toPlainString)
-          case Types.TIMESTAMP               => JsString(r.getObject(i + 1, classOf[LocalDateTime]).toString)
-          case Types.BOOLEAN | Types.BIT     => JsBoolean(r.getBoolean(i + 1))
+          case Types.DATE                    => JsString(r.getObject(i + 1, classOf[LocalDate]).toString)
+          case Types.TIME                    => JsString(r.getObject(i + 1, classOf[LocalTime]).toString)
+          case Types.TIMESTAMP | Types.TIMESTAMP_WITH_TIMEZONE =>
+            if (isTimestampZoneType(n, t)) JsString(r.getTimestamp(i + 1).toInstant.toString)
+            else JsString(r.getObject(i + 1, classOf[LocalDateTime]).toString)
+          case Types.BOOLEAN | Types.BIT => JsBoolean(r.getBoolean(i + 1))
         }
     n -> value
   }.toMap)
@@ -92,14 +183,26 @@ final class BootstrapRowCodec(val schema: String) {
           val n = BigDecimal(value match {
             case JsNumber(v) => v.toString
             case JsString(v) => v
-            case _ => throw new IllegalArgumentException("invalid integral value")
+            case _           => throw new IllegalArgumentException("invalid integral value")
           })
           q.setBigDecimal(i + 1, n.bigDecimal)
+        case value if floats(t) =>
+          val d = value match {
+            case JsNumber(v) => v.toDouble
+            case JsString(v) => v.toDouble
+            case _           => throw new IllegalArgumentException("invalid floating value")
+          }
+          q.setDouble(i + 1, d)
         case JsString(s) if strings(t)                               => q.setString(i + 1, s)
+        case JsString(s) if binaries(t)                              => q.setBytes(i + 1, Base64.getDecoder.decode(s))
         case JsString(s) if t == Types.DECIMAL || t == Types.NUMERIC => q.setBigDecimal(i + 1, new java.math.BigDecimal(s))
-        case JsString(s) if t == Types.TIMESTAMP                     => q.setObject(i + 1, LocalDateTime.parse(s))
-        case JsBoolean(v) if t == Types.BOOLEAN || t == Types.BIT    => q.setBoolean(i + 1, v)
-        case _ => throw new IllegalArgumentException("bootstrap value does not match sealed schema")
+        case JsString(s) if t == Types.DATE                          => q.setDate(i + 1, Date.valueOf(LocalDate.parse(s)))
+        case JsString(s) if t == Types.TIME                          => q.setTime(i + 1, Time.valueOf(LocalTime.parse(s)))
+        case JsString(s) if t == Types.TIMESTAMP || t == Types.TIMESTAMP_WITH_TIMEZONE =>
+          if (isTimestampZoneType(name, t)) q.setTimestamp(i + 1, Timestamp.from(Instant.parse(s)))
+          else q.setObject(i + 1, LocalDateTime.parse(s))
+        case JsBoolean(v) if t == Types.BOOLEAN || t == Types.BIT => q.setBoolean(i + 1, v)
+        case _                                                    => throw new IllegalArgumentException("bootstrap value does not match sealed schema")
       }
     }
   }
