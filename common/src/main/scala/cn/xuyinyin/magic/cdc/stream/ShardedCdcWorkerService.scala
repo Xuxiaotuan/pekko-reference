@@ -89,7 +89,11 @@ final class ShardedCdcWorkerService(
           while (!done && !stopping) {
             val page = store.listAfter(after, 100)
             page.items
-              .filter(t => t.desiredState == "RUNNING" && t.phase != "PAUSED" && t.phase != "CANCELED")
+              .filter(t =>
+                t.desiredState == "RUNNING" &&
+                  t.phase != "PAUSED" &&
+                  t.phase != "CANCELED" &&
+                  (t.phase != "QUEUED" || t.captureReadiness == "CAPTURE_READY"))
               .foreach { task =>
                 val ref = TableCdcSharding.entityRef(system, task.taskId)
                 val cmd: org.apache.pekko.actor.typed.ActorRef[TableActor.Reply] => TableActor.Command =
@@ -142,10 +146,23 @@ final class ShardedCdcWorkerService(
 
   override def submit(request: CdcTaskRequest): Future[CdcTaskAcceptance] = Future {
     val acceptance = store.submit(request, System.currentTimeMillis())
-    val ref        = TableCdcSharding.entityRef(system, acceptance.task.taskId)
-    ref.ask[TableActor.Reply](replyTo => TableActor.Start(replyTo)).foreach { reply =>
-      logger.info("Submitted task routed to sharded TableActor taskId={} reply={}", acceptance.task.taskId, reply)
-    }
+    val taskId     = acceptance.task.taskId
+    def dispatchWhenCaptureReady(attempt: Int): Unit =
+      if (!stopping) {
+        store.get(taskId) match {
+          case Some(view) if view.desiredState == "RUNNING" && view.phase != "CANCELED" && view.phase != "PAUSED" =>
+            if (view.phase != "QUEUED" || view.captureReadiness == "CAPTURE_READY") {
+              val ref = TableCdcSharding.entityRef(system, taskId)
+              ref.ask[TableActor.Reply](replyTo => TableActor.Start(replyTo)).foreach { reply =>
+                logger.info("Submitted task routed to sharded TableActor taskId={} reply={}", taskId, reply)
+              }
+            } else if (attempt < 60) {
+              system.scheduler.scheduleOnce(1.second, () => dispatchWhenCaptureReady(attempt + 1))(ec)
+            }
+          case _ => ()
+        }
+      }
+    dispatchWhenCaptureReady(0)
     acceptance
   }
 

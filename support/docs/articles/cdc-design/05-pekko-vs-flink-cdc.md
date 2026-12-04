@@ -345,17 +345,18 @@ Pekko CDC 的合理目标不是复制 Flink 的全部能力，而是用更细的
 
 这五篇文章的主线到这里闭合：先约束资源，再固定事件身份，再建立恢复证据，随后完成批转流，最后比较两种运行时的责任边界。文章中的模型、源码和实验仍应按各自版本与切点阅读；尚未验证的容量、DDL、跨实例和同负载 Flink 基准，不会因为主线闭合而自动成为结论。
 
-### 7.4 2026-12-04 K8s `bigdata-lab` 10.2 万行全量 + 实时增量与同集群资源对比（`build-43` / `0edb670`）
+### 7.4 2026-12-04 K8s `bigdata-lab` V3 六阶段演进实测与同集群资源对比（`build-43` → `build-48`）
 
-在 `build-42` / `build-43` 中连续落地两轮性能优化（8 路单 chunk 单事务并行快速快照、Capture 多行 `INSERT` + 批量 `coverSequence`、增量批量 Ledger + JDBC Batch + PK-Hash 分桶并行写、Sink 元数据缓存 + 角色隔离 HikariCP 连接池 + 零休眠连续排空）后，在同一 K8s `bigdata-lab` 集群上测得 Pekko CDC 的真实吞吐与资源占用，并与同集群常驻的 Flink / Flink-Paimon 资源实测及 Flink CDC 典型量级对照如下：
+在 `build-42` / `build-43` 基础吞吐优化之上，`build-45` → `build-48` 进一步落地 V3 六阶段架构升级（`ACK` 锚点折叠与双重后台自动 GC、`group_ledger` 滑动窗口清理、合并消费者水位投影、跨 Worker 节点分布式快照分片、Capture 双副本分片高可用、Artery 批量二进制压缩直推 + `Z1:` 压缩帧存储），在同一 K8s `bigdata-lab` 集群实测对照如下：
 
-| 维度 | Pekko CDC `build-40`（优化前） | Pekko CDC `build-42` | **Pekko CDC `build-43`（当前实测）** | Flink CDC（3.6.0 参考 / 同集群实测） |
+| 维度 | Pekko CDC `build-40`（优化前） | Pekko CDC `build-43`（单 Pod 并行） | **Pekko CDC `build-48`（V3 全量实测）** | Flink CDC（3.6.0 参考 / 同集群实测） |
 |---|---|---|---|---|
-| **10 万+行全量快照（纯扫描写）** | ~51 rows/s（推算 ~33 分钟） | 4.99s（20,240 rows/s，4 路） | **4.16 秒（102,000 行，24,501 rows/s，8 路）** | 典型 1.5万–5万 rows/s（DBLog 并行切分） |
-| **10 万+行全量端到端（→ `STREAMING`）** | ~51 rows/s | 6.02s（16,777 rows/s） | **5.28 秒（102,000 行，19,303 rows/s）** | 同量级（视 Checkpoint 间隔） |
-| **实时增量吞吐（持续 / 峰值）** | ~1.16 rows/s | 428 / 724 rows/s | **1,167 / 1,559 rows/s（~1,344x）** | 典型 5,000–20,000 rows/s（JVM 内直传，无中间库） |
-| **同集群常驻内存（`kubectl top pods`）** | ~900 MiB | ~857 MiB | **~866 MiB**（Capture **223 MiB** + 2 Worker 323/320 MiB） | **2,187 MiB**（Flink 1 JM+2 TM）/ **5,419 MiB**（Flink-Paimon） |
-| **动态加表（不断流）与多表自动均衡** | 原生支持 | 原生支持 | **Cluster Sharding 自动分片，零重启加表** | 社区版通常需重启作业或借助 Pipeline |
+| **10 万+行全量快照（纯扫描写）** | ~51 rows/s（推算 ~33 分钟） | 4.16s（102,000 行，24,501 rows/s） | **3.60 秒（128,000 行跨 2 Worker Pod，35,585 rows/s）** | 典型 1.5万–5万 rows/s（DBLog 并行切分） |
+| **10 万+行全量端到端（→ `STREAMING`）** | ~51 rows/s | 5.28s（102,000 行，19,303 rows/s） | **4.16 秒（128,000 行，30,769 rows/s）** | 同量级（视 Checkpoint 间隔） |
+| **实时增量吞吐（持续 / 峰值）** | ~1.16 rows/s | 1,167 / 1,559 rows/s | **1,519 / 2,448 rows/s（首包 178ms，> 2,110x）** | 典型 5,000–20,000 rows/s（无持久中转库） |
+| **中转日志与恢复启动** | 128 MiB 写满停机 / ~60.5s | 历史 `ACK` 占 107.66 MiB / ~60.5s | **常驻 0.001–0.602 MiB（`Z1:` 压缩 + GC）/ 542ms 热备切换** | RocksDB / DFS Checkpoint（JM 恢复 10s–60s） |
+| **同集群常驻内存（`kubectl top pods`）** | ~900 MiB | ~866 MiB（1C + 2W） | **~1.20 GiB**（2 Capture HA 351/252 MiB + 2 Worker ~315 MiB） | **2,187 MiB**（Flink 1 JM+2 TM）/ **5,419 MiB**（Flink-Paimon） |
+| **动态加表（不断流）与多表自动均衡** | 原生支持 | Cluster Sharding 表级分片 | **Capture + Worker 双层 Sharding，HPA 弹性扩缩容零作业重启** | 社区版通常需重启作业或借助 Pipeline |
 
 **证据边界保持诚实**：
 - 全量快照吞吐（**24,501 rows/s**）已稳居 Flink CDC 典型性能区间，同时常驻内存仅为同集群 Flink 的 **16%–40%**；

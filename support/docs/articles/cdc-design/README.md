@@ -5,14 +5,14 @@
 本系列统一以 `main` 分支的 CDC 代码为基线。生产部署只有两个应用模块：
 
 ```text
-pekko-cdc-capture  1 replica
-    └── one SharedMySQLCapture owner per capture domain
+pekko-cdc-capture  ≥ 2 replicas (Sharded Capture HA, role=capture)
+    └── Sharded CaptureDomainActor → one SharedMySQLCapture owner per captureId (~542ms failover)
 
-pekko-cdc-worker   ≥ 2 replicas
-    └── TaskLease → TableActor → materialized TableCdcGraph
+pekko-cdc-worker   ≥ 2 replicas (HPA 2..8, role=worker)
+    └── Sharded TableActor + Receptionist SnapshotChunkWorker + Binary Push Consumer
 ```
 
-Capture 使用单副本持有 `SharedMySQLCapture`。Worker 至少运行两个副本，只竞争任务租约，不持有源端 Reader。文章中的历史 `pekko-server` 路径表示共享兼容库，不再表示第三个生产运行时。
+Capture 通过 Pekko Cluster Sharding 按 `captureId` 分片持有 `SharedMySQLCapture`（双副本热备，单 `captureId` 全局唯一活跃 Reader）。Worker 至少运行两个副本，承载分片 `TableActor` 与跨节点 `SnapshotChunkWorker`，不持有源端 Binlog Reader。文章中的历史 `pekko-server` 路径表示共享兼容库，不再表示第三个生产运行时。
 
 一个 MySQL 实例有 70 多万张表，按需选择其中几张，先同步已有数据再持续追实时，并允许不停其他表地增加、取消订阅。本系列围绕这个目标解释当前代码、实验和剩余设计。70 万是业务目录背景，不是已完成的活跃复制规模验收。
 
@@ -236,17 +236,18 @@ flowchart LR
 
 本轮针对第二、三、四篇的篇章衔接、源码引用和线上 Mermaid 渲染做了最终核对。第二篇和第四篇补做了浏览器截图核对，第三篇使用上一轮已保存的截图核对结果。
 
-## 2026-12-04 性能优化与 10.2 万行 K8s 集群压测更新（`build-43` / `0edb670`）
+## 2026-12-04 性能优化与 V3 六阶段架构演进 K8s 实测（`build-43` → `build-48`）
 
-本轮完成 6 包扁平结构整理、控制面 4 表精简、以及两轮核心吞吐优化（`build-42`：4 路并行快速快照、增量批量 Ledger + JDBC Batch + PK-Hash 分桶并行写、角色隔离 HikariCP 连接池 + 零休眠排空；`build-43`：Capture 多行 `INSERT` + 批量 `coverSequence`、Worker `INFORMATION_SCHEMA` 元数据缓存 + 池化 JournalVerifier、8 路单 chunk 单事务直写），并在 `bigdata-lab` 集群完成 102,000 行全量 + 实时增量验证：
+本轮先后完成基础吞吐优化（`build-42` / `build-43`）与 V3 六阶段架构演进（`build-45` → `build-48`：按订阅常驻 `GROUP` GC、`ACK` 锚点折叠与历史 `ACK` 自动回收、`group_ledger` 60 分钟滑动窗口在线裁剪、合并消费者水位投影、跨 Worker 节点分布式快照分片、Capture 双副本 Cluster Sharding 分片高可用、以及 Artery 批量二进制压缩直推 + `Z1:` 压缩日志帧），并在 `bigdata-lab` 集群完成 128,000 行跨节点全量 + 5,000 行实时增量突发验收：
 
-| 指标 | `build-40` 基线 | `build-41` | `build-42` | **`build-43`（当前线上）** |
-|---|---|---|---|---|
-| 10 万+行全量快照（纯扫描写） | ~51 rows/s | 37.61s（2,659 rows/s） | 4.99s（20,240 rows/s） | **4.16 秒（102,000 行，24,501 rows/s，~480x）** |
-| 10 万+行全量端到端（→ `STREAMING`） | ~51 rows/s | 41.97s（2,383 rows/s） | 6.02s（16,777 rows/s） | **5.28 秒（102,000 行，19,303 rows/s，~378x）** |
-| 实时增量吞吐（单表突发 / 持续） | ~1.16 rows/s | 208 rows/s | 428–724 rows/s | **1,167 rows/s 持续 / 1,559 rows/s 峰值（~1,006x–1,344x）** |
-| 常驻内存（1 Capture + 2 Worker） | ~900 MiB | ~880 MiB | ~857 MiB | **~866 MiB**（Capture **223 MiB**，对比 Flink 2,187–5,419 MiB） |
-| 本地单元测试回归 | — | 59 suites / 191 passed | 59 suites / 191 passed | **59 suites / 191 passed（0 failed，0 warning）** |
+| 指标 | `build-40` 基线 | `build-43`（单 Pod 并行） | **`build-48`（V3 六阶段完成）** |
+|---|---|---|---|
+| 10 万+行全量快照（纯扫描写） | ~51 rows/s | 4.16s（102,000 行，24,501 rows/s） | **3.60 秒（128,000 行跨 2 Worker Pod，35,585 rows/s，~698x）** |
+| 10 万+行全量端到端（→ `STREAMING`） | ~51 rows/s | 5.28s（102,000 行，19,303 rows/s） | **4.16 秒（128,000 行，30,769 rows/s，~603x）** |
+| 实时增量吞吐（单表持续 / 峰值） | ~1.16 rows/s | 1,167 / 1,559 rows/s | **1,519 rows/s 持续 / 2,448 rows/s 峰值（首包延迟 178ms，> 2,110x）** |
+| `pekko_capture_log` 常驻占用与启动校验 | 128 MiB 写满停机 / ~60.5s | 历史 `ACK` 占 107.66 MiB / ~60.5s | **常驻 0.001–0.602 MiB（`Z1:` 压缩 + 双重 GC）/ 启动 1.75–2.41s** |
+| 高可用与常驻内存 | 单点 Capture（~900 MiB） | 1C + 2W（~866 MiB） | **2 Capture HA（542ms 漂移接管）+ 2 Worker（共 ~1.20 GiB）** |
+| 本地单元测试回归 | — | 59 suites / 191 passed | **59 suites / 191 passed（0 failed，0 warning）** |
 
 | 检查项 | 结果 | 核对结论 |
 | --- | --- | --- |

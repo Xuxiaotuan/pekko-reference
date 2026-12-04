@@ -8,8 +8,7 @@ import org.apache.pekko.actor.typed.{ActorRef, ActorSystem, Behavior}
 import org.apache.pekko.cluster.Cluster
 import org.apache.pekko.util.Timeout
 
-import java.util.concurrent.Semaphore
-import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
+import java.util.concurrent.atomic.AtomicInteger
 import scala.concurrent.duration._
 import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.util.{Failure, Success}
@@ -86,7 +85,7 @@ object SnapshotChunkWorker {
       pageRows: Int,
       clusterParallelism: Int,
       canceled: () => Boolean
-    )(implicit ec: ExecutionContext): Option[(Vector[ChunkSealResult], Set[String])] = {
+    )(implicit @scala.annotation.unused ec: ExecutionContext): Option[(Vector[ChunkSealResult], Set[String])] = {
     import org.apache.pekko.actor.typed.scaladsl.AskPattern._
     val scheduler: org.apache.pekko.actor.typed.Scheduler = system.scheduler
 
@@ -102,7 +101,9 @@ object SnapshotChunkWorker {
       }
 
     listingOpt.map { workers =>
-      val effectiveParallelism = math.max(1, math.min(clusterParallelism * workers.size, 32))
+      // Treat `clusterParallelism` (`snapshot-parallelism`) as the bounded cluster-wide concurrency budget
+      // distributed evenly across all discovered Worker Pods so HPA scale-out never OOMs a small target DB.
+      val effectiveParallelism = math.max(1, math.min(clusterParallelism, 32))
       val rr                   = new AtomicInteger(0)
       val chunkTimeout         = Timeout(180.seconds)
       implicit val mat: org.apache.pekko.stream.Materializer = org.apache.pekko.stream.SystemMaterializer(system).materializer
