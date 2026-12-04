@@ -625,6 +625,8 @@ final class MySQLCaptureStore(open: () => Connection, val captureId: String, val
     found.headOption
   }
 
+  def routesFor(table: String): Vector[CaptureSubscription] = connection(routes(_, table))
+
   def append(group: MySQLCdcGroup): Option[Long] = tx { c =>
     MySQLCdcGroup.parse(group.canonicalJson, protocol)
     val e        = group.members.head._2
@@ -635,6 +637,29 @@ final class MySQLCaptureStore(open: () => Connection, val captureId: String, val
       appendRaw(c, "group:" + group.groupId, "GROUP", s.table, s.requestId, s.schemaId, group.canonicalJson, Some(p))
     }
   }
+
+  /**
+   * Appends a micro-batch of captured groups in a SINGLE state transaction (one head lock + one commit),
+   * avoiding per-row fsync amplification during high-throughput binlog ingestion.
+   */
+  def appendBatch(groups: Vector[MySQLCdcGroup]): Vector[(String, Option[Long])] =
+    if (groups.isEmpty) Vector.empty
+    else
+      tx { c =>
+        val routeCache = scala.collection.mutable.Map.empty[String, Vector[CaptureSubscription]]
+        groups.map { group =>
+          MySQLCdcGroup.parse(group.canonicalJson, protocol)
+          val e = group.members.head._2
+          val p = CapturePoint.from(e)
+          val tableRoutes = routeCache.getOrElseUpdate(e.source.table, routes(c, e.source.table))
+          val selected = tableRoutes.filter(_.accepts(p))
+          require(selected.size <= 1, "overlapping capture intervals")
+          val seq = selected.headOption.map { s =>
+            appendRaw(c, "group:" + group.groupId, "GROUP", s.table, s.requestId, s.schemaId, group.canonicalJson, Some(p))
+          }
+          group.groupId -> seq
+        }
+      }
 
   def cover(offset: String, references: Vector[Long] = Vector.empty): Unit = { coverSequence(offset, references); () }
 

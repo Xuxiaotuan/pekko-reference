@@ -142,6 +142,7 @@ class SharedMySQLCapture(
   private val sourceReleaseUncertain = new AtomicBoolean(false)
   private val localCloseSignal       = scala.concurrent.Promise[Unit]()
   private val groupCoverage          = mutable.Map.empty[String, Long]
+  private val stagedBuffer           = mutable.Map.empty[String, MySQLCdcGroup]
 
   /** Per-table scheduling reads this cache; only the capture coordinator refreshes full D/L evidence. */
   def cachedStartupEvidence: CaptureStartupEvidence = {
@@ -521,7 +522,20 @@ class SharedMySQLCapture(
         nextCallback += 1
         pending.enqueue(p)
         observe("RAW_CALLBACK", JsObject("id" -> JsNumber(p.id), "records" -> JsNumber(records.size), "offset" -> p.offset.parseJson))
-        records.foreach(r => processCallbackRecord(r, p))
+        val stagedGroups = mutable.ArrayBuffer.empty[(MySQLCdcGroup, () => Unit)]
+        val routeCache   = mutable.Map.empty[String, Vector[CaptureSubscription]]
+        def flushStagedGroups(): Unit = if (stagedGroups.nonEmpty) {
+          val batch = stagedGroups.toVector
+          stagedGroups.clear()
+          val appended = store.appendBatch(batch.map(_._1))
+          batch.zip(appended).foreach { case ((_, onCovered), (_, seqOpt)) =>
+            val seq = seqOpt.getOrElse(throw new IllegalArgumentException("group lost its durable route"))
+            p.references += seq
+            onCovered()
+          }
+        }
+        records.foreach(r => processCallbackRecord(r, p, stagedGroups, routeCache, flushStagedGroups))
+        flushStagedGroups()
         acknowledgeCoveredCallbacks()
       } catch {
         case e: Throwable =>
@@ -534,7 +548,12 @@ class SharedMySQLCapture(
   }
 
   /** Decode and durably route one record; its callback remains pending until every record is covered. */
-  private def processCallbackRecord(r: SourceRecord, p: Pending): Unit = {
+  private def processCallbackRecord(
+      r: SourceRecord,
+      p: Pending,
+      stagedGroups: mutable.ArrayBuffer[(MySQLCdcGroup, () => Unit)],
+      routeCache: mutable.Map[String, Vector[CaptureSubscription]],
+      flushStaged: () => Unit): Unit = {
     require(r.sourcePartition().asScala.toMap == Map("server" -> source.connectorId), "source partition changed")
     val done = () => { p.remaining -= 1; require(p.remaining >= 0, "duplicate record coverage") }
     val v = r.value() match {
@@ -544,25 +563,35 @@ class SharedMySQLCapture(
     }
     val name = Option(r.valueSchema()).flatMap(s => Option(s.name())).getOrElse("")
     if (v.isEmpty) done()
-    else if (name == "io.debezium.connector.mysql.SchemaChangeValue") { p.references ++= rememberSchemas(v.get); done() }
-    else if (name == "io.debezium.connector.common.TransactionMetadataValue") processTransactionMetadata(r, p, v.get, done)
+    else if (name == "io.debezium.connector.mysql.SchemaChangeValue") { flushStaged(); routeCache.clear(); p.references ++= rememberSchemas(v.get); done() }
+    else if (name == "io.debezium.connector.common.TransactionMetadataValue") { flushStaged(); routeCache.clear(); processTransactionMetadata(r, p, v.get, done) }
     else if (name == "io.debezium.connector.common.Heartbeat") done()
     else {
       val value = v.get
       val src = value.getStruct("source")
       require(src.getString("db") == source.database, "unexpected captured database")
       val table = src.getString("table")
-      if (table == "pekko_capture_control") processControlRecord(r, p, value, done)
+      if (table == "pekko_capture_control") { flushStaged(); routeCache.clear(); processControlRecord(r, p, value, done) }
       else if (value.getString("op") == "t") {
+        flushStaged()
         require(!store.hasActive(table), "TRUNCATE requires explicit reinitialization; capture paused")
         done()
-      } else processDataRecord(r, p, src, table, done)
+      } else processDataRecord(r, p, src, table, done, stagedGroups, routeCache)
     }
   }
 
-  private def processDataRecord(r: SourceRecord, p: Pending, src: Struct, table: String, done: () => Unit): Unit = {
+  private def processDataRecord(
+      r: SourceRecord,
+      p: Pending,
+      src: Struct,
+      table: String,
+      done: () => Unit,
+      stagedGroups: mutable.ArrayBuffer[(MySQLCdcGroup, () => Unit)],
+      routeCache: mutable.Map[String, Vector[CaptureSubscription]]): Unit = {
     val point = CapturePoint(src.getString("file"), src.getInt64("pos"), src.getInt32("row"))
-    if (store.route(table, point).isEmpty) done()
+    val matchedRoutes = routeCache.getOrElseUpdate(table, store.routesFor(table)).filter(_.accepts(point))
+    require(matchedRoutes.size <= 1, "overlapping routing intervals")
+    if (matchedRoutes.isEmpty) done()
     else {
       // The per-collection counter is delivery context, not physical row-event identity.
       val normalized = r.sourceOffset().asScala.filterNot { case (k, _) => k.startsWith("transaction_data_collection_order_") }.toMap.asJava
@@ -586,13 +615,17 @@ class SharedMySQLCapture(
           (groups, _, _) =>
             groups.foreach { g =>
               val group = MySQLCdcGroup.parse(g, store.protocol)
-              groupCoverage(group.groupId) = store.append(group).getOrElse(throw new IllegalArgumentException("group lost its durable route"))
+              stagedBuffer(group.groupId) = group
             },
           _ => ()))
       assembler.accept(
         Vector(copy),
-        new CdcBatchCommitHandle { def markProcessedAndFinished(): Unit = { p.references += groupCoverage(groupId); done() } })
-      groupCoverage.remove(groupId)
+        new CdcBatchCommitHandle {
+          def markProcessedAndFinished(): Unit = {
+            val group = stagedBuffer.remove(groupId).getOrElse(throw new IllegalStateException("staged capture group missing: " + groupId))
+            stagedGroups += (group -> done)
+          }
+        })
     }
   }
 

@@ -21,6 +21,13 @@ object CdcCaptureRuntimeMain {
       try Await.result(runtime.stop(), Duration.Inf)
       finally leasePool.close()
     }
-    Await.result(scala.concurrent.Promise[Unit]().future, Duration.Inf)
+    val logger = org.slf4j.LoggerFactory.getLogger(getClass)
+    while (runtime.failedCaptures.isEmpty) {
+      Thread.sleep(5000L)
+    }
+    runtime.failedCaptures.foreach { case (id, err) =>
+      logger.error("Capture engine entered fatal state; exiting for K8s restart capture={}", id, err)
+    }
+    System.exit(1)
   }
 }

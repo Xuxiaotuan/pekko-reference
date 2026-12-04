@@ -315,6 +315,12 @@ final class CdcCaptureRuntime(settings: CdcPlatformSettings, leases: CdcRuntimeL
     }
   }
 
+  def failedCaptures: Vector[(String, Throwable)] = synchronized {
+    entries.toVector.flatMap { case (id, entry) =>
+      entry.reader.failure.map(id -> _)
+    }
+  }
+
   def stop(): Future[Boolean] = synchronized {
     heartbeat.shutdown()
     val closing = entries.values.toVector.map { entry =>

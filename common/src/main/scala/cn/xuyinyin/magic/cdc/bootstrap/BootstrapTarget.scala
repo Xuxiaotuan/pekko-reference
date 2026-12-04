@@ -107,8 +107,10 @@ final class BootstrapTarget(open: () => Connection, val table: String, codec: Bo
           .mkString(",")}) VALUES (${names.map(_ => "?").mkString(",")}) ON DUPLICATE KEY UPDATE ${names.map(n => s"$n=VALUES($n)").mkString(",")}"
       val q = c.prepareStatement(sql)
       q.setQueryTimeout(30)
-      try rows.foreach { row => codec.bind(q, row); q.executeUpdate() }
-      finally q.close()
+      try {
+        rows.foreach { row => codec.bind(q, row); q.addBatch() }
+        if (rows.nonEmpty) q.executeBatch()
+      } finally q.close()
     }
   }
 
