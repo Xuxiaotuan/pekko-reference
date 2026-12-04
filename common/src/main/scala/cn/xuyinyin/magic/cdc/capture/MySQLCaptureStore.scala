@@ -647,33 +647,174 @@ final class MySQLCaptureStore(open: () => Connection, val captureId: String, val
     else
       tx { c =>
         val routeCache = scala.collection.mutable.Map.empty[String, Vector[CaptureSubscription]]
-        groups.map { group =>
+        case class RoutedGroup(
+            groupId: String,
+            sub: CaptureSubscription,
+            point: CapturePoint,
+            sourceKeyHash: String,
+            payload: String,
+            digest: String,
+            bytes: Long)
+
+        val resolved: Vector[(String, Option[RoutedGroup])] = groups.map { group =>
           MySQLCdcGroup.parse(group.canonicalJson, protocol)
-          val e = group.members.head._2
-          val p = CapturePoint.from(e)
+          val e           = group.members.head._2
+          val p           = CapturePoint.from(e)
           val tableRoutes = routeCache.getOrElseUpdate(e.source.table, routes(c, e.source.table))
-          val selected = tableRoutes.filter(_.accepts(p))
+          val selected    = tableRoutes.filter(_.accepts(p))
           require(selected.size <= 1, "overlapping capture intervals")
-          val seq = selected.headOption.map { s =>
-            appendRaw(c, "group:" + group.groupId, "GROUP", s.table, s.requestId, s.schemaId, group.canonicalJson, Some(p))
+          val routed = selected.headOption.map { s =>
+            val payload       = group.canonicalJson
+            val sourceKeyHash = MySQLCdcGroup.hash("group:" + group.groupId)
+            val digest        = frameDigest("GROUP", s.table, s.requestId, s.schemaId, payload, Some(p.json))
+            val bytes         = payload.getBytes(java.nio.charset.StandardCharsets.UTF_8).length.toLong + 256L
+            RoutedGroup(group.groupId, s, p, sourceKeyHash, payload, digest, bytes)
           }
-          group.groupId -> seq
+          group.groupId -> routed
+        }
+
+        val routedItems = resolved.flatMap(_._2)
+        if (routedItems.isEmpty) {
+          resolved.map { case (gid, _) => gid -> None }
+        } else {
+          // 1. Batch-check existing source_keys in ONE query per 256 keys (instead of N queries).
+          val existing = scala.collection.mutable.Map.empty[String, (Long, String, String)]
+          routedItems.map(_.sourceKeyHash).distinct.grouped(256).foreach { keys =>
+            val placeholders = keys.map(_ => "?").mkString(",")
+            val q = c.prepareStatement(
+              s"SELECT source_key, seq, digest, payload FROM pekko_capture_log WHERE capture_id=? AND source_key IN ($placeholders)")
+            q.setQueryTimeout(10)
+            try {
+              q.setString(1, captureId)
+              keys.zipWithIndex.foreach { case (k, i) => q.setString(i + 2, k) }
+              val rs = q.executeQuery()
+              try {
+                while (rs.next()) {
+                  existing += (rs.getString(1) -> (rs.getLong(2), rs.getString(3), rs.getString(4)))
+                }
+              } finally rs.close()
+            } finally q.close()
+          }
+
+          // 2. Assign sequences to all new distinct source_keys in ONE reader lock + multi-row INSERT.
+          val h          = rows(c, "SELECT next_seq,used_bytes FROM pekko_capture_readers WHERE capture_id=?", captureId).head
+          var nextSeq    = h("next_seq").toLong
+          val usedBytes  = h("used_bytes").toLong
+          var addedBytes = 0L
+          val toInsert   = Vector.newBuilder[(Long, RoutedGroup)]
+          val assigned   = scala.collection.mutable.Map.empty[String, Long]
+
+          routedItems.foreach { item =>
+            existing.get(item.sourceKeyHash) match {
+              case Some((seq, oldDigest, oldPayload)) =>
+                require(oldDigest == item.digest, "capture occurrence content conflict")
+                require(oldPayload == item.payload, "capture occurrence payload conflict")
+                assigned += (item.sourceKeyHash -> seq)
+              case None =>
+                if (!assigned.contains(item.sourceKeyHash)) {
+                  addedBytes += item.bytes
+                  require(BigInt(usedBytes) + BigInt(addedBytes) <= BigInt(maxBytes), "capture log capacity exhausted")
+                  val seq = nextSeq
+                  nextSeq += 1L
+                  assigned += (item.sourceKeyHash -> seq)
+                  toInsert += ((seq, item))
+                }
+            }
+          }
+
+          val newRows = toInsert.result()
+          if (newRows.nonEmpty) {
+            // Multi-row INSERT works without rewriteBatchedStatements=true, preserving capture-profile digest!
+            newRows.grouped(128).foreach { chunk =>
+              val valuesSql = chunk.map(_ => "(?,?,?,?,?,?,?,?,?,?,?)").mkString(",")
+              val q         = c.prepareStatement(s"INSERT INTO pekko_capture_log VALUES $valuesSql")
+              q.setQueryTimeout(30)
+              try {
+                var idx = 1
+                chunk.foreach { case (seq, item) =>
+                  q.setString(idx, captureId); idx += 1
+                  q.setLong(idx, seq); idx += 1
+                  q.setString(idx, item.sourceKeyHash); idx += 1
+                  q.setString(idx, "GROUP"); idx += 1
+                  q.setString(idx, item.sub.table); idx += 1
+                  q.setString(idx, item.sub.requestId); idx += 1
+                  q.setString(idx, item.sub.schemaId); idx += 1
+                  q.setString(idx, item.payload); idx += 1
+                  q.setString(idx, item.digest); idx += 1
+                  q.setString(idx, item.point.json); idx += 1
+                  q.setString(idx, ""); idx += 1
+                }
+                q.executeUpdate()
+              } finally q.close()
+            }
+            update(c, "UPDATE pekko_capture_readers SET next_seq=?,used_bytes=used_bytes+? WHERE capture_id=?", nextSeq, addedBytes, captureId)
+          }
+
+          resolved.map { case (gid, opt) => gid -> opt.map(item => assigned(item.sourceKeyHash)) }
         }
       }
 
   def cover(offset: String, references: Vector[Long] = Vector.empty): Unit = { coverSequence(offset, references); () }
 
   def coverSequence(offset: String, references: Vector[Long] = Vector.empty): Long = tx { c =>
-    def reference(r: Map[String, String]): JsValue = JsObject("sequence" -> JsNumber(r("seq").toLong), "digest" -> JsString(r("digest")))
+    def reference(seq: Long, digest: String): JsValue = JsObject("sequence" -> JsNumber(seq), "digest" -> JsString(digest))
     val parent = rows(c, "SELECT * FROM pekko_capture_log WHERE capture_id=? AND kind='ACK' ORDER BY seq DESC LIMIT 1", captureId).headOption
+    val distinctRefs = references.distinct.sorted
+    val refFrames =
+      if (distinctRefs.isEmpty) Map.empty[Long, String]
+      else {
+        val m = Map.newBuilder[Long, String]
+        distinctRefs.grouped(256).foreach { chunk =>
+          val placeholders = chunk.map(_ => "?").mkString(",")
+          val q = c.prepareStatement(
+            s"SELECT seq,kind,table_name,subscription_id,schema_id,payload,digest,point_json FROM pekko_capture_log WHERE capture_id=? AND seq IN ($placeholders)")
+          q.setQueryTimeout(10)
+          try {
+            q.setString(1, captureId)
+            chunk.zipWithIndex.foreach { case (s, i) => q.setLong(i + 2, s) }
+            val rs = q.executeQuery()
+            try {
+              while (rs.next()) {
+                val seq     = rs.getLong(1)
+                val kind    = rs.getString(2)
+                val tbl     = rs.getString(3)
+                val sub     = rs.getString(4)
+                val schema  = rs.getString(5)
+                val payload = rs.getString(6)
+                val digest  = rs.getString(7)
+                val point   = Option(rs.getString(8))
+                require(frameDigest(kind, tbl, sub, schema, payload, point) == digest, "capture frame corrupted")
+                m += (seq -> digest)
+              }
+            } finally rs.close()
+          } finally q.close()
+        }
+        m.result()
+      }
+    val refJson = distinctRefs.map { n =>
+      val digest = refFrames.getOrElse(n, throw new IllegalArgumentException("capture proof references a missing frame"))
+      reference(n, digest)
+    }
     val payload = MySQLCdcGroup.canonical(
       JsObject(
         "offset"     -> offsetKey(offset).parseJson,
-        "parent"     -> parent.map(reference).getOrElse(JsNull),
-        "references" -> JsArray(references.distinct.sorted.map(n => reference(frame(c, n))))))
+        "parent"     -> parent.map(r => reference(r("seq").toLong, r("digest"))).getOrElse(JsNull),
+        "references" -> JsArray(refJson)))
     val ack = appendRaw(c, "ack:" + payload, "ACK", MySQLCdcGroup.hash(offsetKey(offset)), "", "", payload, resume = offset)
-    references.distinct.foreach(n =>
-      update(c, "UPDATE pekko_capture_fences SET covered_seq=COALESCE(covered_seq,?) WHERE capture_id=? AND seq=?", ack, captureId, n))
+    if (distinctRefs.nonEmpty) {
+      distinctRefs.grouped(256).foreach { chunk =>
+        val placeholders = chunk.map(_ => "?").mkString(",")
+        val q = c.prepareStatement(
+          s"UPDATE pekko_capture_fences SET covered_seq=COALESCE(covered_seq,?) WHERE capture_id=? AND seq IN ($placeholders)")
+        q.setQueryTimeout(10)
+        try {
+          q.setLong(1, ack)
+          q.setString(2, captureId)
+          chunk.zipWithIndex.foreach { case (s, i) => q.setLong(i + 3, s) }
+          q.executeUpdate()
+        } finally q.close()
+      }
+    }
     update(c, "UPDATE pekko_capture_readers SET frontier=? WHERE capture_id=?", offset, captureId)
     ack
   }

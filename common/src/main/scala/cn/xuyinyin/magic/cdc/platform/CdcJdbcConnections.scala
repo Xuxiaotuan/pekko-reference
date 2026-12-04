@@ -8,7 +8,7 @@ import java.sql.Connection
  * Reuses pooled TCP/MySQL connections instead of opening a new DriverManager handshake per query.
  */
 private[cdc] final class CdcJdbcConnections(
-    poolSettings: CdcPoolSettings = CdcPoolSettings(maxPoolSize = 16, minIdle = 2, poolNamePrefix = "cdc-runtime"))
+    poolSettings: CdcPoolSettings = CdcPoolSettings(maxPoolSize = 32, minIdle = 4, poolNamePrefix = "cdc-runtime"))
     extends AutoCloseable {
 
   private val pool = new CdcConnectionPool(poolSettings)
@@ -38,6 +38,9 @@ private[cdc] final class CdcJdbcConnections(
       username,
       password)
   }
+
+  def journal(url: String, username: String, password: String): Connection =
+    pool.open("journal", url, username, password)
 
   def requireStateIdentity(capture: CdcCaptureSettings): Unit = {
     val jdbc = new BootstrapJdbc(() => state(capture), 1)

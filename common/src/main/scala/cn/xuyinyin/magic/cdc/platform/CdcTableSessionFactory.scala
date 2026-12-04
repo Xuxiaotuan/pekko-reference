@@ -8,7 +8,6 @@ import org.apache.pekko.actor.typed.{ActorRef, ActorSystem}
 import org.apache.pekko.stream.SystemMaterializer
 import spray.json._
 
-import java.sql.DriverManager
 import java.util.UUID
 import scala.concurrent.ExecutionContext
 
@@ -110,11 +109,14 @@ private[cdc] final class CdcTableSessionFactory(
     if (!capture.store.discoveryComplete) None
     else {
       val journal = system.settings.config.getConfig("pekko-persistence-jdbc.shared-databases.slick.db")
+      val jUrl    = journal.getString("url")
+      val jUser   = journal.getString("user")
+      val jPass   = journal.getString("password")
       Some(
         BootstrapJournalProgressVerifier.create(
           system,
           () => jdbc.state(capture.settings),
-          () => DriverManager.getConnection(journal.getString("url"), journal.getString("user"), journal.getString("password"))))
+          () => jdbc.journal(jUrl, jUser, jPass)))
     }
   }
 }

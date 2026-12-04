@@ -132,6 +132,27 @@ final class BootstrapTarget(open: () => Connection, val table: String, codec: Bo
     } finally q.close()
   }
 
+  /**
+   * Reuses a single JDBC transaction & PreparedStatement across all pages of one parallel snapshot chunk,
+   * reducing target commits from N pages to 1 commit per chunk.
+   */
+  def withDirectWriter[A](f: (Vector[JsObject] => Unit) => A): A = transaction { c =>
+    val names = codec.columns.map(x => s"`${x._1}`")
+    val sql = s"INSERT INTO `$table` (${names
+        .mkString(",")}) VALUES (${names.map(_ => "?").mkString(",")}) ON DUPLICATE KEY UPDATE ${names.map(n => s"$n=VALUES($n)").mkString(",")}"
+    val q = c.prepareStatement(sql)
+    q.setQueryTimeout(60)
+    try {
+      f { rows =>
+        if (rows.nonEmpty) {
+          rows.foreach { row => codec.bind(q, row); q.addBatch() }
+          q.executeBatch()
+          ()
+        }
+      }
+    } finally q.close()
+  }
+
   /** Reset an exclusively claimed target before rebuilding a pre-F baseline. */
   def resetForRescan(epoch: Int): Unit = transaction { c =>
     val proof = canonical(JsObject("version" -> JsNumber(1), "bootstrap" -> JsString(id), "table" -> JsString(table), "epoch" -> JsNumber(epoch)))

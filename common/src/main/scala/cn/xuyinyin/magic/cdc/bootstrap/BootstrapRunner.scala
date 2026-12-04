@@ -279,8 +279,10 @@ final class BootstrapRunner(
             runChunk = { range =>
               val t0 = System.nanoTime()
               val w  = BootstrapStepContinuation.windowId(id, s.revision, range.index, 0)
-              val scanned = source.scanDirect(w, range.lower, range.upper, limits.pageRows, () => canceled) { (_, rows) =>
-                target.applyPageDirect(rows)
+              val scanned = target.withDirectWriter { writePage =>
+                source.scanDirect(w, range.lower, range.upper, limits.pageRows, () => canceled) { (_, rows) =>
+                  writePage(rows)
+                }
               }
               val elapsedMs = math.max(1L, (System.nanoTime() - t0) / 1000000L)
               val digest    = MySQLCdcGroup.hash(s"$w|${range.lower.getOrElse("")}|${range.upper}|$scanned")

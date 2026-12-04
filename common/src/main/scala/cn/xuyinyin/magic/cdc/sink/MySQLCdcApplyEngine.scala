@@ -70,9 +70,10 @@ class MySQLCdcApplyEngine {
     val identity = parseBoundary(boundary)
     Future {
       var connection: Connection = null
+      val cacheKey = s"${config.host}:${config.port}/${config.database}/${config.table}/${identity.schemaFingerprint}"
       try {
         connection = openConnection(config)
-        val target = resolveTarget(connection, config)
+        val target = resolveTargetCached(connection, config, cacheKey)
         validateCompatibility(identity, target)
         if (identity.groupProtocol.nonEmpty) validateGroupLedger(connection, target.name)
         safeLog(onLog, s"MySQL CDC apply source boundary validated database=${identity.database} table=${identity.table}")
@@ -103,9 +104,10 @@ class MySQLCdcApplyEngine {
       }
       val envelopes              = groups.map(_.flatMap(_.members.map(_._2))).getOrElse(transformedRows.map(parseEnvelope))
       var connection: Connection = null
+      val cacheKey = s"${config.host}:${config.port}/${config.database}/${config.table}/${identity.schemaFingerprint}"
       try {
         connection = openConnection(config)
-        val target = resolveTarget(connection, config)
+        val target = resolveTargetCached(connection, config, cacheKey)
         validateCompatibility(identity, target)
         // Validate every event before any ledger claim, including replayed groups.
         val plannedGroups = groups.map(_.map(group => group -> group.members.map { case (_, envelope) => plan(envelope, identity, target) }))
@@ -123,7 +125,7 @@ class MySQLCdcApplyEngine {
         connection.setAutoCommit(false)
         beforeTargetWrite(connection, config, workflowId, batch)
         val result = if (groups.nonEmpty) {
-          validateGroupLedger(connection, target.name)
+          validateGroupLedgerCached(connection, target.name, cacheKey)
           val plannedList = plannedGroups.get
           val expectedByGroup: Vector[(MySQLCdcGroup, String, Vector[PlannedEvent])] = plannedList.map { case (group, events) =>
             val evidence = MySQLCdcGroup.canonical(
@@ -238,13 +240,47 @@ class MySQLCdcApplyEngine {
         result
       } catch {
         case error: IllegalStateException =>
+          invalidateMetadataCache(cacheKey)
           rollback(connection)
           throw error
         case NonFatal(error) =>
+          invalidateMetadataCache(cacheKey)
           rollback(connection)
           throw new IllegalStateException("MySQL CDC batch apply failed", error)
       } finally close(connection)
     }(blockingEc)
+  }
+
+  private val targetCache      = new java.util.concurrent.ConcurrentHashMap[String, (Long, TargetTable)]()
+  private val groupLedgerCache = new java.util.concurrent.ConcurrentHashMap[String, java.lang.Long]()
+  private val MetadataCacheTtlMs = 30000L
+
+  private def invalidateMetadataCache(key: String): Unit = {
+    targetCache.remove(key)
+    groupLedgerCache.remove(key)
+    ()
+  }
+
+  private def resolveTargetCached(connection: Connection, config: MySQLCdcApplyConfig, key: String): TargetTable = {
+    val now    = System.currentTimeMillis()
+    val cached = targetCache.get(key)
+    if (cached != null && (now - cached._1) < MetadataCacheTtlMs) cached._2
+    else {
+      val resolved = resolveTarget(connection, config)
+      targetCache.put(key, (now, resolved))
+      resolved
+    }
+  }
+
+  private def validateGroupLedgerCached(connection: Connection, targetTable: String, key: String): Unit = {
+    val now    = System.currentTimeMillis()
+    val cached = groupLedgerCache.get(key)
+    if (cached != null && (now - cached.longValue()) < MetadataCacheTtlMs) ()
+    else {
+      validateGroupLedger(connection, targetTable)
+      groupLedgerCache.put(key, java.lang.Long.valueOf(now))
+      ()
+    }
   }
 
   private def resolveTarget(connection: Connection, config: MySQLCdcApplyConfig): TargetTable = {
