@@ -50,7 +50,8 @@ object CdcCaptureRuntimeMain {
         groups =>
           try {
             groups.groupBy(_.subscriptionId).foreach { case (subId, subGroups) =>
-              TableCdcSharding.entityRef(system, subId) ! TableActor.PushCapturedGroups(subId, subGroups)
+              val packed = CompressedPushBatch(subId, CapturePayloadCodec.packPushBatch(subGroups))
+              TableCdcSharding.entityRef(system, subId) ! TableActor.PushCompressedBatch(packed)
             }
           } catch {
             case NonFatal(e) =>
@@ -60,7 +61,15 @@ object CdcCaptureRuntimeMain {
 
     implicit val ec: ExecutionContext = ExecutionContext.global
     val runtime                       = new CdcCaptureRuntime(settings, leases, onGroupsAppended = onGroupsAppended)
-    runtime.start()
+    pushSystemOpt match {
+      case Some(system) =>
+        // Phase 5: Sharded Capture HA — Cluster Sharding assigns each `captureId` across `role=capture` Pods,
+        // enabling `replicas >= 2` warm standby & multi-source horizontal sharding with zero CrashLoopBackOff.
+        CaptureDomainSharding.init(system, settings, runtime)
+        logger.info("CaptureDomainSharding initialized (sharded multi-pod HA active, role=capture)")
+      case None =>
+        runtime.start()
+    }
     sys.addShutdownHook {
       try Await.result(runtime.stop(), Duration.Inf)
       finally {

@@ -90,7 +90,8 @@ final class BootstrapRunner(
     admission: BootstrapAdmission,
     limits: BootstrapLimits = BootstrapLimits(),
     observe: (String, JsObject) => Unit = (_, _) => (),
-    journalProgressVerifier: Option[BootstrapJournalProgressVerifier] = None
+    journalProgressVerifier: Option[BootstrapJournalProgressVerifier] = None,
+    distributedChunkExecutor: Option[(Long, Vector[ChunkRange], () => Boolean) => Option[(Vector[ChunkSealResult], Set[String])]] = None
   )(implicit sinkEc: ExecutionContext)
     extends TableGraphLifecycle {
   require(id.matches("[A-Za-z0-9_-]{1,96}"))
@@ -273,27 +274,43 @@ final class BootstrapRunner(
           }
         })
       val chunkEc = ExecutionContext.fromExecutorService(pool)
+      val tDist0  = System.nanoTime()
       val parallelResult =
-        try
-          ParallelChunkSnapshotExecutor.execute(
-            ranges = ranges,
-            parallelism = limits.snapshotParallelism,
-            initialRoot = s.completionRoot,
-            runChunk = { range =>
-              val t0 = System.nanoTime()
-              val w  = BootstrapStepContinuation.windowId(id, s.revision, range.index, 0)
-              val scanned = target.withDirectWriter { writePage =>
-                source.scanDirect(w, range.lower, range.upper, limits.pageRows, () => canceled) { (_, rows) =>
-                  writePage(rows)
-                }
-              }
-              val elapsedMs = math.max(1L, (System.nanoTime() - t0) / 1000000L)
-              val digest    = MySQLCdcGroup.hash(s"$w|${range.lower.getOrElse("")}|${range.upper}|$scanned")
-              ChunkSealResult(range, w, digest, scanned, elapsedMs)
-            },
-            canceled = () => canceled,
-            timeout = 10.minutes)(chunkEc)
-        finally pool.shutdown()
+        try {
+          val distOpt = distributedChunkExecutor.flatMap(exec => exec(s.revision, ranges, () => canceled))
+          distOpt match {
+            case Some((completedChunks, workerNodes)) =>
+              val root      = ParallelChunkSnapshotExecutor.foldCompletionRoot(s.completionRoot, completedChunks)
+              val totalRows = completedChunks.map(_.rowCount.toLong).sum
+              val elapsedMs = math.max(1L, (System.nanoTime() - tDist0) / 1000000L)
+              emit(
+                "DISTRIBUTED_SNAPSHOT_COMPLETE",
+                "chunks"        -> JsNumber(completedChunks.size),
+                "totalRows"     -> JsNumber(totalRows),
+                "workerNodes"   -> JsArray(workerNodes.toVector.sorted.map(JsString(_))),
+                "elapsedMillis" -> JsNumber(elapsedMs))
+              ParallelSnapshotResult(completedChunks, root, totalRows, elapsedMs)
+            case None =>
+              ParallelChunkSnapshotExecutor.execute(
+                ranges = ranges,
+                parallelism = limits.snapshotParallelism,
+                initialRoot = s.completionRoot,
+                runChunk = { range =>
+                  val t0 = System.nanoTime()
+                  val w  = BootstrapStepContinuation.windowId(id, s.revision, range.index, 0)
+                  val scanned = target.withDirectWriter { writePage =>
+                    source.scanDirect(w, range.lower, range.upper, limits.pageRows, () => canceled) { (_, rows) =>
+                      writePage(rows)
+                    }
+                  }
+                  val elapsedMs = math.max(1L, (System.nanoTime() - t0) / 1000000L)
+                  val digest    = MySQLCdcGroup.hash(s"$w|${range.lower.getOrElse("")}|${range.upper}|$scanned")
+                  ChunkSealResult(range, w, digest, scanned, elapsedMs)
+                },
+                canceled = () => canceled,
+                timeout = 10.minutes)(chunkEc)
+          }
+        } finally pool.shutdown()
       val rowsPerSec = if (parallelResult.elapsedMillis > 0) (parallelResult.totalRows * 1000L) / parallelResult.elapsedMillis else parallelResult.totalRows
       emit(
         "PARALLEL_SNAPSHOT_COMPLETE",

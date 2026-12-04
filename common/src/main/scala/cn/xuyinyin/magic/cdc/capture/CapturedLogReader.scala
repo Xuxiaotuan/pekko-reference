@@ -44,8 +44,13 @@ final class CapturedLogReader(store: MySQLCaptureStore, database: String) {
     val (sub, protocol, idJson) = cachedMeta(id)
     val groups = pushed.map { p =>
       require(p.schemaId == sub.schemaId, "pushed capture row schema mismatch")
-      val parsed = MySQLCdcGroup.parse(p.payload, store.protocol)
-      MySQLCdcGroup(MySQLCdcGroup.id(protocol, parsed.members.head._2), parsed.members).canonicalJson
+      if (p.prebound) {
+        // Phase 6 zero-parse fast path: groupId & eventId were already bound to subscription protocol on Capture!
+        p.payload
+      } else {
+        val parsed = MySQLCdcGroup.parse(p.payload, store.protocol)
+        MySQLCdcGroup(MySQLCdcGroup.id(protocol, parsed.members.head._2), parsed.members).canonicalJson
+      }
     }
     val cursor = CdcCaptureCursor(
       kind,

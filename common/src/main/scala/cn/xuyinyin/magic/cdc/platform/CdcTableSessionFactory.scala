@@ -51,6 +51,22 @@ private[cdc] final class CdcTableSessionFactory(
         onEvent)
       val sink             = new BootstrapReplaySink(_ => jdbc.state(capture.settings)).bind(CdcTargetConfig.forTarget(capture.settings, task.targetTable))
       val progressVerifier = createProgressVerifier(capture)
+      val isCluster =
+        system.settings.config.hasPath("pekko.actor.provider") &&
+          system.settings.config.getString("pekko.actor.provider") == "cluster"
+      val distExecutor: Option[(Long, Vector[ChunkRange], () => Boolean) => Option[(Vector[ChunkSealResult], Set[String])]] =
+        if (!isCluster || !capture.settings.bootstrapLimits.fastSnapshot) None
+        else
+          Some { (rev, ranges, canceled) =>
+            cn.xuyinyin.magic.cdc.stream.SnapshotChunkWorker.executeAcrossCluster(
+              system = system,
+              taskId = id,
+              revision = rev,
+              ranges = ranges,
+              pageRows = capture.settings.bootstrapLimits.pageRows,
+              clusterParallelism = capture.settings.bootstrapLimits.snapshotParallelism,
+              canceled = canceled)(graphBlockingEc)
+          }
       val runner = new BootstrapRunner(
         id,
         task.table,
@@ -68,7 +84,8 @@ private[cdc] final class CdcTableSessionFactory(
         admission,
         capture.settings.bootstrapLimits,
         onEvent,
-        progressVerifier)(ExecutionContext.parasitic)
+        progressVerifier,
+        distExecutor)(ExecutionContext.parasitic)
       val consumerId = CaptureConsumerIdentity.bootstrap(capture.store.captureId, id, task.generation)
       val graphSink = new TableGraphSink {
         override def commit(subscriptionId: String, executionId: String, batch: CdcCapturedBatch)(implicit ec: ExecutionContext) =

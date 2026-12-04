@@ -74,7 +74,7 @@ object CdcRuntime {
 
       val store = new CdcTaskStore(openControl, settings.limits, requireCaptureReadiness = true)
       val observe: (String, spray.json.JsObject) => Unit = {
-        case (kind, data) if Set("WINDOW_REGISTERED", "BASELINE_T", "WINDOW_COMPLETE", "F_READY", "REPLAY_T", "ACTIVATION_T", "STREAMING", "FAILURE").contains(kind) =>
+        case (kind, data) if Set("WINDOW_REGISTERED", "BASELINE_T", "WINDOW_COMPLETE", "PARALLEL_SNAPSHOT_COMPLETE", "DISTRIBUTED_SNAPSHOT_COMPLETE", "F_READY", "REPLAY_T", "ACTIVATION_T", "STREAMING", "FAILURE").contains(kind) =>
           logger.info("CDC event={} detail={}", kind, data.compactPrint)
         case _ => ()
       }

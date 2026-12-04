@@ -66,5 +66,12 @@ final case class PushedCaptureGroup(
     schemaId: String,
     sequence: Long,
     prevSubscriptionSeq: Long,
-    payload: String)
+    payload: String,
+    prebound: Boolean = false)
+    extends cn.xuyinyin.magic.cdc.model.CborSerializable
+
+/** Phase 6: Binary Deflate-compressed batch envelope sent from Capture to TableActor over Artery TCP. */
+final case class CompressedPushBatch(
+    subscriptionId: String,
+    compressedBytes: Array[Byte])
     extends cn.xuyinyin.magic.cdc.model.CborSerializable

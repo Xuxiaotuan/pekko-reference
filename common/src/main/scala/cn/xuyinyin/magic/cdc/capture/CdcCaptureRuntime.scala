@@ -285,83 +285,121 @@ final class CdcCaptureRuntime(
 
   override def release(lease: CaptureLease): Future[Boolean] = Future(leases.releaseCapture(lease, "STOPPED"))
 
+  private val schedulersStarted = new java.util.concurrent.atomic.AtomicBoolean(false)
+
+  def isDomainActive(captureId: String): Boolean = synchronized {
+    entries.get(captureId).exists(_.reader.failure.isEmpty)
+  }
+
+  /** Starts background lease-renewal and GC schedulers once without eagerly claiming all domains on this Pod. */
+  def startSchedulerOnly(): Unit = synchronized {
+    if (schedulersStarted.compareAndSet(false, true)) {
+      leases.initialize()
+      heartbeat.scheduleWithFixedDelay(
+        () => try renewLeases()
+        catch {
+          case error: Throwable => logger.warn("CDC capture heartbeat failed", error)
+        },
+        1000L,
+        1000L,
+        TimeUnit.MILLISECONDS)
+      gcScheduler.scheduleWithFixedDelay(
+        () => try runBackgroundGc()
+        catch {
+          case error: Throwable => logger.warn("CDC capture background GC failed", error)
+        },
+        10L,
+        15L,
+        TimeUnit.SECONDS)
+    }
+  }
+
+  /**
+   * Claims and starts a single capture domain (`captureId`) on this Pod.
+   * Returns `false` cleanly (without throwing) if another live Pod still holds the lease during handoff.
+   */
+  def startDomain(captureId: String): Boolean = synchronized {
+    startSchedulerOnly()
+    if (entries.contains(captureId)) return true
+    val config = settings.captures.find(_.id == captureId).getOrElse(throw new IllegalArgumentException("unknown captureId: " + captureId))
+    acquireLease(config) match {
+      case None => false
+      case Some(lease) =>
+        val store = new MySQLCaptureStore(() => openState(config), config.id, config.sourceLineage, config.maxLogBytes)
+        try {
+          store.initialize()
+          try {
+            val (deleted, freed, remaining) = store.reclaimConsumedGroups(maxDeleteRows = 20000)
+            if (deleted > 0) {
+              logger.info(
+                "CDC capture startup GROUP GC reclaimed capture={} deletedGroups={} freedBytes={} remainingUsedBytes={}",
+                config.id,
+                Int.box(deleted),
+                Long.box(freed),
+                Long.box(remaining))
+            }
+            var totalAckDeleted = 0
+            var totalAckFreed   = 0L
+            var ackRemaining    = remaining
+            var ackRound        = 0
+            var moreAcks        = true
+            while (moreAcks && ackRound < 25) {
+              val (ackDel, ackFree, rem) = store.checkpointAndReclaimHistoricalAcks(retainRecentAcks = 256, maxDeleteRows = 10000)
+              totalAckDeleted += ackDel
+              totalAckFreed += ackFree
+              ackRemaining = rem
+              ackRound += 1
+              moreAcks = ackDel >= 5000
+            }
+            if (totalAckDeleted > 0) {
+              logger.info(
+                "CDC capture startup ACK checkpoint GC reclaimed capture={} deletedAcks={} freedBytes={} remainingUsedBytes={}",
+                config.id,
+                Int.box(totalAckDeleted),
+                Long.box(totalAckFreed),
+                Long.box(ackRemaining))
+            }
+          } catch {
+            case error: Throwable => logger.warn("CDC capture startup GC skipped capture={}", config.id, error)
+          }
+          val reader = new SharedMySQLCapture(
+            config.source,
+            config.sdkState,
+            store,
+            DebeziumEngineFactory.real,
+            ownerLockName = Some(s"pekko_capture_${config.id}_${lease.ownerAttempt}"),
+            onGroupsAppended = onGroupsAppended)
+          reader.start()
+          require(leases.markCaptureActive(lease), "capture owner activation was fenced")
+          entries += config.id -> Entry(config, lease, store, reader)
+          true
+        } catch {
+          case error: Throwable =>
+            leases.releaseCapture(lease, "UNKNOWN")
+            throw error
+        }
+    }
+  }
+
+  def stopDomain(captureId: String): Future[Boolean] = synchronized {
+    entries.remove(captureId) match {
+      case None => Future.successful(true)
+      case Some(entry) =>
+        entry.reader.requestClose().map { evidence =>
+          val state = if (evidence.reusable) "STOPPED" else "UNKNOWN"
+          leases.releaseCapture(entry.lease, state) && evidence.reusable
+        }
+    }
+  }
+
   def start(): Unit = synchronized {
     require(entries.isEmpty, "capture runtime already started")
-    leases.initialize()
+    startSchedulerOnly()
     settings.captures.foreach { config =>
-      val lease = acquireLease(config)
-        .getOrElse(throw new IllegalStateException("capture owner is not available: " + config.id))
-      val store = new MySQLCaptureStore(() => openState(config), config.id, config.sourceLineage, config.maxLogBytes)
-      try {
-        store.initialize()
-        // Reclaim proven-consumed GROUP rows AND fold/reclaim historical ACK chains synchronously
-        // before starting Debezium so startup `verifyChain` runs in <100ms instead of walking 180k+ ACKs!
-        try {
-          val (deleted, freed, remaining) = store.reclaimConsumedGroups(maxDeleteRows = 20000)
-          if (deleted > 0) {
-            logger.info(
-              "CDC capture startup GROUP GC reclaimed capture={} deletedGroups={} freedBytes={} remainingUsedBytes={}",
-              config.id,
-              Int.box(deleted),
-              Long.box(freed),
-              Long.box(remaining))
-          }
-          var totalAckDeleted = 0
-          var totalAckFreed   = 0L
-          var ackRemaining    = remaining
-          var ackRound        = 0
-          var moreAcks        = true
-          while (moreAcks && ackRound < 25) {
-            val (ackDel, ackFree, rem) = store.checkpointAndReclaimHistoricalAcks(retainRecentAcks = 256, maxDeleteRows = 10000)
-            totalAckDeleted += ackDel
-            totalAckFreed += ackFree
-            ackRemaining = rem
-            ackRound += 1
-            moreAcks = ackDel >= 5000
-          }
-          if (totalAckDeleted > 0) {
-            logger.info(
-              "CDC capture startup ACK checkpoint GC reclaimed capture={} deletedAcks={} freedBytes={} remainingUsedBytes={}",
-              config.id,
-              Int.box(totalAckDeleted),
-              Long.box(totalAckFreed),
-              Long.box(ackRemaining))
-          }
-        } catch {
-          case error: Throwable => logger.warn("CDC capture startup GC skipped capture={}", config.id, error)
-        }
-        val reader = new SharedMySQLCapture(
-          config.source,
-          config.sdkState,
-          store,
-          DebeziumEngineFactory.real,
-          ownerLockName = Some(s"pekko_capture_${config.id}_${lease.ownerAttempt}"),
-          onGroupsAppended = onGroupsAppended)
-        reader.start()
-        require(leases.markCaptureActive(lease), "capture owner activation was fenced")
-        entries += config.id -> Entry(config, lease, store, reader)
-      } catch {
-        case error: Throwable =>
-          leases.releaseCapture(lease, "UNKNOWN")
-          throw error
+      if (!startDomain(config.id)) {
+        throw new IllegalStateException("capture owner is not available: " + config.id)
       }
     }
-    heartbeat.scheduleWithFixedDelay(
-      () => try renewLeases()
-      catch {
-        case error: Throwable => logger.warn("CDC capture heartbeat failed", error)
-      },
-      1000L,
-      1000L,
-      TimeUnit.MILLISECONDS)
-    gcScheduler.scheduleWithFixedDelay(
-      () => try runBackgroundGc()
-      catch {
-        case error: Throwable => logger.warn("CDC capture background GC failed", error)
-      },
-      10L,
-      15L,
-      TimeUnit.SECONDS)
   }
 
   private def runBackgroundGc(): Unit = {

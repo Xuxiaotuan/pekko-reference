@@ -41,6 +41,15 @@ final class ShardedCdcWorkerService(
   store.initialize()
   kernel.start()
 
+  // Phase 4: Register a distributed SnapshotChunkWorker on every Worker Pod via Pekko Receptionist
+  // so large single-table snapshots split work across ALL active Worker Pods in the cluster.
+  system.systemActorOf(
+    SnapshotChunkWorker { (taskId, windowId, _, lower, upper, pageRows) =>
+      val record = store.getRecord(taskId).getOrElse(throw new CdcPlatformException("NOT_FOUND"))
+      kernel.executeSnapshotChunk(record.definition, taskId, windowId, lower, upper, pageRows)
+    },
+    "pekko-cdc-snapshot-chunk-worker")
+
   // Initialize Pekko Cluster Sharding region for TableActor entities on role "worker"
   TableCdcSharding.init(
     system = system,

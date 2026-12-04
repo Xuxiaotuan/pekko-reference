@@ -236,9 +236,10 @@ final class MySQLCaptureStore(open: () => Connection, val captureId: String, val
         if (kind == "GROUP") require(frame(c, r("seq").toLong)("payload") == payload, "capture occurrence payload conflict")
         r("seq").toLong
       case None =>
-        val h     = rows(c, "SELECT next_seq,used_bytes FROM pekko_capture_readers WHERE capture_id=?", captureId).head
-        val n     = h("next_seq").toLong
-        val bytes = payload.getBytes(java.nio.charset.StandardCharsets.UTF_8).length.toLong + resume.length + 256
+        val storedPayload = CapturePayloadCodec.encodeStoredPayload(kind, payload)
+        val h             = rows(c, "SELECT next_seq,used_bytes FROM pekko_capture_readers WHERE capture_id=?", captureId).head
+        val n             = h("next_seq").toLong
+        val bytes         = storedPayload.getBytes(java.nio.charset.StandardCharsets.UTF_8).length.toLong + resume.length + 256
         require(BigInt(h("used_bytes").toLong) + BigInt(bytes) <= BigInt(maxBytes), "capture log capacity exhausted")
         update(
           c,
@@ -250,7 +251,7 @@ final class MySQLCaptureStore(open: () => Connection, val captureId: String, val
           table,
           sub,
           schema,
-          payload,
+          storedPayload,
           digest,
           point.map(_.json).orNull,
           resume)
@@ -267,8 +268,9 @@ final class MySQLCaptureStore(open: () => Connection, val captureId: String, val
   }
 
   private def frame(c: Connection, sequence: Long): Map[String, String] = {
-    val r = rows(c, "SELECT * FROM pekko_capture_log WHERE capture_id=? AND seq=?", captureId, sequence).headOption
+    val raw = rows(c, "SELECT * FROM pekko_capture_log WHERE capture_id=? AND seq=?", captureId, sequence).headOption
       .getOrElse(throw new IllegalArgumentException("capture proof references a missing frame"))
+    val r = raw.updated("payload", CapturePayloadCodec.decodeStoredPayload(raw("payload")))
     require(
       frameDigest(r("kind"), r("table_name"), r("subscription_id"), r("schema_id"), r("payload"), Option(r("point_json"))) == r("digest"),
       "capture frame corrupted")
@@ -657,9 +659,12 @@ final class MySQLCaptureStore(open: () => Connection, val captureId: String, val
             point: CapturePoint,
             sourceKeyHash: String,
             payload: String,
+            storedPayload: String,
+            preboundPayload: String,
             digest: String,
             bytes: Long)
 
+        val subProtocolCache = scala.collection.mutable.Map.empty[String, cn.xuyinyin.magic.cdc.model.MySQLCdcGroupProtocol]
         val resolved: Vector[(String, Option[RoutedGroup])] = groups.map { group =>
           MySQLCdcGroup.parse(group.canonicalJson, protocol)
           val e           = group.members.head._2
@@ -669,10 +674,15 @@ final class MySQLCaptureStore(open: () => Connection, val captureId: String, val
           require(selected.size <= 1, "overlapping capture intervals")
           val routed = selected.headOption.map { s =>
             val payload       = group.canonicalJson
-            val sourceKeyHash = MySQLCdcGroup.hash("group:" + group.groupId)
-            val digest        = frameDigest("GROUP", s.table, s.requestId, s.schemaId, payload, Some(p.json))
-            val bytes         = payload.getBytes(java.nio.charset.StandardCharsets.UTF_8).length.toLong + 256L
-            RoutedGroup(group.groupId, s, p, sourceKeyHash, payload, digest, bytes)
+            val storedPayload = CapturePayloadCodec.encodeStoredPayload("GROUP", payload)
+            val subProto = subProtocolCache.getOrElseUpdate(
+              s.requestId,
+              cn.xuyinyin.magic.cdc.model.MySQLCdcGroupProtocol(s.requestId, s.generation, lineage))
+            val preboundPayload = MySQLCdcGroup(MySQLCdcGroup.id(subProto, e), group.members).canonicalJson
+            val sourceKeyHash   = MySQLCdcGroup.hash("group:" + group.groupId)
+            val digest          = frameDigest("GROUP", s.table, s.requestId, s.schemaId, payload, Some(p.json))
+            val bytes           = storedPayload.getBytes(java.nio.charset.StandardCharsets.UTF_8).length.toLong + 256L
+            RoutedGroup(group.groupId, s, p, sourceKeyHash, payload, storedPayload, preboundPayload, digest, bytes)
           }
           group.groupId -> routed
         }
@@ -694,7 +704,7 @@ final class MySQLCaptureStore(open: () => Connection, val captureId: String, val
               val rs = q.executeQuery()
               try {
                 while (rs.next()) {
-                  existing += (rs.getString(1) -> (rs.getLong(2), rs.getString(3), rs.getString(4)))
+                  existing += (rs.getString(1) -> (rs.getLong(2), rs.getString(3), CapturePayloadCodec.decodeStoredPayload(rs.getString(4))))
                 }
               } finally rs.close()
             } finally q.close()
@@ -743,7 +753,7 @@ final class MySQLCaptureStore(open: () => Connection, val captureId: String, val
                   q.setString(idx, item.sub.table); idx += 1
                   q.setString(idx, item.sub.requestId); idx += 1
                   q.setString(idx, item.sub.schemaId); idx += 1
-                  q.setString(idx, item.payload); idx += 1
+                  q.setString(idx, item.storedPayload); idx += 1
                   q.setString(idx, item.digest); idx += 1
                   q.setString(idx, item.point.json); idx += 1
                   q.setString(idx, ""); idx += 1
@@ -757,7 +767,7 @@ final class MySQLCaptureStore(open: () => Connection, val captureId: String, val
           resolved.map { case (gid, opt) =>
             gid -> opt.map { item =>
               val seq = assigned(item.sourceKeyHash)
-              PushedCaptureGroup(item.sub.requestId, item.sub.table, item.sub.schemaId, seq, 0L, item.payload)
+              PushedCaptureGroup(item.sub.requestId, item.sub.table, item.sub.schemaId, seq, 0L, item.preboundPayload, prebound = true)
             }
           }
         }
@@ -789,7 +799,7 @@ final class MySQLCaptureStore(open: () => Connection, val captureId: String, val
                 val tbl     = rs.getString(3)
                 val sub     = rs.getString(4)
                 val schema  = rs.getString(5)
-                val payload = rs.getString(6)
+                val payload = CapturePayloadCodec.decodeStoredPayload(rs.getString(6))
                 val digest  = rs.getString(7)
                 val point   = Option(rs.getString(8))
                 require(frameDigest(kind, tbl, sub, schema, payload, point) == digest, "capture frame corrupted")
@@ -1213,8 +1223,9 @@ final class MySQLCaptureStore(open: () => Connection, val captureId: String, val
         // if still present in L, strictly verify their cryptographic digest.
         rows(c, "SELECT kind,table_name,subscription_id,schema_id,payload,digest,point_json FROM pekko_capture_log WHERE capture_id=? AND seq=?", captureId, n).headOption
           .foreach { r =>
+            val decoded = CapturePayloadCodec.decodeStoredPayload(r("payload"))
             require(
-              frameDigest(r("kind"), r("table_name"), r("subscription_id"), r("schema_id"), r("payload"), Option(r("point_json"))) == r("digest"),
+              frameDigest(r("kind"), r("table_name"), r("subscription_id"), r("schema_id"), decoded, Option(r("point_json"))) == r("digest"),
               "capture frame corrupted")
             require(r("digest") == f("digest").asInstanceOf[JsString].value, "capture proof digest conflict")
           }
@@ -1257,16 +1268,17 @@ final class MySQLCaptureStore(open: () => Connection, val captureId: String, val
         val sql =
           "SELECT * FROM pekko_capture_log WHERE capture_id=? AND subscription_id=? AND kind='GROUP' AND seq>? ORDER BY seq LIMIT ?"
         rows(c, sql, captureId, id, after, limit).map { r =>
+          val decoded = CapturePayloadCodec.decodeStoredPayload(r("payload"))
           require(
             frameDigest(
               r("kind"),
               r("table_name"),
               r("subscription_id"),
               r("schema_id"),
-              r("payload"),
+              decoded,
               Option(r("point_json"))) == r("digest"),
             "capture frame corrupted")
-          CaptureLogEntry(r("seq").toLong, id, r("schema_id"), MySQLCdcGroup.parse(r("payload"), protocol))
+          CaptureLogEntry(r("seq").toLong, id, r("schema_id"), MySQLCdcGroup.parse(decoded, protocol))
         }
       } finally c.rollback()
     }
@@ -1377,7 +1389,10 @@ final class MySQLCaptureStore(open: () => Connection, val captureId: String, val
       JsArray(rows(c, sql, captureId).map(r => JsObject(r.map { case (k, v) => k -> Option(v).fold[JsValue](JsNull)(JsString(_)) })))
     val log = JsArray(
       rows(c, "SELECT * FROM pekko_capture_log WHERE capture_id=? ORDER BY seq", captureId)
-        .map(r => JsObject(r.map { case (k, v) => k -> Option(v).fold[JsValue](JsNull)(JsString(_)) })))
+        .map { raw =>
+          val r = raw.updated("payload", CapturePayloadCodec.decodeStoredPayload(raw("payload")))
+          JsObject(r.map { case (k, v) => k -> Option(v).fold[JsValue](JsNull)(JsString(_)) })
+        })
     JsObject(
       "reader"        -> json("SELECT * FROM pekko_capture_readers WHERE capture_id=?"),
       "subscriptions" -> json("SELECT * FROM pekko_capture_subscriptions WHERE capture_id=?"),

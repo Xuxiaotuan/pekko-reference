@@ -58,6 +58,45 @@ final class CdcBootstrapKernel(
   }
 
   /**
+   * Phase 4: Executes a single non-overlapping snapshot chunk range `(lower, upper]` directly on this
+   * Worker Pod's pooled source/target connections, allowing every Worker Pod in the Pekko Cluster to
+   * share the scan & upsert load of a single large table.
+   */
+  def executeSnapshotChunk(
+      task: CdcTaskRequest,
+      taskId: String,
+      windowId: String,
+      lower: Option[String],
+      upper: String,
+      pageRows: Int): Future[(String, Int, Long)] = Future {
+    val t0     = System.nanoTime()
+    val handle = captureRegistry.handle(task.captureId)
+    val codec  = new BootstrapRowCodec(handle.store.schema(task.table).getOrElse(throw new CdcPlatformException("SCHEMA_NOT_READY")).definition)
+    val source = new BootstrapSnapshot(
+      () => jdbcConnections.source(handle.settings),
+      task.table,
+      codec,
+      handle.settings.bootstrapLimits.windowRows,
+      handle.settings.bootstrapLimits.windowBytes)
+    val target = new BootstrapTarget(() => jdbcConnections.state(handle.settings), task.targetTable, codec, taskId)
+    val scanned = target.withDirectWriter { writePage =>
+      source.scanDirect(windowId, lower, upper, pageRows, () => stopping.get()) { (_, rows) =>
+        writePage(rows)
+      }
+    }
+    val elapsedMs = math.max(1L, (System.nanoTime() - t0) / 1000000L)
+    val digest    = cn.xuyinyin.magic.cdc.model.MySQLCdcGroup.hash(s"$windowId|${lower.getOrElse("")}|$upper|$scanned")
+    logger.info(
+      "Distributed snapshot chunk completed on this Worker taskId={} table={} window={} rows={} elapsedMs={}",
+      taskId.take(12),
+      task.table,
+      windowId.takeRight(10),
+      Int.box(scanned),
+      Long.box(elapsedMs))
+    (digest, scanned, elapsedMs)
+  }(graphBlockingEc)
+
+  /**
    * Drives a table's BootstrapRunner (`B -> LOW/HIGH snapshot windows -> F finite replay -> ACTIVATING -> STREAMING`)
    * on the dedicated blocking executor pool before handing off to the materialized `TableCdcGraph` tail stream.
    */

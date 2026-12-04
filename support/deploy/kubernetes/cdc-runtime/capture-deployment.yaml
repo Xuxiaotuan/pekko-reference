@@ -5,8 +5,10 @@ metadata:
   namespace: bigdata-lab
   labels: {app: pekko-cdc-capture}
 spec:
-  replicas: 1
-  strategy: {type: Recreate}
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: {maxUnavailable: 0, maxSurge: 1}
   selector: {matchLabels: {app: pekko-cdc-capture}}
   template:
     metadata: {labels: {app: pekko-cdc-capture}}
