@@ -17,9 +17,12 @@ import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.concurrent.duration._
 
 class TableCdcGraphSpec extends AnyWordSpec with Matchers {
+  private def localConfig() =
+    com.typesafe.config.ConfigFactory.parseString("pekko.actor.provider = local").withFallback(com.typesafe.config.ConfigFactory.load())
+
   "a table CDC graph" should {
     "materialize source, sink, journal and ACK as one independently stoppable stream" in {
-      implicit val system: ActorSystem[Nothing] = ActorSystem[Nothing](Behaviors.empty, "table-graph-test")
+      implicit val system: ActorSystem[Nothing] = ActorSystem[Nothing](Behaviors.empty, "table-graph-test", localConfig())
       implicit val ec: ExecutionContext         = system.executionContext
       implicit val materializer                 = SystemMaterializer(system).materializer
       val acknowledged                          = new AtomicInteger(0)
@@ -65,7 +68,7 @@ class TableCdcGraphSpec extends AnyWordSpec with Matchers {
     }
 
     "release table ownership after stop so the graph can be materialized again" in {
-      implicit val system: ActorSystem[Nothing] = ActorSystem[Nothing](Behaviors.empty, "table-actor-test")
+      implicit val system: ActorSystem[Nothing] = ActorSystem[Nothing](Behaviors.empty, "table-actor-test", localConfig())
       implicit val ec: ExecutionContext         = system.executionContext
       implicit val materializer                 = SystemMaterializer(system).materializer
       val batch = CdcCapturedBatch(

@@ -6,6 +6,7 @@ import cn.xuyinyin.magic.cdc.model.{BatchCheckpoint, BatchCommitResult, Committe
 import cn.xuyinyin.magic.cdc.bootstrap._
 import cn.xuyinyin.magic.cdc.stream.{TableCdcGraph, TableGraphCapture, TableGraphJournal, TableGraphSettings, TableGraphSink}
 import cn.xuyinyin.magic.cdc.capture.{CdcCaptureCursor, CdcCapturedBatch}
+import com.typesafe.config.ConfigFactory
 import org.apache.pekko.{Done, NotUsed}
 import org.apache.pekko.actor.typed.ActorSystem
 import org.apache.pekko.actor.typed.scaladsl.Behaviors
@@ -117,8 +118,10 @@ class PekkoCdcE2EComparisonSpec extends AnyFlatSpec with Matchers {
     }
   }
 
+  private def localConfig() = ConfigFactory.parseString("pekko.actor.provider = local").withFallback(ConfigFactory.load())
+
   "TableCdcGraph with OnlineDdlTableGraphEvolver" should "evolve target DDL mid-stream and fail closed on unsafe DDL" in {
-    val system = ActorSystem[Nothing](Behaviors.empty, "cdc-e2e-ddl")
+    val system = ActorSystem[Nothing](Behaviors.empty, "cdc-e2e-ddl", localConfig())
     implicit val ec: ExecutionContext = system.executionContext
     implicit val mat                  = SystemMaterializer(system).materializer
     val url                           = h2Url("cdc_e2e_ddl_" + UUID.randomUUID().toString.replace("-", "_"))
@@ -226,7 +229,7 @@ class PekkoCdcE2EComparisonSpec extends AnyFlatSpec with Matchers {
   }
 
   "Dynamic 11th table addition" should "isolate 10 active streaming tables with minimal latency jitter" in {
-    val system = ActorSystem[Nothing](Behaviors.empty, "cdc-e2e-jitter")
+    val system = ActorSystem[Nothing](Behaviors.empty, "cdc-e2e-jitter", localConfig())
     implicit val ec: ExecutionContext = system.executionContext
     implicit val mat                  = SystemMaterializer(system).materializer
     val snapExec                      = Executors.newFixedThreadPool(4)
@@ -265,9 +268,14 @@ class PekkoCdcE2EComparisonSpec extends AnyFlatSpec with Matchers {
       }
 
       val running = tableGraphs.map(_.materialize())
-      Thread.sleep(60L) // collect baseline latencies across 10 active tables
+      val baselineDeadline = System.nanoTime() + 5000000000L
+      while (latenciesBefore.synchronized(latenciesBefore.size) < 20 && System.nanoTime() < baselineDeadline) {
+        Thread.sleep(5L)
+      }
 
-      // Dynamically add 11th table executing 4-way parallel chunk snapshot (16 chunks)
+      // Dynamically add 11th table executing 4-way parallel chunk snapshot (16 chunks).
+      // Note: `MySQLCdcGroup.hash` with Java 17 `HexFormat` finishes 8,000 SHA-256 digests in < 1.5ms,
+      // so include a realistic 6ms JDBC chunk-page scan delay per chunk (~24ms across 4 threads).
       snapActive.set(1)
       val ranges = (0L until 16L).map(i => cn.xuyinyin.magic.cdc.bootstrap.ChunkRange(i, if (i == 0) None else Some((i * 1000).toString), ((i + 1) * 1000).toString)).toVector
       val snapResult = ParallelChunkSnapshotExecutor.execute(
@@ -275,9 +283,10 @@ class PekkoCdcE2EComparisonSpec extends AnyFlatSpec with Matchers {
         parallelism = 4,
         initialRoot = "",
         r => {
+          Thread.sleep(6L)
           var h = ""
           (1 to 500).foreach(k => h = MySQLCdcGroup.hash(h + r.index + ":" + k))
-          ChunkSealResult(r, s"w-${r.index}", h, 1000, 1L)
+          ChunkSealResult(r, s"w-${r.index}", h, 1000, 6L)
         })(snapEc)
       snapActive.set(0)
 
