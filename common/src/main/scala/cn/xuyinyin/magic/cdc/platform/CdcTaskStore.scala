@@ -88,8 +88,10 @@ final class CdcTaskStore(
   private def row(c: Connection, id: String, lock: Boolean = false): Option[CdcTaskRecord] =
     query(
       c,
-      "SELECT t.* FROM pekko_cdc_tasks_v1 t WHERE t.task_id=?" + (if (lock) " FOR UPDATE" else ""),
-      id).headOption.map(record)
+      "SELECT t.*, COALESCE(s.capture_readiness, t.capture_readiness) AS live_capture_readiness " +
+        "FROM pekko_cdc_tasks_v1 t LEFT JOIN pekko_cdc_capture_subscription_v1 s ON s.task_id=t.task_id WHERE t.task_id=?" +
+        (if (lock) " FOR UPDATE OF t" else ""),
+      id).headOption.map(m => record(m.updated("capture_readiness", m.getOrElse("live_capture_readiness", m("capture_readiness")))))
 
   def submit(request: CdcTaskRequest, now: Long): CdcTaskAcceptance = {
     request.validate()
@@ -182,9 +184,13 @@ final class CdcTaskStore(
     connection { c =>
       val rows = query(
         c,
-        "SELECT t.* FROM pekko_cdc_tasks_v1 t WHERE t.task_id>? ORDER BY t.task_id LIMIT ?",
+        "SELECT t.*, COALESCE(s.capture_readiness, t.capture_readiness) AS live_capture_readiness " +
+          "FROM pekko_cdc_tasks_v1 t LEFT JOIN pekko_cdc_capture_subscription_v1 s ON s.task_id=t.task_id " +
+          "WHERE t.task_id>? ORDER BY t.task_id LIMIT ?",
         after.getOrElse(""),
-        limit + 1).map(record).map(_.view)
+        limit + 1)
+        .map(m => record(m.updated("capture_readiness", m.getOrElse("live_capture_readiness", m("capture_readiness")))))
+        .map(_.view)
       CdcTaskPage(rows.take(limit), if (rows.size > limit) rows.take(limit).lastOption.map(_.taskId) else None)
     }
   }

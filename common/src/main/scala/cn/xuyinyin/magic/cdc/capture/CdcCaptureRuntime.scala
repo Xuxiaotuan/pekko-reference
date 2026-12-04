@@ -85,6 +85,15 @@ final class CdcCaptureRuntime(
         entry.lease.leaseId match { case Some(value) => update.setString(13, value); case None => update.setString(13, "") }
         update.executeUpdate()
       } finally update.close()
+      val syncTask = connection.prepareStatement(
+        "UPDATE pekko_cdc_tasks_v1 SET capture_readiness=? WHERE task_id=? AND capture_readiness<>?")
+      try {
+        syncTask.setString(1, subscription.status)
+        syncTask.setString(2, subscription.requestId)
+        syncTask.setString(3, subscription.status)
+        syncTask.executeUpdate()
+      } catch { case _: Throwable => () }
+      finally syncTask.close()
     } finally connection.close()
   }
 
