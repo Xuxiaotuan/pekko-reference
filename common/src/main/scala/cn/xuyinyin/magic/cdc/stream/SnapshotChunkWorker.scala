@@ -103,37 +103,32 @@ object SnapshotChunkWorker {
 
     listingOpt.map { workers =>
       val effectiveParallelism = math.max(1, math.min(clusterParallelism * workers.size, 32))
-      val permits              = new Semaphore(effectiveParallelism)
-      val aborted              = new AtomicBoolean(false)
       val rr                   = new AtomicInteger(0)
       val chunkTimeout         = Timeout(180.seconds)
+      implicit val mat: org.apache.pekko.stream.Materializer = org.apache.pekko.stream.SystemMaterializer(system).materializer
 
-      val futures: Vector[Future[(ChunkSealResult, String)]] = ranges.map { range =>
-        Future {
-          permits.acquire()
-          try {
-            if (aborted.get() || canceled()) throw new IllegalStateException("distributed chunk snapshot canceled")
+      // Pure non-blocking Pekko Streams fan-out (`mapAsync`) across all discovered Worker Pods:
+      // never blocks `graphBlockingEc` threads while waiting for remote/local chunk replies!
+      val completedFuture = org.apache.pekko.stream.scaladsl.Source(ranges)
+        .mapAsync(effectiveParallelism) { range =>
+          if (canceled()) Future.failed(new IllegalStateException("distributed chunk snapshot canceled"))
+          else {
             val worker   = workers(Math.floorMod(rr.getAndIncrement(), workers.size))
             val windowId = cn.xuyinyin.magic.cdc.bootstrap.BootstrapStepContinuation.windowId(taskId, revision, range.index, 0)
-            val reply = Await.result(
-              worker.ask[Reply](replyTo =>
-                ExecuteChunk(taskId, windowId, range.index, range.lower, range.upper, pageRows, replyTo))(chunkTimeout, scheduler),
-              180.seconds)
-            reply match {
-              case ChunkSucceeded(_, wId, digest, rows, addr, elapsedMs) =>
-                ChunkSealResult(range, wId, digest, rows, elapsedMs) -> addr
-              case ChunkFailed(_, wId, err) =>
-                throw new IllegalStateException(s"distributed snapshot chunk failed window=$wId: $err")
-            }
-          } catch {
-            case e: Throwable =>
-              aborted.set(true)
-              throw e
-          } finally permits.release()
+            worker
+              .ask[Reply](replyTo =>
+                ExecuteChunk(taskId, windowId, range.index, range.lower, range.upper, pageRows, replyTo))(chunkTimeout, scheduler)
+              .map {
+                case ChunkSucceeded(_, wId, digest, rows, addr, elapsedMs) =>
+                  ChunkSealResult(range, wId, digest, rows, elapsedMs) -> addr
+                case ChunkFailed(_, wId, err) =>
+                  throw new IllegalStateException(s"distributed snapshot chunk failed window=$wId: $err")
+              }(ExecutionContext.parasitic)
+          }
         }
-      }
+        .runWith(org.apache.pekko.stream.scaladsl.Sink.seq)
 
-      val completed = Await.result(Future.sequence(futures), 10.minutes)
+      val completed = Await.result(completedFuture, 10.minutes).toVector
       val sorted    = completed.map(_._1).sortBy(_.range.index)
       val nodes     = completed.map(_._2).toSet
       (sorted, nodes)
