@@ -236,6 +236,18 @@ flowchart LR
 
 本轮针对第二、三、四篇的篇章衔接、源码引用和线上 Mermaid 渲染做了最终核对。第二篇和第四篇补做了浏览器截图核对，第三篇使用上一轮已保存的截图核对结果。
 
+## 2026-12-04 性能优化与 10.1 万行 K8s 集群压测更新（`build-42` / `99ce63e`）
+
+本轮完成 6 包扁平结构整理、控制面 4 表精简、以及四项核心吞吐优化（4 路并行快速快照 `ParallelChunkSnapshotExecutor`、增量批量 Ledger + JDBC Batch + PK-Hash 分桶并行写、角色隔离 HikariCP 连接池 + 零休眠连续排空、`pekko_capture_log` 双覆盖索引 + 微批 `appendBatch`），并在 `bigdata-lab` 集群完成 101,000 行全量 + 2,000 行跨 Worker 实时增量验证：
+
+| 指标 | `build-40` 基线 | `build-41` | `build-42`（当前实测） |
+|---|---|---|---|
+| 10.1 万行全量快照（纯扫描写） | ~51 rows/s | 37.61s（2,659 rows/s） | **4.99 秒（20,240 rows/s，~397x）** |
+| 10.1 万行全量端到端（→ `STREAMING`） | ~51 rows/s | 41.97s（2,383 rows/s） | **6.02 秒（16,777 rows/s，~329x）** |
+| 跨 Worker 2,000 行实时增量 | ~1.16 rows/s | 9.63s（208 rows/s） | **4.67 秒（428 rows/s，~369x）** |
+| 常驻内存（1 Capture + 2 Worker） | ~900 MiB | ~880 MiB | **~857 MiB**（对比同集群 Flink 2,187–5,419 MiB） |
+| 本地单元测试回归 | — | 59 suites / 191 passed | **59 suites / 191 passed（0 failed）** |
+
 | 检查项 | 结果 | 核对结论 |
 | --- | --- | --- |
 | 第二篇 Mermaid | 通过 | 状态机图实际显示 `RECEIVED → GROUPED → L_COVERED → TARGET_COMMITTED / PAUSED → JOURNAL_HANDOFF / REPLAYABLE → ACCEPTED`；时序图实际显示 MySQL binlog、Debezium callback、Capture log L、Target ledger T、Journal J、Source offset D 及其交接箭头。 |

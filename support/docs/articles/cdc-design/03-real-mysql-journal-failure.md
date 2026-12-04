@@ -5,7 +5,7 @@
 
 > **系列主线**：第一篇先拆开 70 万张表的资源模型；第二篇沿一条真实变更解释“被 CDC 接受”的条件；第三篇处理重启、提交未知和 ACK proof；第四篇把全量初始化接到持续流；第五篇再比较 Pekko 与 Flink CDC 的运行时责任。
 >
-> **源码基线**：`b17b9d1659f923fc256e3b09ad73777ac7acc677`；历史实验按各自材料冻结的版本和切点解释。
+> **源码基线**：`99ce63e`（`build-42`，6 包扁平结构 `cn.xuyinyin.magic.cdc.{model,capture,bootstrap,stream,sink,platform}`）；历史实验按各自材料冻结的版本和切点解释。
 >
 > **证据口径**：源码结论来自当前仓库调用链；实验结果只对应材料中写明的真实 MySQL、Actor Journal、Sink 和切点；保存材料复算不等于本轮重跑；未验证边界保留为未验证，不因状态机或终值对账自动升级。
 
@@ -352,18 +352,23 @@ T、J、D 各自记录不同事实。L 把 Source 的 ACK 和 ancestry 固定下
 
 第三篇得到的不是一个更大的 offset，而是一组可以重读的关系：T 证明目标组，J 证明执行交接，D 只有在 ACK ancestry 覆盖后才可作为源前缀，owner fence 则限制这些证据属于哪一代。第四篇将把这组关系放回新表初始化流程，解释 LOW/HIGH、B、K 和 F 怎样把快照与持续流接成一个状态机。
 
+### 10.1 2026-12-04 演进更新（`build-42` / `99ce63e`）
+
+- **O(1) 围栏校验**：`MySQLCaptureStore.fenceOn()` 从每次 `LOW`/`HIGH`/`F` 轮询全链回溯 16 万+ ACK 帧（O(N)）优化为 O(1) 边界核验，消除长链累积后的快照阻塞。
+- **控制面去历史化与自愈**：`CdcTaskStoreSchema` 已从 27 张历史兼容表精简为 4 张核心表，移除了 v1 savepoint/guardian 死路径；`CdcCaptureRuntimeMain` 新增 5 秒致命故障 watchdog，Debezium 引擎断连失败时主动退出交由 K8s 自动拉起恢复。
+- **连接关闭严格确认**：`BootstrapReplaySink` 将单连接布尔释放检查升级为 `openCount == closeCount` 原子计数，确保在 `applyParallelism > 1` 并发落库下仍严格确认所有 JDBC 连接释放。
+
 ## 附录 A：关键源码和证据索引
 
 | 内容 | 路径 |
 | --- | --- |
-| proof identity、pinned witness、exact/advanced verify | `common/src/main/scala/cn/xuyinyin/magic/connectors/mysql/source/capture/CaptureAckPaging.scala:7-112` |
-| 分页 BUILD/VERIFY、revision、128 步预算 | `.../CaptureAckPaging.scala:236-310` |
-| proof GC 候选、引用保护、删除顺序 | `.../CaptureAckPaging.scala:164-197` |
-| capture descriptor、Journal projection、ACK coverage | `common/src/main/scala/cn/xuyinyin/magic/connectors/mysql/source/capture/MySQLCaptureStore.scala` |
-| fence receipt、Journal consume、reader recovery gate | `common/src/main/scala/cn/xuyinyin/magic/cdc/platform/CdcTaskStore.scala:170-227, 380-495` |
-| source fence、guardian 和恢复入口 | `common/src/main/scala/cn/xuyinyin/magic/cdc/platform/CdcManagedRecovery.scala:20-233` |
-| 长链预算失败与分页结果 | `support/docs/experiments/2026-11-12-runtime-gc/cluster-live-20261113/gc-ack-proof-budget-20261113/` |
-| proof GC 与逐字段对账 | `support/docs/experiments/2026-11-12-runtime-gc/cluster-live-20261113/gc-ack-proof-gc-20261113/` |
+| capture descriptor、Journal projection、O(1) `fenceOn`、ACK coverage | [`MySQLCaptureStore.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/capture/MySQLCaptureStore.scala) |
+| 消费者水位与防回退校验 | [`CaptureConsumerStore.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/capture/CaptureConsumerStore.scala) |
+| 精简任务索引与 4 表控制面 schema | [`CdcTaskStore.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/platform/CdcTaskStore.scala) · [`CdcTaskStoreSchema.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/platform/CdcTaskStoreSchema.scala) |
+| Capture 运行时与 5s 断连自愈 watchdog | [`CdcCaptureRuntime.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/capture/CdcCaptureRuntime.scala) · [`CdcCaptureRuntimeMain.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/capture/CdcCaptureRuntimeMain.scala) |
+| 目标账本与连接关闭确认 | [`BootstrapReplaySink.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/bootstrap/BootstrapReplaySink.scala) |
+| 长链预算失败与分页结果（历史实验） | `support/docs/experiments/2026-11-12-runtime-gc/cluster-live-20261113/gc-ack-proof-budget-20261113/` |
+| proof GC 与逐字段对账（历史实验） | `support/docs/experiments/2026-11-12-runtime-gc/cluster-live-20261113/gc-ack-proof-gc-20261113/` |
 
 ## 附录 B：阅读源码时的三个检查点
 

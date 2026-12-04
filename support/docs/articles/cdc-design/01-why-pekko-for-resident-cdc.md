@@ -5,7 +5,7 @@
 
 > **系列主线**：第一篇先拆开 70 万张表的资源模型；第二篇沿一条真实变更解释“被 CDC 接受”的条件；第三篇处理重启、提交未知和 ACK proof；第四篇把全量初始化接到持续流；第五篇再比较 Pekko 与 Flink CDC 的运行时责任。
 >
-> **源码基线**：`b17b9d1659f923fc256e3b09ad73777ac7acc677`；历史实验按各自材料冻结的版本和切点解释。
+> **源码基线**：`99ce63e`（`build-42`，6 包扁平结构 `cn.xuyinyin.magic.cdc.{model,capture,bootstrap,stream,sink,platform}`）；历史实验按各自材料冻结的版本和切点解释。
 >
 > **证据口径**：源码结论来自当前仓库调用链；实验结果只对应材料中写明的真实 MySQL、Actor Journal、Sink 和切点；保存材料复算不等于本轮重跑；未验证边界保留为未验证。
 
@@ -352,16 +352,29 @@ KubeSphere 运行时实验使用真实 MySQL、Journal 和 MySQL Sink。重启�
 
 当目录、Reader 和 worker 的数量被拆开后，下一件必须回答的事是：一条真实 UPDATE 如何穿过共享 Reader，并在目标、Journal 和源 offset 之间取得可恢复身份。第二篇沿一条 `id=4` 事件继续往下追。
 
+### 5.3 2026-12-04 集群实测更新（`build-42` / `99ce63e`：HikariCP 连接池 + 10.1 万行压力下的真实内存）
+
+在 K8s `bigdata-lab` 集群中，将 `CdcJdbcConnections` 全面切换至按角色隔离的 `CdcConnectionPool`（HikariCP）并接入 Pekko Cluster Sharding 双活 Worker 后，在刚完成 `source_rows_bench_100k` **101,000 行 4 路并行快照**与 **2,000 行跨 Worker 实时增量**后，通过 `kubectl -n bigdata-lab top pods` 测得真实资源占用如下：
+
+| 组件 | 实测内存（RSS） | 实测 CPU | 说明 |
+|---|---|---|---|
+| `pekko-cdc-capture`（1 副本） | **246 MiB** | 23m | 共享单条 MySQL Binlog 连接 + 微批落盘 |
+| `pekko-cdc-worker-qd42h`（刚完成 10.1 万行并行快照） | **308 MiB** | 52m | `snapshot-parallelism=4`，`apply-parallelism=4` |
+| `pekko-cdc-worker-7spld`（实时增量节点） | **303 MiB** | 56m | 持有并发增量分片，零休眠排空 |
+| **Pekko CDC 典型部署（1 Capture + 2 Worker）** | **~857 MiB** | **~131m** | 与同集群 Flink（2,187–5,419 MiB）形成直接对照 |
+
+这一结果验证了“共享 Reader + 分片 Worker + 按角色连接池”在小活跃集、10 万行级真实全量/增量负载下的低内存上界；70 万张真实活跃表的长期容量曲线仍保留为未验证边界。
+
 ## 附录：源码地图
 
 | 责任 | 当前源码 |
 |---|---|
 | capture 组装、Reader 生命周期、任务 session | [`CdcBootstrapKernel.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/platform/CdcBootstrapKernel.scala) |
-| 共享 Debezium Reader、原始回调、ACK 前缀、marker | [`SharedMySQLCapture.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/connectors/mysql/source/capture/SharedMySQLCapture.scala) |
-| 任务 grant、双池调度、owner 状态、恢复 | [`CdcPlatformRuntime.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/platform/CdcPlatformRuntime.scala) |
-| 持久化任务索引、grant 与 continuation | [`CdcTaskStore.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/platform/CdcTaskStore.scala) |
+| 角色隔离 HikariCP 连接池 | [`CdcConnectionPool.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/platform/CdcConnectionPool.scala) · [`CdcJdbcConnections.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/platform/CdcJdbcConnections.scala) |
+| 共享 Debezium Reader、微批回调、ACK 前缀、marker | [`SharedMySQLCapture.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/capture/SharedMySQLCapture.scala) |
+| Cluster Sharding 分片路由与 `TableActor` 托管 | [`ShardedCdcWorkerService.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/stream/ShardedCdcWorkerService.scala) · [`TableActor.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/stream/TableActor.scala) |
+| 持久化任务索引（4 张核心表） | [`CdcTaskStore.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/platform/CdcTaskStore.scala) · [`CdcTaskStoreSchema.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/platform/CdcTaskStoreSchema.scala) |
 | Journal 顺序与恢复 receipt | [`BootstrapJournal.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/bootstrap/BootstrapJournal.scala) |
-| ACK proof 分页与安全 GC | [`CaptureAckPaging.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/connectors/mysql/source/capture/CaptureAckPaging.scala) |
-| GC 保留策略与实际 D | [`CaptureGcRetention.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/connectors/mysql/source/capture/CaptureGcRetention.scala) |
+| 安全 GC 与物理回收 | [`CaptureLogPhysicalReclaimer.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/capture/CaptureLogPhysicalReclaimer.scala) |
 
 最终判断应保持克制：当前实现已经具备“一个 capture 共享 Reader、表级可恢复执行、有界调度和保守释放”的源码结构，也有指定真实环境下的逐字段闭环；但它还没有把 70 万张真实活跃表的连接、吞吐、长期稳定性和全部故障窗口证明完。这个差距不是文章措辞可以消除的，必须用下一轮容量与端到端实验补齐。

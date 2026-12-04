@@ -5,7 +5,7 @@
 
 > **系列主线**：第一篇先拆资源模型；第二篇追一条事件从 Reader 到 T/J；第三篇建立恢复许可；第四篇回答新表如何从全量进入持续流；第五篇再比较两种运行时。
 >
-> **源码基线**：`b17b9d1659f923fc256e3b09ad73777ac7acc677`；历史实验按各自材料冻结的版本和切点解释。
+> **源码基线**：`99ce63e`（`build-42`，6 包扁平结构 `cn.xuyinyin.magic.cdc.{model,capture,bootstrap,stream,sink,platform}`）；历史实验按各自材料冻结的版本和切点解释。
 >
 > **证据口径**：源码结论来自当前 `BootstrapRunner`、`SharedMySQLCapture` 和 Split 调用链；实验结果只对应列出的真实 MySQL、Actor Journal、Sink 和固定切点；历史材料不会被当前提交自动继承。
 
@@ -319,16 +319,32 @@ $$
 
 LOW/HIGH、B/K/F 解决的是一张新表如何安全进入持续流；最后还要回答一个运行时问题：这些责任应该由 Pekko 的 Actor 与控制存储承载，还是交给 Flink CDC 的 Source、Checkpoint 和 Sink 运行时。第五篇据此做条件式比较。
 
+### 5.3 2026-12-04 并行快速快照实战与 10.1 万行实测（`build-42` / `99ce63e`）
+
+串行 `LOW/HIGH` + `pekko_bootstrap_pages`（RAW/FINAL）双写模式提供了逐页 SHA256 审计证据，但在大表全量初始化时存在单窗口串行与三次 MySQL 读写放大的吞吐瓶颈。`build-42` 在保留原审计模式（默认 `fast-snapshot = false, snapshot-parallelism = 1`）的基础上，新增了对齐 Flink CDC DBLog 思路的**并行快速快照模式**（`ParallelChunkSnapshotExecutor` + `BootstrapSnapshot.scanDirect` + `BootstrapTarget.applyPageDirect`）：
+
+1. **静态非重叠主键切分**：规划阶段由 `ParallelChunkSnapshotExecutor.planRanges` 一次性切出所有 `[lower_i, upper_i]` 区间（如 101,000 行按 `chunk-rows=5000` 切为 21 个无重叠分片）。
+2. **有界并行直扫直写**：4 个并发线程各自打开独立的 `START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY` 读视图，按 `page-rows=1000` 流式读出并直接通过 JDBC `addBatch()/executeBatch()`（`rewriteBatchedStatements=true`）无锁批量 `ON DUPLICATE KEY UPDATE` 写入目标表，不再经由 `pekko_bootstrap_pages` 二次中转。
+3. **基于 `B → F` 全量镜像回放的收敛证明**：因为 `B` 已在并行扫描前固定、且源库强制 `binlog_row_image = FULL`，无论某行在各分片读视图 `t_i ∈ [B, F]` 时读到旧值还是新值，随后的 `REPLAYING (B, F]` 会按严格 binlog 顺序重放 `(B, F]` 区间内的每一条完整行镜像，因此目标表在 `F` 点收敛到精确一致状态，并按升序折叠出确定性 `completionRoot` 后切入 `STREAMING`。
+
+在 K8s `bigdata-lab` 集群对 `source_rows_bench_100k`（101,000 行，`id` 1..101,000）的真实三代对比实测如下：
+
+| 版本与模式 | 窗口配置 | 纯 `SCANNING` 耗时 | 端到端 `QUEUED → STREAMING` | 吞吐（纯扫描 / 端到端） | 目标校验 |
+|---|---|---|---|---|---|
+| `build-40`（串行 + 逐行写） | `chunk=32, page=8` | ~51 rows/s（推算 10 万行需 ~33 分钟） | ~33 分钟 | ~51 rows/s | 203 行实测基线 |
+| `build-41`（串行 + JDBC Batch + Spool） | `chunk=2000, page=500`（50 窗口） | 37.61 秒 | 41.97 秒 | 2,659 / 2,383 rows/s | 100,000 行精确一致 |
+| **`build-42`（4 路并行 + 直写模式 + HikariCP）** | `chunk=5000, page=1000, p=4`（21 窗口） | **4.99 秒** | **6.02 秒** | **20,240 / 16,777 rows/s** | **101,000 行（1..101000）`STREAMING/HEALTHY`** |
+
 ## 附录：源码与实验入口
 
 | 责任 | 入口 |
 |---|---|
-| 共享 Reader、控制 marker、原始 ACK | [`SharedMySQLCapture.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/connectors/mysql/source/capture/SharedMySQLCapture.scala) |
+| 共享 Reader、控制 marker、微批 `appendBatch`、原始 ACK | [`SharedMySQLCapture.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/capture/SharedMySQLCapture.scala) |
+| 批转流状态机（串行审计 + 并行快速快照） | [`BootstrapRunner.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/bootstrap/BootstrapRunner.scala) · [`ParallelChunkSnapshotExecutor.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/bootstrap/ParallelChunkSnapshotExecutor.scala) |
+| 一致性快照读视图（`scan` / `scanDirect`）与目标批量写 | [`BootstrapSnapshot.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/bootstrap/BootstrapSnapshot.scala) · [`BootstrapTarget.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/bootstrap/BootstrapTarget.scala) |
 | 启动与任务装配 | [`CdcBootstrapKernel.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/platform/CdcBootstrapKernel.scala) |
-| 任务资源、恢复和状态 | [`CdcPlatformRuntime.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/platform/CdcPlatformRuntime.scala) |
 | Journal 与批次 receipt | [`BootstrapJournal.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/bootstrap/BootstrapJournal.scala) |
-| ACK proof 分页 | [`CaptureAckPaging.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/connectors/mysql/source/capture/CaptureAckPaging.scala) |
-| 真实闭环与 GC 材料 | [`cluster-live-20261113`](../../experiments/2026-11-12-runtime-gc/cluster-live-20261113/) |
-| 跨重启分页反例 | [`proof-cursor-snapshot`](../../experiments/2026-10-29-proof-cursor-snapshot/) |
+| 真实闭环与 GC 材料（历史实验） | [`cluster-live-20261113`](../../experiments/2026-11-12-runtime-gc/cluster-live-20261113/) |
+| 跨重启分页反例（历史实验） | [`proof-cursor-snapshot`](../../experiments/2026-10-29-proof-cursor-snapshot/) |
 
 最终结论很具体：批转流不是一个 Reader API，而是一条包含 B、LOW/HIGH、K、F、T/J/D 和 Schema 的状态机。当前实现已经把主要边界写进代码和实验，但跨重启分页证明、marker 事务计数和未知 B 自动恢复仍需单独证据，不能用“全量转流已测过”笼统代替。

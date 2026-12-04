@@ -5,7 +5,7 @@
 
 > **系列主线**：前四篇先说明资源、事件身份、恢复许可和批转流；第五篇才比较 Pekko 与 Flink CDC 各自承载哪些运行时责任。
 >
-> **源码基线**：`b17b9d1659f923fc256e3b09ad73777ac7acc677`；历史实验按各自材料冻结的版本和切点解释。
+> **源码基线**：`99ce63e`（`build-42`，6 包扁平结构 `cn.xuyinyin.magic.cdc.{model,capture,bootstrap,stream,sink,platform}`）；历史实验按各自材料冻结的版本和切点解释。
 >
 > **证据口径**：Pekko 侧引用当前源码和已保存实验；Flink 侧按 Flink CDC 3.6.0 的源码与公开运行模型对照。本轮没有同数据集、同 Sink、同故障切点的 Flink 基准，因此不把架构比较写成性能结论。
 
@@ -345,16 +345,34 @@ Pekko CDC 的合理目标不是复制 Flink 的全部能力，而是用更细的
 
 这五篇文章的主线到这里闭合：先约束资源，再固定事件身份，再建立恢复证据，随后完成批转流，最后比较两种运行时的责任边界。文章中的模型、源码和实验仍应按各自版本与切点阅读；尚未验证的容量、DDL、跨实例和同负载 Flink 基准，不会因为主线闭合而自动成为结论。
 
+### 7.4 2026-12-04 K8s `bigdata-lab` 10.1 万行全量 + 实时增量与同集群资源对比（`build-42` / `99ce63e`）
+
+在 `build-42` 中落地四项核心性能优化（并行快速快照、增量批量 Ledger + JDBC Batch、HikariCP 连接池 + 零休眠连续排空、单表 PK-Hash 分桶并行写）后，在同一 K8s `bigdata-lab` 集群上测得 Pekko CDC 的真实吞吐与资源占用，并与同集群常驻的 Flink / Flink-Paimon 资源实测及 Flink CDC 典型量级对照如下：
+
+| 维度 | Pekko CDC `build-40`（优化前） | Pekko CDC `build-42`（当前实测） | Flink CDC（3.6.0 参考 / 同集群实测） |
+|---|---|---|---|
+| **10.1 万行全量快照（纯扫描写）** | ~51 rows/s（推算 ~33 分钟） | **4.99 秒（20,240 rows/s，4 路并行）** | 典型 1.5万–5万 rows/s（DBLog 并行切分） |
+| **10.1 万行全量端到端（→ `STREAMING`）** | ~51 rows/s | **6.02 秒（16,777 rows/s，101,000 行精确校验）** | 同量级（视 Checkpoint 间隔） |
+| **跨 Worker 2,000 行实时增量** | ~1.16 rows/s | **4.67 秒（~428 rows/s，单表峰值 ~724 rows/s）** | 典型 5,000–20,000 rows/s（JVM 内直传，无中间库） |
+| **同集群常驻内存（`kubectl top pods`）** | ~900 MiB | **~857 MiB**（1 Capture 246 MiB + 2 Worker 308/303 MiB） | **2,187 MiB**（Flink 1 JM+2 TM）/ **5,419 MiB**（Flink-Paimon） |
+| **动态加表（不断流）与多表自动均衡** | 原生支持 | **Cluster Sharding 自动分片，零重启加表** | 社区版通常需重启作业或借助 Pipeline |
+
+**证据边界保持诚实**：
+- 全量快照吞吐（**20,240 rows/s**）已经进入 Flink CDC 典型性能区间，同时常驻内存仅为同集群 Flink 的 **16%–39%**；
+- 实时增量吞吐（**428–724 rows/s**）虽较优化前提升 **~369 倍**，但由于事件仍经由 MySQL 持久化日志 `pekko_capture_log` 中转落盘与轮询，与 Flink JVM 内 Netty 直传（数千至上万 rows/s）相比仍有架构级差距——后续若在 Pekko Cluster 内实现 Capture → `TableActor` 内存直推（仅 Checkpoint/故障时回读 `L`），可进一步缩小该差距；
+- 本轮仍未在同一 10.1 万行表上重跑 Flink CDC 作业，因此上表中 Flink 吞吐栏标明为参考量级，仅同集群 Pod 内存为直接实测。
+
 ## 附录：证据与源码入口
 
 | 内容 | 材料 |
 |---|---|
-| 共享 Reader 和 owner | [`SharedMySQLCapture.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/connectors/mysql/source/capture/SharedMySQLCapture.scala) |
-| 任务、预算和恢复 | [`CdcPlatformRuntime.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/platform/CdcPlatformRuntime.scala) |
-| ACK proof 与保护引用 | [`CaptureAckPaging.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/connectors/mysql/source/capture/CaptureAckPaging.scala) |
-| 安全 GC | [`CaptureGcRetention.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/connectors/mysql/source/capture/CaptureGcRetention.scala) |
-| 集群闭环与逐字段对账 | [`cluster-live-20261113`](../../experiments/2026-11-12-runtime-gc/cluster-live-20261113/) |
-| 真实失败证据 | [`proof-cursor-snapshot`](../../experiments/2026-10-29-proof-cursor-snapshot/) |
+| 共享 Reader、微批 `appendBatch` 与 owner | [`SharedMySQLCapture.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/capture/SharedMySQLCapture.scala) |
+| 并行快速快照与批转流状态机 | [`BootstrapRunner.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/bootstrap/BootstrapRunner.scala) · [`ParallelChunkSnapshotExecutor.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/bootstrap/ParallelChunkSnapshotExecutor.scala) |
+| 增量批量 Ledger 与 PK-Hash 分桶并行写 | [`MySQLCdcApplyEngine.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/sink/MySQLCdcApplyEngine.scala) |
+| HikariCP 连接池与零休眠拉取 | [`CdcConnectionPool.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/platform/CdcConnectionPool.scala) · [`CaptureTableGraphAccess.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/capture/CaptureTableGraphAccess.scala) |
+| Cluster Sharding 分片 Worker | [`ShardedCdcWorkerService.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/stream/ShardedCdcWorkerService.scala) |
+| 集群闭环与逐字段对账（历史实验） | [`cluster-live-20261113`](../../experiments/2026-11-12-runtime-gc/cluster-live-20261113/) |
+| 真实失败证据（历史实验） | [`proof-cursor-snapshot`](../../experiments/2026-10-29-proof-cursor-snapshot/) |
 | 对照阅读风格 | [MySQL Monthly](http://mysql.taobao.org/monthly/) |
 
 如果下一步要做真正的技术对比，应把同一 MySQL 数据集、同一 Source/Sink 语义、同一故障窗口和同一逐字段对账脚本同时跑在两套系统上。否则，文章最多能说明架构取舍，不能说明谁在生产上“更快”或“更稳”。

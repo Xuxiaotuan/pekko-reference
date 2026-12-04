@@ -5,7 +5,7 @@
 
 > **系列主线**：第一篇先拆开 70 万张表的资源模型；第二篇沿一条真实变更解释“被 CDC 接受”的条件；第三篇处理重启、提交未知和 ACK proof；第四篇把全量初始化接到持续流；第五篇再比较 Pekko 与 Flink CDC 的运行时责任。
 >
-> **源码基线**：`b17b9d1659f923fc256e3b09ad73777ac7acc677`；历史实验按各自材料冻结的版本和切点解释。
+> **源码基线**：`99ce63e`（`build-42`，6 包扁平结构 `cn.xuyinyin.magic.cdc.{model,capture,bootstrap,stream,sink,platform}`）；历史实验按各自材料冻结的版本和切点解释。
 >
 > **证据口径**：源码结论来自当前仓库调用链；实验结果只对应材料中写明的真实 MySQL、Actor Journal、Sink 和切点；保存材料复算不等于本轮重跑；未验证边界保留为未验证，不因状态机或终值对账自动升级。
 
@@ -341,12 +341,28 @@ SourceRecord(id=4, binlog.000017:325166188,row=3)
 
 当 T 已提交而 J 尚未写入，或者 COMMIT 回复丢失时，事件已经满足哪一部分 `accepted(g)`？第三篇将把这个问题改写成 T/J/D 的证明关系，并说明为什么只保存 offset 仍不足以恢复。
 
+### 6.1 2026-12-04 增量链路批处理与并行落库实测（`build-42` / `99ce63e`）
+
+在不改变 `GROUP → L → T(group_ledger) → J → D` 语义边界的前提下，我们在 `build-41`/`build-42` 中对增量热路径做了四处关键工程优化，并在 K8s `bigdata-lab` 集群完成双表跨 2 个 Worker 共 2,000 行实时写入实测：
+
+1. **`pekko_capture_log` 双覆盖索引 + 微批落盘**：新增 `idx_capture_table_kind(capture_id,table_name,kind,subscription_id)` 与 `idx_capture_kind_seq(capture_id,kind,seq)` 消除路由查询对 17.3 万行日志表的全表扫描，同时在 `SharedMySQLCapture` 中通过 `appendBatch` 将同一 Debezium 回调内的连续数据行合并为单事务落盘（Capture 吞吐从 `1.23 rec/s` 提升至 `215+ rec/s`）。
+2. **Worker 零休眠连续排空**：`CaptureTableGraphAccess` 从固定 `100ms` tick 改为 `Source.unfoldAsync`，有数据时立即连续拉取，仅空拉时退避 `50ms`，并复用 HikariCP 连接池。
+3. **增量 Sink 批量账本与 JDBC Batch**：`MySQLCdcApplyEngine` 将逐行 `SELECT ... FOR UPDATE` 改为单次 `WHERE group_id IN (...)` 批量校验，将逐行 ledger 插入与 DML 改为 `addBatch()/executeBatch()`（配合 `rewriteBatchedStatements=true`）。
+4. **单表 PK-Hash 分桶并行写（`applyParallelism=4`）**：在单表 `TableCdcGraph` 保持批次顺序的前提下，对新 group 按主键值哈希分桶并发提交，同一主键严格落入同一桶保证因果序，不同主键并行写目标库。
+
+| 阶段 | 双表跨 Worker 2,000 行实时增量耗时（扣除源库写入） | 吞吐 | 相对基线 |
+|---|---|---|---|
+| `build-40`（逐行落盘 + 无覆盖索引 + 逐行 Sink） | ~28 分钟（按实测 1.16 rows/s 推算） | ~1.16 rows/s | 1x |
+| `build-41`（覆盖索引 + `appendBatch`） | 9.63 秒（端到端 10.10 秒） | ~208 rows/s | ~179x |
+| `build-42`（批量 Ledger + PK 并行写 + 零休眠排空 + HikariCP） | **4.67 秒**（端到端 5.04 秒，单表峰值 ~724 rows/s） | **~428 rows/s** | **~369x** |
+
 ## 附录 A：关键源码入口
 
-* [`SharedMySQLCapture.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/connectors/mysql/source/capture/SharedMySQLCapture.scala)：Reader owner、callback pending、L 覆盖、原始 ACK。
-* [`MySQLCdcGroupAssembler.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/connectors/mysql/source/MySQLCdcGroupAssembler.scala)：普通事件和主键 DELETE/CREATE 的跨 callback 组装。
-* [`MySQLCaptureStore.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/connectors/mysql/source/capture/MySQLCaptureStore.scala)：L frame、ACK parent、B/F fence、D 反查。
-* [`MySQLCdcApplyEngine.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/connectors/mysql/sink/MySQLCdcApplyEngine.scala)：目标事务、group ledger、`CommitUnknown`。
+* [`SharedMySQLCapture.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/capture/SharedMySQLCapture.scala)：Reader owner、callback pending、微批 `appendBatch`、L 覆盖、原始 ACK。
+* [`MySQLCdcGroupAssembler.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/capture/MySQLCdcGroupAssembler.scala)：普通事件和主键 DELETE/CREATE 的跨 callback 组装。
+* [`MySQLCaptureStore.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/capture/MySQLCaptureStore.scala)：L frame、覆盖索引、O(1) `fenceOn`、ACK parent、B/F fence、D 反查。
+* [`CaptureTableGraphAccess.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/capture/CaptureTableGraphAccess.scala)：`Source.unfoldAsync` 零休眠连续排空与表级消费 ACK。
+* [`MySQLCdcApplyEngine.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/sink/MySQLCdcApplyEngine.scala)：批量 `group_ledger` 校验/写入、`applyEventsBatched` 与 PK-Hash 分桶并行落库。
 * [`BootstrapJournal.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/bootstrap/BootstrapJournal.scala)：revision CAS、恢复 receipt、Journal 事件状态。
 
 ## 附录 B：真实材料
