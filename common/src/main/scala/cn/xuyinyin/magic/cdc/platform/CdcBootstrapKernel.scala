@@ -28,10 +28,11 @@ final class CdcBootstrapKernel(
   private val stopping = new AtomicBoolean()
 
   private val graphBlockingExecutor = Executors.newFixedThreadPool(
-    math.max(1, settings.limits.snapshotSteps + settings.limits.tailSteps),
+    math.max(8, settings.limits.snapshotSteps + settings.limits.tailSteps),
     new ThreadFactory {
+      private val seq = new java.util.concurrent.atomic.AtomicInteger(0)
       def newThread(r: Runnable): Thread = {
-        val t = new Thread(r, "cdc-graph-blocking")
+        val t = new Thread(r, s"cdc-graph-blocking-${seq.incrementAndGet()}")
         t.setDaemon(true)
         t
       }
@@ -128,7 +129,10 @@ final class CdcBootstrapKernel(
   def closeAndVerify(): Boolean = {
     requestStop()
     val released = captureRegistry.verifyReleased()
-    if (released) graphBlockingExecutor.shutdown()
+    if (released) {
+      graphBlockingExecutor.shutdown()
+      jdbcConnections.close()
+    }
     released
   }
 }

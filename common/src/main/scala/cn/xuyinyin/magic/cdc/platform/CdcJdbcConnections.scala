@@ -1,31 +1,40 @@
 package cn.xuyinyin.magic.cdc.platform
 
 import cn.xuyinyin.magic.cdc.bootstrap.BootstrapJdbc
-import java.sql.{Connection, DriverManager}
+import java.sql.Connection
 
-/** Opens the state, source and auxiliary database roles used by one capture. */
-private[cdc] final class CdcJdbcConnections {
+/**
+ * Role-isolated HikariCP connection provider for state, source, captureLog and material roles.
+ * Reuses pooled TCP/MySQL connections instead of opening a new DriverManager handshake per query.
+ */
+private[cdc] final class CdcJdbcConnections(
+    poolSettings: CdcPoolSettings = CdcPoolSettings(maxPoolSize = 16, minIdle = 2, poolNamePrefix = "cdc-runtime"))
+    extends AutoCloseable {
+
+  private val pool = new CdcConnectionPool(poolSettings)
 
   def state(capture: CdcCaptureSettings): Connection =
-    open(capture.controlState.jdbcUrl, capture.controlState.username, capture.controlState.password)
+    pool.open("state", capture.controlState.jdbcUrl, capture.controlState.username, capture.controlState.password)
 
   def material(capture: CdcCaptureSettings): Connection = capture.materialState match {
-    case Some(account) => open(account.jdbcUrl, account.username, account.password)
+    case Some(account) => pool.open("material", account.jdbcUrl, account.username, account.password)
     case None          => state(capture)
   }
 
   def captureLog(capture: CdcCaptureSettings): Connection =
-    open(capture.controlState.jdbcUrl, capture.sdkState.username, capture.sdkState.password)
+    pool.open("capture-log", capture.controlState.jdbcUrl, capture.sdkState.username, capture.sdkState.password)
 
   def source(capture: CdcCaptureSettings, observer: Boolean = false): Connection = {
-    val (username, password) =
+    val (role, username, password) =
       if (observer) (
+        "source-observer",
         capture.sourceObserverUsername.getOrElse(capture.source.username),
         capture.sourceObserverPassword.getOrElse(capture.source.password))
-      else (capture.source.username, capture.source.password)
+      else ("source", capture.source.username, capture.source.password)
 
-    open(
-      s"jdbc:mysql://${capture.source.host}:${capture.source.port}/${capture.source.database}?useSSL=false&allowPublicKeyRetrieval=true&connectionTimeZone=UTC&connectTimeout=5000&socketTimeout=5000",
+    pool.open(
+      role,
+      s"jdbc:mysql://${capture.source.host}:${capture.source.port}/${capture.source.database}?useSSL=false&allowPublicKeyRetrieval=true&connectionTimeZone=UTC&connectTimeout=5000&socketTimeout=30000",
       username,
       password)
   }
@@ -37,6 +46,5 @@ private[cdc] final class CdcJdbcConnections {
     }
   }
 
-  private def open(url: String, username: String, password: String): Connection =
-    DriverManager.getConnection(CdcJdbc.withTimeouts(url), username, password)
+  override def close(): Unit = pool.close()
 }

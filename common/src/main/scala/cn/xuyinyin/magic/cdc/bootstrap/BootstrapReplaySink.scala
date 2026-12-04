@@ -7,7 +7,7 @@ import cn.xuyinyin.magic.cdc.model.{BatchCommitResult, SourceBatch}
 import cn.xuyinyin.magic.cdc.model.{CdcExecutionException, ExecutionFailure}
 import java.sql.{Connection, DriverManager}
 import java.lang.reflect.{InvocationHandler, InvocationTargetException, Method, Proxy}
-import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
+import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
 import scala.concurrent.{ExecutionContext, Future}
 import scala.util.Failure
 import spray.json._
@@ -35,8 +35,8 @@ final class BootstrapReplaySink(open: MySQLCdcApplyConfig => Connection = Bootst
       rows: Vector[String],
       log: String => Unit
     )(implicit ec: ExecutionContext): Future[BatchCommitResult] = {
-    val opened = new AtomicBoolean(false)
-    val released = new AtomicBoolean(false)
+    val openCount  = new AtomicInteger(0)
+    val closeCount = new AtomicInteger(0)
     val closeError = new AtomicReference[Throwable]()
     val delegate = new MySQLCdcApplyEngine {
       override protected[magic] def beforeTargetWrite(c: Connection, config: MySQLCdcApplyConfig, bootstrap: String, b: SourceBatch): Unit = {
@@ -63,7 +63,8 @@ final class BootstrapReplaySink(open: MySQLCdcApplyConfig => Connection = Bootst
       }
       override def openConnection(config: MySQLCdcApplyConfig): Connection = {
         val c = open(config)
-        opened.set(true)
+        openCount.incrementAndGet()
+        val thisClosed = new java.util.concurrent.atomic.AtomicBoolean(false)
         Proxy
           .newProxyInstance(
             classOf[Connection].getClassLoader,
@@ -72,7 +73,7 @@ final class BootstrapReplaySink(open: MySQLCdcApplyConfig => Connection = Bootst
               def invoke(proxy: Any, m: Method, args: Array[AnyRef]): AnyRef = {
                 try {
                   val result = m.invoke(c, Option(args).getOrElse(Array.empty[AnyRef]): _*)
-                  if (m.getName == "close") released.set(true)
+                  if (m.getName == "close" && thisClosed.compareAndSet(false, true)) closeCount.incrementAndGet()
                   result
                 } catch {
                   case e: InvocationTargetException =>
@@ -86,7 +87,7 @@ final class BootstrapReplaySink(open: MySQLCdcApplyConfig => Connection = Bootst
     }
     val committed = delegate.commitBatchConfigured(config, workflow, execution, batch, rows, log)
     committed.transform { result =>
-      if (opened.get() && (!released.get() || closeError.get() != null))
+      if (openCount.get() > 0 && (closeCount.get() < openCount.get() || closeError.get() != null))
         Failure(
           new CdcExecutionException(
             ExecutionFailure(ExecutionFailure.ReleaseUnknown, "bootstrap-replay-close", Some(batch.batchId), releaseConfirmed = false),

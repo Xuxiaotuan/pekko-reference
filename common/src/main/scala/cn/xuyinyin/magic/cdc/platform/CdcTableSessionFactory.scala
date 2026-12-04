@@ -88,7 +88,14 @@ private[cdc] final class CdcTableSessionFactory(
       val activeExecId = if (currentState.executionId.nonEmpty) currentState.executionId else id
       val graph = new TableCdcGraph(
         capture.reader,
-        TableGraphSettings(id, "bootstrap", activeExecId, consumerId, after = currentState.deltaAfter, nextBatchSequence = currentState.batchSequence),
+        TableGraphSettings(
+          id,
+          "bootstrap",
+          activeExecId,
+          consumerId,
+          after = currentState.deltaAfter,
+          nextBatchSequence = currentState.batchSequence,
+          batchSize = capture.settings.bootstrapLimits.groupBatch),
         graphSink,
         graphJournal,
         graphBlockingEc)

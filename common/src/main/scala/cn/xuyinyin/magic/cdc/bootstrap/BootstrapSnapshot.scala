@@ -109,4 +109,53 @@ final class BootstrapSnapshot(
         }
       } finally { c.rollback(); observe("READ_ROLLED_BACK", JsObject("window" -> JsString(window), "connectionId" -> JsString(connectionId))) }
   }
+
+  /**
+   * Direct streaming chunk scan for parallel fast-snapshot mode:
+   * reads one non-overlapping primary-key range inside an isolated REPEATABLE READ snapshot
+   * and feeds each page directly to `onPage` without round-tripping through `pekko_bootstrap_pages`.
+   */
+  def scanDirect(
+      window: String,
+      lower: Option[String],
+      upper: String,
+      pageRows: Int,
+      canceled: () => Boolean)(onPage: (Int, Vector[JsObject]) => Unit): Int = connection { c =>
+    c.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ)
+    c.setReadOnly(true)
+    c.setAutoCommit(false)
+    val q = c.createStatement()
+    try q.execute("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
+    finally q.close()
+    var cursor = lower
+    var index  = 0
+    var total  = 0
+    var done   = false
+    val start  = System.nanoTime()
+    try {
+      while (!done) {
+        require(!canceled(), "bootstrap canceled during parallel source window")
+        require(System.nanoTime() - start < 120000000000L, "bootstrap parallel read window exceeded 120 seconds")
+        val (where, args) = bounds(cursor, upper)
+        val rows = statement(
+          c,
+          s"SELECT ${codec.columns.map(x => s"`${x._1}`").mkString(",")} FROM `$table` WHERE $where ORDER BY $key LIMIT ?",
+          args :+ pageRows) { p =>
+          val r = p.executeQuery()
+          val b = Vector.newBuilder[JsObject]
+          try while (r.next()) b += codec.read(r)
+          finally r.close()
+          b.result()
+        }
+        if (rows.nonEmpty) {
+          onPage(index, rows)
+          total += rows.size
+          cursor = Some(rows.last.fields(codec.primaryKey).toString.replace("\"", ""))
+        }
+        index += 1
+        done = rows.size < pageRows
+      }
+      total
+    } finally c.rollback()
+  }
 }

@@ -44,8 +44,13 @@ final case class BootstrapLimits(
     pageRows: Int = 8,
     groupBatch: Int = 128,
     windowRows: Int = 10000,
-    windowBytes: Long = 8L * 1024 * 1024) {
-  require(chunkRows > 0 && pageRows > 0 && groupBatch > 0 && groupBatch <= 1000 && windowRows >= chunkRows && windowBytes > 0)
+    windowBytes: Long = 8L * 1024 * 1024,
+    snapshotParallelism: Int = 1,
+    fastSnapshot: Boolean = false,
+    applyParallelism: Int = 1) {
+  require(
+    chunkRows > 0 && pageRows > 0 && groupBatch > 0 && groupBatch <= 1000 && windowRows >= chunkRows && windowBytes > 0 &&
+      snapshotParallelism >= 1 && snapshotParallelism <= 16 && applyParallelism >= 1 && applyParallelism <= 16)
 }
 
 /** Persisted phase names. Keeping them in one place makes transitions readable without changing the wire values. */
@@ -241,6 +246,66 @@ final class BootstrapRunner(
       val f = fence(id + "_F", "F", context("F"))
       emit("F_READY", "sequence" -> JsNumber(f.sequence.get))
       update(_.copy(phase = BootstrapPhase.Replaying, fence = Some(f.id), deltaAfter = logStore.subscription(id).get.bSequence.get))
+      return
+    }
+    if (s.window.isEmpty && s.planned && s.nextLower != s.upper && limits.fastSnapshot) {
+      // Opt 2: Parallel fast-snapshot mode (Flink CDC DBLog-style disjoint chunk scan + direct JDBC batch upsert).
+      // Because B is already established and REPLAYING will apply every full-row-image event in (B, F] in strict
+      // binlog order, parallel REPEATABLE READ chunk scans + direct upsert converge to the exact state at F.
+      val ranges = ParallelChunkSnapshotExecutor.planRanges(s.upper.get, limits.chunkRows, source.nextUpper)
+      emit(
+        "PARALLEL_SNAPSHOT_START",
+        "chunks"      -> JsNumber(ranges.size),
+        "parallelism" -> JsNumber(limits.snapshotParallelism),
+        "chunkRows"   -> JsNumber(limits.chunkRows),
+        "pageRows"    -> JsNumber(limits.pageRows))
+      val pool = java.util.concurrent.Executors.newFixedThreadPool(
+        limits.snapshotParallelism,
+        new java.util.concurrent.ThreadFactory {
+          private val seq = new java.util.concurrent.atomic.AtomicInteger(0)
+          override def newThread(r: Runnable): Thread = {
+            val t = new Thread(r, s"cdc-snapshot-chunk-${id.take(8)}-${seq.incrementAndGet()}")
+            t.setDaemon(true)
+            t
+          }
+        })
+      val chunkEc = ExecutionContext.fromExecutorService(pool)
+      val parallelResult =
+        try
+          ParallelChunkSnapshotExecutor.execute(
+            ranges = ranges,
+            parallelism = limits.snapshotParallelism,
+            initialRoot = s.completionRoot,
+            runChunk = { range =>
+              val t0 = System.nanoTime()
+              val w  = BootstrapStepContinuation.windowId(id, s.revision, range.index, 0)
+              val scanned = source.scanDirect(w, range.lower, range.upper, limits.pageRows, () => canceled) { (_, rows) =>
+                target.applyPageDirect(rows)
+              }
+              val elapsedMs = math.max(1L, (System.nanoTime() - t0) / 1000000L)
+              val digest    = MySQLCdcGroup.hash(s"$w|${range.lower.getOrElse("")}|${range.upper}|$scanned")
+              ChunkSealResult(range, w, digest, scanned, elapsedMs)
+            },
+            canceled = () => canceled,
+            timeout = 10.minutes)(chunkEc)
+        finally pool.shutdown()
+      val rowsPerSec = if (parallelResult.elapsedMillis > 0) (parallelResult.totalRows * 1000L) / parallelResult.elapsedMillis else parallelResult.totalRows
+      emit(
+        "PARALLEL_SNAPSHOT_COMPLETE",
+        "chunks"        -> JsNumber(parallelResult.chunks.size),
+        "totalRows"     -> JsNumber(parallelResult.totalRows),
+        "parallelism"   -> JsNumber(limits.snapshotParallelism),
+        "elapsedMillis" -> JsNumber(parallelResult.elapsedMillis),
+        "rowsPerSec"    -> JsNumber(rowsPerSec))
+      update(x =>
+        x.copy(
+          index = parallelResult.chunks.size.toLong,
+          nextLower = s.upper,
+          window = None,
+          manifest = None,
+          appliedPage = 0,
+          attempt = 0,
+          completionRoot = parallelResult.completionRoot))
       return
     }
     if (s.window.isEmpty) {

@@ -114,6 +114,24 @@ final class BootstrapTarget(open: () => Connection, val table: String, codec: Bo
     }
   }
 
+  /**
+   * Lock-free direct JDBC batch upsert for parallel fast-snapshot chunks.
+   * Ownership is verified at `claim()` and `activate()`; disjoint PK ranges write without
+   * contending on the single `pekko_bootstrap_targets` row lock or writing per-page JSON receipts.
+   */
+  def applyPageDirect(rows: Vector[JsObject]): Unit = if (rows.nonEmpty) transaction { c =>
+    val names = codec.columns.map(x => s"`${x._1}`")
+    val sql = s"INSERT INTO `$table` (${names
+        .mkString(",")}) VALUES (${names.map(_ => "?").mkString(",")}) ON DUPLICATE KEY UPDATE ${names.map(n => s"$n=VALUES($n)").mkString(",")}"
+    val q = c.prepareStatement(sql)
+    q.setQueryTimeout(30)
+    try {
+      rows.foreach { row => codec.bind(q, row); q.addBatch() }
+      q.executeBatch()
+      ()
+    } finally q.close()
+  }
+
   /** Reset an exclusively claimed target before rebuilding a pre-F baseline. */
   def resetForRescan(epoch: Int): Unit = transaction { c =>
     val proof = canonical(JsObject("version" -> JsNumber(1), "bootstrap" -> JsString(id), "table" -> JsString(table), "epoch" -> JsNumber(epoch)))

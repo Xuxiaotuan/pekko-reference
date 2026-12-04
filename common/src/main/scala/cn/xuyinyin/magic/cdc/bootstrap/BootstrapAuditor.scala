@@ -103,18 +103,24 @@ private[cdc] final class BootstrapAuditor(
     var ordinal = 0L
     var root = ""
     var bound: Option[String] = None
-    var done = false
-    while (!done) {
-      val rows = spool.completed(ordinal - 1, 128)
-      done = rows.isEmpty
-      rows.foreach { case (i, w, parent, expected) =>
-        val upper = verifyCompletedWindow(i, w, parent, expected, ordinal, root, bound)
-        root = expected
-        bound = Some(upper)
-        ordinal += 1
+    if (limits.fastSnapshot) {
+      ordinal = s.index
+      root = s.completionRoot
+      bound = s.upper
+    } else {
+      var done = false
+      while (!done) {
+        val rows = spool.completed(ordinal - 1, 128)
+        done = rows.isEmpty
+        rows.foreach { case (i, w, parent, expected) =>
+          val upper = verifyCompletedWindow(i, w, parent, expected, ordinal, root, bound)
+          root = expected
+          bound = Some(upper)
+          ordinal += 1
+        }
       }
+      require(ordinal == s.index && root == s.completionRoot && bound == s.upper, "bootstrap baseline coverage proof incomplete")
     }
-    require(ordinal == s.index && root == s.completionRoot && bound == s.upper, "bootstrap baseline coverage proof incomplete")
     val sub   = logStore.subscription(id).get
     val f     = activationFence(s.fence, sub)
     var after = sub.bSequence.get
@@ -134,10 +140,10 @@ private[cdc] final class BootstrapAuditor(
   def newStepAudit(accepted: BootstrapProgress): BootstrapStepAudit = new BootstrapStepAudit(accepted)
 
   final class BootstrapStepAudit(val accepted: BootstrapProgress) {
-    private var ordinal               = 0L
-    private var root                  = ""
-    private var bound: Option[String] = None
-    private var baseline              = true
+    private var ordinal               = if (limits.fastSnapshot) accepted.index else 0L
+    private var root                  = if (limits.fastSnapshot) accepted.completionRoot else ""
+    private var bound: Option[String] = if (limits.fastSnapshot) accepted.upper else None
+    private var baseline              = !limits.fastSnapshot
     private val sub                   = logStore.subscription(id).get
     private val f                     = activationFence(accepted.fence, sub)
     private var after                 = sub.bSequence.get

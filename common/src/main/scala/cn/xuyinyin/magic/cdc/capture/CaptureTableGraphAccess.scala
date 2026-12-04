@@ -6,7 +6,6 @@ import org.apache.pekko.stream.scaladsl.Source
 import spray.json._
 
 import scala.concurrent.{ExecutionContext, Future}
-import scala.concurrent.duration._
 
 /** Table-level view of the durable capture log used by one materialized Graph. */
 private[cdc] final class CaptureTableGraphAccess(store: MySQLCaptureStore, database: String) extends TableGraphCapture {
@@ -23,24 +22,22 @@ private[cdc] final class CaptureTableGraphAccess(store: MySQLCaptureStore, datab
     require(batchSize > 0 && batchSize <= 1000 && after >= 0 && sequence >= 0)
     val consumerKind = if (sourceNodeId == "bootstrap") "BOOTSTRAP" else "WORKFLOW"
     store.registerConsumer(consumerId, consumerKind, subscriptionId, sourceNodeId, after)
-    val reader       = new CapturedLogReader(store, database)
-    val cursor       = new AnyRef
-    var current      = after
-    var nextSequence = sequence
+    val reader = new CapturedLogReader(store, database)
+    // Opt 3: Zero-sleep continuous drain when batches are available; only back off 50ms when idle.
     Source
-      .tick(Duration.Zero, 100.millis, ())
-      .mapAsync(1) { _ =>
+      .unfoldAsync((after, sequence)) { case (current, nextSequence) =>
         Future {
-          cursor.synchronized {
-            reader.readBatch(subscriptionId, current, batchSize, sourceNodeId, executionId, nextSequence, Some(consumerId)).map { batch =>
-              current = batch.cursor.value.parseJson.asJsObject.fields("sequence").asInstanceOf[JsNumber].value.toLongExact
-              nextSequence += 1L
-              batch
-            }
+          reader.readBatch(subscriptionId, current, batchSize, sourceNodeId, executionId, nextSequence, Some(consumerId)) match {
+            case Some(batch) =>
+              val nextAfter = batch.cursor.value.parseJson.asJsObject.fields("sequence").asInstanceOf[JsNumber].value.toLongExact
+              Some(((nextAfter, nextSequence + 1L), Some(batch)))
+            case None =>
+              Thread.sleep(50L)
+              Some(((current, nextSequence), None))
           }
         }
       }
-      .mapConcat(_.toList)
+      .collect { case Some(batch) => batch }
       .mapMaterializedValue(_ => NotUsed)
   }
 

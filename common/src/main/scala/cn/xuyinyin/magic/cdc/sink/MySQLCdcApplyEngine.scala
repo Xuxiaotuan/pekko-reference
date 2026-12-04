@@ -124,39 +124,80 @@ class MySQLCdcApplyEngine {
         beforeTargetWrite(connection, config, workflowId, batch)
         val result = if (groups.nonEmpty) {
           validateGroupLedger(connection, target.name)
-          val appliedGroups = using(new JdbcStatementScope(connection)) { statements =>
-            var applied = 0
-            plannedGroups.get.foreach { case (group, events) =>
-              val evidence = MySQLCdcGroup.canonical(
-                JsObject(
-                  "identity"    -> batch.cursor.upperBound.parseJson,
-                  "targetTable" -> JsString(target.name),
-                  "group"       -> group.canonicalJson.parseJson))
-              val select = statements.prepare("SELECT evidence FROM pekko_sync_cdc_group_ledger WHERE group_id = ? FOR UPDATE")
-              select.setString(1, group.groupId)
-              val existing = using(select.executeQuery())(rows => Option.when(rows.next())(rows.getString(1)))
-              existing match {
-                case Some(value) =>
-                  if (value != evidence)
-                    throw new CdcExecutionException(
-                      ExecutionFailure(ExecutionFailure.ProtocolConflict, "group-evidence", Some(batch.batchId)),
-                      new IllegalStateException(s"conflicting CDC group evidence: ${group.groupId}"))
-                case None =>
-                  val insert = statements.prepare("INSERT INTO pekko_sync_cdc_group_ledger(group_id,evidence) VALUES (?,?)")
-                  insert.setString(1, group.groupId)
-                  insert.setString(2, evidence)
-                  insert.executeUpdate()
-                  events.foreach(applyEvent(statements, target, _))
-                  applied += 1
-              }
-            }
-            applied
-          } // All statements close before COMMIT; a close failure still rolls this transaction back.
-          try connection.commit()
-          catch {
-            case NonFatal(error) =>
-              throw new CdcExecutionException(ExecutionFailure(ExecutionFailure.CommitUnknown, "target-commit", Some(batch.batchId)), error)
+          val plannedList = plannedGroups.get
+          val expectedByGroup: Vector[(MySQLCdcGroup, String, Vector[PlannedEvent])] = plannedList.map { case (group, events) =>
+            val evidence = MySQLCdcGroup.canonical(
+              JsObject(
+                "identity"    -> batch.cursor.upperBound.parseJson,
+                "targetTable" -> JsString(target.name),
+                "group"       -> group.canonicalJson.parseJson))
+            (group, evidence, events)
           }
+          val existingMap = fetchExistingGroupLedger(connection, expectedByGroup.map(_._1.groupId))
+          val newGroups = Vector.newBuilder[(MySQLCdcGroup, String, Vector[PlannedEvent])]
+          expectedByGroup.foreach { case item @ (group, evidence, _) =>
+            existingMap.get(group.groupId) match {
+              case Some(value) =>
+                if (value != evidence)
+                  throw new CdcExecutionException(
+                    ExecutionFailure(ExecutionFailure.ProtocolConflict, "group-evidence", Some(batch.batchId)),
+                    new IllegalStateException(s"conflicting CDC group evidence: ${group.groupId}"))
+              case None =>
+                newGroups += item
+            }
+          }
+          val toApply = newGroups.result()
+          val appliedGroups =
+            if (toApply.isEmpty) {
+              try connection.commit()
+              catch {
+                case NonFatal(error) =>
+                  throw new CdcExecutionException(ExecutionFailure(ExecutionFailure.CommitUnknown, "target-commit", Some(batch.batchId)), error)
+              }
+              0
+            } else if (config.applyParallelism > 1 && toApply.size >= 16 && toApply.forall(_._3.size == 1)) {
+              // Opt 4: PK-hash bucketed parallel batch write.
+              // Every bucket owns strictly disjoint primary keys and disjoint group_ids,
+              // preserving exact same-PK causal order while parallelizing JDBC executeBatch().
+              connection.commit()
+              val buckets = partitionByPrimaryKeyHash(toApply, target, config.applyParallelism)
+              val bucketFutures = buckets.map { bucket =>
+                Future {
+                  var bucketConn: Connection = null
+                  try {
+                    bucketConn = openConnection(config)
+                    bucketConn.setAutoCommit(false)
+                    using(new JdbcStatementScope(bucketConn)) { statements =>
+                      insertGroupLedgerBatch(statements, bucket)
+                      applyEventsBatched(statements, target, bucket.flatMap(_._3))
+                    }
+                    bucketConn.commit()
+                    bucket.size
+                  } catch {
+                    case NonFatal(err) =>
+                      rollback(bucketConn)
+                      throw err
+                  } finally close(bucketConn)
+                }(blockingEc)
+              }
+              try scala.concurrent.Await.result(Future.sequence(bucketFutures), scala.concurrent.duration.Duration(60, "seconds")).sum
+              catch {
+                case NonFatal(error) =>
+                  throw new CdcExecutionException(ExecutionFailure(ExecutionFailure.CommitUnknown, "target-parallel-commit", Some(batch.batchId)), error)
+              }
+            } else {
+              // Opt 1: Single-transaction JDBC batch ledger insert + batched DML executeBatch().
+              using(new JdbcStatementScope(connection)) { statements =>
+                insertGroupLedgerBatch(statements, toApply)
+                applyEventsBatched(statements, target, toApply.flatMap(_._3))
+              } // All statements close before COMMIT; a close failure still rolls this transaction back.
+              try connection.commit()
+              catch {
+                case NonFatal(error) =>
+                  throw new CdcExecutionException(ExecutionFailure(ExecutionFailure.CommitUnknown, "target-commit", Some(batch.batchId)), error)
+              }
+              toApply.size
+            }
           safeLog(
             onLog,
             s"CDC complete groups covered batchId=${batch.batchId} newGroups=$appliedGroups replayedGroups=${groups.get.size - appliedGroups}")
@@ -187,7 +228,7 @@ class MySQLCdcApplyEngine {
                   }
                 case None =>
                   using(new JdbcStatementScope(connection)) { statements =>
-                    planned.foreach(applyEvent(statements, target, _))
+                    applyEventsBatched(statements, target, planned)
                   }
                   connection.commit()
                   Committed(checkpoint)
@@ -337,23 +378,107 @@ class MySQLCdcApplyEngine {
     }
   }
 
-  private def applyEvent(statements: JdbcStatementScope, target: TargetTable, event: PlannedEvent): Unit = event match {
-    case Upsert(values) =>
-      val columns = values.map(_._1)
-      val nonKey  = columns.filterNot(_.name.equalsIgnoreCase(target.primaryKey.name))
-      val assignments =
-        if (nonKey.nonEmpty) nonKey.map(column => s"${target.quoted(column.name)}=VALUES(${target.quoted(column.name)})")
-        else Vector(s"${target.quoted(target.primaryKey.name)}=VALUES(${target.quoted(target.primaryKey.name)})")
-      val sql = s"INSERT INTO ${target.quoted(target.name)} (${columns.map(c => target.quoted(c.name)).mkString(", ")}) " +
-        s"VALUES (${Vector.fill(columns.size)("?").mkString(", ")}) ON DUPLICATE KEY UPDATE ${assignments.mkString(", ")}"
-      val statement = statements.prepare(sql)
-      values.zipWithIndex.foreach { case ((_, value), index) => set(statement, index + 1, value) }
-      statement.executeUpdate()
-    case Delete(key) =>
-      val sql       = s"DELETE FROM ${target.quoted(target.name)} WHERE ${target.quoted(target.primaryKey.name)} = ?"
-      val statement = statements.prepare(sql)
-      set(statement, 1, key)
-      statement.executeUpdate()
+  private def fetchExistingGroupLedger(connection: Connection, groupIds: Vector[String]): Map[String, String] = {
+    if (groupIds.isEmpty) return Map.empty
+    val result = Map.newBuilder[String, String]
+    groupIds.distinct.grouped(500).foreach { chunk =>
+      val placeholders = chunk.map(_ => "?").mkString(",")
+      val sql          = s"SELECT group_id, evidence FROM pekko_sync_cdc_group_ledger WHERE group_id IN ($placeholders) FOR UPDATE"
+      using(connection.prepareStatement(sql)) { stmt =>
+        chunk.zipWithIndex.foreach { case (gid, idx) => stmt.setString(idx + 1, gid) }
+        using(stmt.executeQuery()) { rows =>
+          while (rows.next()) result += (rows.getString(1) -> rows.getString(2))
+        }
+      }
+    }
+    result.result()
+  }
+
+  private def insertGroupLedgerBatch(
+      statements: JdbcStatementScope,
+      entries: Vector[(MySQLCdcGroup, String, Vector[PlannedEvent])]): Unit = {
+    if (entries.isEmpty) return
+    val insert = statements.prepare("INSERT INTO pekko_sync_cdc_group_ledger(group_id,evidence) VALUES (?,?)")
+    entries.foreach { case (group, evidence, _) =>
+      insert.setString(1, group.groupId)
+      insert.setString(2, evidence)
+      insert.addBatch()
+    }
+    insert.executeBatch()
+    ()
+  }
+
+  private def partitionByPrimaryKeyHash(
+      entries: Vector[(MySQLCdcGroup, String, Vector[PlannedEvent])],
+      target: TargetTable,
+      parallelism: Int): Vector[Vector[(MySQLCdcGroup, String, Vector[PlannedEvent])]] = {
+    val buckets = Array.fill(parallelism)(Vector.newBuilder[(MySQLCdcGroup, String, Vector[PlannedEvent])])
+    entries.foreach { case item @ (_, _, events) =>
+      val keyHash = events.headOption match {
+        case Some(Upsert(values)) =>
+          values.find(_._1.name.equalsIgnoreCase(target.primaryKey.name)).map(_._2.hashCode()).getOrElse(0)
+        case Some(Delete(key)) => key.hashCode()
+        case None              => 0
+      }
+      val idx = Math.floorMod(keyHash, parallelism)
+      buckets(idx) += item
+    }
+    buckets.iterator.map(_.result()).filter(_.nonEmpty).toVector
+  }
+
+  private def upsertSql(target: TargetTable, columns: Vector[TargetColumn]): String = {
+    val nonKey = columns.filterNot(_.name.equalsIgnoreCase(target.primaryKey.name))
+    val assignments =
+      if (nonKey.nonEmpty) nonKey.map(column => s"${target.quoted(column.name)}=VALUES(${target.quoted(column.name)})")
+      else Vector(s"${target.quoted(target.primaryKey.name)}=VALUES(${target.quoted(target.primaryKey.name)})")
+    s"INSERT INTO ${target.quoted(target.name)} (${columns.map(c => target.quoted(c.name)).mkString(", ")}) " +
+      s"VALUES (${Vector.fill(columns.size)("?").mkString(", ")}) ON DUPLICATE KEY UPDATE ${assignments.mkString(", ")}"
+  }
+
+  private def deleteSql(target: TargetTable): String =
+    s"DELETE FROM ${target.quoted(target.name)} WHERE ${target.quoted(target.primaryKey.name)} = ?"
+
+  /**
+   * Batches consecutive identical-SQL Upsert or Delete events via JDBC addBatch()/executeBatch()
+   * while preserving exact causal order whenever Upsert and Delete interleave.
+   */
+  private def applyEventsBatched(statements: JdbcStatementScope, target: TargetTable, events: Vector[PlannedEvent]): Unit = {
+    if (events.isEmpty) return
+    var i = 0
+    val n = events.size
+    while (i < n) {
+      events(i) match {
+        case Upsert(firstCols) =>
+          val sql       = upsertSql(target, firstCols.map(_._1))
+          val statement = statements.prepare(sql)
+          var j         = i
+          var sameSql   = true
+          while (j < n && sameSql && events(j).isInstanceOf[Upsert]) {
+            val u    = events(j).asInstanceOf[Upsert]
+            val uSql = if (j == i) sql else upsertSql(target, u.values.map(_._1))
+            if (uSql != sql) {
+              sameSql = false
+            } else {
+              u.values.zipWithIndex.foreach { case ((_, value), index) => set(statement, index + 1, value) }
+              statement.addBatch()
+              j += 1
+            }
+          }
+          statement.executeBatch()
+          i = j
+        case Delete(_) =>
+          val statement = statements.prepare(deleteSql(target))
+          var j         = i
+          while (j < n && events(j).isInstanceOf[Delete]) {
+            val d = events(j).asInstanceOf[Delete]
+            set(statement, 1, d.key)
+            statement.addBatch()
+            j += 1
+          }
+          statement.executeBatch()
+          i = j
+      }
+    }
   }
 
   private def bindValue(column: TargetColumn, value: JsValue): BoundValue = {
