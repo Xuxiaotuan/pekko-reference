@@ -489,7 +489,7 @@ class SharedMySQLCapture(
       props.setProperty("offset.flush.timeout.ms", "2000")
       props.setProperty("max.queue.size.in.bytes", (16L * 1024 * 1024).toString)
       props.setProperty("schema.history.internal.store.only.captured.databases.ddl", "true")
-      props.setProperty("heartbeat.interval.ms", "1000")
+      props.setProperty("heartbeat.interval.ms", "30000")
       props.setProperty("connect.keep.alive.interval.ms", "5000")
       if (stopping.get()) throw new CaptureAdmissionException("CAPTURE_STOPPING")
       engine = factory.create(props)

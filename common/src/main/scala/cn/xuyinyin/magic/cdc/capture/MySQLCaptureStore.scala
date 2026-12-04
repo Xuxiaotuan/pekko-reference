@@ -877,73 +877,96 @@ final class MySQLCaptureStore(open: () => Connection, val captureId: String, val
   }
 
   /**
-   * Fail-closed logical GC for proven-consumed GROUP frames in `pekko_capture_log`.
+   * Fail-closed per-subscription logical GC for proven-consumed GROUP frames in `pekko_capture_log`.
    *
-   * Never deletes ACK, BARRIER, SCHEMA, PROFILE, or FENCE frames, and never deletes any GROUP
-   * frame at or above the minimum `observed_floor` of registered consumers (or any active
-   * subscription whose consumer has not yet registered). Decrements `used_bytes` atomically
-   * under the reader row lock so `appendBatch` and GC never race.
+   * Never deletes ACK, BARRIER, SCHEMA, PROFILE, or FENCE frames.
+   * For each active subscription with a registered consumer (`observed_floor > 0`), deletes GROUP
+   * frames belonging to that subscription strictly below `observed_floor`; for CANCELED or
+   * CAPTURE_STOPPED subscriptions, reclaims all remaining historical GROUP frames.
+   * Decrements `used_bytes` atomically under the reader row lock so `appendBatch` and GC never race.
    */
   def reclaimConsumedGroups(maxDeleteRows: Int = 5000): (Int, Long, Long) = {
     require(maxDeleteRows > 0 && maxDeleteRows <= 20000, "invalid GC batch size")
     tx { c =>
-      val consumerFloorOpt = rows(
+      val activeFloors = rows(
         c,
-        "SELECT MIN(observed_floor) AS min_floor FROM pekko_capture_consumers_v1 WHERE capture_id=?",
-        captureId).headOption.flatMap(_.get("min_floor")).flatMap(Option(_)).map(_.toLong)
-      consumerFloorOpt match {
-        case None =>
-          val used = rows(c, "SELECT used_bytes FROM pekko_capture_readers WHERE capture_id=?", captureId).headOption
-            .map(_("used_bytes").toLong)
-            .getOrElse(0L)
-          (0, 0L, used)
-        case Some(minConsumerFloor) =>
-          val unconsumedSubFloorOpt = rows(
+        "SELECT s.request_id AS sub_id, MIN(c.observed_floor) AS floor_seq " +
+          "FROM pekko_capture_subscriptions s " +
+          "JOIN pekko_capture_consumers_v1 c ON c.capture_id=s.capture_id AND c.subscription_id=s.request_id " +
+          "WHERE s.capture_id=? AND s.status='CAPTURE_READY' GROUP BY s.request_id",
+        captureId).flatMap { r =>
+        val floor = r("floor_seq").toLong - 1L
+        if (floor > 0L) Some(r("sub_id") -> floor) else None
+      }
+      val stoppedSubs = rows(
+        c,
+        "SELECT request_id AS sub_id FROM pekko_capture_subscriptions WHERE capture_id=? AND status IN ('CANCELED','CAPTURE_STOPPED')",
+        captureId).map(_("sub_id"))
+
+      var remainingBudget = maxDeleteRows
+      val allSeqs         = Vector.newBuilder[Long]
+      var totalFreedBytes = 0L
+
+      activeFloors.foreach { case (subId, safeFloor) =>
+        if (remainingBudget > 0) {
+          val candidates = rows(
             c,
-            "SELECT MIN(b_seq) AS min_b FROM pekko_capture_subscriptions WHERE capture_id=? AND status IN ('B_PENDING','CAPTURE_READY') AND b_seq IS NOT NULL AND request_id NOT IN (SELECT subscription_id FROM pekko_capture_consumers_v1 WHERE capture_id=?)",
+            "SELECT seq, OCTET_LENGTH(payload) + OCTET_LENGTH(COALESCE(resume_json,'')) + 256 AS sz " +
+              "FROM pekko_capture_log WHERE capture_id=? AND subscription_id=? AND kind='GROUP' AND seq<=? ORDER BY seq ASC LIMIT ?",
             captureId,
-            captureId).headOption.flatMap(_.get("min_b")).flatMap(Option(_)).map(_.toLong)
-          val safeFloor = unconsumedSubFloorOpt.fold(minConsumerFloor)(b => math.min(minConsumerFloor, b)) - 1L
-          if (safeFloor <= 0L) {
-            val used = rows(c, "SELECT used_bytes FROM pekko_capture_readers WHERE capture_id=?", captureId).headOption
-              .map(_("used_bytes").toLong)
-              .getOrElse(0L)
-            (0, 0L, used)
-          } else {
-            val candidates = rows(
-              c,
-              "SELECT seq, OCTET_LENGTH(payload) + OCTET_LENGTH(COALESCE(resume_json,'')) + 256 AS sz FROM pekko_capture_log WHERE capture_id=? AND kind='GROUP' AND seq<=? ORDER BY seq ASC LIMIT ?",
-              captureId,
-              safeFloor,
-              maxDeleteRows)
-            if (candidates.isEmpty) {
-              val used = rows(c, "SELECT used_bytes FROM pekko_capture_readers WHERE capture_id=?", captureId).headOption
-                .map(_("used_bytes").toLong)
-                .getOrElse(0L)
-              (0, 0L, used)
-            } else {
-              val seqs       = candidates.map(_("seq").toLong)
-              val freedBytes = candidates.map(_("sz").toLong).sum
-              seqs.grouped(500).foreach { chunk =>
-                val placeholders = chunk.map(_ => "?").mkString(",")
-                val q = c.prepareStatement(
-                  s"DELETE FROM pekko_capture_log WHERE capture_id=? AND kind='GROUP' AND seq IN ($placeholders)")
-                q.setQueryTimeout(30)
-                try {
-                  q.setString(1, captureId)
-                  chunk.zipWithIndex.foreach { case (s, i) => q.setLong(i + 2, s) }
-                  q.executeUpdate()
-                } finally q.close()
-              }
-              update(
-                c,
-                "UPDATE pekko_capture_readers SET used_bytes=GREATEST(0, used_bytes-?) WHERE capture_id=?",
-                freedBytes,
-                captureId)
-              val remainingUsed = rows(c, "SELECT used_bytes FROM pekko_capture_readers WHERE capture_id=?", captureId).head("used_bytes").toLong
-              (seqs.size, freedBytes, remainingUsed)
-            }
+            subId,
+            safeFloor,
+            remainingBudget)
+          candidates.foreach { r =>
+            allSeqs += r("seq").toLong
+            totalFreedBytes += r("sz").toLong
           }
+          remainingBudget -= candidates.size
+        }
+      }
+
+      stoppedSubs.foreach { subId =>
+        if (remainingBudget > 0) {
+          val candidates = rows(
+            c,
+            "SELECT seq, OCTET_LENGTH(payload) + OCTET_LENGTH(COALESCE(resume_json,'')) + 256 AS sz " +
+              "FROM pekko_capture_log WHERE capture_id=? AND subscription_id=? AND kind='GROUP' ORDER BY seq ASC LIMIT ?",
+            captureId,
+            subId,
+            remainingBudget)
+          candidates.foreach { r =>
+            allSeqs += r("seq").toLong
+            totalFreedBytes += r("sz").toLong
+          }
+          remainingBudget -= candidates.size
+        }
+      }
+
+      val seqs = allSeqs.result()
+      if (seqs.isEmpty) {
+        val used = rows(c, "SELECT used_bytes FROM pekko_capture_readers WHERE capture_id=?", captureId).headOption
+          .map(_("used_bytes").toLong)
+          .getOrElse(0L)
+        (0, 0L, used)
+      } else {
+        seqs.grouped(500).foreach { chunk =>
+          val placeholders = chunk.map(_ => "?").mkString(",")
+          val q = c.prepareStatement(
+            s"DELETE FROM pekko_capture_log WHERE capture_id=? AND kind='GROUP' AND seq IN ($placeholders)")
+          q.setQueryTimeout(30)
+          try {
+            q.setString(1, captureId)
+            chunk.zipWithIndex.foreach { case (s, i) => q.setLong(i + 2, s) }
+            q.executeUpdate()
+          } finally q.close()
+        }
+        update(
+          c,
+          "UPDATE pekko_capture_readers SET used_bytes=GREATEST(0, used_bytes-?) WHERE capture_id=?",
+          totalFreedBytes,
+          captureId)
+        val remainingUsed = rows(c, "SELECT used_bytes FROM pekko_capture_readers WHERE capture_id=?", captureId).head("used_bytes").toLong
+        (seqs.size, totalFreedBytes, remainingUsed)
       }
     }
   }
