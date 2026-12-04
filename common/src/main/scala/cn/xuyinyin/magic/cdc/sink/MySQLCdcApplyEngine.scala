@@ -357,9 +357,6 @@ class MySQLCdcApplyEngine {
     }
     columns.foreach { column =>
       requireIdentifier(column.name, "target column")
-      if (IntegralTypes.contains(column.jdbcType) && column.typeName.toUpperCase(Locale.ROOT).contains("UNSIGNED")) {
-        throw new IllegalStateException(s"unsupported target UNSIGNED integral type for ${column.name}: ${column.typeName}")
-      }
       if (!supportedTarget(column)) {
         throw new IllegalStateException(s"unsupported target column type ${column.name}: ${column.typeName}")
       }
@@ -373,27 +370,28 @@ class MySQLCdcApplyEngine {
       }
       builder.result().sortBy(_._1).map(_._2)
     }
-    if (primaryKeys.size != 1) {
-      throw new IllegalStateException("MySQL CDC apply target requires exactly one primary key")
+    if (primaryKeys.isEmpty) {
+      throw new IllegalStateException("MySQL CDC apply target requires at least one primary key")
     }
-    val primaryKey = columns
-      .find(_.name.equalsIgnoreCase(primaryKeys.head))
-      .getOrElse(
-        throw new IllegalStateException("MySQL CDC target primary key metadata is missing")
-      )
+    val resolvedPrimaryKeys = primaryKeys.map { pkName =>
+      columns
+        .find(_.name.equalsIgnoreCase(pkName))
+        .getOrElse(throw new IllegalStateException(s"MySQL CDC target primary key metadata is missing for $pkName"))
+    }
     val quote = Option(metadata.getIdentifierQuoteString)
       .map(_.trim)
       .filter(_.nonEmpty)
       .getOrElse(
         throw new IllegalStateException("JDBC target does not support quoted identifiers")
       )
-    TargetTable(tableName, columns, primaryKey, quote)
+    TargetTable(tableName, columns, resolvedPrimaryKeys, quote)
   }
 
   private def validateCompatibility(identity: StreamIdentity, target: TargetTable): Unit = {
-    if (!target.primaryKey.name.equalsIgnoreCase(identity.primaryKey)) {
+    if (target.primaryKeys.size != identity.primaryKeys.size ||
+      target.primaryKeys.zip(identity.primaryKeys).exists { case (tPk, sPk) => !tPk.name.equalsIgnoreCase(sPk) }) {
       throw new IllegalStateException(
-        s"source primary key ${identity.primaryKey} does not match target primary key ${target.primaryKey.name}"
+        s"source primary keys (${identity.primaryKeys.mkString(",")}) do not match target primary keys (${target.primaryKeys.map(_.name).mkString(",")})"
       )
     }
     val sourceNames = identity.columns.map(_.lowerName).toSet
@@ -423,8 +421,8 @@ class MySQLCdcApplyEngine {
       envelope.source.database != identity.database || envelope.source.table != identity.table) {
       throw new IllegalStateException("CDC envelope source does not match batch stream identity")
     }
-    val keyValue = exactField(envelope.key, identity.primaryKey, "key")
-    val boundKey = bindValue(target.primaryKey, keyValue)
+    val keyValues = identity.primaryKeys.map(pk => pk -> exactField(envelope.key, pk, "key"))
+    val boundKeys = target.primaryKeys.zip(keyValues).map { case (tCol, (_, kv)) => bindValue(tCol, kv) }
     def checkedImage(image: JsObject, path: String): Vector[(TargetColumn, BoundValue)] = {
       val expected = identity.columns.map(_.lowerName).toSet
       val actual   = image.fields.keys.map(_.toLowerCase(Locale.ROOT)).toSet
@@ -437,8 +435,10 @@ class MySQLCdcApplyEngine {
       }
     }
     def requireSameKey(image: JsObject, path: String): Unit = {
-      if (exactField(image, identity.primaryKey, path) != keyValue) {
-        throw new IllegalStateException(s"CDC $path primary key does not match event key")
+      keyValues.foreach { case (pk, kv) =>
+        if (exactField(image, pk, path) != kv) {
+          throw new IllegalStateException(s"CDC $path primary key $pk does not match event key")
+        }
       }
     }
     envelope.op match {
@@ -455,7 +455,7 @@ class MySQLCdcApplyEngine {
       case CdcOperation.Delete =>
         val before = envelope.before.getOrElse(throw new IllegalStateException("CDC delete requires before image"))
         requireSameKey(before, "before")
-        Delete(boundKey)
+        Delete(boundKeys)
     }
   }
 
@@ -497,9 +497,11 @@ class MySQLCdcApplyEngine {
     entries.foreach { case item @ (_, _, events) =>
       val keyHash = events.headOption match {
         case Some(Upsert(values)) =>
-          values.find(_._1.name.equalsIgnoreCase(target.primaryKey.name)).map(_._2.hashCode()).getOrElse(0)
-        case Some(Delete(key)) => key.hashCode()
-        case None              => 0
+          target.primaryKeys.foldLeft(1) { (acc, pkCol) =>
+            31 * acc + values.find(_._1.name.equalsIgnoreCase(pkCol.name)).map(_._2.hashCode()).getOrElse(0)
+          }
+        case Some(Delete(keys)) => keys.hashCode()
+        case None               => 0
       }
       val idx = Math.floorMod(keyHash, parallelism)
       buckets(idx) += item
@@ -508,16 +510,17 @@ class MySQLCdcApplyEngine {
   }
 
   private def upsertSql(target: TargetTable, columns: Vector[TargetColumn]): String = {
-    val nonKey = columns.filterNot(_.name.equalsIgnoreCase(target.primaryKey.name))
+    val pkLower = target.primaryKeys.map(_.lowerName).toSet
+    val nonKey  = columns.filterNot(c => pkLower.contains(c.lowerName))
     val assignments =
       if (nonKey.nonEmpty) nonKey.map(column => s"${target.quoted(column.name)}=VALUES(${target.quoted(column.name)})")
-      else Vector(s"${target.quoted(target.primaryKey.name)}=VALUES(${target.quoted(target.primaryKey.name)})")
+      else Vector(s"${target.quoted(target.primaryKeys.head.name)}=VALUES(${target.quoted(target.primaryKeys.head.name)})")
     s"INSERT INTO ${target.quoted(target.name)} (${columns.map(c => target.quoted(c.name)).mkString(", ")}) " +
       s"VALUES (${Vector.fill(columns.size)("?").mkString(", ")}) ON DUPLICATE KEY UPDATE ${assignments.mkString(", ")}"
   }
 
   private def deleteSql(target: TargetTable): String =
-    s"DELETE FROM ${target.quoted(target.name)} WHERE ${target.quoted(target.primaryKey.name)} = ?"
+    s"DELETE FROM ${target.quoted(target.name)} WHERE ${target.primaryKeys.map(pk => s"${target.quoted(pk.name)} = ?").mkString(" AND ")}"
 
   /**
    * Batches consecutive identical-SQL Upsert or Delete events via JDBC addBatch()/executeBatch()
@@ -552,7 +555,7 @@ class MySQLCdcApplyEngine {
           var j         = i
           while (j < n && events(j).isInstanceOf[Delete]) {
             val d = events(j).asInstanceOf[Delete]
-            set(statement, 1, d.key)
+            d.keys.zipWithIndex.foreach { case (kv, kIdx) => set(statement, kIdx + 1, kv) }
             statement.addBatch()
             j += 1
           }
@@ -573,6 +576,13 @@ class MySQLCdcApplyEngine {
             case JsBoolean(v) => ObjectValue(column.jdbcType, Boolean.box(v))
             case _            => conversion(column)
           }
+        case Types.TINYINT | Types.SMALLINT | Types.INTEGER | Types.BIGINT if column.typeName.toUpperCase(Locale.ROOT).contains("UNSIGNED") =>
+          val bd = value match {
+            case JsNumber(number) if number.isWhole && number >= 0 => number.bigDecimal
+            case JsString(text)                                    => parseDecimal(text, column)
+            case _                                                 => conversion(column)
+          }
+          ObjectValue(Types.NUMERIC, bd)
         case Types.TINYINT =>
           val number = exactLong(value, column)
           if (number < Byte.MinValue || number > Byte.MaxValue) conversion(column)
@@ -827,9 +837,10 @@ class MySQLCdcApplyEngine {
       try json.parseJson.asJsObject.fields
       catch { case NonFatal(_) => throw new IllegalStateException("CDC stream identity is malformed") }
     val grouped = fields.get("version").contains(JsNumber(2))
-    val expected = Set("version", "connectorId", "database", "table", "primaryKey", "columns", "schemaFingerprint") ++
+    val baseExpected = Set("version", "connectorId", "database", "table", "primaryKey", "columns", "schemaFingerprint") ++
       (if (grouped) Set("groupProtocol") else Set.empty[String])
-    if (fields.keySet != expected || (!grouped && fields.get("version") != Some(JsNumber(1)))) {
+    val allowed = baseExpected + "primaryKeys"
+    if (!baseExpected.subsetOf(fields.keySet) || !(fields.keySet subsetOf allowed) || (!grouped && fields.get("version") != Some(JsNumber(1)))) {
       throw new IllegalStateException("CDC stream identity version or fields are invalid")
     }
     def required(name: String): String = fields.get(name) match {
@@ -852,9 +863,6 @@ class MySQLCdcApplyEngine {
               case Some(JsString(value)) if value.nonEmpty => value
               case _                                       => throw new IllegalStateException("CDC stream identity column type name is invalid")
             }
-            if (IntegralTypes.contains(jdbcType) && typeName.toUpperCase(Locale.ROOT).contains("UNSIGNED")) {
-              throw new IllegalStateException(s"unsupported source UNSIGNED integral type for $name: $typeName")
-            }
             SourceColumn(name, jdbcType, typeName)
           case _ => throw new IllegalStateException("CDC stream identity columns are invalid")
         }.toVector
@@ -864,8 +872,19 @@ class MySQLCdcApplyEngine {
       throw new IllegalStateException("CDC stream identity column names are ambiguous")
     }
     val primaryKey = requireIdentifier(required("primaryKey"), "source primary key")
-    if (!columns.exists(_.name.equalsIgnoreCase(primaryKey))) {
-      throw new IllegalStateException("CDC stream identity primary key is not a source column")
+    val primaryKeys = fields.get("primaryKeys") match {
+      case Some(JsArray(elems)) if elems.nonEmpty =>
+        elems.map {
+          case JsString(v) if v.nonEmpty => requireIdentifier(v, "source primary key")
+          case _                         => throw new IllegalStateException("CDC stream identity primaryKeys element is invalid")
+        }.toVector
+      case None => Vector(primaryKey)
+      case _    => throw new IllegalStateException("CDC stream identity primaryKeys is invalid")
+    }
+    primaryKeys.foreach { pk =>
+      if (!columns.exists(_.name.equalsIgnoreCase(pk))) {
+        throw new IllegalStateException(s"CDC stream identity primary key $pk is not a source column")
+      }
     }
     val fingerprint = required("schemaFingerprint")
     if (!fingerprint.matches("[0-9a-f]{64}")) {
@@ -875,7 +894,7 @@ class MySQLCdcApplyEngine {
       required("connectorId"),
       requireIdentifier(required("database"), "source database"),
       requireIdentifier(required("table"), "source table"),
-      primaryKey,
+      primaryKeys,
       columns,
       fingerprint,
       if (grouped) Some(MySQLCdcGroupProtocol.parse(fields("groupProtocol"))) else None
@@ -1008,10 +1027,12 @@ object MySQLCdcApplyEngine {
       connectorId: String,
       database: String,
       table: String,
-      primaryKey: String,
+      primaryKeys: Vector[String],
       columns: Vector[SourceColumn],
       schemaFingerprint: String,
-      groupProtocol: Option[MySQLCdcGroupProtocol])
+      groupProtocol: Option[MySQLCdcGroupProtocol]) {
+    def primaryKey: String = primaryKeys.head
+  }
 
   final private case class TargetColumn(
       name: String,
@@ -1028,8 +1049,9 @@ object MySQLCdcApplyEngine {
   final private case class TargetTable(
       name: String,
       columns: Vector[TargetColumn],
-      primaryKey: TargetColumn,
+      primaryKeys: Vector[TargetColumn],
       quote: String) {
+    def primaryKey: TargetColumn               = primaryKeys.head
     val byLowerName: Map[String, TargetColumn] = columns.map(column => column.lowerName -> column).toMap
     def quoted(identifier: String): String     = s"$quote$identifier$quote"
   }
@@ -1048,7 +1070,7 @@ object MySQLCdcApplyEngine {
 
   final private case class Upsert(values: Vector[(TargetColumn, BoundValue)]) extends PlannedEvent
 
-  final private case class Delete(key: BoundValue)                            extends PlannedEvent
+  final private case class Delete(keys: Vector[BoundValue])                   extends PlannedEvent
 
   final private case class LedgerRecord(
       batchId: String,

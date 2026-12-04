@@ -795,7 +795,7 @@ class SharedMySQLCapture(
         }
         .toVector
       require(BootstrapSchemaCompatibility.columnsCompatible(wanted, actual.result()), "BLOCKED_SCHEMA: JDBC and Reader schema differ")
-      require(expected("primaryKeyColumnNames").asInstanceOf[JsArray].elements.size == 1, "one primary key required")
+      require(expected("primaryKeyColumnNames").asInstanceOf[JsArray].elements.nonEmpty, "at least one primary key required")
       val keys       = c.getMetaData.getPrimaryKeys(source.database, null, table)
       val actualKeys = Vector.newBuilder[(Int, String)]
       try { while (keys.next()) if (keys.getString("TABLE_NAME") == table) actualKeys += keys.getInt("KEY_SEQ") -> keys.getString("COLUMN_NAME") }

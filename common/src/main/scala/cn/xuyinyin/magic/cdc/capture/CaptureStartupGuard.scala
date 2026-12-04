@@ -122,7 +122,14 @@ object CaptureSnapshotMonitor {
       .asScala
       .toVector
       .filter(n => Option(n.getKeyProperty("server")).contains(captureId))
-    def beforeStart(): Unit = require(names.isEmpty, "stale capture metrics namespace")
+    def beforeStart(): Unit = {
+      // Unregister any stale MBeans left behind by a prior shard incarnation in the same JVM
+      // (called only after exclusive MySQL GET_LOCK ownership has already been proven).
+      names.foreach { n =>
+        try server.unregisterMBean(n)
+        catch { case NonFatal(_) => () }
+      }
+    }
     override def streamingConnected: Option[Boolean] = try {
       val streaming = names.filter(n => Option(n.getKeyProperty("context")).contains("streaming"))
       if (streaming.size != 1) None

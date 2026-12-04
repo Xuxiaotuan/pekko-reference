@@ -46,16 +46,17 @@ final class CapturedLogReader(store: MySQLCaptureStore, database: String) {
             .asInstanceOf[JsArray]
             .elements
             .map(c => JsObject(c.asJsObject.fields.filter { case (k, _) => Set("name", "jdbcType", "typeName").contains(k) })))
-        MySQLCdcGroup.canonical(
-          JsObject(
-            "version"           -> JsNumber(2),
-            "connectorId"       -> JsString(store.captureId),
-            "database"          -> JsString(database),
-            "table"             -> JsString(sub.table),
-            "primaryKey"        -> pk.head,
-            "columns"           -> columns,
-            "schemaFingerprint" -> JsString(schemaId),
-            "groupProtocol"     -> MySQLCdcGroupProtocol(id, sub.generation, store.lineage).json))
+        val baseFields = Map[String, JsValue](
+          "version"           -> JsNumber(2),
+          "connectorId"       -> JsString(store.captureId),
+          "database"          -> JsString(database),
+          "table"             -> JsString(sub.table),
+          "primaryKey"        -> pk.head,
+          "columns"           -> columns,
+          "schemaFingerprint" -> JsString(schemaId),
+          "groupProtocol"     -> MySQLCdcGroupProtocol(id, sub.generation, store.lineage).json)
+        val allFields = if (pk.size > 1) baseFields + ("primaryKeys" -> JsArray(pk)) else baseFields
+        MySQLCdcGroup.canonical(JsObject(allFields))
       })
 
   /** Builds a CdcCapturedBatch directly from cluster-pushed groups without querying pekko_capture_log. */
