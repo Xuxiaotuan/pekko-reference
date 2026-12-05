@@ -63,7 +63,7 @@ def id(protocol: MySQLCdcGroupProtocol, e: MySQLCdcEnvelope): String = {
 }
 ```
 
-跨回调的主键配对逻辑位于 `MySQLCdcGroupAssembler`（[`MySQLCdcGroupAssembler.scala:64-94`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/capture/MySQLCdcGroupAssembler.scala)）与 `SharedMySQLCapture` 的 `stagedBuffer` 中：
+跨回调的主键配对逻辑位于 `MySQLCdcGroupAssembler`（[`MySQLCdcGroupAssembler.scala:149-201`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/capture/MySQLCdcGroupAssembler.scala)）与 `SharedMySQLCapture` 的 `stagedBuffer` 中：
 1. 收到普通记录（无 `__debezium.newkey / oldkey` 头）时，直接封装为单成员组 `Vector(("single." + op.code) -> env)`；
 2. 收到带 `__debezium.newkey` 的 `Delete` 时，将其存入槽位 `half = Some(m)`，**此时不把它加入就绪列表 `ready`，该记录所属的回调因 `covered` 未包含该组 ID 而停在 `pending` 队头无法确认**；
 3. 下一条记录到达（哪怕来自下一次 Debezium 回调）时，强制校验 `op == Create`、`d.newKey == m.key`、`m.oldKey == d.key` 以及两条记录的 `sourceOffset / valueSchema` 完全一致，配对组装成 `Vector("pk.d" -> d.envelope, "pk.c" -> m.envelope)` 后清空 `half`，前后两个回调的确认条件才一并满足。
@@ -121,7 +121,7 @@ CREATE TABLE pekko_capture_log (
 解法非常干净——在捕获端落盘时，为每个订阅顺手维护最后一个发出的帧序号，把全局跳号串成**订阅私有的单向链表**：
 
 ```scala
-// SharedMySQLCapture.scala:604-614
+// SharedMySQLCapture.scala:433-440
 batch.zip(appended).foreach { case ((_, onCovered), (_, metaOpt)) =>
   val meta = metaOpt.getOrElse(throw new IllegalArgumentException("group lost its durable route"))
   val prev = lastPushedSeqBySub.getOrElse(meta.subscriptionId, 0L)
@@ -247,14 +247,14 @@ else if (config.applyParallelism > 1 && toApply.size >= 16 && toApply.forall(_._
 
 ### 3.3 顺水推舟的优化：砍掉 80%+ 的状态库 `event_journal` 写入
 
-把目标端 `T` 的同事务账本想明白之后，再看 [`TableCdcGraph.scala:148-183`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/stream/TableCdcGraph.scala) 的流式主循环，就能看懂一个非常划算的设计交换。
+把目标端 `T` 的同事务账本想明白之后，再看 [`TableCdcGraph.scala:157-195`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/stream/TableCdcGraph.scala) 的流式主循环，就能看懂一个非常划算的设计交换。
 
 在没有目标端强账本的系统里，每往目标库写一批，都必须紧接着往状态库的 `event_journal`（`J`）和 `pekko_capture_consumers_v1` 刷一次进度；100 张活跃表每秒各跑 20 批，状态库就要扛每秒 4,000 次小事务写入。
 
 但在我们的协议里，**哪怕 Worker 刚提交完 `T` 的第 101、102、103 批就断电重启，只要 `J` 还指在第 100 批，重启后重新把 101~103 批送进 `MySQLCdcApplyEngine`，目标账本 `existingMap` 查一次 `IN` 就会全部返回 `AlreadyCommitted`，对业务表零副作用**。这意味着 `J` 根本不需要每批都刷！
 
 ```scala
-// TableCdcGraph.scala:156-170
+// TableCdcGraph.scala:167-182
 batchesSinceAck += 1
 val now         = System.currentTimeMillis()
 val isTailBatch = coalesceEvery > 1 && batch.rows.size < math.max(2, activeSettings.batchSize / 4)
@@ -272,7 +272,7 @@ if (!shouldFlush) {
 
 这段逻辑有两个保护阀门，缺一不可：
 1. **`isTailBatch`（尾批立即刷盘）**：上游突发写入时，每批都是满载 128 组，走合并分支省掉状态库写 I/O；一旦突发结束，最后一批不满载的尾批（`< batchSize / 4`）到达，`isTailBatch` 立即为 `true`，当场把进度和消费者水位刷到最新，不会留着尾巴阻碍捕获日志 `L` 的后台回收；
-2. **`rawDone` 收尾刷盘（`TableCdcGraph.scala:178-183`）**：当流因为取消、重平衡或钝化通过 `KillSwitch` 正常停止时，收尾回调检查 `pendingUnflushed.getAndSet(None)`，把最后暂存的一批补刷入库后再宣告流完成。线上实测 5,000 行突发同步共拆成 37 个批次，其中 **30 次状态库 `event_journal` 写入被直接合并省去（削减 81.1%）**。
+2. **`rawDone` 收尾刷盘（`TableCdcGraph.scala:190-195`）**：当流因为取消、重平衡或钝化通过 `KillSwitch` 正常停止时，收尾回调检查 `pendingUnflushed.getAndSet(None)`，把最后暂存的一批补刷入库后再宣告流完成。线上实测 5,000 行突发同步共拆成 37 个批次，其中 **30 次状态库 `event_journal` 写入被直接合并省去（削减 81.1%）**。
 
 ---
 

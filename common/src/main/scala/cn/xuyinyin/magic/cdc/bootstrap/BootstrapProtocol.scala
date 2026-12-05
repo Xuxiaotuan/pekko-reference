@@ -1,7 +1,9 @@
 package cn.xuyinyin.magic.cdc.bootstrap
 
-import cn.xuyinyin.magic.cdc.model.CborSerializable
+import java.nio.charset.StandardCharsets.UTF_8
 import cn.xuyinyin.magic.cdc.model.MySQLCdcGroup
+
+import cn.xuyinyin.magic.cdc.model.CborSerializable
 import spray.json._
 import scala.collection.mutable
 
@@ -38,9 +40,9 @@ final class BootstrapFold(lower: Option[String], upper: String, maxBytes: Long, 
   private def replace(k: BigDecimal, value: Option[JsObject]): Unit = {
     rows
       .remove(k)
-      .foreach(r => bytes -= MySQLCdcGroup.canonical(r).getBytes(java.nio.charset.StandardCharsets.UTF_8).length)
+      .foreach(r => bytes -= MySQLCdcGroup.canonical(r).getBytes(UTF_8).length)
     value.foreach { r =>
-      val n = MySQLCdcGroup.canonical(r).getBytes(java.nio.charset.StandardCharsets.UTF_8).length
+      val n = MySQLCdcGroup.canonical(r).getBytes(UTF_8).length
       require(bytes + n <= maxBytes, "bootstrap window byte budget exhausted")
       rows(k) = r
       bytes += n

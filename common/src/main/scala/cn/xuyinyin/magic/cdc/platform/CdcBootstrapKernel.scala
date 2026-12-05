@@ -1,5 +1,8 @@
 package cn.xuyinyin.magic.cdc.platform
 
+import cn.xuyinyin.magic.cdc.model.ExecutionFailure
+import cn.xuyinyin.magic.cdc.model.MySQLCdcGroup
+
 import cn.xuyinyin.magic.cdc.bootstrap._
 import cn.xuyinyin.magic.cdc.capture._
 import cn.xuyinyin.magic.cdc.stream.{TableCdcGraph, TableCdcGraphRuntime}
@@ -8,7 +11,7 @@ import org.apache.pekko.actor.typed.ActorSystem
 import spray.json._
 
 import java.util.concurrent.{Executors, ThreadFactory}
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 import scala.concurrent.{ExecutionContext, Future}
 
 /**
@@ -30,7 +33,7 @@ final class CdcBootstrapKernel(
   private val graphBlockingExecutor = Executors.newFixedThreadPool(
     math.max(8, settings.limits.snapshotSteps + settings.limits.tailSteps),
     new ThreadFactory {
-      private val seq = new java.util.concurrent.atomic.AtomicInteger(0)
+      private val seq = new AtomicInteger(0)
       def newThread(r: Runnable): Thread = {
         val t = new Thread(r, s"cdc-graph-blocking-${seq.incrementAndGet()}")
         t.setDaemon(true)
@@ -69,9 +72,8 @@ final class CdcBootstrapKernel(
   }
 
   /**
-   * Phase 4: Executes a single non-overlapping snapshot chunk range `(lower, upper]` directly on this
-   * Worker Pod's pooled source/target connections, allowing every Worker Pod in the Pekko Cluster to
-   * share the scan & upsert load of a single large table.
+   * Executes a single disjoint snapshot chunk range `(lower, upper]` directly on this Worker pod's
+   * pooled source and target connections, enabling cluster-wide scan & upsert parallelism.
    */
   def executeSnapshotChunk(
       task: CdcTaskRequest,
@@ -98,7 +100,7 @@ final class CdcBootstrapKernel(
     }
     val elapsedMs = math.max(1L, (System.nanoTime() - t0) / 1000000L)
     CdcMetricsRegistry.recordSnapshotRows(scanned)
-    val digest = cn.xuyinyin.magic.cdc.model.MySQLCdcGroup.hash(s"$windowId|${lower.getOrElse("")}|$upper|$scanned")
+    val digest = MySQLCdcGroup.hash(s"$windowId|${lower.getOrElse("")}|$upper|$scanned")
     logger.info(
       "Distributed snapshot chunk completed on this Worker taskId={} table={} window={} rows={} elapsedMs={}",
       taskId.take(12),
@@ -192,8 +194,8 @@ final class CdcBootstrapKernel(
           val reason = current.failure.getOrElse(s"bootstrap ended in phase=${current.phase}")
           val detail = lastErrorSummary.getOrElse(reason)
           val richCode =
-            if (reason == cn.xuyinyin.magic.cdc.model.ExecutionFailure.Unclassified)
-              cn.xuyinyin.magic.cdc.model.ExecutionFailure.classifyMessage(detail)
+            if (reason == ExecutionFailure.Unclassified)
+              ExecutionFailure.classifyMessage(detail)
             else reason
           logger.warn(
             "Bootstrap halted taskId={} table={} phase={} code={} detail={}",

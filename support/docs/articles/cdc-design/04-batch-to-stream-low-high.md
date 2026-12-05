@@ -61,7 +61,7 @@ C2> SELECT id FROM t WHERE id > 'ord-100' ORDER BY id LIMIT 1;
 
 看结果：**`'ord-050'` 被彻底漏掉了**——对连接 `C1` 来说它提交得太晚（不可见），对连接 `C2` 来说它的键值又太小（被 `id > 'ord-100'` 过滤掉了）。
 
-这也正是 [`BootstrapSnapshot.scala:6`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/bootstrap/BootstrapSnapshot.scala) 文件头第一句注释写明 `One read view per window. Page offsets are never resumed in a replacement transaction` 的原因：**跨连接的两个 RR 读视图之间没有任何可拼接性；要想不漏掉 `'ord-050'`，唯一的办法是在 `t0` 之前就先在 Binlog 流里钉死订阅起点围栏 `B`，确保 `B1` 在 `t1` 的插入一定被捕获进持久日志 `L`，等快照扫完后再从 `B` 回放补齐。**
+这也正是 [`BootstrapSnapshot.scala:10`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/bootstrap/BootstrapSnapshot.scala) 文件头第一句注释写明 `One read view per window. Page offsets are never resumed in a replacement transaction` 的原因：**跨连接的两个 RR 读视图之间没有任何可拼接性；要想不漏掉 `'ord-050'`，唯一的办法是在 `t0` 之前就先在 Binlog 流里钉死订阅起点围栏 `B`，确保 `B1` 在 `t1` 的插入一定被捕获进持久日志 `L`，等快照扫完后再从 `B` 回放补齐。**
 
 ---
 
@@ -69,7 +69,7 @@ C2> SELECT id FROM t WHERE id > 'ord-100' ORDER BY id LIMIT 1;
 
 ### 2.1 前置校验与联合主键行构造器切片（`BootstrapSnapshot`）
 
-进入扫描前，`BootstrapSnapshot.validate`（[`BootstrapSnapshot.scala:37-65`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/bootstrap/BootstrapSnapshot.scala)）先连源库做一轮硬性体检：
+进入扫描前，`BootstrapSnapshot.validate`（[`BootstrapSnapshot.scala:41-79`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/bootstrap/BootstrapSnapshot.scala)）先连源库做一轮硬性体检：
 
 ```scala
 val f = one(query(c, "SELECT @@binlog_format AS f,@@binlog_row_image AS r,@@binlog_order_commits AS o"), ...)
@@ -80,10 +80,10 @@ require(f("f") == "ROW" && f("r") == "FULL" && f("o") == "1", "unsupported boots
 
 接着是主键切片边界的构造。真实业务表经常使用多列联合主键（例如 `(tenant_id, order_no)`）或 `BIGINT UNSIGNED`（值域上限 $2^{64}-1$，超出 Java `Long.MAX_VALUE`）。如果把双列主键边界写成 `WHERE tenant_id > ? AND order_no > ?`，会直接漏掉同一 `tenant_id` 下 `order_no` 更大的所有行。
 
-`BootstrapSnapshot`（`BootstrapSnapshot.scala:17-35, 76-80`）配合 `BootstrapRowCodec`（内部以 `BigInteger` 处理无符号 64 位整数）直接使用 SQL 标准行构造器（Row Constructor）：
+`BootstrapSnapshot`（`BootstrapSnapshot.scala:21-39, 91-96`）配合 `BootstrapRowCodec`（内部以 `BigInteger` 处理无符号 64 位整数）直接使用 SQL 标准行构造器（Row Constructor）：
 
 ```scala
-// BootstrapSnapshot.scala:17-35
+// BootstrapSnapshot.scala:21-39
 private val keyColsSql  = codec.primaryKeyColumns.map(k => s"`$k`").mkString(",")
 private val keyTupleSql = if (codec.isCompositeKey) s"($keyColsSql)" else keyColsSql
 
@@ -107,7 +107,7 @@ ORDER BY `tenant_id`,`order_no` LIMIT ?
 
 自 MySQL 5.7.3 优化器引入 Row Constructor Range Optimization 起，上述行构造器比较在语义上等价于展开后的字典序谓词 `(tenant_id > ?) OR (tenant_id = ? AND order_no > ?)`，且优化器可直接下推至聚簇索引 B+Tree 做精准的 `range` 扫描，避免深分页 `OFFSET` 扫盘。
 
-更重要的是每个切片连接都在 `finally` 块里立即执行 `c.rollback()` 关闭只读事务（`BootstrapSnapshot.scala:128, 175`）：哪怕整张表要扫半小时，源库 InnoDB 在任意时刻看到的都只是持续几百毫秒到几秒的短平快 ReadView，History List 长度不会失控膨胀。
+更重要的是每个切片连接都在 `finally` 块里立即执行 `c.rollback()` 关闭只读事务（`BootstrapSnapshot.scala:154, 208`）：哪怕整张表要扫半小时，源库 InnoDB 在任意时刻看到的都只是持续几百毫秒到几秒的短平快 ReadView，History List 长度不会失控膨胀。
 
 ### 2.2 路径一：逐窗 `LOW / HIGH` 内存折叠与页级封存（`fast-snapshot = false`）
 
@@ -128,10 +128,10 @@ ORDER BY `tenant_id`,`order_no` LIMIT ?
 
 面对几十万到上千万行的大表，我们更关心怎么把集群里所有 Worker Pod 的网卡和连接池全用起来。
 
-打开 `fast-snapshot = true` 后，`BootstrapSnapshotStrategy.executeFastParallel`（[`BootstrapSnapshotStrategy.scala:20-118`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/bootstrap/BootstrapSnapshotStrategy.scala)）彻底省掉了每个窗口前后的 `LOW / HIGH` 围栏和中间 Spool 表，交给 `SnapshotChunkWorker.executeAcrossCluster`（[`SnapshotChunkWorker.scala:79-170`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/stream/SnapshotChunkWorker.scala)）执行跨节点扇出：
+打开 `fast-snapshot = true` 后，`BootstrapSnapshotStrategy.executeFastParallel`（[`BootstrapSnapshotStrategy.scala:20-118`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/bootstrap/BootstrapSnapshotStrategy.scala)）彻底省掉了每个窗口前后的 `LOW / HIGH` 围栏和中间 Spool 表，交给 `SnapshotChunkWorker.executeAcrossCluster`（[`SnapshotChunkWorker.scala:82-161`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/stream/SnapshotChunkWorker.scala)）执行跨节点扇出：
 
 ```scala
-// SnapshotChunkWorker.scala:103-156（核心调度逻辑）
+// SnapshotChunkWorker.scala:108-155（核心调度逻辑）
 val effectiveParallelism = math.max(1, math.min(clusterParallelism, 32))
 ...
 def executeRangeWithFailover(range: ChunkRange, attempt: Int, pool: Vector[ActorRef[Command]]) = {

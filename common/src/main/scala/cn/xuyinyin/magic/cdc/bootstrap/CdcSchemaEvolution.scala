@@ -1,5 +1,7 @@
 package cn.xuyinyin.magic.cdc.bootstrap
 
+import java.util.Locale
+
 import cn.xuyinyin.magic.cdc.bootstrap.BootstrapJdbc
 import spray.json._
 
@@ -225,7 +227,7 @@ final class CdcSchemaEvolutionExecutor(open: () => Connection) {
   import jdbc._
 
   def initialize(): Unit = connection { c =>
-    val mysql  = c.getMetaData.getDatabaseProductName.toLowerCase(java.util.Locale.ROOT).contains("mysql")
+    val mysql  = c.getMetaData.getDatabaseProductName.toLowerCase(Locale.ROOT).contains("mysql")
     val suffix = if (mysql) " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin" else ""
     update(
       c,
@@ -268,8 +270,8 @@ final class CdcSchemaEvolutionExecutor(open: () => Connection) {
         val existingCols = existingColumnNames(c, plan.tableName)
         plan.changes.zip(plan.ddlStatements).foreach { case (change, ddl) =>
           val skip = change match {
-            case SchemaChange.AddColumn(col)  => existingCols.contains(col.name.toLowerCase(java.util.Locale.ROOT))
-            case SchemaChange.DropColumn(col) => !existingCols.contains(col.name.toLowerCase(java.util.Locale.ROOT))
+            case SchemaChange.AddColumn(col)  => existingCols.contains(col.name.toLowerCase(Locale.ROOT))
+            case SchemaChange.DropColumn(col) => !existingCols.contains(col.name.toLowerCase(Locale.ROOT))
             case _                            => false
           }
           if (!skip) {
@@ -317,7 +319,7 @@ final class CdcSchemaEvolutionExecutor(open: () => Connection) {
     try {
       while (rs.next()) {
         if (rs.getString("TABLE_NAME").equalsIgnoreCase(tableName))
-          out += rs.getString("COLUMN_NAME").toLowerCase(java.util.Locale.ROOT)
+          out += rs.getString("COLUMN_NAME").toLowerCase(Locale.ROOT)
       }
       out.result()
     } finally rs.close()

@@ -1,5 +1,7 @@
 package cn.xuyinyin.magic.cdc.platform
 
+import scala.util.control.NonFatal
+
 import cn.xuyinyin.magic.cdc.capture.{
   CaptureReleaseEvidence,
   CaptureResourceObserver,
@@ -10,11 +12,10 @@ import cn.xuyinyin.magic.cdc.capture.{
 import org.apache.pekko.actor.typed.ActorSystem
 import spray.json._
 
-import java.util.concurrent.{Executors, ThreadFactory, TimeUnit}
+import java.util.concurrent.{Executors, RejectedExecutionException, ThreadFactory, TimeUnit}
 import java.util.concurrent.atomic.AtomicBoolean
 import scala.collection.mutable
 import scala.concurrent.Future
-import scala.util.control.NonFatal
 
 /**
  * Owns capture domain lifecycle: Reader initialization, periodic health/evidence
@@ -168,7 +169,7 @@ final private[cdc] class CdcCaptureRegistry(
           0L,
           250L,
           TimeUnit.MILLISECONDS)
-      catch { case _: java.util.concurrent.RejectedExecutionException if stopping.get() => () }
+      catch { case _: RejectedExecutionException if stopping.get() => () }
   }
 
   private def refreshCaptures(): Unit = {

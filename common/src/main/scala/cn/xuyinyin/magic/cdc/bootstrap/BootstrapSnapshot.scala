@@ -1,5 +1,9 @@
 package cn.xuyinyin.magic.cdc.bootstrap
 
+import java.util.Locale
+import java.nio.charset.StandardCharsets.UTF_8
+import cn.xuyinyin.magic.cdc.model.MySQLCdcGroup
+
 import java.sql.Connection
 import spray.json._
 
@@ -129,9 +133,9 @@ final class BootstrapSnapshot(
           b.result()
         }
         total += rows.size
-        bytes += cn.xuyinyin.magic.cdc.model.MySQLCdcGroup
+        bytes += MySQLCdcGroup
           .canonical(JsArray(rows))
-          .getBytes(java.nio.charset.StandardCharsets.UTF_8)
+          .getBytes(UTF_8)
           .length
         require(total <= maxRows && bytes <= maxBytes, "bootstrap source window capacity exceeded")
         store.rawPage(window, index, rows)
@@ -167,7 +171,7 @@ final class BootstrapSnapshot(
     c.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ)
     c.setReadOnly(true)
     c.setAutoCommit(false)
-    if (c.getMetaData.getDatabaseProductName.toLowerCase(java.util.Locale.ROOT).contains("mysql")) {
+    if (c.getMetaData.getDatabaseProductName.toLowerCase(Locale.ROOT).contains("mysql")) {
       val q = c.createStatement()
       try q.execute("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
       finally q.close()

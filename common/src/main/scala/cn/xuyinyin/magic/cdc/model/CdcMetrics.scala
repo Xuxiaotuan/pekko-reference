@@ -1,8 +1,9 @@
 package cn.xuyinyin.magic.cdc.model
 
+import java.util.concurrent.ConcurrentHashMap
+
 import spray.json._
 
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 import scala.jdk.CollectionConverters._
 
@@ -92,7 +93,7 @@ object CdcMetrics {
     sb.append(s"""cdc_batches_received_total{source="log_poll"} ${logPollBatchesTotal.get()}\n""")
 
     sb.append(
-      "# HELP cdc_journal_writes_coalesced_total State DB journal transactions saved by V4-6 batch coalescing.\n")
+      "# HELP cdc_journal_writes_coalesced_total State DB journal transactions saved by tail-aware batch coalescing.\n")
     sb.append("# TYPE cdc_journal_writes_coalesced_total counter\n")
     sb.append(s"cdc_journal_writes_coalesced_total ${journalCoalescedSaved.get()}\n")
 

@@ -1,13 +1,15 @@
 package cn.xuyinyin.magic.cdc.platform
 
 import java.sql.Connection
+import java.util.Locale
+import scala.collection.mutable
 
 /**
- * V4-7: Explicit, allowlist-guarded cleanup of retired pre-V4 experimental metadata tables.
+ * Allowlist-guarded reclaimer for retired legacy metadata tables.
  *
- * Only drops known retired internal control/GC prototype tables that are no longer referenced by the
- * V4 production runtime — never touches active V4 tables, Debezium offset/history tables, Pekko
- * Persistence `event_journal`/`snapshot`, `pekko_sync_cdc_group_ledger`, or any user/target tables.
+ * Drops only known retired prototype tables that are no longer referenced by the runtime;
+ * never touches active control/capture tables, Debezium offset/history tables, Pekko Persistence
+ * `event_journal`/`snapshot`, `pekko_sync_cdc_group_ledger`, or user business tables.
  */
 object CdcLegacySchemaReclaimer {
 
@@ -58,14 +60,17 @@ object CdcLegacySchemaReclaimer {
   def reclaimRetiredTables(open: () => Connection): Vector[String] = {
     val c = open()
     try {
-      val existing = scala.collection.mutable.Set.empty[String]
+      val existing = mutable.Set.empty[String]
       val rs       = c.getMetaData.getTables(c.getCatalog, null, "%", Array("TABLE"))
-      try while (rs.next()) existing += rs.getString("TABLE_NAME").toLowerCase(java.util.Locale.ROOT)
-      finally rs.close()
+      try {
+        while (rs.next()) {
+          existing += rs.getString("TABLE_NAME").toLowerCase(Locale.ROOT)
+        }
+      } finally rs.close()
 
       val dropped = Vector.newBuilder[String]
       RetiredLegacyTables.foreach { tbl =>
-        if (existing.contains(tbl.toLowerCase(java.util.Locale.ROOT))) {
+        if (existing.contains(tbl.toLowerCase(Locale.ROOT))) {
           val stmt = c.createStatement()
           try {
             stmt.executeUpdate(s"DROP TABLE IF EXISTS `$tbl`")

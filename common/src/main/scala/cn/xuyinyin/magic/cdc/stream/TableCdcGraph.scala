@@ -17,7 +17,8 @@ import org.apache.pekko.stream.{KillSwitches, Materializer, UniqueKillSwitch}
 import org.apache.pekko.stream.scaladsl.{Keep, Sink}
 import scala.concurrent.{ExecutionContext, Future}
 import scala.util.{Failure, Success}
-import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
+import org.slf4j.LoggerFactory
 import spray.json._
 
 /**
@@ -91,8 +92,9 @@ final class TableCdcGraph(
   )(implicit materializer: Materializer,
     ec: ExecutionContext) {
   require(settings.consumerId.matches("[a-f0-9]{64}"))
-  private val logger     = org.slf4j.LoggerFactory.getLogger(getClass)
-  private val closedOnce = new java.util.concurrent.atomic.AtomicBoolean(false)
+
+  private val logger     = LoggerFactory.getLogger(getClass)
+  private val closedOnce = new AtomicBoolean(false)
 
   private def runOnClosedOnce(): Unit =
     if (closedOnce.compareAndSet(false, true)) {
@@ -168,8 +170,8 @@ final class TableCdcGraph(
             val shouldFlush =
               coalesceEvery <= 1 || isTailBatch || batchesSinceAck >= coalesceEvery || (now - lastAckFlushMs) >= 500L
             if (!shouldFlush) {
-              // V4-6: Target DML + `pekko_sync_cdc_group_ledger` are already atomically committed (`T`);
-              // coalesce `event_journal` (`J`) + `consumers_v1` writes under heavy burst load, cutting State DB write TPS by ~85%+!
+              // Target DML and group ledger (`T`) are already atomically committed; coalescing `event_journal` (`J`)
+              // and `consumers_v1` ACK writes under burst load cuts State DB write amplification while preserving safety.
               pendingUnflushed.set(Some((batch, checkpoint)))
               CdcMetrics.recordJournalWriteCoalesced()
               Future.successful(Done)
@@ -234,11 +236,7 @@ final class BootstrapJournalTableGraph(
       .update { state =>
         state.copy(
           batchSequence = checkpoint.batchSequence,
-          deltaAfter = checkpoint.cursor.value.parseJson.asJsObject
-            .fields("sequence")
-            .asInstanceOf[spray.json.JsNumber]
-            .value
-            .toLongExact)
+          deltaAfter = checkpoint.cursor.value.parseJson.asJsObject.long("sequence"))
       }
       .flatMap { _ =>
         journal.persistedProgress().map { receipt =>

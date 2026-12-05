@@ -1,12 +1,13 @@
 package cn.xuyinyin.magic.cdc.platform
 
+import java.util.concurrent.ConcurrentHashMap
+import scala.util.control.NonFatal
+
 import com.zaxxer.hikari.{HikariConfig, HikariDataSource}
 
 import java.sql.Connection
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import scala.jdk.CollectionConverters._
-import scala.util.control.NonFatal
 
 final case class CdcPoolSettings(
     maxPoolSize: Int = 8,

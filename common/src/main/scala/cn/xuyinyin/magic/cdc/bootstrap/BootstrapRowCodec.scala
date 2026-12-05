@@ -1,6 +1,8 @@
 package cn.xuyinyin.magic.cdc.bootstrap
 
+import java.util.Locale
 import cn.xuyinyin.magic.cdc.model.MySQLCdcGroup
+
 import java.sql.{Date, PreparedStatement, ResultSet, Time, Timestamp, Types}
 import java.time.{Instant, LocalDate, LocalDateTime, LocalTime}
 import java.util.Base64
@@ -30,7 +32,7 @@ final class BootstrapRowCodec(val schema: String) {
   private val typeNamesByCol: Map[String, String] = descriptors.map { c =>
     val f  = c.fields
     val n  = f("name").asInstanceOf[JsString].value
-    val tn = f.get("typeName").collect { case JsString(v) => v.toUpperCase(java.util.Locale.ROOT) }.getOrElse("")
+    val tn = f.get("typeName").collect { case JsString(v) => v.toUpperCase(Locale.ROOT) }.getOrElse("")
     n -> tn
   }.toMap
 
@@ -148,10 +150,10 @@ final class BootstrapRowCodec(val schema: String) {
           .foreach(x => require(x.toString == value, "bootstrap column " + field + " differs"))
       f.get("optional").foreach(v => require(v == JsBoolean(a("nullable") == "YES"), "bootstrap nullability differs"))
       require(
-        !a("extra_value").toUpperCase(java.util.Locale.ROOT).contains("GENERATED"),
+        !a("extra_value").toUpperCase(Locale.ROOT).contains("GENERATED"),
         "bootstrap unsupported generated physical column")
-      val sealedUnsigned = f.get("typeName").exists(_.toString.toUpperCase(java.util.Locale.ROOT).contains("UNSIGNED"))
-      val actualUnsigned = a("type_value").toUpperCase(java.util.Locale.ROOT).contains("UNSIGNED")
+      val sealedUnsigned = f.get("typeName").exists(_.toString.toUpperCase(Locale.ROOT).contains("UNSIGNED"))
+      val actualUnsigned = a("type_value").toUpperCase(Locale.ROOT).contains("UNSIGNED")
       if (f.contains("typeName")) {
         require(sealedUnsigned == actualUnsigned, "bootstrap column unsigned attribute differs")
       }
@@ -165,18 +167,17 @@ final class BootstrapRowCodec(val schema: String) {
         matches("length", a("precision_value")); matches("scale", a("scale_value"))
       }
       if (t == Types.TIMESTAMP || t == Types.TIMESTAMP_WITH_TIMEZONE) {
-        val physicalBase = a("type_value").takeWhile(_ != '(').toLowerCase(java.util.Locale.ROOT)
-        f.get("typeName").collect { case JsString(tn) => tn.toLowerCase(java.util.Locale.ROOT) }.foreach {
-          expectedBase =>
-            if (expectedBase.startsWith("datetime"))
-              require(physicalBase == "datetime", "bootstrap DATETIME/TIMESTAMP physical mismatch")
-            else if (expectedBase.startsWith("timestamp"))
-              require(physicalBase == "timestamp", "bootstrap TIMESTAMP/DATETIME physical mismatch")
+        val physicalBase = a("type_value").takeWhile(_ != '(').toLowerCase(Locale.ROOT)
+        f.get("typeName").collect { case JsString(tn) => tn.toLowerCase(Locale.ROOT) }.foreach { expectedBase =>
+          if (expectedBase.startsWith("datetime"))
+            require(physicalBase == "datetime", "bootstrap DATETIME/TIMESTAMP physical mismatch")
+          else if (expectedBase.startsWith("timestamp"))
+            require(physicalBase == "timestamp", "bootstrap TIMESTAMP/DATETIME physical mismatch")
         }
         matches("length", a("temporal_precision"))
       }
       if (t == Types.BIT)
-        require(a("type_value").toLowerCase(java.util.Locale.ROOT).startsWith("bit"), "bootstrap invalid BIT column")
+        require(a("type_value").toLowerCase(Locale.ROOT).startsWith("bit"), "bootstrap invalid BIT column")
     }
   }
 

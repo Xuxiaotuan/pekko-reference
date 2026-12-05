@@ -1,6 +1,8 @@
 package cn.xuyinyin.magic.cdc.bootstrap
 
+import java.util.Locale
 import cn.xuyinyin.magic.cdc.model.MySQLCdcGroup
+
 import spray.json._
 
 import java.sql.Types
@@ -15,7 +17,7 @@ final case class CdcColumnSpec(
     charsetName: Option[String] = None,
     defaultValue: Option[String] = None,
     generated: Boolean = false) {
-  def isUnsigned: Boolean = typeName.toUpperCase(java.util.Locale.ROOT).contains("UNSIGNED")
+  def isUnsigned: Boolean = typeName.toUpperCase(Locale.ROOT).contains("UNSIGNED")
 }
 
 final case class CdcTableSchema(
@@ -88,7 +90,7 @@ object CdcTableSchema {
       val len = col.length.getOrElse(1)
       s"CHAR($len)"
     case Types.LONGVARCHAR =>
-      val upper = col.typeName.toUpperCase(java.util.Locale.ROOT)
+      val upper = col.typeName.toUpperCase(Locale.ROOT)
       if (Set("TINYTEXT", "TEXT", "MEDIUMTEXT", "LONGTEXT").contains(upper)) upper else "TEXT"
     case Types.DECIMAL | Types.NUMERIC =>
       val p = col.length.getOrElse(18)

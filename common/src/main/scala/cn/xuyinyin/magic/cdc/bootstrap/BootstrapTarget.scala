@@ -1,6 +1,7 @@
 package cn.xuyinyin.magic.cdc.bootstrap
 
 import cn.xuyinyin.magic.cdc.model.MySQLCdcGroup
+
 import java.sql.Connection
 import spray.json._
 

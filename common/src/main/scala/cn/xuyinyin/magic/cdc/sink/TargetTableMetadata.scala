@@ -1,11 +1,12 @@
 package cn.xuyinyin.magic.cdc.sink
 
+import scala.util.control.NonFatal
+
 import cn.xuyinyin.magic.cdc.model.{MySQLCdcGroupProtocol, SnapshotBoundary, SourceBatch}
 import spray.json._
 
 import java.sql.{Connection, DatabaseMetaData, ResultSet, Types}
 import java.util.Locale
-import scala.util.control.NonFatal
 
 final private[sink] case class SourceColumn(name: String, jdbcType: Int, typeName: String) {
   val lowerName: String = name.toLowerCase(Locale.ROOT)

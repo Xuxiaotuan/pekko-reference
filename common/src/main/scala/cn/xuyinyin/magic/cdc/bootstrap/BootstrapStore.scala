@@ -1,6 +1,9 @@
 package cn.xuyinyin.magic.cdc.bootstrap
 
+import java.util.Locale
+import java.nio.charset.StandardCharsets.UTF_8
 import cn.xuyinyin.magic.cdc.model.MySQLCdcGroup
+
 import java.sql.Connection
 import spray.json._
 
@@ -146,7 +149,7 @@ final class BootstrapStore(open: () => Connection, val id: String, maxBytes: Lon
              r("character_maximum_length") != null && r("character_maximum_length").toLong == x.length && r(
                "character_set_name") == "utf8mb4" && r("collation_name") == "utf8mb4_bin"
            else
-             r("column_type") != null && !r("column_type").toLowerCase(java.util.Locale.ROOT).contains("unsigned")) &&
+             r("column_type") != null && !r("column_type").toLowerCase(Locale.ROOT).contains("unsigned")) &&
           r("is_nullable") == (if (x.nullable) "YES" else "NO") && Option(r("extra")).forall(_.isEmpty)
         },
         "bootstrap material schema conflict: " + table)
@@ -181,7 +184,7 @@ final class BootstrapStore(open: () => Connection, val id: String, maxBytes: Lon
   }
 
   private def reserve(c: Connection, payload: String): Unit = {
-    val bytes = payload.getBytes(java.nio.charset.StandardCharsets.UTF_8).length.toLong + 256
+    val bytes = payload.getBytes(UTF_8).length.toLong + 256
     val used =
       query(c, "SELECT used_bytes FROM pekko_bootstrap_storage WHERE bootstrap_id=?", id).head("used_bytes").toLong
     require(used + bytes <= maxBytes, "bootstrap spool capacity exhausted")

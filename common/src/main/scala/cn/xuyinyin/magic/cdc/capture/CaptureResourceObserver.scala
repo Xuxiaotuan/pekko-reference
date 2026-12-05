@@ -1,5 +1,7 @@
 package cn.xuyinyin.magic.cdc.capture
 
+import java.util.Locale
+
 import java.sql.Connection
 import java.util.UUID
 
@@ -54,8 +56,8 @@ object CaptureResourceObserver {
         require(
           grants.exists { g =>
             val global =
-              g.takeWhile(_ != '\n').toUpperCase(java.util.Locale.ROOT).split(" ON \\*\\.\\* ").headOption.getOrElse("")
-            g.toUpperCase(java.util.Locale.ROOT).contains(" ON *.* ") &&
+              g.takeWhile(_ != '\n').toUpperCase(Locale.ROOT).split(" ON \\*\\.\\* ").headOption.getOrElse("")
+            g.toUpperCase(Locale.ROOT).contains(" ON *.* ") &&
             (global.contains("ALL PRIVILEGES") || global.stripPrefix("GRANT ").split(",").exists(_.trim == "PROCESS"))
           },
           "observer requires directly granted global PROCESS visibility")

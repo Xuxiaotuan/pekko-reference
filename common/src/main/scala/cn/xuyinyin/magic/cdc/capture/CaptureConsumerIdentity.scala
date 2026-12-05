@@ -1,6 +1,7 @@
 package cn.xuyinyin.magic.cdc.capture
 
 import cn.xuyinyin.magic.cdc.model.MySQLCdcGroup
+
 import spray.json._
 
 private[magic] object CaptureConsumerIdentity {

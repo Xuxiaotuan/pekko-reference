@@ -1,5 +1,10 @@
 package cn.xuyinyin.magic.cdc.capture
 
+import java.util.Locale
+import scala.util.control.NonFatal
+import cn.xuyinyin.magic.cdc.model.CdcExecutionException
+import cn.xuyinyin.magic.cdc.model.ExecutionFailure
+
 import ch.qos.logback.classic.turbo.TurboFilter
 import ch.qos.logback.classic.{Level, Logger, LoggerContext}
 import ch.qos.logback.core.spi.FilterReply
@@ -16,7 +21,6 @@ import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong, At
 import java.util.concurrent.{CountDownLatch, Executors, ThreadFactory, TimeUnit}
 import scala.concurrent.{Future, Promise}
 import scala.jdk.CollectionConverters._
-import scala.util.control.NonFatal
 
 trait DebeziumBatchConsumer {
   def handleBatch(records: Vector[SourceRecord], commitHandle: CdcBatchCommitHandle): Unit
@@ -113,7 +117,7 @@ private[magic] object RealDebeziumEngineAccess {
       .stringPropertyNames()
       .asScala
       .toVector
-      .filter(_.toLowerCase(java.util.Locale.ROOT).contains("password"))
+      .filter(_.toLowerCase(Locale.ROOT).contains("password"))
       .flatMap(key => Option(properties.getProperty(key)))
       .filter(_.nonEmpty)
       .distinct
@@ -160,8 +164,8 @@ private[magic] object RealDebeziumEngineAccess {
 
   def safeFailure(error: Throwable): IllegalStateException = {
     val kind = Option(error).map(_.getClass.getSimpleName).filter(_.nonEmpty).getOrElse("unknown")
-    new cn.xuyinyin.magic.cdc.model.CdcExecutionException(
-      cn.xuyinyin.magic.cdc.model.ExecutionFailure.from(error, "source"),
+    new CdcExecutionException(
+      ExecutionFailure.from(error, "source"),
       new IllegalStateException(s"Debezium engine terminated exceptionally ($kind)"))
   }
 
@@ -175,7 +179,7 @@ private[magic] object RealDebeziumEngineAccess {
 
   def isStartingTasksFailure(error: Throwable): Boolean =
     error.isInstanceOf[IllegalStateException] &&
-      Option(error.getMessage).exists(_.toLowerCase(java.util.Locale.ROOT).contains("tasks are starting"))
+      Option(error.getMessage).exists(_.toLowerCase(Locale.ROOT).contains("tasks are starting"))
 }
 
 final class RealDebeziumEngineAccess private[magic] (

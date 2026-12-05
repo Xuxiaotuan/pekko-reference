@@ -1,10 +1,11 @@
 package cn.xuyinyin.magic.cdc.capture
 
+import scala.util.control.NonFatal
+
 import java.util.UUID
 import java.util.concurrent.{Executors, SynchronousQueue, ThreadFactory, ThreadPoolExecutor, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong}
 import scala.concurrent.{Future, Promise}
-import scala.util.control.NonFatal
 
 final case class CaptureCloseBudget(localMillis: Long = 5000, serverMillis: Long = 5000) {
   require(localMillis > 0 && serverMillis > 0 && localMillis + serverMillis <= 60000)

@@ -1,5 +1,7 @@
 package cn.xuyinyin.magic.cdc.bootstrap
 
+import scala.util.control.NonFatal
+
 import cn.xuyinyin.magic.cdc.model.{CdcExecutionException, ExecutionFailure}
 import cn.xuyinyin.magic.cdc.model.CborSerializable
 import org.apache.pekko.actor.typed.{ActorRef, Behavior, Scheduler}
@@ -203,7 +205,7 @@ object BootstrapJournal {
               else {
                 val checked =
                   try validatePendingB(permit, s)
-                  catch { case scala.util.control.NonFatal(e) => Future.failed(e) }
+                  catch { case NonFatal(e) => Future.failed(e) }
                 ctx.pipeToSelf(checked)(result =>
                   ResumeChecked(expected, execution, definition, permit, result.toOption, r))
                 Effect.none
@@ -225,7 +227,7 @@ object BootstrapJournal {
               else {
                 val checked =
                   try validateReceipt(permit, digest, s)
-                  catch { case scala.util.control.NonFatal(e) => Future.failed(e) }
+                  catch { case NonFatal(e) => Future.failed(e) }
                 ctx.pipeToSelf(checked)(result =>
                   ResumeReceiptChecked(expected, execution, definition, permit, digest, result.toOption, r))
                 Effect.none
@@ -252,7 +254,7 @@ object BootstrapJournal {
               else {
                 val checked =
                   try validateConsumed(permit, digest, s)
-                  catch { case scala.util.control.NonFatal(e) => Future.failed(e) }
+                  catch { case NonFatal(e) => Future.failed(e) }
                 ctx.pipeToSelf(checked)(result => CompletionChecked(expected, permit, digest, result.toOption, r))
                 Effect.none
               }

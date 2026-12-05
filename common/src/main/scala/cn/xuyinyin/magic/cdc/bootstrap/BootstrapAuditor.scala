@@ -1,6 +1,7 @@
 package cn.xuyinyin.magic.cdc.bootstrap
 
 import cn.xuyinyin.magic.cdc.model.MySQLCdcGroup
+
 import cn.xuyinyin.magic.cdc.capture._
 import spray.json._
 

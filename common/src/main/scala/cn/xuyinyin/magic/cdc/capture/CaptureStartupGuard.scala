@@ -1,10 +1,11 @@
 package cn.xuyinyin.magic.cdc.capture
 
+import scala.util.control.NonFatal
+
 import java.lang.management.ManagementFactory
 import javax.management.ObjectName
 import spray.json._
 import scala.jdk.CollectionConverters._
-import scala.util.control.NonFatal
 
 /** Runtime-only observations. Existing persistence payloads and SDK offsets are unchanged. */
 final case class CaptureCheckpoint(status: String, value: Option[String], reason: Option[String] = None)

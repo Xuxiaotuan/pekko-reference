@@ -1,7 +1,9 @@
 package cn.xuyinyin.magic.cdc.model
 
-import spray.json._
 import java.nio.charset.StandardCharsets.UTF_8
+import java.util.HexFormat
+
+import spray.json._
 import java.security.MessageDigest
 
 /** Versioned, streaming-only contract. A generation must outlive ordinary process recovery. */
@@ -115,7 +117,7 @@ object MySQLCdcGroup extends DefaultJsonProtocol {
     case v          => v.compactPrint
   }
 
-  private val Hex = java.util.HexFormat.of()
+  private val Hex = HexFormat.of()
 
   def hash(value: String): String = Hex.formatHex(MessageDigest.getInstance("SHA-256").digest(value.getBytes(UTF_8)))
 }

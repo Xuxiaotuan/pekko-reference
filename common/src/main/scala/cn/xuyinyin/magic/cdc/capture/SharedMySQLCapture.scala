@@ -1,29 +1,58 @@
 package cn.xuyinyin.magic.cdc.capture
 
-import cn.xuyinyin.magic.cdc.model.{MySQLCdcEnvelope, MySQLCdcGroup, TableGraphCapture}
+import cn.xuyinyin.magic.cdc.model.{
+  CdcExecutionException,
+  ExecutionFailure,
+  MySQLCdcEnvelope,
+  MySQLCdcGroup,
+  TableGraphCapture
+}
 import org.apache.kafka.connect.data.Struct
 import org.apache.kafka.connect.source.SourceRecord
 import org.apache.pekko.{Done, NotUsed}
 import org.apache.pekko.stream.scaladsl.Source
 import spray.json._
+
+import java.nio.charset.StandardCharsets.UTF_8
 import java.sql.{Connection, DriverManager}
-import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
+import java.util.UUID
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
+import java.util.regex.Pattern
 import scala.collection.mutable
-import scala.concurrent.{ExecutionContext, Future}
+import scala.concurrent.duration.Duration
+import scala.concurrent.{Await, ExecutionContext, Future, Promise}
 import scala.jdk.CollectionConverters._
 import scala.util.Failure
+import scala.util.control.NonFatal
+
+private object SharedMySQLCapture {
+  final case class Pending(
+      id: Long,
+      offset: String,
+      handle: CdcBatchCommitHandle,
+      var remaining: Int,
+      bytes: Long,
+      references: mutable.Set[Long])
+
+  final case class Marker(
+      id: String,
+      table: String,
+      generation: String,
+      action: String,
+      point: CapturePoint,
+      done: Long => Unit)
+}
 
 /**
- * Single shared Debezium MySQL binlog reader per source MySQL instance (runs in `pekko-cdc-capture`).
+ * Single shared Debezium MySQL binlog reader per source MySQL instance (runs on `pekko-cdc-capture`).
  *
- * Core responsibilities & isolation guarantees:
- *   1. Receives ordered Debezium `SourceRecord` callbacks and buffers them within a bounded pending budget.
- *   2. Delegates to `MySQLCdcGroupAssembler` to build immutable, transaction-ordered `MySQLCdcGroup` batches (`I_g`).
- *   3. Appends groups + schema versions + control markers (`B` / `F`) into durable capture log `L` (`MySQLCaptureStore`).
- *   4. Acknowledges Debezium callback offsets (`D`) ONLY after `L` durably covers the callback prefix.
- *
- * Because tables consume asynchronously from `L` via their own `TableActor`, a slow target Sink or an
- * unsafe DDL pause on one table never blocks or restarts the shared binlog reader for other tables.
+ * Core architectural invariants:
+ *   1. Exclusively owns one capture domain via session-scoped MySQL `GET_LOCK` (`stateUuid != sourceUuid`).
+ *   2. Buffers ordered Debezium `SourceRecord` callbacks inside a bounded `Pending` prefix barrier
+ *      (`max 8 callbacks / 16 MiB`, analogous to InnoDB's redo `Link_buf`).
+ *   3. Appends complete `MySQLCdcGroup` frames, schema versions, and control fences (`B / K / LOW / HIGH / F`)
+ *      into durable `pekko_capture_log` (`L`), emitting Artery push hints without waiting on slow consumers.
+ *   4. Advances Debezium callback offsets (`D`) strictly along the contiguous covered prefix of `L`.
  */
 class SharedMySQLCapture(
     source: MySQLCdcSourceConfig,
@@ -38,92 +67,55 @@ class SharedMySQLCapture(
     ownerLockName: Option[String] = None,
     onGroupsAppended: Vector[PushedCaptureGroup] => Unit = _ => ())
     extends AutoCloseable with TableGraphCapture {
+
   require(source.connectorId == store.captureId, "capture namespace mismatch")
-  private lazy val tableGraphAccess = new CaptureTableGraphAccess(store, source.database)
-  private val started               = new AtomicBoolean(false)
-  private val closed                = new AtomicBoolean(false)
+
+  // ===========================================================================
+  // 1. Internal State & Callback Data Structures
+  // ===========================================================================
+
+  import SharedMySQLCapture.{Marker, Pending}
+
   private val captureOwnerLock      = ownerLockName.getOrElse("pekko_capture_" + store.captureId)
-  private val sharedLogOnly         = new AtomicBoolean(false)
-  private val stopping              = new AtomicBoolean(false)
-  private val startup               = new CaptureStartupState(java.util.UUID.randomUUID().toString)
+  private val startup               = new CaptureStartupState(UUID.randomUUID().toString)
   private val snapshots             = snapshotMonitor.getOrElse(CaptureSnapshotMonitor.platform(store.captureId))
+  private lazy val tableGraphAccess = new CaptureTableGraphAccess(store, source.database)
+
+  private val started                = new AtomicBoolean(false)
+  private val stopping               = new AtomicBoolean(false)
+  private val closed                 = new AtomicBoolean(false)
+  private val sharedLogOnly          = new AtomicBoolean(false)
+  private val inside                 = new AtomicBoolean(false)
+  private val callbackFailed         = new AtomicBoolean(false)
+  private val localCloseFinished     = new AtomicBoolean(false)
+  private val ownerCloseConfirmed    = new AtomicBoolean(false)
+  private val sourceReleaseUncertain = new AtomicBoolean(false)
+  private val gcFlights              = new AtomicInteger(0)
+  private val error                  = new AtomicReference[Throwable]()
+
+  private val commandLock      = new AnyRef
+  private val closeLock        = new AnyRef
+  private val localCloseSignal = Promise[Unit]()
+
   @volatile private var confirmedAckSequence = 0L
-  private val error                          = new AtomicReference[Throwable]()
-  private val inside                         = new AtomicBoolean(false)
-  private val callbackFailed                 = new AtomicBoolean(false)
-  private var engine: DebeziumEngineAccess   = null
-  private var completion: Future[Done]       = null
   @volatile private var owner: Connection    = null
   @volatile private var ownerId              = 0L
-  private val gcFlights                      = new java.util.concurrent.atomic.AtomicInteger(0)
 
-  /** Includes COMMIT and physical close. Unknown release retains the flight and owner lease. */
-  private[cdc] def withGcTransaction[A](body: => A): A = {
-    gcFlights.synchronized {
-      require(!stopping.get() && failure.isEmpty && owner != null, "GC capture attempt is stopping or unhealthy")
-      gcFlights.incrementAndGet()
-    }
-    var release = true
-    try body
-    catch {
-      case scala.util.control.NonFatal(e) =>
-        if (!cn.xuyinyin.magic.cdc.model.ExecutionFailure.from(e, "capture-gc").releaseConfirmed) {
-          release = false
-          error.compareAndSet(null, e)
-          startup.fail()
-        }
-        throw e
-    } finally if (release) gcFlights.decrementAndGet()
-  }
+  private var engine: DebeziumEngineAccess = null
+  private var completion: Future[Done]     = null
+  private var closeFailure: Throwable      = null
+  private var profileSequence              = 0L
+  private var nextCallback                 = 0L
 
-  /** A GC writer belongs to this live capture attempt, not merely a process ID. */
-  private[cdc] def verifyGcLease(c: Connection, location: (String, String)): Unit = {
-    require(
-      !stopping.get() && error.get() == null && owner != null && startup.evidence.phase == "ADMISSION_READY",
-      "GC requires the active, healthy capture attempt")
-    val q = c.prepareStatement("SELECT @@server_uuid,DATABASE(),IS_USED_LOCK(?)")
-    q.setQueryTimeout(5)
-    try {
-      q.setString(1, "pekko_capture_" + store.captureId)
-      val r = q.executeQuery()
-      try {
-        require(
-          r.next() && (r.getString(1), r.getString(2)) == location && r.getLong(3) == ownerId && !r.wasNull(),
-          "GC capture owner lease changed")
-      } finally r.close()
-    } finally q.close()
-  }
-  private var profileSequence = 0L
-  private var nextCallback    = 0L
-
-  private case class Pending(
-      id: Long,
-      offset: String,
-      handle: CdcBatchCommitHandle,
-      var remaining: Int,
-      bytes: Long,
-      references: mutable.Set[Long])
-  private val pending    = mutable.Queue.empty[Pending]
-  private val assemblers = mutable.Map.empty[String, MySQLCdcGroupAssembler]
-
-  private case class Marker(
-      id: String,
-      table: String,
-      generation: String,
-      action: String,
-      point: CapturePoint,
-      done: Long => Unit)
-  private val markers     = mutable.Map.empty[String, Marker]
-  private val commandLock = new AnyRef
-
-  /**
-   * Materializable per-table view of the durable capture log.
-   *
-   * The Debezium callback and this Source never share a JDBC connection. The
-   * Source only reads immutable GROUP frames from L, so a slow table cannot
-   * block the Reader callback or another table graph.
-   */
+  private val pending            = mutable.Queue.empty[Pending]
+  private val assemblers         = mutable.Map.empty[String, MySQLCdcGroupAssembler]
+  private val markers            = mutable.Map.empty[String, Marker]
+  private val stagedBuffer       = mutable.Map.empty[String, MySQLCdcGroup]
   private val lastPushedSeqBySub = mutable.Map.empty[String, Long]
+
+  // ===========================================================================
+  // 2. Table Stream & Startup Readiness Facade
+  // ===========================================================================
 
   override def tableSourceWithPush(
       subscriptionId: String,
@@ -134,7 +126,7 @@ class SharedMySQLCapture(
       batchSize: Int,
       consumerId: String
     )(implicit ec: ExecutionContext): (Source[CdcCapturedBatch, NotUsed], Vector[PushedCaptureGroup] => Unit) =
-    if (getClass == classOf[SharedMySQLCapture])
+    if (getClass == classOf[SharedMySQLCapture]) {
       tableGraphAccess.tableSourceWithPush(
         subscriptionId,
         sourceNodeId,
@@ -143,10 +135,11 @@ class SharedMySQLCapture(
         sequence,
         batchSize,
         consumerId)
-    else
+    } else {
       super.tableSourceWithPush(subscriptionId, sourceNodeId, executionId, after, sequence, batchSize, consumerId)
+    }
 
-  def tableSource(
+  override def tableSource(
       subscriptionId: String,
       sourceNodeId: String,
       executionId: String,
@@ -154,11 +147,9 @@ class SharedMySQLCapture(
       sequence: Long,
       batchSize: Int,
       consumerId: String
-    )(implicit ec: ExecutionContext): Source[CdcCapturedBatch, NotUsed] = {
+    )(implicit ec: ExecutionContext): Source[CdcCapturedBatch, NotUsed] =
     tableGraphAccess.tableSource(subscriptionId, sourceNodeId, executionId, after, sequence, batchSize, consumerId)
-  }
 
-  /** Persist the graph's table checkpoint after Journal has acknowledged it. */
   override def acknowledgeTableBatch(
       subscriptionId: String,
       sourceNodeId: String,
@@ -168,239 +159,16 @@ class SharedMySQLCapture(
     )(implicit ec: ExecutionContext): Future[Done] =
     tableGraphAccess.acknowledgeTableBatch(subscriptionId, sourceNodeId, consumerId, batch, journalRevision)
 
-  private val closeLock               = new AnyRef
-  private var closeFailure: Throwable = null
-  private val localCloseFinished      = new AtomicBoolean(false)
-  private val ownerCloseConfirmed     = new AtomicBoolean(false)
-  // Without a server observer an uncertain source connection cannot prove that
-  // its transaction has ended, even after the local JDBC handle has failed.
-  private val sourceReleaseUncertain = new AtomicBoolean(false)
-  private val localCloseSignal       = scala.concurrent.Promise[Unit]()
-  private val stagedBuffer           = mutable.Map.empty[String, MySQLCdcGroup]
-
-  /** Per-table scheduling reads this cache; only the capture coordinator refreshes full D/L evidence. */
-  def cachedStartupEvidence: CaptureStartupEvidence = {
-    if (stopping.get() || closed.get()) startup.stop()
-    else if (failure.nonEmpty) startup.fail()
-    startup.evidence
-  }
-
-  /** WorkerRuntime reads the CaptureRuntime-owned immutable L without opening a second Reader. */
+  /** Worker-side readers consume immutable `L` without opening a second Debezium binlog connection. */
   private[magic] def enableSharedLogOnly(): Unit = commandLock.synchronized {
     require(!started.get() && !closed.get() && !stopping.get(), "shared-log mode must be enabled before Reader start")
     sharedLogOnly.set(true)
   }
 
-  def bootstrapReady: Boolean = sharedLogOnly.get() || cachedStartupEvidence.phase == "ADMISSION_READY"
-
-  def streamingConnected: Option[Boolean] =
-    if (stopping.get() || closed.get() || failure.nonEmpty) Some(false) else snapshots.streamingConnected
-  private lazy val releaseGuard = new CaptureReleaseGuard(
-    startup.evidence.runtimeAttemptId,
-    () => closeLocal(),
-    () =>
-      localCloseFinished.get() && !inside.get() && gcFlights
-        .get() == 0 && (engine == null || engine.localTerminationConfirmed),
-    includeOwner =>
-      if (!started.get()) CaptureServerRelease(startup.evidence.runtimeAttemptId, "CONFIRMED", None)
-      else
-        resourceObserver
-          .map { observer =>
-            val release = observer.sample(startup.evidence.runtimeAttemptId, ownerId, includeOwner)
-            diagnostic(
-              "CAPTURE_SERVER_RELEASE_SAMPLE",
-              JsObject(
-                "status"         -> JsString(release.status),
-                "includeOwner"   -> JsBoolean(includeOwner),
-                "sourceSessions" -> JsArray(release.sourceSessions.map(JsNumber(_))),
-                "stateSessions"  -> JsArray(release.stateSessions.map(JsNumber(_))),
-                "transactions"   -> JsArray(release.transactions.map(JsNumber(_))),
-                "reason"         -> release.reason.map(JsString(_)).getOrElse(JsNull)))
-            release
-          }
-          .getOrElse(CaptureServerRelease(startup.evidence.runtimeAttemptId, "UNKNOWN", Some("OBSERVER_UNAVAILABLE"))),
-    () => closeOwner(),
-    () => ownerCloseConfirmed.get(),
-    () => resourceObserver.foreach(_.close()),
-    if (resourceObserver.isEmpty) closeBudget.copy(localMillis = 1) else closeBudget)
-
-  private def closeOwner(): Unit = {
-    if (!ownerCloseConfirmed.get()) {
-      if (owner != null) { owner.close(); owner = null }
-      ownerCloseConfirmed.set(true)
-    }
-  }
-
-  def requestClose(): Future[CaptureReleaseEvidence] = {
-    gcFlights.synchronized { if (stopping.compareAndSet(false, true)) observe("CAPTURE_STOP_REQUESTED", JsObject()) }
-    startup.stop()
-    releaseGuard.request()
-  }
-
-  def refreshRelease(): Future[CaptureReleaseEvidence] = { requestClose(); releaseGuard.refresh() }
-
-  def releaseEvidence: CaptureReleaseEvidence =
-    if (!stopping.get())
-      CaptureReleaseEvidence(
-        startup.evidence.runtimeAttemptId,
-        "",
-        cachedStartupEvidence.phase == "ADMISSION_READY",
-        "IN_USE",
-        "IN_USE",
-        false,
-        false,
-        Some("CLOSE_NOT_REQUESTED"),
-        System.currentTimeMillis())
-    else releaseGuard.evidence
-
-  def failure: Option[Throwable] = Option(error.get())
-
-  private def active(): Unit = {
-    require(!closed.get(), "shared capture closed")
-    if (!started.get() && !sharedLogOnly.get()) throw new CaptureAdmissionException("CAPTURE_STARTING")
-    failure.foreach(throw _)
-  }
-
-  private def releaseUnknown(stage: String, cause: Throwable): cn.xuyinyin.magic.cdc.model.CdcExecutionException =
-    new cn.xuyinyin.magic.cdc.model.CdcExecutionException(
-      cn.xuyinyin.magic.cdc.model
-        .ExecutionFailure(cn.xuyinyin.magic.cdc.model.ExecutionFailure.ReleaseUnknown, stage, releaseConfirmed = false),
-      cause)
-
-  private def diagnostic(kind: String, data: JsObject): Unit =
-    try observe(kind, data)
-    catch { case _: Throwable => () }
-
-  protected def sourceConnection(): Connection = DriverManager.getConnection(
-    s"jdbc:mysql://${source.host}:${source.port}/${source.database}?useSSL=false&allowPublicKeyRetrieval=true&connectionTimeZone=UTC&connectTimeout=5000&socketTimeout=5000",
-    source.username,
-    source.password)
-
-  private def connectionId(c: Connection): Option[Long] =
-    try {
-      val q = c.createStatement()
-      try {
-        val r = q.executeQuery("SELECT CONNECTION_ID()")
-        try if (r.next()) Some(r.getLong(1)) else None
-        finally r.close()
-      } finally q.close()
-    } catch { case _: Throwable => None }
-
-  private def withSourceConnection[A](f: Connection => A): A = {
-    val c                  = sourceConnection()
-    val id                 = connectionId(c)
-    var primary: Throwable = null
-    diagnostic("CAPTURE_SOURCE_CONNECTION_OPEN", JsObject("connectionId" -> id.map(JsNumber(_)).getOrElse(JsNull)))
-    try f(c)
-    catch { case e: Throwable => primary = e; throw e }
-    finally
-      try {
-        diagnostic(
-          "CAPTURE_SOURCE_CONNECTION_CLOSE_ATTEMPT",
-          JsObject("connectionId" -> id.map(JsNumber(_)).getOrElse(JsNull)))
-        c.close()
-        diagnostic(
-          "CAPTURE_SOURCE_CONNECTION_CLOSE_CONFIRMED",
-          JsObject("connectionId" -> id.map(JsNumber(_)).getOrElse(JsNull)))
-      } catch {
-        case release: Throwable =>
-          sourceReleaseUncertain.set(true)
-          diagnostic(
-            "CAPTURE_SOURCE_CONNECTION_CLOSE_UNKNOWN",
-            JsObject(
-              "connectionId" -> id.map(JsNumber(_)).getOrElse(JsNull),
-              "error"        -> JsString(release.getClass.getName)))
-          val unknown = releaseUnknown("capture-source-close", release)
-          if (primary != null) unknown.addSuppressed(primary)
-          error.compareAndSet(null, unknown)
-          throw unknown
-      }
-  }
-
-  private def stateConnection(): Connection = DriverManager.getConnection(state.jdbcUrl, state.username, state.password)
-
-  private def query(c: Connection, sql: String): Vector[String] = {
-    val q = c.createStatement()
-    q.setQueryTimeout(5)
-    try {
-      val r = q.executeQuery(sql)
-      try { val b = Vector.newBuilder[String]; while (r.next()) b += r.getString(1); b.result() }
-      finally r.close()
-    } finally q.close()
-  }
-
-  private def update(c: Connection, sql: String): Unit = {
-    val q = c.createStatement()
-    q.setQueryTimeout(5)
-    try { q.executeUpdate(sql); () }
-    finally q.close()
-  }
-
-  private def assertOwner(): Unit = synchronized {
-    if (!sharedLogOnly.get())
-      try
-        require(
-          owner != null && query(owner, s"SELECT IS_USED_LOCK('$captureOwnerLock')").headOption
-            .contains(ownerId.toString),
-          "capture owner control lost")
-      catch {
-        case scala.util.control.NonFatal(e) =>
-          val unknown = releaseUnknown("capture-owner-control", e)
-          error.compareAndSet(null, unknown)
-          startup.fail()
-          throw unknown
-      }
-  }
-
-  private def stateTableExists(c: Connection, name: String): Boolean = {
-    require(name.matches("[A-Za-z0-9_]+"), "invalid checkpoint table")
-    query(
-      c,
-      s"SELECT 1 FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name='$name' LIMIT 1").nonEmpty
-  }
-
-  private def readCheckpoint(): CaptureCheckpoint = {
-    val c = stateConnection()
-    try {
-      val table = MySQLDebeziumConnector.connectorStateTables(state, store.captureId)._1
-      if (!stateTableExists(c, table)) CaptureCheckpoint.missing
-      else {
-        val q = c.createStatement()
-        q.setQueryTimeout(5)
-        try {
-          val r    = q.executeQuery(s"SELECT offset_key,offset_val FROM `$table` WHERE offset_val IS NOT NULL LIMIT 2")
-          val rows = Vector.newBuilder[(String, String)]
-          try while (r.next()) rows += r.getString(1) -> r.getString(2)
-          finally r.close()
-          CaptureCheckpoint.decode(store.captureId, rows.result())
-        } finally q.close()
-      }
-    } finally
-      try c.close()
-      catch { case e: Throwable => throw releaseUnknown("capture-checkpoint-close", e) }
-  }
-
-  private def validateRetainedControls(): Unit = withSourceConnection { c =>
-    var after = ""
-    var more  = true
-    while (more) {
-      val page = store.requiredControls(after, 128)
-      more = page.nonEmpty
-      page.foreach { case (cursor, operation, action, table, generation) =>
-        val q =
-          c.prepareStatement("SELECT action,table_name,generation FROM pekko_capture_control WHERE operation_id=?")
-        q.setQueryTimeout(5)
-        try {
-          q.setString(1, operation)
-          val r = q.executeQuery()
-          try {
-            if (!r.next() || r.getString(1) != action || r.getString(2) != table || r.getString(3) != generation)
-              throw new CaptureAdmissionException("CONTROL_ROW_MISSING_OR_CHANGED")
-          } finally r.close()
-        } finally q.close()
-        after = cursor
-      }
-    }
+  def cachedStartupEvidence: CaptureStartupEvidence = {
+    if (stopping.get() || closed.get()) startup.stop()
+    else if (failure.nonEmpty) startup.fail()
+    startup.evidence
   }
 
   def startupEvidence: CaptureStartupEvidence = commandLock.synchronized {
@@ -416,139 +184,61 @@ class SharedMySQLCapture(
           .map { value =>
             try store.verifiedOffsetSequence(value)
             catch {
-              case scala.util.control.NonFatal(e) if !store.releaseConfirmed => throw releaseUnknown("capture-store", e)
-              case scala.util.control.NonFatal(_) if startup.evidence.phase == "STARTING" => 0L
+              case NonFatal(e) if !store.releaseConfirmed              => throw releaseUnknown("capture-store", e)
+              case NonFatal(_) if startup.evidence.phase == "STARTING" => 0L
             }
           }
           .getOrElse(0L)
         startup.observed(snapshots.status, checkpoint, sequence, confirmedAckSequence)
-      } catch { case e: Throwable => error.compareAndSet(null, e); startup.fail() }
+      } catch {
+        case e: Throwable =>
+          error.compareAndSet(null, e)
+          startup.fail()
+      }
     }
     startup.evidence
   }
 
-  private def requireAdmission(): Unit = {
-    active()
-    failure.foreach(throw _)
-    if (!sharedLogOnly.get()) {
-      assertOwner()
-      val evidence = startupEvidence
-      if (evidence.phase != "ADMISSION_READY")
-        throw new CaptureAdmissionException(evidence.reasonCode.getOrElse("CAPTURE_STARTING"))
-    }
-  }
+  def bootstrapReady: Boolean =
+    sharedLogOnly.get() || cachedStartupEvidence.phase == "ADMISSION_READY"
+
+  def streamingConnected: Option[Boolean] =
+    if (stopping.get() || closed.get() || failure.nonEmpty) Some(false) else snapshots.streamingConnected
+
+  def failure: Option[Throwable] = Option(error.get())
+
+  // ===========================================================================
+  // 3. Engine Startup, Owner Lock & Recovery Admission
+  // ===========================================================================
 
   def start(): Future[Done] = commandLock.synchronized {
     require(started.compareAndSet(false, true), "capture already started")
     if (stopping.get() || closed.get()) throw new CaptureAdmissionException("CAPTURE_STOPPING")
     try {
-      var controlPresent = false
-      val sourceUuid = withSourceConnection { c =>
-        val uuid = query(c, "SELECT @@server_uuid").head
-        require(uuid == store.lineage, "source lineage changed")
-        require(
-          query(c, "SELECT @@binlog_format").head == "ROW" && query(c, "SELECT @@binlog_row_image").head == "FULL",
-          "ROW/FULL required")
-        controlPresent = query(
-          c,
-          "SELECT 1 FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name='pekko_capture_control' LIMIT 1").nonEmpty
-        uuid
-      }
-      owner = stateConnection()
-      val stateUuid = query(owner, "SELECT @@server_uuid").head
-      require(
-        stateUuid != sourceUuid,
-        "capture state must use a different MySQL instance: transaction metadata feedback")
-      require(
-        store.location == (stateUuid -> query(owner, "SELECT DATABASE()").head),
-        "capture L must use the owner state server and database")
-      require(
-        query(owner, s"SELECT GET_LOCK('$captureOwnerLock',0)").head == "1",
-        "another shared Reader owns this capture")
-      ownerId = query(owner, "SELECT CONNECTION_ID()").head.toLong
-      val (existing, hasEvidence, hasBoundaries, unbound) = store.recoveryInventory
-      val checkpoint                                      = readCheckpoint()
-      val (offsetTable, historyTable) = MySQLDebeziumConnector.connectorStateTables(state, store.captureId)
-      val historyPresent =
-        stateTableExists(owner, historyTable) && query(owner, s"SELECT 1 FROM `$historyTable` LIMIT 1").nonEmpty
-      val locallyCovered = checkpoint.value.exists(v =>
-        try { store.verifyOffset(v); true }
-        catch {
-          case scala.util.control.NonFatal(e) if !store.releaseConfirmed => throw releaseUnknown("capture-store", e)
-          case scala.util.control.NonFatal(_)                            => false
-        })
-      startup.starting(checkpoint.status, store.lastAckSequence)
-      val preconditions = CaptureRecoveryFacts(
-        existing,
-        hasEvidence,
-        hasBoundaries,
-        false,
-        controlPresent,
-        historyPresent,
-        checkpoint,
-        locallyCovered)
-      CaptureStartupGuard.classify(preconditions).foreach { reason =>
-        startup.pause(reason); throw new CaptureAdmissionException(reason)
-      }
-      val pendingRecovery =
-        if (authorizePendingB.nonEmpty && unbound && checkpoint.status == "COMPLETE" && checkpoint.value.nonEmpty) {
-          val ids = store.recoverablePendingAt(checkpoint.value.get)
-          if (ids.nonEmpty && authorizePendingB.get(checkpoint.value.get, ids)) ids else Vector.empty[String]
-        } else Vector.empty[String]
-      val facts = CaptureRecoveryFacts(
-        existing,
-        hasEvidence,
-        hasBoundaries,
-        unbound && pendingRecovery.isEmpty,
-        controlPresent,
-        historyPresent,
-        checkpoint,
-        locallyCovered)
-      CaptureStartupGuard.classify(facts).foreach { reason =>
-        startup.pause(reason); throw new CaptureAdmissionException(reason)
-      }
-      if (existing && controlPresent) validateRetainedControls()
-      resourceObserver.foreach(_.beforeStart(startup.evidence.runtimeAttemptId, ownerId))
-      if (!controlPresent)
-        withSourceConnection(c =>
-          update(
-            c,
-            "CREATE TABLE IF NOT EXISTS pekko_capture_control(operation_id VARCHAR(128) PRIMARY KEY,action VARCHAR(32) NOT NULL,table_name VARCHAR(128) NOT NULL,generation VARCHAR(128) NOT NULL)"))
+      val (sourceUuid, controlPresent) = inspectSourcePreconditions()
+      acquireStateOwnerSession(sourceUuid)
+
+      val pendingRecovery = evaluateStartupAdmission(controlPresent)
+      if (!controlPresent) ensureSourceControlTable()
+
       snapshots.beforeStart()
-      val profile = JsObject(
-        "version"       -> JsNumber(1),
-        "database"      -> JsString(source.database),
-        "sourceLineage" -> JsString(sourceUuid),
-        "stateLineage"  -> JsString(query(owner, "SELECT @@server_uuid").head),
-        "offsetTable"   -> JsString(state.offsetTable),
-        "historyTable"  -> JsString(state.historyTable),
-        "maxLogBytes"   -> JsNumber(store.maxBytes),
-        "decoder"       -> JsString("debezium-3.6.1/capture-v1"))
-      profileSequence = store.rememberProfile(profile.compactPrint)
-      val props = MySQLDebeziumConnector.connectorProperties(
-        source.copy(table = "pekko_capture_control", groupProtocol = None),
-        state)
-      props.setProperty("snapshot.mode", "no_data")
-      props.setProperty("table.include.list", java.util.regex.Pattern.quote(source.database) + "\\..*")
-      props.setProperty("include.schema.changes", "true")
-      props.setProperty("provide.transaction.metadata", "true")
-      props.setProperty("skipped.operations", "none")
-      props.setProperty("offset.flush.timeout.ms", "2000")
-      props.setProperty("max.queue.size.in.bytes", (16L * 1024 * 1024).toString)
-      props.setProperty("schema.history.internal.store.only.captured.databases.ddl", "true")
-      props.setProperty("heartbeat.interval.ms", "3000")
-      props.setProperty("connect.keep.alive.interval.ms", "5000")
+      profileSequence = recordCaptureProfile(sourceUuid)
+
+      val props = buildDebeziumProperties()
       if (stopping.get()) throw new CaptureAdmissionException("CAPTURE_STOPPING")
       engine = factory.create(props)
       if (stopping.get()) throw new CaptureAdmissionException("CAPTURE_STOPPING")
       assertOwner()
+
       val running = engine.start((rs: Vector[SourceRecord], h: CdcBatchCommitHandle) => accept(rs, h))
       completion = running
+
       pendingRecovery.foreach { id =>
-        val pending =
+        val pendingSub =
           store.subscription(id).getOrElse(throw new IllegalStateException("pending recovery subscription missing"))
-        if (pending.status == "B_PENDING") writeMarker(pending, stop = false)
+        if (pendingSub.status == "B_PENDING") writeMarker(pendingSub, stop = false)
       }
+
       running.onComplete {
         case Failure(e) =>
           error.compareAndSet(null, e)
@@ -561,33 +251,161 @@ class SharedMySQLCapture(
       running
     } catch {
       case e: Throwable =>
-        e match { case a: CaptureAdmissionException => startup.pause(a.code); case _ => startup.fail() }
+        e match {
+          case a: CaptureAdmissionException => startup.pause(a.code)
+          case _                            => startup.fail()
+        }
         var problem = if (!store.releaseConfirmed) releaseUnknown("capture-store", e) else e
-        if (owner != null && !stopping.get() && !sourceReleaseUncertain.get()) try { owner.close(); owner = null }
-        catch {
-          case close: Throwable =>
-            problem = releaseUnknown("capture-start-owner-close", close)
-            problem.addSuppressed(e)
+        if (owner != null && !stopping.get() && !sourceReleaseUncertain.get()) {
+          try {
+            owner.close()
+            owner = null
+          } catch {
+            case closeErr: Throwable =>
+              problem = releaseUnknown("capture-start-owner-close", closeErr)
+              problem.addSuppressed(e)
+          }
         }
         error.compareAndSet(null, problem)
         throw problem
     }
   }
 
-  private[cdc] def accept(records: Vector[SourceRecord], handle: CdcBatchCommitHandle): Unit = {
+  private def inspectSourcePreconditions(): (String, Boolean) = withSourceConnection { conn =>
+    val uuid = query(conn, "SELECT @@server_uuid").head
+    require(uuid == store.lineage, "source lineage changed")
+    require(
+      query(conn, "SELECT @@binlog_format").head == "ROW" &&
+        query(conn, "SELECT @@binlog_row_image").head == "FULL",
+      "ROW/FULL required")
+    val controlSql =
+      "SELECT 1 FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = 'pekko_capture_control' LIMIT 1"
+    val controlPresent = query(conn, controlSql).nonEmpty
+    (uuid, controlPresent)
+  }
+
+  private def acquireStateOwnerSession(sourceUuid: String): Unit = {
+    owner = stateConnection()
+    val stateUuid = query(owner, "SELECT @@server_uuid").head
+    require(stateUuid != sourceUuid, "capture state must use a different MySQL instance: transaction metadata feedback")
+    require(
+      store.location == (stateUuid -> query(owner, "SELECT DATABASE()").head),
+      "capture L must use the owner state server and database")
+    require(
+      query(owner, s"SELECT GET_LOCK('$captureOwnerLock', 0)").head == "1",
+      "another shared Reader owns this capture")
+    ownerId = query(owner, "SELECT CONNECTION_ID()").head.toLong
+  }
+
+  private def evaluateStartupAdmission(controlPresent: Boolean): Vector[String] = {
+    val (existing, hasEvidence, hasBoundaries, unbound) = store.recoveryInventory
+    val checkpoint                                      = readCheckpoint()
+    val (_, historyTable) = MySQLDebeziumConnector.connectorStateTables(state, store.captureId)
+    val historyPresent =
+      stateTableExists(owner, historyTable) && query(owner, s"SELECT 1 FROM `$historyTable` LIMIT 1").nonEmpty
+    val locallyCovered = checkpoint.value.exists { v =>
+      try {
+        store.verifyOffset(v)
+        true
+      } catch {
+        case NonFatal(e) if !store.releaseConfirmed => throw releaseUnknown("capture-store", e)
+        case NonFatal(_)                            => false
+      }
+    }
+
+    startup.starting(checkpoint.status, store.lastAckSequence)
+
+    val preconditions = CaptureRecoveryFacts(
+      existing,
+      hasEvidence,
+      hasBoundaries,
+      hasUnboundMarkers = false,
+      controlPresent,
+      historyPresent,
+      checkpoint,
+      locallyCovered)
+    CaptureStartupGuard.classify(preconditions).foreach { reason =>
+      startup.pause(reason)
+      throw new CaptureAdmissionException(reason)
+    }
+
+    val pendingRecovery =
+      if (authorizePendingB.nonEmpty && unbound && checkpoint.status == "COMPLETE" && checkpoint.value.nonEmpty) {
+        val ids = store.recoverablePendingAt(checkpoint.value.get)
+        if (ids.nonEmpty && authorizePendingB.get(checkpoint.value.get, ids)) ids else Vector.empty[String]
+      } else Vector.empty[String]
+
+    val finalFacts = preconditions.copy(hasUnboundMarkers = unbound && pendingRecovery.isEmpty)
+    CaptureStartupGuard.classify(finalFacts).foreach { reason =>
+      startup.pause(reason)
+      throw new CaptureAdmissionException(reason)
+    }
+
+    if (existing && controlPresent) validateRetainedControls()
+    resourceObserver.foreach(_.beforeStart(startup.evidence.runtimeAttemptId, ownerId))
+    pendingRecovery
+  }
+
+  private def ensureSourceControlTable(): Unit = withSourceConnection { conn =>
+    val ddl =
+      """CREATE TABLE IF NOT EXISTS pekko_capture_control(
+        |  operation_id VARCHAR(128) PRIMARY KEY,
+        |  action       VARCHAR(32) NOT NULL,
+        |  table_name   VARCHAR(128) NOT NULL,
+        |  generation   VARCHAR(128) NOT NULL
+        |)""".stripMargin
+    update(conn, ddl)
+  }
+
+  private def recordCaptureProfile(sourceUuid: String): Long = {
+    val profile = JsObject(
+      "version"       -> JsNumber(1),
+      "database"      -> JsString(source.database),
+      "sourceLineage" -> JsString(sourceUuid),
+      "stateLineage"  -> JsString(query(owner, "SELECT @@server_uuid").head),
+      "offsetTable"   -> JsString(state.offsetTable),
+      "historyTable"  -> JsString(state.historyTable),
+      "maxLogBytes"   -> JsNumber(store.maxBytes),
+      "decoder"       -> JsString("debezium-3.6.1/capture-v1")
+    )
+    store.rememberProfile(profile.compactPrint)
+  }
+
+  private def buildDebeziumProperties(): java.util.Properties = {
+    val props = MySQLDebeziumConnector.connectorProperties(
+      source.copy(table = "pekko_capture_control", groupProtocol = None),
+      state)
+    props.setProperty("snapshot.mode", "no_data")
+    props.setProperty("table.include.list", Pattern.quote(source.database) + "\\..*")
+    props.setProperty("include.schema.changes", "true")
+    props.setProperty("provide.transaction.metadata", "true")
+    props.setProperty("skipped.operations", "none")
+    props.setProperty("offset.flush.timeout.ms", "2000")
+    props.setProperty("max.queue.size.in.bytes", (16L * 1024 * 1024).toString)
+    props.setProperty("schema.history.internal.store.only.captured.databases.ddl", "true")
+    props.setProperty("heartbeat.interval.ms", "3000")
+    props.setProperty("connect.keep.alive.interval.ms", "5000")
+    props
+  }
+
+  // ===========================================================================
+  // 4. Ordered Callback Pipeline & Prefix Barrier
+  // ===========================================================================
+
+  private[cdc] def accept(records: Vector[SourceRecord], handle: CdcBatchCommitHandle): Unit =
     commandLock.synchronized {
       require(inside.compareAndSet(false, true), "concurrent shared callbacks unsupported")
       try {
         active()
         assertOwner()
         require(records.nonEmpty && pending.size < 8, "retained callback budget exceeded")
-        val bytes =
-          records.iterator
-            .map(r =>
-              Option(r.value()).fold(0L)(_.toString.getBytes(java.nio.charset.StandardCharsets.UTF_8).length.toLong))
-            .sum
+
+        val bytes = records.iterator
+          .map(r => Option(r.value()).fold(0L)(_.toString.getBytes(UTF_8).length.toLong))
+          .sum
         require(pending.map(_.bytes).sum + bytes <= 16L * 1024 * 1024, "retained callback bytes exceeded")
-        val p = Pending(
+
+        val callbackEntry = Pending(
           nextCallback,
           MySQLDebeziumConnector.cursorValue(records.last),
           handle,
@@ -595,32 +413,40 @@ class SharedMySQLCapture(
           bytes,
           mutable.Set(profileSequence))
         nextCallback += 1
-        pending.enqueue(p)
+        pending.enqueue(callbackEntry)
         observe(
           "RAW_CALLBACK",
-          JsObject("id" -> JsNumber(p.id), "records" -> JsNumber(records.size), "offset" -> p.offset.parseJson))
+          JsObject(
+            "id"      -> JsNumber(callbackEntry.id),
+            "records" -> JsNumber(records.size),
+            "offset"  -> callbackEntry.offset.parseJson))
+
         val stagedGroups = mutable.ArrayBuffer.empty[(MySQLCdcGroup, () => Unit)]
         val routeCache   = mutable.Map.empty[String, Vector[CaptureSubscription]]
-        def flushStagedGroups(): Unit = if (stagedGroups.nonEmpty) {
-          val batch = stagedGroups.toVector
-          stagedGroups.clear()
-          val appended = store.appendBatchWithMeta(batch.map(_._1))
-          val pushed   = Vector.newBuilder[PushedCaptureGroup]
-          batch.zip(appended).foreach { case ((_, onCovered), (_, metaOpt)) =>
-            val meta = metaOpt.getOrElse(throw new IllegalArgumentException("group lost its durable route"))
-            val prev = lastPushedSeqBySub.getOrElse(meta.subscriptionId, 0L)
-            lastPushedSeqBySub.update(meta.subscriptionId, meta.sequence)
-            pushed += meta.copy(prevSubscriptionSeq = prev)
-            p.references += meta.sequence
-            onCovered()
+
+        def flushStagedGroups(): Unit =
+          if (stagedGroups.nonEmpty) {
+            val batch = stagedGroups.toVector
+            stagedGroups.clear()
+            val appended = store.appendBatchWithMeta(batch.map(_._1))
+            val pushed   = Vector.newBuilder[PushedCaptureGroup]
+            batch.zip(appended).foreach { case ((_, onCovered), (_, metaOpt)) =>
+              val meta = metaOpt.getOrElse(throw new IllegalArgumentException("group lost its durable route"))
+              val prev = lastPushedSeqBySub.getOrElse(meta.subscriptionId, 0L)
+              lastPushedSeqBySub.update(meta.subscriptionId, meta.sequence)
+              pushed += meta.copy(prevSubscriptionSeq = prev)
+              callbackEntry.references += meta.sequence
+              onCovered()
+            }
+            val toPush = pushed.result()
+            if (toPush.nonEmpty) {
+              try onGroupsAppended(toPush)
+              catch { case NonFatal(_) => () }
+            }
           }
-          val toPush = pushed.result()
-          if (toPush.nonEmpty) {
-            try onGroupsAppended(toPush)
-            catch { case scala.util.control.NonFatal(_) => () }
-          }
-        }
-        records.foreach(r => processCallbackRecord(r, p, stagedGroups, routeCache, () => flushStagedGroups()))
+
+        records.foreach(r =>
+          processCallbackRecord(r, callbackEntry, stagedGroups, routeCache, () => flushStagedGroups()))
         flushStagedGroups()
         acknowledgeCoveredCallbacks()
       } catch {
@@ -631,165 +457,205 @@ class SharedMySQLCapture(
           throw problem
       } finally inside.set(false)
     }
-  }
 
-  /** Decode and durably route one record; its callback remains pending until every record is covered. */
   private def processCallbackRecord(
-      r: SourceRecord,
-      p: Pending,
+      record: SourceRecord,
+      callback: Pending,
       stagedGroups: mutable.ArrayBuffer[(MySQLCdcGroup, () => Unit)],
       routeCache: mutable.Map[String, Vector[CaptureSubscription]],
       flushStaged: () => Unit): Unit = {
-    require(r.sourcePartition().asScala.toMap == Map("server" -> source.connectorId), "source partition changed")
-    val done = () => { p.remaining -= 1; require(p.remaining >= 0, "duplicate record coverage") }
-    val v = r.value() match {
+    require(record.sourcePartition().asScala.toMap == Map("server" -> source.connectorId), "source partition changed")
+    val markDone = () => {
+      callback.remaining -= 1
+      require(callback.remaining >= 0, "duplicate record coverage")
+    }
+    val structOpt = record.value() match {
       case s: Struct => Some(s)
       case null      => None
       case _         => throw new IllegalArgumentException("unsupported source record")
     }
-    val name = Option(r.valueSchema()).flatMap(s => Option(s.name())).getOrElse("")
-    if (v.isEmpty) done()
-    else if (name == "io.debezium.connector.mysql.SchemaChangeValue") {
-      flushStaged(); routeCache.clear(); p.references ++= rememberSchemas(v.get); done()
-    } else if (name == "io.debezium.connector.common.TransactionMetadataValue") {
-      flushStaged(); routeCache.clear(); processTransactionMetadata(r, p, v.get, done)
-    } else if (name == "io.debezium.connector.common.Heartbeat") done()
-    else {
-      val value = v.get
+    val schemaName = Option(record.valueSchema()).flatMap(s => Option(s.name())).getOrElse("")
+
+    if (structOpt.isEmpty || schemaName == "io.debezium.connector.common.Heartbeat") {
+      markDone()
+    } else if (schemaName == "io.debezium.connector.mysql.SchemaChangeValue") {
+      flushStaged()
+      routeCache.clear()
+      callback.references ++= rememberSchemas(structOpt.get)
+      markDone()
+    } else if (schemaName == "io.debezium.connector.common.TransactionMetadataValue") {
+      flushStaged()
+      routeCache.clear()
+      processTransactionMetadata(record, callback, structOpt.get, markDone)
+    } else {
+      val value = structOpt.get
       val src   = value.getStruct("source")
       require(src.getString("db") == source.database, "unexpected captured database")
       val table = src.getString("table")
       if (table == "pekko_capture_control") {
-        flushStaged(); routeCache.clear(); processControlRecord(r, p, value, done)
+        flushStaged()
+        routeCache.clear()
+        processControlRecord(record, callback, value, markDone)
       } else if (value.getString("op") == "t") {
         flushStaged()
         require(!store.hasActive(table), "TRUNCATE requires explicit reinitialization; capture paused")
-        done()
-      } else processDataRecord(r, p, src, table, done, stagedGroups, routeCache)
+        markDone()
+      } else {
+        processDataRecord(record, src, table, markDone, stagedGroups, routeCache)
+      }
     }
   }
 
   private def processDataRecord(
-      r: SourceRecord,
-      p: Pending,
+      record: SourceRecord,
       src: Struct,
       table: String,
-      done: () => Unit,
+      markDone: () => Unit,
       stagedGroups: mutable.ArrayBuffer[(MySQLCdcGroup, () => Unit)],
       routeCache: mutable.Map[String, Vector[CaptureSubscription]]): Unit = {
     val point         = CapturePoint(src.getString("file"), src.getInt64("pos"), src.getInt32("row"))
     val matchedRoutes = routeCache.getOrElseUpdate(table, store.routesFor(table)).filter(_.accepts(point))
     require(matchedRoutes.size <= 1, "overlapping routing intervals")
-    if (matchedRoutes.isEmpty) done()
-    else {
-      // The per-collection counter is delivery context, not physical row-event identity.
-      val normalized = r
+
+    if (matchedRoutes.isEmpty) {
+      markDone()
+    } else {
+      val normalizedOffset = record
         .sourceOffset()
         .asScala
         .filterNot { case (k, _) => k.startsWith("transaction_data_collection_order_") }
         .toMap
         .asJava
-      val copy = new SourceRecord(
-        r.sourcePartition(),
-        normalized,
-        r.topic(),
-        r.kafkaPartition(),
-        r.keySchema(),
-        r.key(),
-        r.valueSchema(),
-        r.value(),
-        r.timestamp(),
-        r.headers())
+      val normalizedRecord = new SourceRecord(
+        record.sourcePartition(),
+        normalizedOffset,
+        record.topic(),
+        record.kafkaPartition(),
+        record.keySchema(),
+        record.key(),
+        record.valueSchema(),
+        record.value(),
+        record.timestamp(),
+        record.headers())
+
       val envelope = MySQLCdcEnvelope
-        .decode(copy, source.connectorId)
-        .fold(x => throw new IllegalArgumentException(x.message), _.get)
+        .decode(normalizedRecord, source.connectorId)
+        .fold(err => throw new IllegalArgumentException(err.message), _.get)
       val groupId = MySQLCdcGroup.id(store.protocol, envelope)
+
       val assembler = assemblers.getOrElseUpdate(
         table,
         new MySQLCdcGroupAssembler(
           source.copy(table = table, groupProtocol = Some(store.protocol)),
           (groups, _, _) =>
             groups.foreach { g =>
-              val group = MySQLCdcGroup.parse(g, store.protocol)
-              stagedBuffer(group.groupId) = group
+              val parsed = MySQLCdcGroup.parse(g, store.protocol)
+              stagedBuffer(parsed.groupId) = parsed
             },
-          _ => ()))
+          _ => ()
+        ))
+
       assembler.accept(
-        Vector(copy),
+        Vector(normalizedRecord),
         new CdcBatchCommitHandle {
-          def markProcessedAndFinished(): Unit = {
+          override def markProcessedAndFinished(): Unit = {
             val group = stagedBuffer
               .remove(groupId)
               .getOrElse(throw new IllegalStateException("staged capture group missing: " + groupId))
-            stagedGroups += (group -> done)
+            stagedGroups += (group -> markDone)
           }
         })
     }
   }
 
-  private def processTransactionMetadata(r: SourceRecord, p: Pending, value: Struct, done: () => Unit): Unit = {
-    if (value.getString("status") == "END") markers.remove(value.getString("id")).foreach { m =>
-      require(value.getInt64("event_count") == 1L, "control marker requires its own transaction")
-      val ordinary = m.action == "SUBSCRIBE" || m.action == "STOP"
-      val barrier = if (ordinary) {
-        val subscription =
-          store.subscription(m.id).getOrElse(throw new IllegalArgumentException("marker without intent"))
-        require(subscription.table == m.table && subscription.generation == m.generation, "marker intent conflict")
-        store.bind(m.id, m.point, MySQLDebeziumConnector.cursorValue(r), m.action == "STOP")
-        assemblers.remove(m.table).foreach(_.close())
-        store.barrierSequence(m.id, m.action == "STOP")
-      } else Some(store.bindFence(m.id, m.point, MySQLDebeziumConnector.cursorValue(r)))
-      barrier.foreach(p.references.add)
-      m.done(barrier.getOrElse(0L))
-      val event =
-        if (ordinary && barrier.isEmpty) "MARKER_IGNORED_CANCELED"
-        else if (ordinary) { if (m.action == "STOP") "K_BOUND" else "B_BOUND" }
-        else m.action + "_BOUND"
-      observe(event, JsObject("requestId" -> JsString(m.id), "point" -> m.point.json.parseJson))
+  private def processTransactionMetadata(
+      record: SourceRecord,
+      callback: Pending,
+      value: Struct,
+      markDone: () => Unit): Unit = {
+    if (value.getString("status") == "END") {
+      markers.remove(value.getString("id")).foreach { marker =>
+        require(value.getInt64("event_count") == 1L, "control marker requires its own transaction")
+        val isSubscriptionBarrier = marker.action == "SUBSCRIBE" || marker.action == "STOP"
+        val barrierSeqOpt =
+          if (isSubscriptionBarrier) {
+            val sub =
+              store.subscription(marker.id).getOrElse(throw new IllegalArgumentException("marker without intent"))
+            require(sub.table == marker.table && sub.generation == marker.generation, "marker intent conflict")
+            store.bind(marker.id, marker.point, MySQLDebeziumConnector.cursorValue(record), marker.action == "STOP")
+            assemblers.remove(marker.table).foreach(_.close())
+            store.barrierSequence(marker.id, marker.action == "STOP")
+          } else {
+            Some(store.bindFence(marker.id, marker.point, MySQLDebeziumConnector.cursorValue(record)))
+          }
+
+        barrierSeqOpt.foreach(callback.references.add)
+        marker.done(barrierSeqOpt.getOrElse(0L))
+
+        val eventName =
+          if (isSubscriptionBarrier && barrierSeqOpt.isEmpty) "MARKER_IGNORED_CANCELED"
+          else if (isSubscriptionBarrier) { if (marker.action == "STOP") "K_BOUND" else "B_BOUND" }
+          else marker.action + "_BOUND"
+        observe(eventName, JsObject("requestId" -> JsString(marker.id), "point" -> marker.point.json.parseJson))
+      }
     }
-    done()
+    markDone()
   }
 
-  private def processControlRecord(r: SourceRecord, p: Pending, value: Struct, done: () => Unit): Unit = {
-    val e =
-      MySQLCdcEnvelope.decode(r, source.connectorId).fold(x => throw new IllegalArgumentException(x.message), _.get)
+  private def processControlRecord(
+      record: SourceRecord,
+      callback: Pending,
+      value: Struct,
+      markDone: () => Unit): Unit = {
+    val envelope = MySQLCdcEnvelope
+      .decode(record, source.connectorId)
+      .fold(err => throw new IllegalArgumentException(err.message), _.get)
     require(value.getString("op") == "c", "control markers are immutable inserts")
-    val a      = value.getStruct("after")
-    val id     = a.getString("operation_id")
-    val action = a.getString("action")
+
+    val afterStruct = value.getStruct("after")
+    val operationId = afterStruct.getString("operation_id")
+    val action      = afterStruct.getString("action")
+    val tableName   = afterStruct.getString("table_name")
+    val generation  = afterStruct.getString("generation")
     require(Set("SUBSCRIBE", "STOP", "LOW", "HIGH", "F", "WAKE").contains(action), "unknown control action")
+
     if (action == "WAKE") {
-      require(store.validWake(id, a.getString("table_name"), a.getString("generation")), "invalid wake marker")
-      done()
+      require(store.validWake(operationId, tableName, generation), "invalid wake marker")
+      markDone()
     } else {
-      val intent =
-        if (action == "SUBSCRIBE" || action == "STOP")
-          store
-            .markerIntent(id, a.getString("table_name"), a.getString("generation"), action == "STOP")
-            .map(s => s.requestId)
-        else
-          store.fenceIntent(id, a.getString("table_name"), a.getString("generation")).map { case (f, _) =>
+      val resolvedIntentId =
+        if (action == "SUBSCRIBE" || action == "STOP") {
+          store.markerIntent(operationId, tableName, generation, action == "STOP").map(_.requestId)
+        } else {
+          store.fenceIntent(operationId, tableName, generation).map { case (f, _) =>
             require(f.action == action, "bootstrap action changed")
             f.id
           }
-      intent match {
-        case None => done()
+        }
+
+      resolvedIntentId match {
+        case None =>
+          markDone()
         case Some(intentId) =>
-          val transaction = value.getStruct("transaction").getString("id")
-          require(!markers.contains(transaction), "multiple markers in one transaction")
-          markers(transaction) = Marker(
-            intentId,
-            a.getString("table_name"),
-            a.getString("generation"),
-            action,
-            CapturePoint.from(e),
-            n => { if (n > 0) p.references += n; done() })
+          val txId = value.getStruct("transaction").getString("id")
+          require(!markers.contains(txId), "multiple markers in one transaction")
+          markers(txId) = Marker(
+            id = intentId,
+            table = tableName,
+            generation = generation,
+            action = action,
+            point = CapturePoint.from(envelope),
+            done = seq => {
+              if (seq > 0) callback.references += seq
+              markDone()
+            }
+          )
       }
     }
   }
 
-  /** L coverage precedes the raw commit handle, and only the completed callback prefix is acknowledged. */
-  private def acknowledgeCoveredCallbacks(): Unit = {
+  /** Advances `D` strictly along the contiguous prefix of callbacks whose records are all durably covered in `L`. */
+  private def acknowledgeCoveredCallbacks(): Unit =
     while (pending.headOption.exists(_.remaining == 0)) {
       val ready = pending.head
       assertOwner()
@@ -800,29 +666,32 @@ class SharedMySQLCapture(
       pending.dequeue()
       observe("RAW_ACK_RETURNED", JsObject("id" -> JsNumber(ready.id)))
     }
-  }
 
-  private def rememberSchemas(v: Struct): Vector[Long] = {
-    if (v.getString("databaseName") != source.database) return Vector.empty
-    val references = Vector.newBuilder[Long]
-    val changes    = v.getArray[Struct]("tableChanges").asScala
-    changes.foreach { change =>
-      val id    = change.getString("id")
-      val table = id.split("\\.").last.replace("\"", "").replace("`", "")
-      if (ignoreInternalSchema(table)) ()
-      else if (change.getString("type") != "DROP") {
-        val schema =
-          store.rememberSchema(table, SourceMetadataValidator.structToJson(change.getStruct("table")).compactPrint)
-        references += store.schemaSequence(table, schema.id)
-      } else if (Option(v.getStruct("source").get("snapshot")).forall(x => x.toString == "false")) {
-        references += store.dropSchema(table)
+  private def rememberSchemas(ddlStruct: Struct): Vector[Long] =
+    if (ddlStruct.getString("databaseName") != source.database) Vector.empty
+    else {
+      val references = Vector.newBuilder[Long]
+      ddlStruct.getArray[Struct]("tableChanges").asScala.foreach { change =>
+        val rawId = change.getString("id")
+        val table = rawId.split("\\.").last.replace("\"", "").replace("`", "")
+        if (!ignoreInternalSchema(table)) {
+          if (change.getString("type") != "DROP") {
+            val schemaJson = SourceMetadataValidator.structToJson(change.getStruct("table")).compactPrint
+            val schema     = store.rememberSchema(table, schemaJson)
+            references += store.schemaSequence(table, schema.id)
+          } else if (Option(ddlStruct.getStruct("source").get("snapshot")).forall(_.toString == "false")) {
+            references += store.dropSchema(table)
+          }
+        }
       }
+      references.result()
     }
-    references.result()
-  }
 
-  /** Debezium may emit schema records for tables excluded from row capture. */
   protected def ignoreInternalSchema(table: String): Boolean = false
+
+  // ===========================================================================
+  // 5. Subscription, Fence & Idle-Wake Commands
+  // ===========================================================================
 
   def subscribe(id: String, table: String, generation: String): CaptureSubscription = commandLock.synchronized {
     if (sharedLogOnly.get()) {
@@ -840,23 +709,23 @@ class SharedMySQLCapture(
       store.subscription(id) match {
         case Some(existing) =>
           require(existing.table == table && existing.generation == generation, "subscription request conflict")
-          existing // Query/idempotency never rewrites an existing B, including B_PENDING.
+          existing
         case None =>
           requireAdmission()
           val schema =
             store.schema(table).getOrElse(throw new IllegalArgumentException("BLOCKED_SCHEMA: Reader schema not ready"))
-          withSourceConnection { c =>
-            SourceMetadataValidator.verifyJdbcMatchesCapturedSchema(c, source.database, table, schema.definition)
+          withSourceConnection { conn =>
+            SourceMetadataValidator.verifyJdbcMatchesCapturedSchema(conn, source.database, table, schema.definition)
           }
-          requireAdmission() // The admitted in-flight command may finish while close waits for commandLock.
+          requireAdmission()
           observe("SUBSCRIBE_ADMITTED", JsObject("requestId" -> JsString(id)))
           val checkpoint = readCheckpoint()
           require(
             checkpoint.status == "COMPLETE" && checkpoint.value.nonEmpty,
             "completed checkpoint required for marker intent")
-          val s = store.registerAnchored(id, table, generation, schema.id, checkpoint.value.get)
-          if (s.status == "B_PENDING") writeMarker(s, stop = false)
-          s
+          val sub = store.registerAnchored(id, table, generation, schema.id, checkpoint.value.get)
+          if (sub.status == "B_PENDING") writeMarker(sub, stop = false)
+          sub
       }
     }
   }
@@ -864,12 +733,14 @@ class SharedMySQLCapture(
   def unsubscribe(id: String): Unit = commandLock.synchronized {
     active()
     assertOwner()
-    val s = store.subscription(id).get
-    require(s.status == "CAPTURE_READY" || s.status == "CAPTURE_STOPPED", "subscription not ready to stop")
-    if (s.status == "CAPTURE_READY") { requireAdmission(); writeMarker(s, stop = true) }
+    val sub = store.subscription(id).get
+    require(sub.status == "CAPTURE_READY" || sub.status == "CAPTURE_STOPPED", "subscription not ready to stop")
+    if (sub.status == "CAPTURE_READY") {
+      requireAdmission()
+      writeMarker(sub, stop = true)
+    }
   }
 
-  /** Serialize pending cancellation with marker writes and refuse uncertain attempts. */
   def cancelPending(id: String): Unit = commandLock.synchronized {
     active()
     assertOwner()
@@ -882,30 +753,26 @@ class SharedMySQLCapture(
       active()
       assertOwner()
       store.fence(id).filter(_.sequence.nonEmpty) match {
-        case Some(f) =>
+        case Some(existing) =>
+          val canonicalCtx = MySQLCdcGroup.canonical(context.parseJson)
           require(
-            f.subscriptionId == subscriptionId && f.action == action && f.context == MySQLCdcGroup.canonical(
-              context.parseJson),
+            existing.subscriptionId == subscriptionId && existing.action == action && existing.context == canonicalCtx,
             "fence request conflict")
-          f
+          existing
         case None =>
           requireAdmission()
-          val f = store.registerFence(id, subscriptionId, action, context)
-          if (f.sequence.isEmpty) {
+          val registered = store.registerFence(id, subscriptionId, action, context)
+          if (registered.sequence.isEmpty) {
             val sub = store.subscription(subscriptionId).get
             writeControl(store.fenceOperation(id), action, sub.table, sub.generation)
           }
-          f
+          registered
       }
     }
 
-  private def writeMarker(s: CaptureSubscription, stop: Boolean): Unit =
-    writeControl(store.markerId(s.requestId, stop), if (stop) "STOP" else "SUBSCRIBE", s.table, s.generation)
-
   /**
-   * V4-3: Emits a bounded, idempotent `WAKE` control marker when the source database is idle at startup
-   * (`durableAck == ackFloor`), advancing a real binlog transaction + ACK proof so `ADMISSION_READY`
-   * unlocks within ~2s even during zero-traffic night windows.
+   * Emits a bounded, idempotent `WAKE` control marker when the source database has zero user traffic at startup,
+   * advancing a real binlog transaction + `ACK` proof so `ADMISSION_READY` unlocks within seconds.
    */
   def pulseStartupWake(bootId: String, slot: Int): Boolean = commandLock.synchronized {
     if (!started.get() || stopping.get() || closed.get() || sharedLogOnly.get() || failure.nonEmpty) false
@@ -924,68 +791,365 @@ class SharedMySQLCapture(
     }
   }
 
+  private def writeMarker(sub: CaptureSubscription, stop: Boolean): Unit =
+    writeControl(store.markerId(sub.requestId, stop), if (stop) "STOP" else "SUBSCRIBE", sub.table, sub.generation)
+
   private def writeControl(operation: String, action: String, table: String, generation: String): Unit = {
     var stage = "NOT_STARTED"
-    try
-      withSourceConnection { c =>
+    try {
+      withSourceConnection { conn =>
         stage = "WRITING"
-        c.setAutoCommit(false)
-        val q = c.prepareStatement(
-          "INSERT INTO pekko_capture_control VALUES(?,?,?,?) ON DUPLICATE KEY UPDATE operation_id=operation_id")
-        q.setQueryTimeout(5)
+        conn.setAutoCommit(false)
+        val sql =
+          "INSERT INTO pekko_capture_control VALUES(?, ?, ?, ?) ON DUPLICATE KEY UPDATE operation_id = operation_id"
+        val ps = conn.prepareStatement(sql)
+        ps.setQueryTimeout(5)
         try {
-          q.setString(1, operation); q.setString(2, action); q.setString(3, table); q.setString(4, generation);
-          q.executeUpdate()
-        } finally q.close()
+          ps.setString(1, operation)
+          ps.setString(2, action)
+          ps.setString(3, table)
+          ps.setString(4, generation)
+          ps.executeUpdate()
+        } finally ps.close()
         stage = "COMMITTING"
-        c.commit()
+        conn.commit()
         stage = "COMMITTED"
       }
-    catch {
+    } catch {
       case e: Throwable =>
         sourceReleaseUncertain.set(true)
         val code =
           if (stage == "COMMITTING") "MARKER_COMMIT_UNKNOWN"
           else if (stage == "COMMITTED") "MARKER_COMMITTED_RELEASE_UNKNOWN"
           else "MARKER_WRITE_UNPROVEN"
-        val failure = releaseUnknown("source-marker:" + code, e)
-        error.compareAndSet(null, failure)
+        val unknown = releaseUnknown("source-marker:" + code, e)
+        error.compareAndSet(null, unknown)
         startup.pause(code)
-        throw failure
+        throw unknown
     }
+  }
+
+  // ===========================================================================
+  // 6. GC Lease Guard, Connection Helpers & Managed Resource Release
+  // ===========================================================================
+
+  private[cdc] def withGcTransaction[A](body: => A): A = {
+    gcFlights.synchronized {
+      require(!stopping.get() && failure.isEmpty && owner != null, "GC capture attempt is stopping or unhealthy")
+      gcFlights.incrementAndGet()
+    }
+    var release = true
+    try body
+    catch {
+      case NonFatal(e) =>
+        if (!ExecutionFailure.from(e, "capture-gc").releaseConfirmed) {
+          release = false
+          error.compareAndSet(null, e)
+          startup.fail()
+        }
+        throw e
+    } finally if (release) gcFlights.decrementAndGet()
+  }
+
+  private[cdc] def verifyGcLease(conn: Connection, location: (String, String)): Unit = {
+    require(
+      !stopping.get() && error.get() == null && owner != null && startup.evidence.phase == "ADMISSION_READY",
+      "GC requires the active, healthy capture attempt")
+    val ps = conn.prepareStatement("SELECT @@server_uuid, DATABASE(), IS_USED_LOCK(?)")
+    ps.setQueryTimeout(5)
+    try {
+      ps.setString(1, "pekko_capture_" + store.captureId)
+      val rs = ps.executeQuery()
+      try {
+        val valid =
+          rs.next() && (rs.getString(1), rs.getString(2)) == location && rs.getLong(3) == ownerId && !rs.wasNull()
+        require(valid, "GC capture owner lease changed")
+      } finally rs.close()
+    } finally ps.close()
+  }
+
+  private lazy val releaseGuard = new CaptureReleaseGuard(
+    startup.evidence.runtimeAttemptId,
+    () => closeLocal(),
+    () =>
+      localCloseFinished.get() &&
+        !inside.get() &&
+        gcFlights.get() == 0 &&
+        (engine == null || engine.localTerminationConfirmed),
+    includeOwner =>
+      if (!started.get()) CaptureServerRelease(startup.evidence.runtimeAttemptId, "CONFIRMED", None)
+      else {
+        resourceObserver
+          .map { observer =>
+            val release = observer.sample(startup.evidence.runtimeAttemptId, ownerId, includeOwner)
+            diagnostic(
+              "CAPTURE_SERVER_RELEASE_SAMPLE",
+              JsObject(
+                "status"         -> JsString(release.status),
+                "includeOwner"   -> JsBoolean(includeOwner),
+                "sourceSessions" -> JsArray(release.sourceSessions.map(JsNumber(_))),
+                "stateSessions"  -> JsArray(release.stateSessions.map(JsNumber(_))),
+                "transactions"   -> JsArray(release.transactions.map(JsNumber(_))),
+                "reason"         -> release.reason.map(JsString(_)).getOrElse(JsNull)))
+            release
+          }
+          .getOrElse(CaptureServerRelease(startup.evidence.runtimeAttemptId, "UNKNOWN", Some("OBSERVER_UNAVAILABLE")))
+      },
+    () => closeOwner(),
+    () => ownerCloseConfirmed.get(),
+    () => resourceObserver.foreach(_.close()),
+    if (resourceObserver.isEmpty) closeBudget.copy(localMillis = 1) else closeBudget
+  )
+
+  def requestClose(): Future[CaptureReleaseEvidence] = {
+    gcFlights.synchronized {
+      if (stopping.compareAndSet(false, true)) observe("CAPTURE_STOP_REQUESTED", JsObject())
+    }
+    startup.stop()
+    releaseGuard.request()
+  }
+
+  def refreshRelease(): Future[CaptureReleaseEvidence] = {
+    requestClose()
+    releaseGuard.refresh()
+  }
+
+  def releaseEvidence: CaptureReleaseEvidence =
+    if (!stopping.get()) {
+      CaptureReleaseEvidence(
+        startup.evidence.runtimeAttemptId,
+        "",
+        cachedStartupEvidence.phase == "ADMISSION_READY",
+        "IN_USE",
+        "IN_USE",
+        ownerReleased = false,
+        reusable = false,
+        Some("CLOSE_NOT_REQUESTED"),
+        System.currentTimeMillis())
+    } else {
+      releaseGuard.evidence
+    }
+
+  override def close(): Unit = {
+    requestClose()
+    try Await.result(localCloseSignal.future, Duration(closeBudget.localMillis, "milliseconds"))
+    catch { case NonFatal(e) => throw releaseUnknown("capture-local-close", e) }
   }
 
   private def closeLocal(): Unit = closeLock.synchronized {
     try {
-      if (closed.get()) { if (closeFailure != null) throw closeFailure }
-      else
-        try
+      if (closed.get()) {
+        if (closeFailure != null) throw closeFailure
+      } else {
+        try {
           commandLock.synchronized {
             closed.set(true)
-            // Release the owner connection only after the original Engine close is confirmed.
-            // A callback failure starts SDK shutdown asynchronously; do not race a second stop request.
-            if (callbackFailed.get() && completion != null)
-              scala.concurrent.Await.ready(completion, scala.concurrent.duration.Duration(5, "seconds"))
+            if (callbackFailed.get() && completion != null) {
+              Await.ready(completion, Duration(5, "seconds"))
+            }
             if (engine != null) engine.closeManaged()
             assemblers.values.foreach(_.close())
             assemblers.clear()
             pending.clear()
             markers.clear()
-            // Legacy AutoCloseable users get local cleanup, never reusable evidence. Managed
-            // captures keep owner control until the independent server observer confirms release.
             if (resourceObserver.isEmpty && !sourceReleaseUncertain.get()) closeOwner()
             localCloseFinished.set(true)
           }
-        catch { case e: Throwable => closeFailure = e; throw e }
+        } catch {
+          case e: Throwable =>
+            closeFailure = e
+            throw e
+        }
+      }
       localCloseSignal.trySuccess(())
-    } catch { case e: Throwable => localCloseSignal.tryFailure(e); throw e }
+    } catch {
+      case e: Throwable =>
+        localCloseSignal.tryFailure(e)
+        throw e
+    }
   }
 
-  override def close(): Unit = {
-    requestClose()
-    try
-      scala.concurrent.Await
-        .result(localCloseSignal.future, scala.concurrent.duration.Duration(closeBudget.localMillis, "milliseconds"))
-    catch { case scala.util.control.NonFatal(e) => throw releaseUnknown("capture-local-close", e) }
+  private def closeOwner(): Unit =
+    if (!ownerCloseConfirmed.get()) {
+      if (owner != null) {
+        owner.close()
+        owner = null
+      }
+      ownerCloseConfirmed.set(true)
+    }
+
+  private def active(): Unit = {
+    require(!closed.get(), "shared capture closed")
+    if (!started.get() && !sharedLogOnly.get()) throw new CaptureAdmissionException("CAPTURE_STARTING")
+    failure.foreach(throw _)
   }
+
+  private def requireAdmission(): Unit = {
+    active()
+    failure.foreach(throw _)
+    if (!sharedLogOnly.get()) {
+      assertOwner()
+      val evidence = startupEvidence
+      if (evidence.phase != "ADMISSION_READY") {
+        throw new CaptureAdmissionException(evidence.reasonCode.getOrElse("CAPTURE_STARTING"))
+      }
+    }
+  }
+
+  private def assertOwner(): Unit = synchronized {
+    if (!sharedLogOnly.get()) {
+      try {
+        val lockOwner =
+          if (owner == null) None
+          else query(owner, s"SELECT IS_USED_LOCK('$captureOwnerLock')").headOption
+        require(lockOwner.contains(ownerId.toString), "capture owner control lost")
+      } catch {
+        case NonFatal(e) =>
+          val unknown = releaseUnknown("capture-owner-control", e)
+          error.compareAndSet(null, unknown)
+          startup.fail()
+          throw unknown
+      }
+    }
+  }
+
+  protected def sourceConnection(): Connection = {
+    val url =
+      s"jdbc:mysql://${source.host}:${source.port}/${source.database}" +
+        "?useSSL=false&allowPublicKeyRetrieval=true&connectionTimeZone=UTC&connectTimeout=5000&socketTimeout=5000"
+    DriverManager.getConnection(url, source.username, source.password)
+  }
+
+  private def stateConnection(): Connection =
+    DriverManager.getConnection(state.jdbcUrl, state.username, state.password)
+
+  private def withSourceConnection[A](f: Connection => A): A = {
+    val conn               = sourceConnection()
+    val connId             = connectionId(conn)
+    var primary: Throwable = null
+    diagnostic("CAPTURE_SOURCE_CONNECTION_OPEN", JsObject("connectionId" -> connId.map(JsNumber(_)).getOrElse(JsNull)))
+    try f(conn)
+    catch {
+      case e: Throwable =>
+        primary = e
+        throw e
+    } finally {
+      try {
+        diagnostic(
+          "CAPTURE_SOURCE_CONNECTION_CLOSE_ATTEMPT",
+          JsObject("connectionId" -> connId.map(JsNumber(_)).getOrElse(JsNull)))
+        conn.close()
+        diagnostic(
+          "CAPTURE_SOURCE_CONNECTION_CLOSE_CONFIRMED",
+          JsObject("connectionId" -> connId.map(JsNumber(_)).getOrElse(JsNull)))
+      } catch {
+        case releaseErr: Throwable =>
+          sourceReleaseUncertain.set(true)
+          diagnostic(
+            "CAPTURE_SOURCE_CONNECTION_CLOSE_UNKNOWN",
+            JsObject(
+              "connectionId" -> connId.map(JsNumber(_)).getOrElse(JsNull),
+              "error"        -> JsString(releaseErr.getClass.getName)))
+          val unknown = releaseUnknown("capture-source-close", releaseErr)
+          if (primary != null) unknown.addSuppressed(primary)
+          error.compareAndSet(null, unknown)
+          throw unknown
+      }
+    }
+  }
+
+  private def connectionId(conn: Connection): Option[Long] =
+    try {
+      val st = conn.createStatement()
+      try {
+        val rs = st.executeQuery("SELECT CONNECTION_ID()")
+        try {
+          if (rs.next()) Some(rs.getLong(1)) else None
+        } finally rs.close()
+      } finally st.close()
+    } catch { case _: Throwable => None }
+
+  private def stateTableExists(conn: Connection, name: String): Boolean = {
+    require(name.matches("[A-Za-z0-9_]+"), "invalid checkpoint table")
+    val sql =
+      s"SELECT 1 FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = '$name' LIMIT 1"
+    query(conn, sql).nonEmpty
+  }
+
+  private def readCheckpoint(): CaptureCheckpoint = {
+    val conn = stateConnection()
+    try {
+      val offsetTable = MySQLDebeziumConnector.connectorStateTables(state, store.captureId)._1
+      if (!stateTableExists(conn, offsetTable)) CaptureCheckpoint.missing
+      else {
+        val st = conn.createStatement()
+        st.setQueryTimeout(5)
+        try {
+          val rs =
+            st.executeQuery(s"SELECT offset_key, offset_val FROM `$offsetTable` WHERE offset_val IS NOT NULL LIMIT 2")
+          val rows = Vector.newBuilder[(String, String)]
+          try {
+            while (rs.next()) rows += rs.getString(1) -> rs.getString(2)
+          } finally rs.close()
+          CaptureCheckpoint.decode(store.captureId, rows.result())
+        } finally st.close()
+      }
+    } finally {
+      try conn.close()
+      catch { case e: Throwable => throw releaseUnknown("capture-checkpoint-close", e) }
+    }
+  }
+
+  private def validateRetainedControls(): Unit = withSourceConnection { conn =>
+    var after = ""
+    var more  = true
+    while (more) {
+      val page = store.requiredControls(after, 128)
+      more = page.nonEmpty
+      page.foreach { case (cursor, operation, action, table, generation) =>
+        val ps = conn.prepareStatement(
+          "SELECT action, table_name, generation FROM pekko_capture_control WHERE operation_id = ?")
+        ps.setQueryTimeout(5)
+        try {
+          ps.setString(1, operation)
+          val rs = ps.executeQuery()
+          try {
+            val matches =
+              rs.next() && rs.getString(1) == action && rs.getString(2) == table && rs.getString(3) == generation
+            if (!matches) throw new CaptureAdmissionException("CONTROL_ROW_MISSING_OR_CHANGED")
+          } finally rs.close()
+        } finally ps.close()
+        after = cursor
+      }
+    }
+  }
+
+  private def query(conn: Connection, sql: String): Vector[String] = {
+    val st = conn.createStatement()
+    st.setQueryTimeout(5)
+    try {
+      val rs  = st.executeQuery(sql)
+      val out = Vector.newBuilder[String]
+      try {
+        while (rs.next()) out += rs.getString(1)
+        out.result()
+      } finally rs.close()
+    } finally st.close()
+  }
+
+  private def update(conn: Connection, sql: String): Unit = {
+    val st = conn.createStatement()
+    st.setQueryTimeout(5)
+    try {
+      st.executeUpdate(sql)
+      ()
+    } finally st.close()
+  }
+
+  private def releaseUnknown(stage: String, cause: Throwable): CdcExecutionException =
+    new CdcExecutionException(ExecutionFailure(ExecutionFailure.ReleaseUnknown, stage, releaseConfirmed = false), cause)
+
+  private def diagnostic(kind: String, data: JsObject): Unit =
+    try observe(kind, data)
+    catch { case _: Throwable => () }
 }

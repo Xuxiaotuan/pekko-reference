@@ -1,5 +1,7 @@
 package cn.xuyinyin.magic.cdc.capture
 
+import java.util.concurrent.ConcurrentHashMap
+
 import cn.xuyinyin.magic.cdc.model.JsonFields._
 import cn.xuyinyin.magic.cdc.model.{CdcMetrics, TableGraphCapture}
 import org.apache.pekko.{Done, NotUsed}
@@ -20,7 +22,7 @@ import scala.concurrent.{ExecutionContext, Future}
  *     `pekko_capture_log` (`CapturedLogReader.readBatch`) so zero events are ever lost or skipped.
  */
 final private[cdc] class CaptureTableGraphAccess(store: MySQLCaptureStore, database: String) extends TableGraphCapture {
-  private val readersBySub = new java.util.concurrent.ConcurrentHashMap[String, CapturedLogReader]()
+  private val readersBySub = new ConcurrentHashMap[String, CapturedLogReader]()
 
   override def tableSource(
       subscriptionId: String,

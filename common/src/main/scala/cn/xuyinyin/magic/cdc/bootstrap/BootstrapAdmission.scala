@@ -1,6 +1,7 @@
 package cn.xuyinyin.magic.cdc.bootstrap
 
 import cn.xuyinyin.magic.cdc.model.ExecutionFailure
+
 import spray.json._
 
 import java.util.concurrent.{Semaphore, TimeUnit}

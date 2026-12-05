@@ -1,5 +1,7 @@
 package cn.xuyinyin.magic.cdc.model
 
+import scala.util.control.NonFatal
+
 import org.apache.kafka.connect.data.{Decimal, Field, Schema, Struct}
 import org.apache.kafka.connect.source.SourceRecord
 import spray.json._
@@ -11,7 +13,6 @@ import java.time.temporal.ChronoField
 import java.time.{Instant, LocalDate, LocalDateTime, LocalTime, OffsetDateTime, OffsetTime, ZoneOffset}
 import java.util.Date
 import scala.jdk.CollectionConverters._
-import scala.util.control.NonFatal
 
 sealed trait CdcOperation { def code: String }
 object CdcOperation {

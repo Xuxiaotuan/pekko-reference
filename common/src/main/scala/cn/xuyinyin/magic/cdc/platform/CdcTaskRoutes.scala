@@ -1,10 +1,11 @@
 package cn.xuyinyin.magic.cdc.platform
 
+import scala.util.control.NonFatal
+
 import org.apache.pekko.http.scaladsl.marshallers.sprayjson.SprayJsonSupport._
-import org.apache.pekko.http.scaladsl.model.{StatusCode, StatusCodes}
+import org.apache.pekko.http.scaladsl.model.{ContentTypes, HttpEntity, StatusCode, StatusCodes}
 import org.apache.pekko.http.scaladsl.server.{Directives, ExceptionHandler, Route}
 import scala.concurrent.{ExecutionContext, Future}
-import scala.util.control.NonFatal
 import spray.json._
 
 /** Metadata commands/queries only. The service owns persistence, bounded work and cancellation. */
@@ -120,16 +121,10 @@ final class CdcTaskRoutes(service: Option[CdcTaskService])(implicit ec: Executio
           service match {
             case Some(s) if s.status.enabled =>
               onSuccess(s.phaseCounts().recover { case _ => Map.empty[String, Long] }) { counts =>
-                complete(
-                  org.apache.pekko.http.scaladsl.model.HttpEntity(
-                    org.apache.pekko.http.scaladsl.model.ContentTypes.`text/plain(UTF-8)`,
-                    CdcMetricsRegistry.renderPrometheus(counts)))
+                complete(HttpEntity(ContentTypes.`text/plain(UTF-8)`, CdcMetricsRegistry.renderPrometheus(counts)))
               }
             case _ =>
-              complete(
-                org.apache.pekko.http.scaladsl.model.HttpEntity(
-                  org.apache.pekko.http.scaladsl.model.ContentTypes.`text/plain(UTF-8)`,
-                  CdcMetricsRegistry.renderPrometheus()))
+              complete(HttpEntity(ContentTypes.`text/plain(UTF-8)`, CdcMetricsRegistry.renderPrometheus()))
           }
         }
       },

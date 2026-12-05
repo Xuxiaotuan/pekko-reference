@@ -4,9 +4,12 @@ import cn.xuyinyin.magic.cdc.model.CdcMetrics
 import cn.xuyinyin.magic.cdc.platform.{CdcCaptureSettings, CdcConnectionPool, CdcPlatformSettings, CdcPoolSettings}
 import java.sql.Connection
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.{Executors, ScheduledExecutorService, TimeUnit}
+import org.slf4j.LoggerFactory
 import scala.collection.mutable
-import scala.concurrent.{ExecutionContext, Future}
+import scala.concurrent.{Await, ExecutionContext, Future}
+import scala.concurrent.duration.Duration
 
 object CdcCaptureRuntime {
   final private[cdc] case class Entry(
@@ -29,25 +32,34 @@ final class CdcCaptureRuntime(
   )(implicit ec: ExecutionContext)
     extends CaptureRuntimeControl with AutoCloseable {
   import CdcCaptureRuntime.Entry
-  private val logger         = org.slf4j.LoggerFactory.getLogger(getClass)
-  private val leaseTtlMillis = 5000L
-  private val heartbeat: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor(r => {
-    val thread = new Thread(r, "cdc-capture-heartbeat")
-    thread.setDaemon(true)
-    thread
-  })
-  private val gcScheduler: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor(r => {
-    val thread = new Thread(r, "cdc-capture-gc")
-    thread.setDaemon(true)
-    thread
-  })
+
+  // ===========================================================================
+  // 1. Runtime State, Pools & Source Lease Recovery
+  // ===========================================================================
+
+  private val logger                  = LoggerFactory.getLogger(getClass)
+  private val leaseTtlMillis          = 5000L
+  private val schedulersStarted       = new AtomicBoolean(false)
   private val lastPhysicalReclaimAt   = mutable.Map.empty[String, Long]
   private val lastReconciledUpdatedAt = mutable.Map.empty[String, Long]
   private val startupWakeState =
-    mutable.Map.empty[String, (Long, Int, Long)] // captureId -> (startedAtMs, nextSlot, lastPulseAtMs)
+    mutable.Map.empty[String, (Long, Int, Long)] // captureId -> (startedAt, slot, lastPulseAt)
   private val entries       = mutable.Map.empty[String, Entry]
   private val reconcileBusy = mutable.Set.empty[String]
   private val incarnation   = UUID.randomUUID().toString
+
+  private val heartbeat: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { r =>
+    val thread = new Thread(r, "cdc-capture-heartbeat")
+    thread.setDaemon(true)
+    thread
+  }
+
+  private val gcScheduler: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { r =>
+    val thread = new Thread(r, "cdc-capture-gc")
+    thread.setDaemon(true)
+    thread
+  }
+
   private val pools = new CdcConnectionPool(
     CdcPoolSettings(maxPoolSize = 4, minIdle = 1, poolNamePrefix = "cdc-capture"))
 
@@ -159,13 +171,15 @@ final class CdcCaptureRuntime(
     }
   }
 
-  private def reconcileSubscriptions(entry: Entry): Unit = {
-    // V4-3: If Capture is still waiting for its first post-startup ACK on an idle source DB, emit bounded WAKE pulse.
+  // ===========================================================================
+  // 2. Subscription Reconciliation & Idle-Source Startup Wake
+  // ===========================================================================
+
+  private def pulseIdleStartupWake(entry: Entry): Unit = {
     val nowMs = System.currentTimeMillis()
     startupWakeState.get(entry.config.id).foreach { case (startedAt, slot, lastPulseAt) =>
       if (slot < 6 && nowMs - startedAt >= 1500L && nowMs - lastPulseAt >= 2500L) {
-        val ev = entry.reader.cachedStartupEvidence
-        if (ev.phase == "ADMISSION_READY") {
+        if (entry.reader.cachedStartupEvidence.phase == "ADMISSION_READY") {
           startupWakeState.remove(entry.config.id)
         } else {
           try {
@@ -182,8 +196,12 @@ final class CdcCaptureRuntime(
         }
       }
     }
+  }
 
-    // V4-6: Incremental subscription reconciliation (only scan rows updated since last sweep or still pending B/K).
+  private def reconcileSubscriptions(entry: Entry): Unit = {
+    pulseIdleStartupWake(entry)
+
+    // Incremental subscription reconciliation (scans only rows updated since last sweep or still pending B/K).
     val sinceUpdatedAt = math.max(0L, lastReconciledUpdatedAt.getOrElse(entry.config.id, 0L) - 5000L)
     var maxSeenUpdated = sinceUpdatedAt
     val connection     = openControl(entry.config)
@@ -327,6 +345,10 @@ final class CdcCaptureRuntime(
     }
   }
 
+  // ===========================================================================
+  // 3. Capture Control Facade & Sharded Domain Lifecycle
+  // ===========================================================================
+
   private def entry(captureId: String): Entry =
     entries.getOrElse(captureId, throw new IllegalArgumentException("capture runtime is not started: " + captureId))
 
@@ -385,8 +407,6 @@ final class CdcCaptureRuntime(
 
   override def release(lease: CaptureLease): Future[Boolean] = Future(leases.releaseCapture(lease, "STOPPED"))
 
-  private val schedulersStarted = new java.util.concurrent.atomic.AtomicBoolean(false)
-
   def isDomainActive(captureId: String): Boolean = synchronized {
     entries.get(captureId).exists(_.reader.failure.isEmpty)
   }
@@ -432,41 +452,7 @@ final class CdcCaptureRuntime(
         val store = new MySQLCaptureStore(() => openState(config), config.id, config.sourceLineage, config.maxLogBytes)
         try {
           store.initialize()
-          try {
-            val (deleted, freed, remaining) = store.reclaimConsumedGroups(maxDeleteRows = 20000)
-            if (deleted > 0) {
-              logger.info(
-                "CDC capture startup GROUP GC reclaimed capture={} deletedGroups={} freedBytes={} remainingUsedBytes={}",
-                config.id,
-                Int.box(deleted),
-                Long.box(freed),
-                Long.box(remaining))
-            }
-            var totalAckDeleted = 0
-            var totalAckFreed   = 0L
-            var ackRemaining    = remaining
-            var ackRound        = 0
-            var moreAcks        = true
-            while (moreAcks && ackRound < 25) {
-              val (ackDel, ackFree, rem) =
-                store.checkpointAndReclaimHistoricalAcks(retainRecentAcks = 256, maxDeleteRows = 10000)
-              totalAckDeleted += ackDel
-              totalAckFreed += ackFree
-              ackRemaining = rem
-              ackRound += 1
-              moreAcks = ackDel >= 5000
-            }
-            if (totalAckDeleted > 0) {
-              logger.info(
-                "CDC capture startup ACK checkpoint GC reclaimed capture={} deletedAcks={} freedBytes={} remainingUsedBytes={}",
-                config.id,
-                Int.box(totalAckDeleted),
-                Long.box(totalAckFreed),
-                Long.box(ackRemaining))
-            }
-          } catch {
-            case error: Throwable => logger.warn("CDC capture startup GC skipped capture={}", config.id, error)
-          }
+          runStartupGarbageCollection(config, store)
           val reader = new SharedMySQLCapture(
             config.source,
             config.sdkState,
@@ -510,122 +496,170 @@ final class CdcCaptureRuntime(
     }
   }
 
-  private def runBackgroundGc(): Unit = {
-    val snapshot = synchronized(entries.values.toVector)
-    snapshot.foreach { entry =>
-      // V4-1: Per-table backlog quota circuit breaker — isolate a stuck/paused table before it fills global max-log-bytes!
-      try {
-        val offenders = entry.store.overQuotaSubscriptions(entry.config.perTableMaxLogBytes)
-        offenders.foreach { case (subId, tbl, backlogBytes) =>
-          logger.error(
-            "CDC slow-table circuit breaker triggered capture={} subscription={} table={} backlogBytes={} quotaBytes={}; stopping single subscription to protect cluster",
-            entry.config.id,
-            subId,
-            tbl,
-            Long.box(backlogBytes),
-            Long.box(entry.config.perTableMaxLogBytes))
-          try {
-            entry.reader.unsubscribe(subId)
-            CdcMetrics.recordQuotaEviction()
-            entry.store.subscription(subId).foreach(publishSubscription(entry, _))
-            val ctrl = openControl(entry.config)
-            try {
-              val now = System.currentTimeMillis()
-              val detail =
-                s"SUBSCRIPTION_LOG_QUOTA_EXCEEDED: table=$tbl unconsumed backlog=${backlogBytes / 1048576}MiB exceeded quota=${entry.config.perTableMaxLogBytes / 1048576}MiB"
-              val quotaPauseSql =
-                """UPDATE pekko_cdc_tasks_v1
-                  |SET phase = 'PAUSED',
-                  |    runtime_health = 'PAUSED',
-                  |    failure_code = 'subscription_log_quota_exceeded',
-                  |    failure_detail = ?,
-                  |    observed_at = ?,
-                  |    schedulable = FALSE
-                  |WHERE task_id = ?""".stripMargin
-              val q = ctrl.prepareStatement(quotaPauseSql)
-              try {
-                q.setString(1, detail)
-                q.setLong(2, now)
-                q.setString(3, subId)
-                q.executeUpdate()
-              } finally q.close()
-            } finally ctrl.close()
-          } catch {
-            case err: Throwable =>
-              logger.warn(
-                "CDC slow-table circuit breaker deferred capture={} subscription={} reason={}",
-                entry.config.id,
-                subId,
-                err.getMessage)
-          }
-        }
-      } catch {
-        case err: Throwable =>
-          logger.warn("CDC over-quota check skipped capture={} reason={}", entry.config.id, err.getMessage)
-      }
+  // ===========================================================================
+  // 4. Per-Table Quota Circuit Breaker & Three-Tier Garbage Collection
+  // ===========================================================================
 
-      var totalDeleted = 0
-      var totalFreed   = 0L
-      var remaining    = 0L
-      var round        = 0
-      var more         = true
-      while (more && round < 4) {
-        val (deleted, freed, used) = entry.store.reclaimConsumedGroups(maxDeleteRows = 5000)
-        totalDeleted += deleted
-        totalFreed += freed
-        remaining = used
-        round += 1
-        more = deleted >= 5000
-      }
-      if (totalDeleted > 0) {
+  private def runStartupGarbageCollection(config: CdcCaptureSettings, store: MySQLCaptureStore): Unit =
+    try {
+      val (deleted, freed, remaining) = store.reclaimConsumedGroups(maxDeleteRows = 20000)
+      if (deleted > 0) {
         logger.info(
-          "CDC capture log GC reclaimed capture={} deletedGroups={} freedBytes={} remainingUsedBytes={}",
-          entry.config.id,
-          Int.box(totalDeleted),
-          Long.box(totalFreed),
+          "CDC capture startup GROUP GC reclaimed capture={} deletedGroups={} freedBytes={} remainingUsedBytes={}",
+          config.id,
+          Int.box(deleted),
+          Long.box(freed),
           Long.box(remaining))
       }
-      val (ackDeleted, ackFreed, ackRem) =
-        entry.store.checkpointAndReclaimHistoricalAcks(retainRecentAcks = 256, maxDeleteRows = 10000)
-      CdcMetrics.updateCaptureLogUsage(entry.config.id, ackRem, entry.config.maxLogBytes, totalFreed + ackFreed)
-      if (ackDeleted > 0) {
-        logger.info(
-          "CDC capture ACK checkpoint GC reclaimed capture={} deletedAcks={} freedBytes={} remainingUsedBytes={}",
-          entry.config.id,
-          Int.box(ackDeleted),
-          Long.box(ackFreed),
-          Long.box(ackRem))
+
+      var totalAckDeleted = 0
+      var totalAckFreed   = 0L
+      var ackRemaining    = remaining
+      var ackRound        = 0
+      var moreAcks        = true
+      while (moreAcks && ackRound < 25) {
+        val (ackDel, ackFree, rem) =
+          store.checkpointAndReclaimHistoricalAcks(retainRecentAcks = 256, maxDeleteRows = 10000)
+        totalAckDeleted += ackDel
+        totalAckFreed += ackFree
+        ackRemaining = rem
+        ackRound += 1
+        moreAcks = ackDel >= 5000
       }
-      val now      = System.currentTimeMillis()
-      val lastPhys = lastPhysicalReclaimAt.getOrElse(entry.config.id, 0L)
-      if (now - lastPhys >= 10L * 60L * 1000L) {
-        lastPhysicalReclaimAt.update(entry.config.id, now)
+      if (totalAckDeleted > 0) {
+        logger.info(
+          "CDC capture startup ACK checkpoint GC reclaimed capture={} deletedAcks={} freedBytes={} remainingUsedBytes={}",
+          config.id,
+          Int.box(totalAckDeleted),
+          Long.box(totalAckFreed),
+          Long.box(ackRemaining))
+      }
+    } catch {
+      case error: Throwable => logger.warn("CDC capture startup GC skipped capture={}", config.id, error)
+    }
+
+  private def enforcePerTableQuota(entry: Entry): Unit =
+    try {
+      val offenders = entry.store.overQuotaSubscriptions(entry.config.perTableMaxLogBytes)
+      offenders.foreach { case (subId, tbl, backlogBytes) =>
+        logger.error(
+          "CDC slow-table circuit breaker triggered capture={} subscription={} table={} backlogBytes={} quotaBytes={}; stopping single subscription to protect cluster",
+          entry.config.id,
+          subId,
+          tbl,
+          Long.box(backlogBytes),
+          Long.box(entry.config.perTableMaxLogBytes))
         try {
-          val reclaimer = new CaptureLogPhysicalReclaimer(
-            () => openState(entry.config),
-            entry.config.id,
-            PhysicalReclaimPolicy(
-              minReclaimedBytes = 0L,
-              minFreeBytes = 32L * 1024 * 1024,
-              minFragmentationRatio = 0.25))
-          reclaimer.initialize()
-          val res = reclaimer.reclaim(now)
-          if (res.status != "SKIPPED") {
-            logger.info(
-              "CDC capture physical tablespace reclaim capture={} status={} reason={} beforeFree={} afterFree={}",
-              entry.config.id,
-              res.status,
-              res.reason,
-              Long.box(res.beforeMetrics.freeBytes),
-              Long.box(res.afterMetrics.freeBytes))
-          }
+          entry.reader.unsubscribe(subId)
+          CdcMetrics.recordQuotaEviction()
+          entry.store.subscription(subId).foreach(publishSubscription(entry, _))
+
+          val ctrl = openControl(entry.config)
+          try {
+            val now = System.currentTimeMillis()
+            val detail =
+              s"SUBSCRIPTION_LOG_QUOTA_EXCEEDED: table=$tbl unconsumed backlog=${backlogBytes / 1048576}MiB exceeded quota=${entry.config.perTableMaxLogBytes / 1048576}MiB"
+            val quotaPauseSql =
+              """UPDATE pekko_cdc_tasks_v1
+                |SET phase = 'PAUSED',
+                |    runtime_health = 'PAUSED',
+                |    failure_code = 'subscription_log_quota_exceeded',
+                |    failure_detail = ?,
+                |    observed_at = ?,
+                |    schedulable = FALSE
+                |WHERE task_id = ?""".stripMargin
+            val q = ctrl.prepareStatement(quotaPauseSql)
+            try {
+              q.setString(1, detail)
+              q.setLong(2, now)
+              q.setString(3, subId)
+              q.executeUpdate()
+            } finally q.close()
+          } finally ctrl.close()
         } catch {
-          case error: Throwable =>
-            logger.warn("CDC capture physical reclaim deferred capture={} reason={}", entry.config.id, error.getMessage)
+          case err: Throwable =>
+            logger.warn(
+              "CDC slow-table circuit breaker deferred capture={} subscription={} reason={}",
+              entry.config.id,
+              subId,
+              err.getMessage)
         }
+      }
+    } catch {
+      case err: Throwable =>
+        logger.warn("CDC over-quota check skipped capture={} reason={}", entry.config.id, err.getMessage)
+    }
+
+  private def reclaimConsumedAndHistoricalLogs(entry: Entry): Unit = {
+    var totalDeleted = 0
+    var totalFreed   = 0L
+    var remaining    = 0L
+    var round        = 0
+    var more         = true
+    while (more && round < 4) {
+      val (deleted, freed, used) = entry.store.reclaimConsumedGroups(maxDeleteRows = 5000)
+      totalDeleted += deleted
+      totalFreed += freed
+      remaining = used
+      round += 1
+      more = deleted >= 5000
+    }
+    if (totalDeleted > 0) {
+      logger.info(
+        "CDC capture log GC reclaimed capture={} deletedGroups={} freedBytes={} remainingUsedBytes={}",
+        entry.config.id,
+        Int.box(totalDeleted),
+        Long.box(totalFreed),
+        Long.box(remaining))
+    }
+
+    val (ackDeleted, ackFreed, ackRem) =
+      entry.store.checkpointAndReclaimHistoricalAcks(retainRecentAcks = 256, maxDeleteRows = 10000)
+    CdcMetrics.updateCaptureLogUsage(entry.config.id, ackRem, entry.config.maxLogBytes, totalFreed + ackFreed)
+    if (ackDeleted > 0) {
+      logger.info(
+        "CDC capture ACK checkpoint GC reclaimed capture={} deletedAcks={} freedBytes={} remainingUsedBytes={}",
+        entry.config.id,
+        Int.box(ackDeleted),
+        Long.box(ackFreed),
+        Long.box(ackRem))
+    }
+  }
+
+  private def maybeReclaimPhysicalTablespace(entry: Entry): Unit = {
+    val now      = System.currentTimeMillis()
+    val lastPhys = lastPhysicalReclaimAt.getOrElse(entry.config.id, 0L)
+    if (now - lastPhys >= 10L * 60L * 1000L) {
+      lastPhysicalReclaimAt.update(entry.config.id, now)
+      try {
+        val reclaimer = new CaptureLogPhysicalReclaimer(
+          () => openState(entry.config),
+          entry.config.id,
+          PhysicalReclaimPolicy(minReclaimedBytes = 0L, minFreeBytes = 32L * 1024 * 1024, minFragmentationRatio = 0.25))
+        reclaimer.initialize()
+        val res = reclaimer.reclaim(now)
+        if (res.status != "SKIPPED") {
+          logger.info(
+            "CDC capture physical tablespace reclaim capture={} status={} reason={} beforeFree={} afterFree={}",
+            entry.config.id,
+            res.status,
+            res.reason,
+            Long.box(res.beforeMetrics.freeBytes),
+            Long.box(res.afterMetrics.freeBytes))
+        }
+      } catch {
+        case error: Throwable =>
+          logger.warn("CDC capture physical reclaim deferred capture={} reason={}", entry.config.id, error.getMessage)
       }
     }
   }
+
+  private def runBackgroundGc(): Unit =
+    synchronized(entries.values.toVector).foreach { entry =>
+      enforcePerTableQuota(entry)
+      reclaimConsumedAndHistoricalLogs(entry)
+      maybeReclaimPhysicalTablespace(entry)
+    }
 
   def status: Vector[(String, String)] = synchronized {
     entries.toVector.map { case (id, entry) =>
@@ -657,8 +691,6 @@ final class CdcCaptureRuntime(
   }
 
   override def close(): Unit = {
-    import scala.concurrent.Await
-    import scala.concurrent.duration.Duration
     heartbeat.shutdownNow()
     gcScheduler.shutdownNow()
     Await.result(stop(), Duration.Inf)

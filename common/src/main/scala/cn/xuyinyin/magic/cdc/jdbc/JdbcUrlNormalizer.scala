@@ -1,8 +1,9 @@
 package cn.xuyinyin.magic.cdc.jdbc
 
+import scala.util.control.NonFatal
+
 import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
-import scala.util.control.NonFatal
 
 /** Ensures bounded connect and socket timeouts on MySQL JDBC URLs without altering user parameters. */
 private[cdc] object JdbcUrlNormalizer {

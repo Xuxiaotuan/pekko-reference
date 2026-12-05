@@ -1,8 +1,9 @@
 package cn.xuyinyin.magic.cdc.bootstrap
 
+import cn.xuyinyin.magic.cdc.model.MySQLCdcGroup
+
 import cn.xuyinyin.magic.cdc.capture.{CaptureFence, MySQLCaptureStore}
 import cn.xuyinyin.magic.cdc.model.JsonFields._
-import cn.xuyinyin.magic.cdc.model.MySQLCdcGroup
 import spray.json._
 
 import java.util.concurrent.{Executors, ThreadFactory}

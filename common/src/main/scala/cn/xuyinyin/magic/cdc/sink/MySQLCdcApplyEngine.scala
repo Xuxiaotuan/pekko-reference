@@ -1,5 +1,8 @@
 package cn.xuyinyin.magic.cdc.sink
 
+import java.util.concurrent.ConcurrentHashMap
+import scala.util.control.NonFatal
+
 import cn.xuyinyin.magic.cdc.model.{
   AlreadyCommitted,
   BatchCheckpoint,
@@ -18,11 +21,9 @@ import spray.json._
 
 import java.sql.{Connection, DriverManager, ResultSet, SQLException}
 import java.util.Locale
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
 import scala.concurrent.duration.Duration
 import scala.concurrent.{Await, ExecutionContext, Future}
-import scala.util.control.NonFatal
 
 /**
  * Idempotent MySQL CDC target apply engine (the `T` evidence layer in `T / J / D`).

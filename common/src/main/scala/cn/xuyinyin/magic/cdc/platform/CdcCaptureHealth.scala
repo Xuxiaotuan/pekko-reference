@@ -1,7 +1,9 @@
 package cn.xuyinyin.magic.cdc.platform
 
+import java.util.concurrent.TimeUnit
+
 private[cdc] object CdcCaptureHealth {
-  val MaxObservationAgeNanos: Long = java.util.concurrent.TimeUnit.SECONDS.toNanos(5L)
+  val MaxObservationAgeNanos: Long = TimeUnit.SECONDS.toNanos(5L)
 
   def current(
       value: CdcCaptureView,

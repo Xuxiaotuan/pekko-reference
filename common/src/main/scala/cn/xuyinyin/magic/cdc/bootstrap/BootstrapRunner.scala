@@ -1,5 +1,7 @@
 package cn.xuyinyin.magic.cdc.bootstrap
 
+import scala.util.control.NonFatal
+
 import cn.xuyinyin.magic.cdc.capture._
 import cn.xuyinyin.magic.cdc.model.{CdcExecutionException, CdcReplaySink, ExecutionFailure, MySQLCdcGroup}
 import spray.json._
@@ -9,7 +11,6 @@ import java.util.UUID
 import java.util.concurrent.TimeoutException
 import scala.concurrent.duration._
 import scala.concurrent.{Await, ExecutionContext, Future}
-import scala.util.control.NonFatal
 
 /**
  * Serial per-table initialization, bounded `(B, F]` replay, audit, and activation state machine.

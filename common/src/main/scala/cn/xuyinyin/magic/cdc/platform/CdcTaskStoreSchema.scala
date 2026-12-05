@@ -1,5 +1,7 @@
 package cn.xuyinyin.magic.cdc.platform
 
+import java.util.Locale
+
 import cn.xuyinyin.magic.cdc.bootstrap.BootstrapJdbc
 import cn.xuyinyin.magic.cdc.capture.CdcRuntimeSchemaVersion
 
@@ -17,7 +19,7 @@ private[cdc] object CdcTaskStoreSchema {
         "CDC control JDBC endpoint={} database={}",
         c.getMetaData.getURL.replaceAll("(?i)(password=)[^&]*", "$1<redacted>"),
         Option(c.getCatalog).getOrElse(""))
-      val mysql  = c.getMetaData.getDatabaseProductName.toLowerCase(java.util.Locale.ROOT).contains("mysql")
+      val mysql  = c.getMetaData.getDatabaseProductName.toLowerCase(Locale.ROOT).contains("mysql")
       val suffix = if (mysql) " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin" else ""
       Vector(
         """CREATE TABLE IF NOT EXISTS pekko_cdc_tasks_v1(

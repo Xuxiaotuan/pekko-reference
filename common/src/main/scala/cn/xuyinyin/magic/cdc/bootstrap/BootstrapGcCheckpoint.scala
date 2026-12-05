@@ -1,6 +1,7 @@
 package cn.xuyinyin.magic.cdc.bootstrap
 
 import cn.xuyinyin.magic.cdc.model.MySQLCdcGroup
+
 import spray.json._
 
 /** A versioned audit result. It grants no deletion permission until state-store activation. */

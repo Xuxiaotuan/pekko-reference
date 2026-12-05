@@ -1,5 +1,7 @@
 package cn.xuyinyin.magic.cdc.platform
 
+import java.util.Locale
+
 import cn.xuyinyin.magic.cdc.capture.{MySQLCdcSourceConfig, MySQLCdcStateConfig}
 import cn.xuyinyin.magic.cdc.bootstrap.BootstrapLimits
 import com.typesafe.config.Config
@@ -56,12 +58,10 @@ final case class CdcPlatformSettings(
       captures.map(_.controlState.jdbcUrl).distinct.size == 1 && pollIntervalMillis > 0)
 
   private def duplicate[A](values: Vector[A]) = values.distinct.size != values.size
-  if (duplicate(
-      captures.map(c => (c.source.host.toLowerCase(java.util.Locale.ROOT), c.source.port, c.source.username))) ||
-    duplicate(captures.map(c => (c.sourceLineage.toLowerCase(java.util.Locale.ROOT), c.source.username))) ||
-    duplicate(
-      captures.map(c => (c.targetHost.toLowerCase(java.util.Locale.ROOT), c.targetPort, c.sdkState.username))) ||
-    duplicate(captures.map(c => (c.stateLineage.toLowerCase(java.util.Locale.ROOT), c.sdkState.username))))
+  if (duplicate(captures.map(c => (c.source.host.toLowerCase(Locale.ROOT), c.source.port, c.source.username))) ||
+    duplicate(captures.map(c => (c.sourceLineage.toLowerCase(Locale.ROOT), c.source.username))) ||
+    duplicate(captures.map(c => (c.targetHost.toLowerCase(Locale.ROOT), c.targetPort, c.sdkState.username))) ||
+    duplicate(captures.map(c => (c.stateLineage.toLowerCase(Locale.ROOT), c.sdkState.username))))
     throw new CdcPlatformException("INVALID_EXCLUSIVE_SDK_ACCOUNT")
   private val stateAccounts =
     captures.flatMap(c => Vector(c.sdkState.username) ++ c.materialState.toVector.map(_.username))

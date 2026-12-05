@@ -1,24 +1,24 @@
 package cn.xuyinyin.magic.cdc.capture
 
+import scala.util.control.NonFatal
+
 import cn.xuyinyin.magic.cdc.model.CborSerializable
 import cn.xuyinyin.magic.cdc.platform.CdcPlatformSettings
 import org.apache.pekko.actor.typed.scaladsl.Behaviors
-import org.apache.pekko.actor.typed.{ActorRef, ActorSystem, Behavior}
+import org.apache.pekko.actor.typed.{ActorRef, ActorSystem, Behavior, PostStop}
 import org.apache.pekko.cluster.sharding.typed.ShardingEnvelope
 import org.apache.pekko.cluster.sharding.typed.scaladsl.{ClusterSharding, Entity, EntityRef, EntityTypeKey}
 import org.apache.pekko.cluster.typed.{ClusterSingleton, ClusterSingletonSettings, SingletonActor}
 
 import scala.concurrent.duration._
-import scala.util.control.NonFatal
 
 /**
- * Phase 5 Architecture Optimization: Pekko Cluster Sharding HA for Capture Domains (`captureId`).
+ * Pekko Cluster Sharding coordinator for capture domains (`captureId`).
  *
- * Distributes `SharedMySQLCapture` instances across multiple `pekko-cdc-capture` Pods (`role = "capture"`):
- *   - Supports multi-replica Capture deployments (`replicas >= 2`, `RollingUpdate`) with zero CrashLoopBackOff.
- *   - Multiple MySQL source instances (`captureId`s) balance automatically across Capture Pods.
- *   - Single-source deployments keep a warm standby Capture Pod in the cluster for fast failover
- *     without cold container/JVM startup latency.
+ * Distributes `SharedMySQLCapture` instances across `pekko-cdc-capture` pods (`role = "capture"`):
+ *   - Supports multi-replica rolling deployments with zero lock-contention crash loops.
+ *   - Balances multiple MySQL source domains automatically across active capture pods.
+ *   - Keeps warm standby capture pods ready for sub-second failover on single-source deployments.
  */
 object CaptureDomainSharding {
 
@@ -75,7 +75,7 @@ object CaptureDomainSharding {
                 runtime.stopDomain(captureId)
                 Behaviors.stopped
             }
-            .receiveSignal { case (_, org.apache.pekko.actor.typed.PostStop) =>
+            .receiveSignal { case (_, PostStop) =>
               runtime.stopDomain(captureId)
               Behaviors.same
             }

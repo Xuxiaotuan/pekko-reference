@@ -1,5 +1,7 @@
 package cn.xuyinyin.magic.cdc.capture
 
+import scala.util.control.NonFatal
+
 import cn.xuyinyin.magic.cdc.platform.{CdcConnectionPool, CdcPlatformSettings, CdcPoolSettings}
 import cn.xuyinyin.magic.cdc.stream.{TableActor, TableCdcSharding}
 import com.typesafe.config.ConfigFactory
@@ -11,7 +13,6 @@ import org.apache.pekko.management.scaladsl.PekkoManagement
 
 import scala.concurrent.{Await, ExecutionContext}
 import scala.concurrent.duration.Duration
-import scala.util.control.NonFatal
 
 /** Capture-only entry point. Worker scheduling remains in CdcRuntimeMain. */
 object CdcCaptureRuntimeMain {
@@ -66,8 +67,7 @@ object CdcCaptureRuntimeMain {
     val runtime                       = new CdcCaptureRuntime(settings, leases, onGroupsAppended = onGroupsAppended)
     pushSystemOpt match {
       case Some(system) =>
-        // Phase 5: Sharded Capture HA — Cluster Sharding assigns each `captureId` across `role=capture` Pods,
-        // enabling `replicas >= 2` warm standby & multi-source horizontal sharding with zero CrashLoopBackOff.
+        // Cluster Sharding routes each `captureId` across `role = "capture"` pods for warm-standby HA.
         CaptureDomainSharding.init(system, settings, runtime)
         logger.info("CaptureDomainSharding initialized (sharded multi-pod HA active, role=capture)")
       case None =>

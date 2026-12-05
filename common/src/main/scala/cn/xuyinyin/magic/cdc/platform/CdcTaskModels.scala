@@ -1,6 +1,7 @@
 package cn.xuyinyin.magic.cdc.platform
 
 import cn.xuyinyin.magic.cdc.model.MySQLCdcGroup
+
 import cn.xuyinyin.magic.cdc.bootstrap.BootstrapProgress
 import scala.concurrent.Future
 import spray.json._

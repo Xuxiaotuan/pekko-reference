@@ -1,5 +1,7 @@
 package cn.xuyinyin.magic.cdc.capture
 
+import java.util.concurrent.ConcurrentHashMap
+
 import cn.xuyinyin.magic.cdc.model.{MySQLCdcGroup, MySQLCdcGroupProtocol}
 import spray.json._
 
@@ -7,8 +9,8 @@ import spray.json._
 final class CapturedLogReader(store: MySQLCaptureStore, database: String) {
   private val kind = "mysql.capture.groups.v1"
   private val subCache =
-    new java.util.concurrent.ConcurrentHashMap[String, (CaptureSubscription, MySQLCdcGroupProtocol)]()
-  private val identityCache = new java.util.concurrent.ConcurrentHashMap[String, String]() // key: s"$id|$schemaId"
+    new ConcurrentHashMap[String, (CaptureSubscription, MySQLCdcGroupProtocol)]()
+  private val identityCache = new ConcurrentHashMap[String, String]() // key: s"$id|$schemaId"
 
   private def cachedSub(id: String): (CaptureSubscription, MySQLCdcGroupProtocol) =
     subCache.computeIfAbsent(

@@ -1,21 +1,25 @@
 package cn.xuyinyin.magic.cdc.platform
 
+import java.util.concurrent.ConcurrentHashMap
+
 import cn.xuyinyin.magic.cdc.bootstrap._
-import cn.xuyinyin.magic.cdc.model.{BatchCheckpoint, Committed}
+import cn.xuyinyin.magic.cdc.capture._
+import cn.xuyinyin.magic.cdc.model.{BatchCheckpoint, Committed, SourceCursor}
 import cn.xuyinyin.magic.cdc.stream.{
   BootstrapJournalTableGraph,
+  SnapshotChunkWorker,
   TableCdcGraph,
   TableCdcGraphRuntime,
   TableGraphSettings,
   TableGraphSink
 }
-import cn.xuyinyin.magic.cdc.capture._
-import org.apache.pekko.actor.typed.{ActorRef, ActorSystem}
-import org.apache.pekko.stream.SystemMaterializer
+import org.apache.pekko.actor.typed.{ActorRef, ActorSystem, Scheduler}
+import org.apache.pekko.stream.{Materializer, SystemMaterializer}
 import spray.json._
 
 import java.util.UUID
 import scala.concurrent.ExecutionContext
+import scala.util.Try
 
 final private[cdc] case class CdcCaptureHandle(
     settings: CdcCaptureSettings,
@@ -35,9 +39,9 @@ final private[cdc] class CdcTableSessionFactory(
     graphBlockingEc: ExecutionContext,
     observe: (String, JsObject) => Unit) {
 
-  implicit private val actorEc: ExecutionContext                         = system.executionContext
-  implicit private val scheduler: org.apache.pekko.actor.typed.Scheduler = system.scheduler
-  private val verifierCache = new java.util.concurrent.ConcurrentHashMap[String, BootstrapJournalProgressVerifier]()
+  implicit private val actorEc: ExecutionContext = system.executionContext
+  implicit private val scheduler: Scheduler      = system.scheduler
+  private val verifierCache                      = new ConcurrentHashMap[String, BootstrapJournalProgressVerifier]()
 
   def create(
       task: CdcTaskRequest,
@@ -78,7 +82,7 @@ final private[cdc] class CdcTableSessionFactory(
         if (!isCluster || !capture.settings.bootstrapLimits.fastSnapshot) None
         else
           Some { (rev, ranges, canceled) =>
-            cn.xuyinyin.magic.cdc.stream.SnapshotChunkWorker.executeAcrossCluster(
+            SnapshotChunkWorker.executeAcrossCluster(
               system = system,
               taskId = id,
               revision = rev,
@@ -116,8 +120,7 @@ final private[cdc] class CdcTableSessionFactory(
           sink
             .commitBatch(subscriptionId, executionId, batch, _ => ())(ec)
             .map { _ =>
-              val cursor =
-                cn.xuyinyin.magic.cdc.model.SourceCursor(batch.cursor.kind, batch.cursor.value, batch.cursor.upperBound)
+              val cursor = SourceCursor(batch.cursor.kind, batch.cursor.value, batch.cursor.upperBound)
               Committed(
                 BatchCheckpoint(
                   batch.sourceNodeId,
@@ -136,14 +139,13 @@ final private[cdc] class CdcTableSessionFactory(
             capture.store
               .projectBootstrapVerified(consumerId, id, task.generation, runner.state.definition, receipt, verifier)
           })
-      implicit val materializer: org.apache.pekko.stream.Materializer = SystemMaterializer(system).materializer
-      val currentState                                                = runner.state
-      val activeExecId = if (currentState.executionId.nonEmpty) currentState.executionId else id
-      // V4-5: Wire OnlineDdlTableGraphEvolver into production streaming graph so lossless ADD COLUMN / type widening
-      // evolves target DDL online and updates `pekko_bootstrap_targets.schema_id` with zero downtime!
+      implicit val materializer: Materializer = SystemMaterializer(system).materializer
+      val currentState                        = runner.state
+      val activeExecId                        = if (currentState.executionId.nonEmpty) currentState.executionId else id
+
       val initialSubSchemaJson = capture.store
         .subscription(id)
-        .flatMap(sub => scala.util.Try(capture.store.schemaVersion(task.table, sub.schemaId).definition).toOption)
+        .flatMap(sub => Try(capture.store.schemaVersion(task.table, sub.schemaId).definition).toOption)
         .orElse(capture.store.schema(task.table).map(_.definition))
         .getOrElse(codec.schema)
       val ddlExecutor = new CdcSchemaEvolutionExecutor(() => jdbc.state(capture.settings))
@@ -173,7 +175,7 @@ final private[cdc] class CdcTableSessionFactory(
               "ddls"       -> JsArray(audit.ddlStatements.map(JsString(_)))))
         },
         resolveSchemaById = sid =>
-          scala.util.Try(CdcTableSchema.parse(capture.store.schemaVersion(task.table, sid).definition)).toOption)
+          Try(CdcTableSchema.parse(capture.store.schemaVersion(task.table, sid).definition)).toOption)
 
       val graph = new TableCdcGraph(
         capture.reader,

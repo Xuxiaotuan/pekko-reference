@@ -1,16 +1,17 @@
 package cn.xuyinyin.magic.cdc.capture
 
-import java.io.{ByteArrayInputStream, ByteArrayOutputStream, DataInputStream, DataOutputStream}
 import java.nio.charset.StandardCharsets.UTF_8
+
+import java.io.{ByteArrayInputStream, ByteArrayOutputStream, DataInputStream, DataOutputStream}
 import java.util.Base64
 import java.util.zip.{Deflater, DeflaterOutputStream, Inflater, InflaterInputStream}
 
 /**
- * Phase 6 Architecture Optimization:
- *   1. Transparent fast-zlib (`Z1:` Base64) payload compression for `GROUP` frames in `pekko_capture_log`,
- *      cutting MySQL network/InnoDB I/O bytes while preserving logical canonical JSON digests.
- *   2. Compact binary Deflate-compressed batch wire framing (`packPushBatch` / `unpackPushBatch`)
- *      for Capture -> Worker Artery TCP pushes (single `Array[Byte]` frame, zero JSON parsing).
+ * Binary and storage payload codec for CDC event groups:
+ *   1. Transparent fast-zlib (`Z1:` Base64) compression for `GROUP` frames in `pekko_capture_log`,
+ *      reducing MySQL network and InnoDB page I/O while preserving logical canonical JSON digests.
+ *   2. Compact Deflate-compressed binary wire framing (`packPushBatch` / `unpackPushBatch`)
+ *      for Capture-to-Worker Artery TCP pushes without intermediate JSON reparsing.
  */
 object CapturePayloadCodec {
 

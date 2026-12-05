@@ -1,12 +1,13 @@
 package cn.xuyinyin.magic.cdc.sink
 
+import scala.util.control.NonFatal
+
 import spray.json._
 
 import java.math.RoundingMode
 import java.sql.{PreparedStatement, Timestamp, Types}
 import java.time.{Instant, LocalDate, LocalDateTime, LocalTime, OffsetDateTime, OffsetTime}
 import java.util.{Calendar, Locale, TimeZone}
-import scala.util.control.NonFatal
 
 sealed private[sink] trait BoundValue {
   def jdbcType: Int

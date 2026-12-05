@@ -1,10 +1,12 @@
 package cn.xuyinyin.magic.cdc.capture
 
+import java.util.Locale
+import scala.util.control.NonFatal
+
 import cn.xuyinyin.magic.cdc.bootstrap.BootstrapJdbc
 
 import java.sql.Connection
 import java.util.UUID
-import scala.util.control.NonFatal
 
 final case class PhysicalReclaimPolicy(
     minReclaimedBytes: Long = 64L * 1024 * 1024,
@@ -89,7 +91,7 @@ final class CaptureLogPhysicalReclaimer(
   import jdbc._
 
   def initialize(): Unit = connection { c =>
-    val mysql  = c.getMetaData.getDatabaseProductName.toLowerCase(java.util.Locale.ROOT).contains("mysql")
+    val mysql  = c.getMetaData.getDatabaseProductName.toLowerCase(Locale.ROOT).contains("mysql")
     val suffix = if (mysql) " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin" else ""
     update(
       c,

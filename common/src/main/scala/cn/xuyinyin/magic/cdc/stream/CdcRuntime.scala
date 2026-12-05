@@ -1,5 +1,7 @@
 package cn.xuyinyin.magic.cdc.stream
 
+import scala.util.control.NonFatal
+
 import cn.xuyinyin.magic.cdc.platform.CdcTaskRoutes
 import cn.xuyinyin.magic.cdc.platform.{
   CdcBootstrapKernel,
@@ -13,7 +15,7 @@ import cn.xuyinyin.magic.cdc.platform.{
 import cn.xuyinyin.magic.cdc.capture.MySQLCdcStateConfig
 import com.typesafe.config.{Config, ConfigFactory}
 import com.typesafe.scalalogging.Logger
-import org.apache.pekko.actor.CoordinatedShutdown
+import org.apache.pekko.actor.{ActorSystem => ClassicActorSystem, CoordinatedShutdown}
 import org.apache.pekko.actor.typed.ActorSystem
 import org.apache.pekko.actor.typed.scaladsl.Behaviors
 import org.apache.pekko.http.scaladsl.Http
@@ -23,7 +25,6 @@ import org.apache.pekko.management.scaladsl.PekkoManagement
 
 import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.concurrent.duration._
-import scala.util.control.NonFatal
 
 /**
  * Unified Pekko-native CDC Worker runtime entry point.
@@ -66,8 +67,8 @@ object CdcRuntime {
     val resolved = config.withFallback(phaseDefault).resolve()
     val system   = ActorSystem[Nothing](Behaviors.empty, config.getString("pekko.pekko-sys"), resolved)
 
-    implicit val ec: ExecutionContext                        = system.executionContext
-    implicit val classic: org.apache.pekko.actor.ActorSystem = system.classicSystem
+    implicit val ec: ExecutionContext        = system.executionContext
+    implicit val classic: ClassicActorSystem = system.classicSystem
 
     try {
       if (isClusterMode(resolved)) {

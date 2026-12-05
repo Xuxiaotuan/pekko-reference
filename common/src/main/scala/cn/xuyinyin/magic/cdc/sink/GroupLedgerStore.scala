@@ -1,5 +1,7 @@
 package cn.xuyinyin.magic.cdc.sink
 
+import scala.util.control.NonFatal
+
 import cn.xuyinyin.magic.cdc.model.{
   BatchCheckpoint,
   CdcExecutionException,
@@ -10,7 +12,6 @@ import cn.xuyinyin.magic.cdc.model.{
 
 import java.sql.{Connection, SQLException}
 import java.util.Locale
-import scala.util.control.NonFatal
 
 final private[sink] case class LedgerRecord(
     batchId: String,

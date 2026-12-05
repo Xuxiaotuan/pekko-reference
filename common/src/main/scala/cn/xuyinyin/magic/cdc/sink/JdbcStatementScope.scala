@@ -1,8 +1,9 @@
 package cn.xuyinyin.magic.cdc.sink
 
+import scala.util.control.NonFatal
+
 import java.sql.{Connection, PreparedStatement}
 import scala.collection.mutable
-import scala.util.control.NonFatal
 
 /** Statements belong to one batch transaction, never to an adapter or table lifetime. */
 final private[magic] class JdbcStatementScope(connection: Connection) extends AutoCloseable {
