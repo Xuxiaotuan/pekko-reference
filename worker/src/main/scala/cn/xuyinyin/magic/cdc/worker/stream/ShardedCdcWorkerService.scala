@@ -24,9 +24,11 @@ import org.apache.pekko.actor.typed.{ActorRef, ActorSystem, Behavior}
 import org.apache.pekko.cluster.typed.{ClusterSingleton, ClusterSingletonSettings, SingletonActor}
 import org.apache.pekko.util.Timeout
 
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import scala.concurrent.duration._
 import scala.concurrent.{ExecutionContext, Future}
+import scala.jdk.CollectionConverters._
 import scala.util.control.NonFatal
 
 /**
@@ -51,9 +53,12 @@ final class ShardedCdcWorkerService(
   implicit private val ec: ExecutionContext = system.executionContext
   implicit private val askTimeout: Timeout  = Timeout(15.seconds)
   private val activeLocalEntities           = new AtomicInteger(0)
+  private val activeLocalEntitySet          = ConcurrentHashMap.newKeySet[String]()
   @volatile private var stopping            = false
 
   def activeLocalEntityCount: Int = activeLocalEntities.get()
+
+  def activeLocalEntityIds: Vector[String] = activeLocalEntitySet.asScala.toVector.sorted
 
   initializeRuntime()
 
@@ -95,6 +100,7 @@ final class ShardedCdcWorkerService(
   private def buildTableGraph(taskId: String): TableCdcGraph = {
     val record = store.getRecord(taskId).getOrElse(throw new CdcPlatformException("NOT_FOUND"))
     val active = activeLocalEntities.incrementAndGet()
+    activeLocalEntitySet.add(taskId)
     cn.xuyinyin.magic.cdc.model.CdcMetrics.updateWorkerActiveEntities(active)
     logger.info(
       "Sharded TableActor activating on this Worker node taskId={} table={} target={}",
@@ -106,12 +112,14 @@ final class ShardedCdcWorkerService(
         record.definition,
         taskId,
         onClosed = () => {
+          activeLocalEntitySet.remove(taskId)
           val remaining = activeLocalEntities.updateAndGet(v => math.max(0, v - 1))
           cn.xuyinyin.magic.cdc.model.CdcMetrics.updateWorkerActiveEntities(remaining)
           ()
         })
     } catch {
       case e: Throwable =>
+        activeLocalEntitySet.remove(taskId)
         val remaining = activeLocalEntities.updateAndGet(v => math.max(0, v - 1))
         cn.xuyinyin.magic.cdc.model.CdcMetrics.updateWorkerActiveEntities(remaining)
         throw e

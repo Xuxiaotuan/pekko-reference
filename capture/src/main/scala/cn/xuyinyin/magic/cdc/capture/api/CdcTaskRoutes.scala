@@ -98,8 +98,14 @@ final class CdcTaskRoutes(service: Option[CdcTaskService])(implicit ec: Executio
     "updatedAt"                  -> JsNumber(node.updatedAt),
     "heapUsedBytes"              -> JsNumber(node.heapUsedBytes),
     "heapMaxBytes"               -> JsNumber(node.heapMaxBytes),
+    "nonHeapUsedBytes"           -> JsNumber(node.nonHeapUsedBytes),
+    "liveThreads"                -> JsNumber(node.liveThreads),
+    "gcCount"                    -> JsNumber(node.gcCount),
+    "gcTimeMs"                   -> JsNumber(node.gcTimeMs),
+    "hostedShards"               -> JsNumber(node.hostedShards),
     "cpuCores"                   -> JsNumber(node.cpuCores),
     "activeEntities"             -> JsNumber(node.activeEntities),
+    "activeEntityIds"            -> JsArray(node.activeEntityIds.map(JsString(_))),
     "rowsAppliedTotal"           -> JsNumber(node.rowsAppliedTotal),
     "snapshotRowsTotal"          -> JsNumber(node.snapshotRowsTotal),
     "directPushBatchesTotal"     -> JsNumber(node.directPushBatchesTotal),
@@ -110,22 +116,30 @@ final class CdcTaskRoutes(service: Option[CdcTaskService])(implicit ec: Executio
     "quotaEvictionsTotal"        -> JsNumber(node.quotaEvictionsTotal),
     "partitionsDroppedTotal"     -> JsNumber(node.partitionsDroppedTotal),
     "controlFramesArchivedTotal" -> JsNumber(node.controlFramesArchivedTotal),
-    "sinkCommitCount"            -> JsNumber(node.sinkCommitCount)
+    "sinkCommitCount"            -> JsNumber(node.sinkCommitCount),
+    "captureGroupsAppendedTotal" -> JsNumber(node.captureGroupsAppendedTotal),
+    "captureGcFreedBytesTotal"   -> JsNumber(node.captureGcFreedBytesTotal),
+    "sinkP50Ms"                  -> JsNumber(node.sinkP50Ms),
+    "sinkP95Ms"                  -> JsNumber(node.sinkP95Ms),
+    "sinkP99Ms"                  -> JsNumber(node.sinkP99Ms)
   )
 
   private def ledgerJson(ledger: CdcCaptureLedgerSummary): JsObject = JsObject(
-    "captureId"    -> JsString(ledger.captureId),
-    "nextSeq"      -> JsNumber(ledger.nextSeq),
-    "usedBytes"    -> JsNumber(ledger.usedBytes),
-    "maxBytes"     -> JsNumber(ledger.maxBytes),
-    "ownerAttempt" -> optional(ledger.ownerAttempt),
-    "ownerState"   -> optional(ledger.ownerState),
-    "ownerEpoch"   -> ledger.ownerEpoch.map(JsNumber(_)).getOrElse(JsNull)
+    "captureId"           -> JsString(ledger.captureId),
+    "nextSeq"             -> JsNumber(ledger.nextSeq),
+    "ackCheckpointSeq"    -> JsNumber(ledger.ackCheckpointSeq),
+    "activeSubscriptions" -> JsNumber(ledger.activeSubscriptions),
+    "usedBytes"           -> JsNumber(ledger.usedBytes),
+    "maxBytes"            -> JsNumber(ledger.maxBytes),
+    "ownerAttempt"        -> optional(ledger.ownerAttempt),
+    "ownerState"          -> optional(ledger.ownerState),
+    "ownerEpoch"          -> ledger.ownerEpoch.map(JsNumber(_)).getOrElse(JsNull)
   )
 
   private def clusterSummaryJson(summary: CdcClusterSummary): JsObject = JsObject(
     "observedAt"                 -> JsNumber(summary.observedAt),
     "captureMastersActive"       -> JsNumber(summary.captureMastersActive),
+    "captureNodesActive"         -> JsNumber(summary.captureMastersActive),
     "workerNodesActive"          -> JsNumber(summary.workerNodesActive),
     "workerActiveEntities"       -> JsNumber(summary.workerActiveEntities),
     "rowsAppliedTotal"           -> JsNumber(summary.rowsAppliedTotal),
@@ -139,7 +153,12 @@ final class CdcTaskRoutes(service: Option[CdcTaskService])(implicit ec: Executio
     "quotaEvictionsTotal"        -> JsNumber(summary.quotaEvictionsTotal),
     "partitionsDroppedTotal"     -> JsNumber(summary.partitionsDroppedTotal),
     "controlFramesArchivedTotal" -> JsNumber(summary.controlFramesArchivedTotal),
+    "captureGroupsAppendedTotal" -> JsNumber(summary.captureGroupsAppendedTotal),
+    "captureGcFreedBytesTotal"   -> JsNumber(summary.captureGcFreedBytesTotal),
     "sinkCommitCount"            -> JsNumber(summary.sinkCommitCount),
+    "sinkP50Ms"                  -> JsNumber(summary.sinkP50Ms),
+    "sinkP95Ms"                  -> JsNumber(summary.sinkP95Ms),
+    "sinkP99Ms"                  -> JsNumber(summary.sinkP99Ms),
     "totalHeapUsedBytes"         -> JsNumber(summary.totalHeapUsedBytes),
     "totalHeapMaxBytes"          -> JsNumber(summary.totalHeapMaxBytes),
     "totalCpuCores"              -> JsNumber(summary.totalCpuCores),
@@ -377,8 +396,19 @@ final class CdcTaskRoutes(service: Option[CdcTaskService])(implicit ec: Executio
         get {
           service match {
             case Some(s) if s.status.enabled =>
-              onSuccess(s.phaseCounts().recover { case _ => Map.empty[String, Long] }) { counts =>
-                complete(HttpEntity(ContentTypes.`text/plain(UTF-8)`, CdcMetricsRegistry.renderPrometheus(counts)))
+              val renderedF = s
+                .clusterSummary()
+                .flatMap {
+                  case Some(sum) if sum.nodes.nonEmpty =>
+                    Future.successful(CdcMetricsRegistry.renderClusterPrometheus(sum))
+                  case _ =>
+                    s.phaseCounts()
+                      .recover { case _ => Map.empty[String, Long] }
+                      .map(CdcMetricsRegistry.renderPrometheus)
+                }
+                .recover { case _ => CdcMetricsRegistry.renderPrometheus() }
+              onSuccess(renderedF) { body =>
+                complete(HttpEntity(ContentTypes.`text/plain(UTF-8)`, body))
               }
             case _ =>
               complete(HttpEntity(ContentTypes.`text/plain(UTF-8)`, CdcMetricsRegistry.renderPrometheus()))
@@ -388,6 +418,24 @@ final class CdcTaskRoutes(service: Option[CdcTaskService])(implicit ec: Executio
       pathPrefix("api" / "v1") {
         concat(
           path("cdc-status") { get { withService(s => complete(StatusCodes.OK -> status(s.status))) } },
+          path("cdc-topology") {
+            get {
+              withService { s =>
+                completeResult {
+                  s.topologyJson().map(obj => StatusCodes.OK -> obj)
+                }
+              }
+            }
+          },
+          path("cdc-config") {
+            get {
+              withService { s =>
+                completeResult {
+                  s.configJson().map(obj => StatusCodes.OK -> obj)
+                }
+              }
+            }
+          },
           path("cdc-cluster") {
             get {
               withService { s =>

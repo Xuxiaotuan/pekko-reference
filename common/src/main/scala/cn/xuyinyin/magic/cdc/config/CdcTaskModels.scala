@@ -141,7 +141,7 @@ final case class CdcBatchTaskResult(
     skippedNoPrimaryKey: Vector[String],
     tasks: Vector[CdcTaskAcceptance])
 
-/** Live telemetry pulse reported by a single Capture Master or Worker TaskManager node. */
+/** Live telemetry pulse reported by a single Capture or Worker node. */
 final case class CdcNodeHeartbeat(
     nodeId: String,
     role: String,
@@ -162,7 +162,19 @@ final case class CdcNodeHeartbeat(
     quotaEvictionsTotal: Long,
     partitionsDroppedTotal: Long,
     controlFramesArchivedTotal: Long,
-    sinkCommitCount: Long)
+    sinkCommitCount: Long,
+    nonHeapUsedBytes: Long = 0L,
+    liveThreads: Int = 0,
+    gcCount: Long = 0L,
+    gcTimeMs: Long = 0L,
+    hostedShards: Int = 0,
+    incarnation: String = "",
+    activeEntityIds: Vector[String] = Vector.empty,
+    captureGroupsAppendedTotal: Long = 0L,
+    captureGcFreedBytesTotal: Long = 0L,
+    sinkP50Ms: Double = 0.0,
+    sinkP95Ms: Double = 0.0,
+    sinkP99Ms: Double = 0.0)
 
 /** Authoritative shared-log (`L`) capacity and owner lease state per upstream capture domain. */
 final case class CdcCaptureLedgerSummary(
@@ -172,9 +184,12 @@ final case class CdcCaptureLedgerSummary(
     maxBytes: Long,
     ownerAttempt: Option[String],
     ownerState: Option[String],
-    ownerEpoch: Option[Long])
+    ownerEpoch: Option[Long],
+    incarnation: Option[String] = None,
+    ackCheckpointSeq: Long = 0L,
+    activeSubscriptions: Int = 0)
 
-/** Cluster-wide aggregated telemetry served by the Capture Master (`/api/v1/cdc-cluster`). */
+/** Cluster-wide aggregated telemetry served by the Capture control plane (`/api/v1/cdc-cluster`). */
 final case class CdcClusterSummary(
     observedAt: Long,
     captureMastersActive: Int,
@@ -197,7 +212,13 @@ final case class CdcClusterSummary(
     totalCpuCores: Int,
     nodes: Vector[CdcNodeHeartbeat],
     captureLedgers: Vector[CdcCaptureLedgerSummary],
-    tasksByPhase: Map[String, Long])
+    tasksByPhase: Map[String, Long],
+    captureGroupsAppendedTotal: Long = 0L,
+    captureGcFreedBytesTotal: Long = 0L,
+    sinkP50Ms: Double = 0.0,
+    sinkP95Ms: Double = 0.0,
+    sinkP99Ms: Double = 0.0,
+    consumerFloors: Map[String, Long] = Map.empty)
 
 trait CdcTaskService {
   def status: CdcPlatformStatus
@@ -206,6 +227,12 @@ trait CdcTaskService {
 
   def clusterSummary(): Future[Option[CdcClusterSummary]] =
     Future.successful(None)
+
+  def topologyJson(): Future[JsObject] =
+    Future.successful(JsObject.empty)
+
+  def configJson(): Future[JsObject] =
+    Future.successful(JsObject.empty)
 
   def discoverTables(captureId: String, pattern: Option[String] = None): Future[Vector[CdcSourceTableInfo]] =
     Future.failed(new CdcPlatformException("CDC_PLATFORM_DISABLED"))

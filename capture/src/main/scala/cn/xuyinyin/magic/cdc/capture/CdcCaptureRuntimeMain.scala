@@ -143,13 +143,6 @@ object CdcCaptureRuntimeMain {
     telemetryStore.initialize()
 
     val (nodeId, nodeAddress) = resolveNodeIdentity(config, "capture")
-    val nodeReporter = new CdcClusterNodeReporter(
-      store = telemetryStore,
-      nodeId = nodeId,
-      role = "capture",
-      address = nodeAddress,
-      activeEntitiesFn = () => settings.captures.size
-    ).start()
 
     val clusterPushEnabled =
       clusterActive && config.hasPath("pekko.cdc.cluster-push.enabled") && config.getBoolean(
@@ -185,13 +178,24 @@ object CdcCaptureRuntimeMain {
       runtime.start()
     }
 
+    val nodeReporter = new CdcClusterNodeReporter(
+      store = telemetryStore,
+      nodeId = nodeId,
+      role = "capture",
+      address = nodeAddress,
+      activeEntitiesFn = () => settings.captures.size,
+      hostedShardsFn = () => settings.captures.size,
+      incarnationFn = () => runtime.runtimeIncarnation
+    ).start()
+
     val controlService = new CdcCaptureControlService(
       settings = settings,
       store = store,
       telemetryStore = telemetryStore,
       openSourceForCapture = openSourceForCapture,
       shardingSystemOpt = if (clusterActive) Some(system) else None,
-      failedCapturesFn = () => runtime.failedCaptures.toMap
+      failedCapturesFn = () => runtime.failedCaptures.toMap,
+      runtimeConfigOpt = Some(config)
     )
 
     val grace =

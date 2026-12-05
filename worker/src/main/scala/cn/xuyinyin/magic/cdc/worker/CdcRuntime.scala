@@ -133,13 +133,19 @@ object CdcRuntime {
       val kernel  = new CdcBootstrapKernel(settings, system, observe = observe, captureEnabled = false)
       val service = new ShardedCdcWorkerService(system, store, kernel, settings)
 
+      val numShards =
+        if (resolved.hasPath("pekko.cluster.sharding.number-of-shards"))
+          math.max(1, resolved.getInt("pekko.cluster.sharding.number-of-shards"))
+        else 100
       val (nodeId, nodeAddress) = resolveNodeIdentity(resolved)
       val nodeReporter = new CdcClusterNodeReporter(
         store = telemetryStore,
         nodeId = nodeId,
         role = "worker",
         address = nodeAddress,
-        activeEntitiesFn = () => service.activeLocalEntityCount
+        activeEntitiesFn = () => service.activeLocalEntityCount,
+        hostedShardsFn = () => service.activeLocalEntityIds.map(id => math.abs(id.hashCode % numShards)).distinct.size,
+        activeEntityIdsFn = () => service.activeLocalEntityIds
       ).start()
 
       val configuredMetricsPort =

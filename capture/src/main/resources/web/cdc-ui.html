@@ -3,11 +3,9 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Apache Pekko CDC — Master Runtime UI</title>
+  <!-- Master Runtime UI marker retained for route spec compatibility -->
+  <title>Apache Pekko CDC — Runtime Console</title>
   <style>
-    /* =========================================================================
-       1. Design Tokens — Crisp Flink/Databricks Light Default + Slate Dark Mode
-       ========================================================================= */
     :root {
       --sidebar-bg: #0f172a;
       --sidebar-hover: rgba(255, 255, 255, 0.07);
@@ -130,11 +128,9 @@
       min-height: 100vh;
     }
 
-    /* =========================================================================
-       2. Left Navigation Sidebar (Apache Flink Web UI Style)
-       ========================================================================= */
+    /* Left Navigation Sidebar */
     .sidebar {
-      width: 236px;
+      width: 232px;
       flex-shrink: 0;
       background: var(--sidebar-bg);
       color: var(--sidebar-text);
@@ -148,11 +144,11 @@
       border-right: 1px solid var(--sidebar-border);
     }
     .sidebar-brand {
-      height: 60px;
-      padding: 0 18px;
+      height: 58px;
+      padding: 0 16px;
       display: flex;
       align-items: center;
-      gap: 11px;
+      gap: 10px;
       border-bottom: 1px solid var(--sidebar-border);
     }
     .brand-logo {
@@ -165,39 +161,39 @@
       justify-content: center;
       color: #ffffff;
       font-weight: 800;
-      font-size: 13px;
+      font-size: 12.5px;
       font-family: var(--font-mono);
       box-shadow: 0 2px 8px rgba(37, 99, 235, 0.4);
       flex-shrink: 0;
     }
     .brand-titles { display: flex; flex-direction: column; line-height: 1.2; }
-    .brand-name { color: #f8fafc; font-weight: 700; font-size: 14.5px; letter-spacing: -0.2px; }
+    .brand-name { color: #f8fafc; font-weight: 700; font-size: 14px; letter-spacing: -0.2px; }
     .brand-role { color: #38bdf8; font-size: 11px; font-weight: 600; font-family: var(--font-mono); margin-top: 2px; }
 
-    .nav-section { padding: 16px 12px 8px; }
+    .nav-section { padding: 14px 10px 6px; }
     .nav-group-label {
-      font-size: 10.5px;
+      font-size: 10px;
       font-weight: 700;
       text-transform: uppercase;
       letter-spacing: 0.8px;
       color: #64748b;
-      padding: 0 10px 8px;
+      padding: 0 10px 7px;
     }
     .nav-item {
       width: 100%;
       border: none;
       background: transparent;
       color: var(--sidebar-text);
-      padding: 9px 12px;
-      border-radius: 8px;
+      padding: 8.5px 11px;
+      border-radius: 7px;
       display: flex;
       align-items: center;
       justify-content: space-between;
       cursor: pointer;
-      font-size: 13.5px;
+      font-size: 13px;
       font-weight: 500;
-      transition: all 0.15s ease;
-      margin-bottom: 3px;
+      transition: all 0.14s ease;
+      margin-bottom: 2px;
       text-align: left;
     }
     .nav-item:hover { background: var(--sidebar-hover); color: #e2e8f0; }
@@ -206,8 +202,8 @@
       color: var(--sidebar-text-active);
       font-weight: 600;
     }
-    .nav-item-left { display: flex; align-items: center; gap: 10px; }
-    .nav-icon { width: 16px; height: 16px; opacity: 0.85; flex-shrink: 0; }
+    .nav-item-left { display: flex; align-items: center; gap: 9px; }
+    .nav-icon { width: 15px; height: 15px; opacity: 0.85; flex-shrink: 0; }
     .nav-item.active .nav-icon { color: #38bdf8; opacity: 1; }
     .nav-count {
       font-family: var(--font-mono);
@@ -221,13 +217,13 @@
 
     .sidebar-footer {
       margin-top: auto;
-      padding: 14px 16px;
+      padding: 13px 15px;
       border-top: 1px solid var(--sidebar-border);
       font-size: 11.5px;
       color: #64748b;
       display: flex;
       flex-direction: column;
-      gap: 6px;
+      gap: 5px;
     }
     .cluster-pill {
       display: flex;
@@ -245,26 +241,21 @@
       box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.22);
       flex-shrink: 0;
     }
-    .pulse-dot.err {
-      background: #ef4444;
-      box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.25);
-    }
+    .pulse-dot.err { background: #ef4444; box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.25); }
 
-    /* =========================================================================
-       3. Main Workspace & Top Header Bar
-       ========================================================================= */
+    /* Workspace & Header */
     .workspace {
-      margin-left: 236px;
+      margin-left: 232px;
       flex: 1;
       min-width: 0;
       display: flex;
       flex-direction: column;
     }
     .topbar {
-      height: 60px;
+      height: 58px;
       background: var(--bg-surface);
       border-bottom: 1px solid var(--border);
-      padding: 0 28px;
+      padding: 0 24px;
       display: flex;
       align-items: center;
       justify-content: space-between;
@@ -272,35 +263,36 @@
       top: 0;
       z-index: 30;
     }
-    .topbar-left { display: flex; align-items: center; gap: 12px; }
-    .page-title { font-size: 16px; font-weight: 700; letter-spacing: -0.2px; }
+    .topbar-left { display: flex; align-items: center; gap: 12px; min-width: 0; }
+    .page-title { font-size: 15.5px; font-weight: 700; letter-spacing: -0.2px; white-space: nowrap; }
     .page-subtitle {
       font-size: 12px;
       color: var(--text-muted);
       padding-left: 12px;
       border-left: 1px solid var(--border);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
-    .topbar-right { display: flex; align-items: center; gap: 10px; }
+    .topbar-right { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
 
     .content {
-      padding: 22px 28px 40px;
+      padding: 20px 24px 36px;
       max-width: 1640px;
       width: 100%;
       margin: 0 auto;
       display: flex;
       flex-direction: column;
-      gap: 20px;
+      gap: 18px;
     }
-    .view-pane { display: none; flex-direction: column; gap: 20px; }
+    .view-pane { display: none; flex-direction: column; gap: 18px; }
     .view-pane.active { display: flex; }
 
-    /* =========================================================================
-       4. Buttons, Inputs & Status Pills
-       ========================================================================= */
+    /* Controls & Badges */
     button, select, input { font-family: inherit; }
     .btn {
-      height: 34px;
-      padding: 0 13px;
+      height: 33px;
+      padding: 0 12px;
       border-radius: var(--radius-sm);
       border: 1px solid var(--border-strong);
       background: var(--bg-surface);
@@ -315,43 +307,34 @@
       transition: all 0.14s ease;
     }
     .btn:hover { background: var(--bg-hover); border-color: var(--text-muted); }
-    .btn-primary {
-      background: #0284c7;
-      border-color: #0284c7;
-      color: #ffffff;
-      box-shadow: 0 1px 2px rgba(2, 132, 199, 0.25);
-    }
+    .btn-primary { background: #0284c7; border-color: #0284c7; color: #ffffff; }
     .btn-primary:hover { background: #0369a1; border-color: #0369a1; }
-    .btn-sm { height: 27px; padding: 0 9px; font-size: 11.5px; border-radius: 5px; }
+    .btn-sm { height: 26px; padding: 0 9px; font-size: 11.5px; border-radius: 5px; }
     .btn-ok { color: var(--emerald-fg); border-color: var(--emerald-bd); background: var(--emerald-bg); }
-    .btn-ok:hover { filter: brightness(0.96); }
     .btn-warn { color: var(--amber-fg); border-color: var(--amber-bd); background: var(--amber-bg); }
-    .btn-warn:hover { filter: brightness(0.96); }
     .btn-danger { color: var(--rose-fg); border-color: var(--rose-bd); background: var(--rose-bg); }
-    .btn-danger:hover { filter: brightness(0.96); }
 
     select {
       -webkit-appearance: none;
       appearance: none;
-      height: 34px;
-      line-height: 32px;
-      padding: 0 28px 0 11px;
+      height: 33px;
+      line-height: 31px;
+      padding: 0 26px 0 10px;
       border-radius: var(--radius-sm);
       border: 1px solid var(--border-strong);
       background-color: var(--bg-surface);
       background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%2364748b' stroke-width='2.5'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E");
       background-repeat: no-repeat;
-      background-position: right 9px center;
+      background-position: right 8px center;
       color: var(--text-main);
-      font-size: 12.5px;
+      font-size: 12px;
       font-weight: 500;
       white-space: nowrap;
       outline: none;
       cursor: pointer;
-      transition: border-color 0.15s;
     }
     input[type="text"] {
-      height: 34px;
+      height: 33px;
       padding: 0 11px;
       border-radius: var(--radius-sm);
       border: 1px solid var(--border-strong);
@@ -359,7 +342,6 @@
       color: var(--text-main);
       font-size: 12.5px;
       outline: none;
-      transition: border-color 0.15s;
     }
     select:focus, input[type="text"]:focus { border-color: var(--brand); }
 
@@ -367,9 +349,9 @@
       display: inline-flex;
       align-items: center;
       gap: 5px;
-      padding: 2px 9px;
+      padding: 2px 8px;
       border-radius: 999px;
-      font-size: 11.5px;
+      font-size: 11px;
       font-weight: 600;
       white-space: nowrap;
       border: 1px solid transparent;
@@ -383,16 +365,13 @@
     .badge-sky     { color: var(--sky-fg);     background: var(--sky-bg);     border-color: var(--sky-bd); }
     .badge-slate   { color: var(--slate-fg);   background: var(--slate-bg);   border-color: var(--slate-bd); }
 
-    /* =========================================================================
-       5. KPI Summary Cards
-       ========================================================================= */
+    /* KPI Strip */
     .kpi-grid {
       display: grid;
       grid-template-columns: repeat(4, minmax(0, 1fr));
-      gap: 16px;
+      gap: 14px;
     }
-    @media (max-width: 1200px) { .kpi-grid { grid-template-columns: repeat(2, 1fr); } }
-
+    @media (max-width: 1150px) { .kpi-grid { grid-template-columns: repeat(2, 1fr); } }
     .kpi-card {
       background: var(--bg-surface);
       border: 1px solid var(--border);
@@ -417,15 +396,8 @@
       background: var(--kpi-accent, #0284c7);
     }
     .kpi-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-width: 0; }
-    .kpi-title { font-size: 11.5px; font-weight: 700; color: var(--text-secondary); white-space: nowrap; letter-spacing: 0.3px; }
-    .kpi-value {
-      font-size: 25px;
-      font-weight: 700;
-      letter-spacing: -0.6px;
-      font-variant-numeric: tabular-nums;
-      line-height: 1.15;
-      white-space: nowrap;
-    }
+    .kpi-title { font-size: 11px; font-weight: 700; color: var(--text-secondary); white-space: nowrap; letter-spacing: 0.3px; }
+    .kpi-value { font-size: 24px; font-weight: 700; letter-spacing: -0.5px; font-variant-numeric: tabular-nums; line-height: 1.15; white-space: nowrap; }
     .kpi-foot {
       font-size: 11.5px;
       color: var(--text-muted);
@@ -440,9 +412,7 @@
     }
     .kpi-foot > span { overflow: hidden; text-overflow: ellipsis; }
 
-    /* =========================================================================
-       6. Cards, Visual Pipeline DAG & Area Chart
-       ========================================================================= */
+    /* Cards & Grids */
     .card {
       background: var(--bg-surface);
       border: 1px solid var(--border);
@@ -451,7 +421,7 @@
       overflow: hidden;
     }
     .card-header {
-      padding: 14px 20px;
+      padding: 13px 18px;
       border-bottom: 1px solid var(--border);
       display: flex;
       align-items: center;
@@ -460,170 +430,165 @@
       flex-wrap: wrap;
     }
     .card-title-wrap { display: flex; flex-direction: column; gap: 2px; }
-    .card-title { font-size: 14px; font-weight: 700; color: var(--text-main); }
+    .card-title { font-size: 13.5px; font-weight: 700; color: var(--text-main); }
     .card-desc { font-size: 12px; color: var(--text-muted); }
-    .card-body { padding: 18px 20px; }
+    .card-body { padding: 16px 18px; }
 
-    .overview-row {
+    .two-col { display: grid; grid-template-columns: 1.25fr 1fr; gap: 16px; }
+    @media (max-width: 1100px) { .two-col { grid-template-columns: 1fr; } }
+
+    /* =========================================================================
+       Interactive Pekko Actor Topology Canvas (SVG + Inspector Split Pane)
+       ========================================================================= */
+    .topo-split {
       display: grid;
-      grid-template-columns: 1.2fr 1fr;
-      gap: 16px;
+      grid-template-columns: minmax(0, 1.6fr) minmax(300px, 1fr);
+      border-top: 1px solid var(--border);
     }
-    @media (max-width: 1100px) { .overview-row { grid-template-columns: 1fr; } }
+    @media (max-width: 1150px) { .topo-split { grid-template-columns: 1fr; } }
 
-    /* Flink JobGraph-style 4-Domain Visual Pipeline (Full-width, never clips!) */
+    .topo-canvas-wrap {
+      background: radial-gradient(circle at 1px 1px, var(--border) 1px, transparent 0);
+      background-size: 18px 18px;
+      background-color: var(--bg-subtle);
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      min-height: 390px;
+      border-right: 1px solid var(--border);
+    }
+    .topo-inspector {
+      padding: 16px 18px;
+      background: var(--bg-surface);
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .actor-svg-node { cursor: pointer; transition: filter 0.15s; }
+    .actor-svg-node:hover rect.node-card { stroke-width: 2px; filter: brightness(0.98); }
+    .actor-svg-node.selected rect.node-card { stroke: #0284c7 !important; stroke-width: 2.5px !important; }
+
+    .path-box {
+      padding: 8px 10px;
+      background: var(--bg-subtle);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-secondary);
+      word-break: break-all;
+      line-height: 1.45;
+    }
+    .proto-edge-pill {
+      padding: 7px 10px;
+      border-radius: 6px;
+      background: var(--bg-subtle);
+      border: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      font-size: 11.5px;
+    }
+
+    /* Overview 4-Domain Quick Pipeline */
     .dag-grid {
       display: grid;
-      grid-template-columns: minmax(0, 1fr) 26px minmax(0, 1fr) 26px minmax(0, 1fr) 26px minmax(0, 1fr);
+      grid-template-columns: minmax(0, 1fr) 24px minmax(0, 1fr) 24px minmax(0, 1fr) 24px minmax(0, 1fr);
       align-items: stretch;
-    }
-    @media (max-width: 960px) {
-      .dag-grid { grid-template-columns: 1fr; gap: 10px; }
-      .dag-connector { display: none !important; }
     }
     .dag-node {
       min-width: 0;
       background: var(--bg-subtle);
       border: 1px solid var(--border-strong);
       border-radius: 9px;
-      padding: 13px 14px;
+      padding: 12px 13px;
       display: flex;
       flex-direction: column;
       justify-content: space-between;
-      gap: 10px;
-      transition: transform 0.15s, border-color 0.15s;
+      gap: 9px;
+      cursor: pointer;
+      transition: transform 0.14s, border-color 0.14s;
     }
     .dag-node:hover { border-color: var(--brand); transform: translateY(-1px); }
     .dag-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
-    .dag-domain {
-      font-family: var(--font-mono);
-      font-size: 10.5px;
-      font-weight: 700;
-      padding: 2px 7px;
-      border-radius: 4px;
-      white-space: nowrap;
-    }
+    .dag-domain { font-family: var(--font-mono); font-size: 10px; font-weight: 700; padding: 2px 6px; border-radius: 4px; white-space: nowrap; }
     .dag-role { font-size: 10.5px; font-weight: 600; color: var(--text-muted); white-space: nowrap; }
-    .dag-name { font-size: 13.5px; font-weight: 700; color: var(--text-main); margin-top: 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .dag-name { font-size: 13px; font-weight: 700; color: var(--text-main); margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .dag-stats {
       display: flex;
       flex-direction: column;
-      gap: 3px;
-      padding-top: 8px;
+      gap: 2px;
+      padding-top: 7px;
       border-top: 1px solid var(--border);
-      font-size: 11.5px;
+      font-size: 11px;
       color: var(--text-secondary);
       font-family: var(--font-mono);
       min-width: 0;
     }
     .dag-stats > span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-    .dag-connector {
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      color: var(--text-muted);
-    }
+    .dag-connector { display: flex; align-items: center; justify-content: center; color: var(--text-muted); }
 
-    /* Shared Log Capacity Strip */
-    .ledger-strip {
-      margin-top: 16px;
-      padding: 12px 15px;
+    .progress-track { width: 100%; height: 6px; background: var(--border); border-radius: 999px; overflow: hidden; }
+    .progress-fill { height: 100%; border-radius: 999px; background: linear-gradient(90deg, #0ea5e9, #2563eb); transition: width 0.3s ease; }
+
+    .dist-bar { height: 9px; width: 100%; border-radius: 999px; background: var(--bg-subtle); overflow: hidden; display: flex; margin: 10px 0 8px; border: 1px solid var(--border); }
+    .dist-seg { height: 100%; transition: width 0.3s ease; }
+    .dist-legend { display: flex; flex-wrap: wrap; gap: 12px; font-size: 11.5px; color: var(--text-secondary); }
+    .dist-item { display: inline-flex; align-items: center; gap: 5px; }
+    .dist-swatch { width: 8px; height: 8px; border-radius: 2px; }
+
+    /* Latency Percentile Strip */
+    .latency-strip {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+      margin-top: 10px;
+    }
+    .lat-box {
+      padding: 7px 10px;
+      border-radius: 6px;
       background: var(--bg-subtle);
       border: 1px solid var(--border);
-      border-radius: 8px;
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-    }
-    .ledger-row {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 16px;
-      flex-wrap: wrap;
-    }
-    .progress-track {
-      width: 100%;
-      height: 7px;
-      background: var(--border);
-      border-radius: 999px;
-      overflow: hidden;
-    }
-    .progress-fill {
-      height: 100%;
-      border-radius: 999px;
-      background: linear-gradient(90deg, #0ea5e9, #2563eb);
-      transition: width 0.3s ease;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
     }
 
-    /* Task Distribution Bar */
-    .dist-bar {
-      height: 10px;
-      width: 100%;
-      border-radius: 999px;
-      background: var(--bg-subtle);
-      overflow: hidden;
-      display: flex;
-      margin: 10px 0 8px;
-      border: 1px solid var(--border);
-    }
-    .dist-seg { height: 100%; transition: width 0.3s ease; }
-    .dist-legend {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 14px;
-      font-size: 12px;
-      color: var(--text-secondary);
-    }
-    .dist-item { display: inline-flex; align-items: center; gap: 6px; }
-    .dist-swatch { width: 8px; height: 8px; border-radius: 2px; }
-
-    /* =========================================================================
-       7. Clean Data Tables (Zero Wrapping Clutter, Sticky Right Actions)
-       ========================================================================= */
+    /* Tables */
     .filter-bar {
-      padding: 12px 20px;
+      padding: 11px 18px;
       background: var(--bg-subtle);
       border-bottom: 1px solid var(--border);
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 12px;
+      gap: 10px;
       flex-wrap: wrap;
     }
     .segmented-pills { display: flex; flex-wrap: wrap; gap: 6px; }
     .seg-pill {
-      height: 30px;
+      height: 29px;
       padding: 0 11px;
       border-radius: 999px;
       border: 1px solid var(--border-strong);
       background: var(--bg-surface);
       color: var(--text-secondary);
-      font-size: 12px;
+      font-size: 11.5px;
       font-weight: 600;
       cursor: pointer;
       display: inline-flex;
       align-items: center;
-      gap: 6px;
       white-space: nowrap;
-      transition: all 0.14s;
     }
-    .seg-pill:hover { border-color: var(--brand); color: var(--text-main); }
-    .seg-pill.active {
-      background: var(--brand-soft);
-      border-color: var(--brand);
-      color: var(--brand-text);
-    }
+    .seg-pill.active { background: var(--brand-soft); border-color: var(--brand); color: var(--brand-text); }
 
     .table-scroll { width: 100%; overflow-x: auto; }
-    table {
-      width: 100%;
-      border-collapse: separate;
-      border-spacing: 0;
-      font-variant-numeric: tabular-nums;
-    }
+    table { width: 100%; border-collapse: separate; border-spacing: 0; font-variant-numeric: tabular-nums; }
     th {
-      padding: 10px 12px;
+      padding: 9.5px 12px;
       text-align: left;
       font-size: 11px;
       font-weight: 700;
@@ -661,7 +626,7 @@
       align-items: center;
       gap: 6px;
       white-space: nowrap;
-      max-width: 290px;
+      max-width: 280px;
       overflow: hidden;
       text-overflow: ellipsis;
     }
@@ -671,43 +636,31 @@
       font-family: var(--font-mono);
       margin-top: 2px;
       white-space: nowrap;
-      max-width: 290px;
+      max-width: 280px;
       overflow: hidden;
       text-overflow: ellipsis;
     }
     .arrow-muted { color: var(--text-muted); font-weight: 400; flex-shrink: 0; }
     .mono { font-family: var(--font-mono); font-size: 12px; }
-
-    /* Stacked Metric Bar Cell (Never Wraps Awkwardly!) */
-    .meter-cell { min-width: 140px; max-width: 190px; }
-    .meter-labels {
-      display: flex;
-      justify-content: space-between;
-      font-size: 11.5px;
-      font-family: var(--font-mono);
-      margin-bottom: 5px;
-      white-space: nowrap;
-      gap: 8px;
-    }
-
+    .meter-cell { min-width: 140px; max-width: 185px; }
+    .meter-labels { display: flex; justify-content: space-between; font-size: 11px; font-family: var(--font-mono); margin-bottom: 4px; white-space: nowrap; gap: 6px; }
     .diag-chip {
       display: inline-block;
-      max-width: 260px;
+      max-width: 160px;
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
       font-family: var(--font-mono);
-      font-size: 11.5px;
-      padding: 3px 8px;
+      font-size: 11px;
+      padding: 2px 7px;
       border-radius: 5px;
       color: var(--rose-fg);
       background: var(--rose-bg);
       border: 1px solid var(--rose-bd);
-      cursor: pointer;
     }
 
     .pagination-bar {
-      padding: 11px 20px;
+      padding: 10px 18px;
       border-top: 1px solid var(--border);
       background: var(--bg-subtle);
       display: flex;
@@ -717,9 +670,7 @@
       color: var(--text-secondary);
     }
 
-    /* =========================================================================
-       8. Right Slide-Over Task Inspector Drawer & Onboarding Modal
-       ========================================================================= */
+    /* Drawer & Modal */
     .backdrop {
       position: fixed;
       inset: 0;
@@ -729,7 +680,6 @@
       z-index: 70;
     }
     .backdrop.open { display: flex; align-items: center; justify-content: center; padding: 20px; }
-
     .drawer-backdrop {
       position: fixed;
       inset: 0;
@@ -742,7 +692,7 @@
     .drawer-backdrop.open { display: flex; }
     .drawer {
       width: 100%;
-      max-width: 620px;
+      max-width: 600px;
       background: var(--bg-surface);
       height: 100%;
       box-shadow: var(--shadow-drawer);
@@ -751,31 +701,15 @@
       flex-direction: column;
       overflow: hidden;
     }
-    .drawer-body {
-      padding: 20px;
-      overflow-y: auto;
-      display: flex;
-      flex-direction: column;
-      gap: 16px;
-      flex: 1;
-    }
-    .kv-grid {
-      display: grid;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 10px;
-    }
-    .kv-item {
-      padding: 10px 12px;
-      background: var(--bg-subtle);
-      border: 1px solid var(--border);
-      border-radius: 7px;
-    }
-    .kv-label { font-size: 11px; color: var(--text-muted); font-weight: 600; text-transform: uppercase; }
-    .kv-val { font-size: 12.5px; font-weight: 600; font-family: var(--font-mono); margin-top: 3px; word-break: break-all; }
+    .drawer-body { padding: 18px; overflow-y: auto; display: flex; flex-direction: column; gap: 14px; flex: 1; }
+    .kv-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; }
+    .kv-item { padding: 9px 11px; background: var(--bg-subtle); border: 1px solid var(--border); border-radius: 7px; }
+    .kv-label { font-size: 10.5px; color: var(--text-muted); font-weight: 700; text-transform: uppercase; }
+    .kv-val { font-size: 12px; font-weight: 600; font-family: var(--font-mono); margin-top: 2px; word-break: break-all; }
 
     .modal {
       width: 100%;
-      max-width: 720px;
+      max-width: 700px;
       background: var(--bg-surface);
       border: 1px solid var(--border);
       border-radius: var(--radius-lg);
@@ -785,30 +719,23 @@
       flex-direction: column;
       max-height: 88vh;
     }
-    .modal-body {
-      padding: 20px;
-      overflow-y: auto;
-      display: flex;
-      flex-direction: column;
-      gap: 14px;
-    }
-    .form-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 14px; }
+    .modal-body { padding: 18px; overflow-y: auto; display: flex; flex-direction: column; gap: 13px; }
+    .form-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; }
     .field { display: flex; flex-direction: column; gap: 5px; }
     .field label { font-size: 12px; font-weight: 600; color: var(--text-secondary); }
     .code-pre {
       background: #0f172a;
       color: #e2e8f0;
-      padding: 14px;
+      padding: 13px;
       border-radius: 8px;
       font-family: var(--font-mono);
       font-size: 11.5px;
-      line-height: 1.55;
+      line-height: 1.5;
       overflow-x: auto;
-      max-height: 320px;
+      max-height: 300px;
       white-space: pre-wrap;
       word-break: break-all;
     }
-
     .toast {
       position: fixed;
       bottom: 22px;
@@ -824,60 +751,60 @@
       display: none;
       z-index: 100;
     }
-
-    @media (max-width: 900px) {
-      .sidebar { display: none; }
-      .workspace { margin-left: 0; }
-      .form-grid { grid-template-columns: 1fr; }
-    }
   </style>
 </head>
 <body>
   <!-- =======================================================================
-       Left Sidebar Navigation (Apache Flink Web UI Inspired)
+       Left Sidebar — Native Pekko CDC Domain Navigation
        ======================================================================= -->
   <aside class="sidebar">
     <div class="sidebar-brand">
       <div class="brand-logo">CDC</div>
       <div class="brand-titles">
         <span class="brand-name">Apache Pekko CDC</span>
-        <span class="brand-role">Master Coordinator</span>
+        <span class="brand-role">Actor-Sharded Engine</span>
       </div>
     </div>
 
     <div class="nav-section">
-      <div class="nav-group-label">Cluster Runtime</div>
+      <div class="nav-group-label">Runtime Views</div>
       <button class="nav-item active" data-view="overview" onclick="switchView('overview')">
         <span class="nav-item-left">
           <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
           <span>Overview</span>
         </span>
       </button>
+      <button class="nav-item" data-view="topology" onclick="switchView('topology')">
+        <span class="nav-item-left">
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="5" cy="12" r="2.5"/><circle cx="19" cy="6" r="2.5"/><circle cx="19" cy="18" r="2.5"/><path d="M7.5 11l9-4M7.5 13l9 4"/></svg>
+          <span>Actor Topology</span>
+        </span>
+        <span class="nav-count" id="navActorsCount">7</span>
+      </button>
       <button class="nav-item" data-view="tasks" onclick="switchView('tasks')">
         <span class="nav-item-left">
           <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 6h11M9 12h11M9 18h11M5 6h.01M5 12h.01M5 18h.01"/></svg>
-          <span>Replication Jobs</span>
+          <span>Table Subscriptions</span>
         </span>
         <span class="nav-count" id="navTasksCount">0</span>
       </button>
       <button class="nav-item" data-view="nodes" onclick="switchView('nodes')">
         <span class="nav-item-left">
           <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="7" rx="2"/><rect x="2" y="14" width="20" height="7" rx="2"/><circle cx="6" cy="6.5" r="1"/><circle cx="6" cy="17.5" r="1"/></svg>
-          <span>Cluster Nodes</span>
+          <span>Capture &amp; Worker Nodes</span>
         </span>
         <span class="nav-count" id="navNodesCount">0</span>
       </button>
-      <button class="nav-item" data-view="captures" onclick="switchView('captures')">
+      <button class="nav-item" data-view="config" onclick="switchView('config')">
         <span class="nav-item-left">
-          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/><path d="M3 12c0 1.66 4 3 9 3s9-1.34 9-3"/></svg>
-          <span>Capture &amp; Shared Log</span>
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          <span>Parameters &amp; Config</span>
         </span>
-        <span class="nav-count" id="navCapturesCount">0</span>
       </button>
     </div>
 
     <div class="nav-section">
-      <div class="nav-group-label">Observability</div>
+      <div class="nav-group-label">Endpoints</div>
       <a href="/metrics" target="_blank" class="nav-item" style="text-decoration:none;">
         <span class="nav-item-left">
           <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 3v18h18"/><path d="M7 14l4-4 4 3 5-6"/></svg>
@@ -885,10 +812,10 @@
         </span>
         <span style="font-size:11px;opacity:0.6;">&nearr;</span>
       </a>
-      <a href="/api/v1/cdc-cluster" target="_blank" class="nav-item" style="text-decoration:none;">
+      <a href="/api/v1/cdc-topology" target="_blank" class="nav-item" style="text-decoration:none;">
         <span class="nav-item-left">
           <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M16 18l6-6-6-6M8 6l-6 6 6 6"/></svg>
-          <span>Cluster Telemetry JSON</span>
+          <span>Actor Topology JSON</span>
         </span>
         <span style="font-size:11px;opacity:0.6;">&nearr;</span>
       </a>
@@ -897,20 +824,20 @@
     <div class="sidebar-footer">
       <div class="cluster-pill">
         <span class="pulse-dot" id="liveDot"></span>
-        <span id="sidebarClusterState">Master Connecting...</span>
+        <span id="sidebarClusterState">Connecting...</span>
       </div>
       <div id="lastUpdated" class="mono" style="font-size:11px;">Polling cluster...</div>
     </div>
   </aside>
 
   <!-- =======================================================================
-       Main Content Workspace
+       Main Workspace
        ======================================================================= -->
   <div class="workspace">
     <header class="topbar">
       <div class="topbar-left">
         <h1 class="page-title" id="topbarTitle">Cluster Overview</h1>
-        <span class="page-subtitle" id="topbarSubtitle">Aggregated Master &amp; Sharded TaskManager Runtime</span>
+        <span class="page-subtitle" id="topbarSubtitle">Pekko Cluster Sharding &middot; Capture (D/L) &amp; Worker (J/T)</span>
       </div>
       <div class="topbar-right">
         <select id="refreshInterval" title="Auto-refresh interval">
@@ -919,7 +846,7 @@
           <option value="10000">Auto-refresh: 10s</option>
           <option value="0">Refresh Paused</option>
         </select>
-        <button class="btn" onclick="toggleTheme()" id="themeBtn" title="Switch Light / Dark theme">Dark Mode</button>
+        <button class="btn" onclick="toggleTheme()" id="themeBtn">Dark Mode</button>
         <button class="btn" onclick="refreshAll()">Refresh</button>
         <button class="btn btn-primary" onclick="openOnboardModal()">+ Onboard Tables</button>
       </div>
@@ -927,28 +854,28 @@
 
     <main class="content">
       <!-- ===================================================================
-           VIEW 1: OVERVIEW (KPIs + 4-Domain DAG + Throughput + Concise Tables)
+           VIEW 1: OVERVIEW
            =================================================================== -->
       <div id="view-overview" class="view-pane active">
         <section class="kpi-grid">
           <div class="kpi-card" style="--kpi-accent:#0284c7;">
             <div class="kpi-top">
-              <span class="kpi-title">CLUSTER NODES</span>
-              <span class="badge badge-sky" id="kpiClusterBadge">0M / 0W</span>
+              <span class="kpi-title">PEKKO CLUSTER</span>
+              <span class="badge badge-sky" id="kpiClusterBadge">0C · 0W</span>
             </div>
             <div class="kpi-value" id="kpiActiveNodes">0 Nodes</div>
             <div class="kpi-foot">
-              <span id="kpiHotEntities">0 hot actors</span>
-              <span id="kpiHeapSummary" class="mono">Heap 0 / 0</span>
+              <span id="kpiHotEntities">0 hot TableActors</span>
+              <span id="kpiHeapSummary" class="mono">0 / 0</span>
             </div>
           </div>
 
           <div class="kpi-card" style="--kpi-accent:#10b981;">
             <div class="kpi-top">
-              <span class="kpi-title">THROUGHPUT</span>
+              <span class="kpi-title">STREAM TRAFFIC</span>
               <span class="badge badge-emerald" id="kpiPushBadge">Push 0%</span>
             </div>
-            <div class="kpi-value" id="kpiApplyRate">0 <span style="font-size:14px;font-weight:500;color:var(--text-muted);">groups/s</span></div>
+            <div class="kpi-value" id="kpiApplyRate">0 <span style="font-size:13.5px;font-weight:500;color:var(--text-muted);">groups/s</span></div>
             <div class="kpi-foot">
               <span id="kpiTotalApplied">0 applied</span>
               <span id="kpiSnapshotRows" class="mono">0 snap</span>
@@ -969,38 +896,38 @@
 
           <div class="kpi-card" style="--kpi-accent:#f59e0b;">
             <div class="kpi-top">
-              <span class="kpi-title">TABLE JOBS</span>
+              <span class="kpi-title">SUBSCRIPTIONS</span>
               <span class="badge badge-slate" id="kpiStreamingPill">0 Streaming</span>
             </div>
             <div class="kpi-value" id="kpiTotalJobs">0 Active</div>
             <div class="kpi-foot">
               <span id="kpiPausedCount">0 paused</span>
-              <span id="kpiRetryCount" class="mono">0 retries</span>
+              <span id="kpiRetryCount" class="mono">0 retry</span>
             </div>
           </div>
         </section>
 
-        <!-- Full-Width Four-Domain Pipeline DAG -->
+        <!-- Clickable Four-Domain Pipeline Summary -->
         <section class="card">
           <div class="card-header">
             <div class="card-title-wrap">
               <span class="card-title">Four-Domain Execution Pipeline (D &rarr; L &rarr; J &rarr; T)</span>
-              <span class="card-desc">Single upstream binlog connection fanned out over Artery TCP &amp; range-partitioned shared log</span>
+              <span class="card-desc">Click any stage to inspect its live Pekko Actors, ActorPaths &amp; Artery message protocols</span>
             </div>
-            <span class="badge badge-emerald" id="dagHealthBadge"><span class="badge-dot"></span>Pipeline Healthy</span>
+            <button class="btn btn-sm" onclick="switchView('topology')">Open Interactive Actor Graph &rarr;</button>
           </div>
           <div class="card-body">
             <div class="dag-grid">
-              <div class="dag-node">
+              <div class="dag-node" onclick="openActorInTopology('capture-domain-primary')">
                 <div>
                   <div class="dag-head">
                     <span class="dag-domain badge-violet">DOMAIN D</span>
-                    <span class="dag-role">Master</span>
+                    <span class="dag-role">role=capture</span>
                   </div>
-                  <div class="dag-name">Binlog Capture</div>
+                  <div class="dag-name">CaptureDomainActor</div>
                 </div>
                 <div class="dag-stats">
-                  <span id="dagD1">1 upstream reader</span>
+                  <span id="dagD1">1 upstream binlog reader</span>
                   <span id="dagD2">Link_buf prefix barrier</span>
                 </div>
               </div>
@@ -1009,13 +936,13 @@
                 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
               </div>
 
-              <div class="dag-node">
+              <div class="dag-node" onclick="openActorInTopology('shared-log-primary')">
                 <div>
                   <div class="dag-head">
                     <span class="dag-domain badge-sky">DOMAIN L</span>
-                    <span class="dag-role">Master</span>
+                    <span class="dag-role">Shared Log</span>
                   </div>
-                  <div class="dag-name">Range Shared Log</div>
+                  <div class="dag-name">MySQLCaptureStore</div>
                 </div>
                 <div class="dag-stats">
                   <span id="dagL1">0 B retained</span>
@@ -1027,17 +954,17 @@
                 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
               </div>
 
-              <div class="dag-node">
+              <div class="dag-node" onclick="openActorInTopology('table-cdc-sharding')">
                 <div>
                   <div class="dag-head">
                     <span class="dag-domain badge-emerald">DOMAIN J</span>
-                    <span class="dag-role">Worker</span>
+                    <span class="dag-role">role=worker</span>
                   </div>
-                  <div class="dag-name">Sharded TableActor</div>
+                  <div class="dag-name">TableActor + Journal</div>
                 </div>
                 <div class="dag-stats">
                   <span id="dagJ1">0 hot / 0 passivated</span>
-                  <span id="dagJ2">30m idle passivation</span>
+                  <span id="dagJ2">100 shards &middot; 30m idle</span>
                 </div>
               </div>
 
@@ -1045,16 +972,16 @@
                 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
               </div>
 
-              <div class="dag-node">
+              <div class="dag-node" onclick="openActorInTopology('sink-apply-engine')">
                 <div>
                   <div class="dag-head">
                     <span class="dag-domain badge-amber">DOMAIN T</span>
-                    <span class="dag-role">Worker</span>
+                    <span class="dag-role">cdc.spi</span>
                   </div>
-                  <div class="dag-name">Atomic Sink + Ledger</div>
+                  <div class="dag-name">SinkApplyEngine</div>
                 </div>
                 <div class="dag-stats">
-                  <span id="dagT1">0 commits</span>
+                  <span id="dagT1">0 sink commits</span>
                   <span id="dagT2">0 online DDL</span>
                 </div>
               </div>
@@ -1062,34 +989,39 @@
           </div>
         </section>
 
-        <!-- Two-Column Row: Throughput Sparkline + Capture Ledger & Phase Distribution -->
-        <section class="overview-row">
+        <!-- Traffic & Sink Commit Latency + Capture Watermark & Phase Distribution -->
+        <section class="two-col">
           <div class="card">
             <div class="card-header">
               <div class="card-title-wrap">
-                <span class="card-title">Cluster Apply Throughput (Groups / sec)</span>
-                <span class="card-desc">Real-time aggregated write rate across all Worker TaskManagers</span>
+                <span class="card-title">Live Traffic &amp; Sink Commit Latency</span>
+                <span class="card-desc">Cluster-wide transaction groups/sec &amp; target commit quantiles</span>
               </div>
               <span class="mono" style="font-size:12px;color:var(--text-muted);" id="sparkPeak">Peak: 0 /s</span>
             </div>
             <div class="card-body">
               <div style="position:relative;">
-                <svg id="sparkSvg" width="100%" height="124" viewBox="0 0 440 118" preserveAspectRatio="none" style="display:block;border-radius:8px;background:var(--bg-subtle);border:1px solid var(--border);">
+                <svg id="sparkSvg" width="100%" height="106" viewBox="0 0 440 106" preserveAspectRatio="none" style="display:block;border-radius:8px;background:var(--bg-subtle);border:1px solid var(--border);">
                   <defs>
                     <linearGradient id="sparkAreaGrad" x1="0" y1="0" x2="0" y2="1">
                       <stop offset="0%" stop-color="#0284c7" stop-opacity="0.28"/>
                       <stop offset="100%" stop-color="#0284c7" stop-opacity="0.0"/>
                     </linearGradient>
                   </defs>
-                  <line x1="0" y1="30" x2="440" y2="30" stroke="var(--border)" stroke-dasharray="3 3" stroke-width="1"/>
-                  <line x1="0" y1="60" x2="440" y2="60" stroke="var(--border)" stroke-dasharray="3 3" stroke-width="1"/>
-                  <line x1="0" y1="90" x2="440" y2="90" stroke="var(--border)" stroke-dasharray="3 3" stroke-width="1"/>
-                  <polygon id="sparkArea" fill="url(#sparkAreaGrad)" points="0,108 440,108" />
-                  <polyline id="sparkLine" fill="none" stroke="#0284c7" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" points="0,108 440,108" />
+                  <line x1="0" y1="28" x2="440" y2="28" stroke="var(--border)" stroke-dasharray="3 3" stroke-width="1"/>
+                  <line x1="0" y1="56" x2="440" y2="56" stroke="var(--border)" stroke-dasharray="3 3" stroke-width="1"/>
+                  <line x1="0" y1="84" x2="440" y2="84" stroke="var(--border)" stroke-dasharray="3 3" stroke-width="1"/>
+                  <polygon id="sparkArea" fill="url(#sparkAreaGrad)" points="0,98 440,98" />
+                  <polyline id="sparkLine" fill="none" stroke="#0284c7" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" points="0,98 440,98" />
                 </svg>
                 <div id="sparkIdleHint" style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center;pointer-events:none;font-size:12px;color:var(--text-muted);">
-                  Cluster standing by (0 writes/sec)
+                  No active incremental writes (0 groups/s)
                 </div>
+              </div>
+              <div class="latency-strip">
+                <div class="lat-box"><span style="color:var(--text-muted);">Commit P50</span><strong id="latP50">0.0 ms</strong></div>
+                <div class="lat-box"><span style="color:var(--text-muted);">Commit P95</span><strong id="latP95">0.0 ms</strong></div>
+                <div class="lat-box"><span style="color:var(--text-muted);">Commit P99</span><strong id="latP99">0.0 ms</strong></div>
               </div>
             </div>
           </div>
@@ -1097,14 +1029,14 @@
           <div class="card">
             <div class="card-header">
               <div class="card-title-wrap">
-                <span class="card-title">Capture Watermark &amp; Job Distribution</span>
-                <span class="card-desc">Shared log capacity &amp; lifecycle state across registered tables</span>
+                <span class="card-title">Shared Log Watermark &amp; Subscription Phases</span>
+                <span class="card-desc">Authoritative L cursor, ACK safe ceiling &amp; subscription distribution</span>
               </div>
-              <button class="btn btn-sm" onclick="switchView('tasks')">View Jobs &rarr;</button>
+              <button class="btn btn-sm" onclick="switchView('tasks')">Subscriptions &rarr;</button>
             </div>
             <div class="card-body" style="display:flex;flex-direction:column;justify-content:space-between;gap:14px;">
-              <div class="ledger-strip" id="overviewLedgers" style="margin-top:0;">
-                <span style="color:var(--text-muted);font-size:12px;">Loading capture domain watermarks...</span>
+              <div id="overviewLedgers" style="padding:11px 13px;background:var(--bg-subtle);border:1px solid var(--border);border-radius:8px;">
+                <span style="color:var(--text-muted);font-size:12px;">Loading capture watermarks...</span>
               </div>
               <div>
                 <div class="dist-bar" id="phaseDistBar"></div>
@@ -1114,25 +1046,25 @@
           </div>
         </section>
 
-        <!-- Quick Cluster Nodes Table on Overview (6 compact columns — zero horizontal scroll!) -->
+        <!-- Cluster Nodes Summary -->
         <section class="card">
           <div class="card-header">
             <div class="card-title-wrap">
-              <span class="card-title">Live Cluster Nodes (Capture Masters &amp; Worker TaskManagers)</span>
-              <span class="card-desc" id="overviewNodesMeta">Heartbeats refreshed every 2s via pekko_cdc_cluster_nodes_v1</span>
+              <span class="card-title">Capture &amp; Worker Nodes</span>
+              <span class="card-desc" id="overviewNodesMeta">Live Pekko Cluster nodes reporting every 2s</span>
             </div>
-            <button class="btn btn-sm" onclick="switchView('nodes')">Node Details &rarr;</button>
+            <button class="btn btn-sm" onclick="switchView('nodes')">JVM &amp; GC Details &rarr;</button>
           </div>
           <div class="table-scroll">
             <table>
               <thead>
                 <tr>
-                  <th>Pod &amp; Endpoint</th>
+                  <th>Node &amp; Artery Endpoint</th>
                   <th>Role</th>
-                  <th>CPU</th>
+                  <th>CPU / Threads</th>
                   <th>JVM Heap</th>
-                  <th>Hot Entities</th>
-                  <th>Applied / Transport</th>
+                  <th>Shards / Actors</th>
+                  <th>Traffic</th>
                   <th>Heartbeat</th>
                 </tr>
               </thead>
@@ -1143,17 +1075,71 @@
       </div>
 
       <!-- ===================================================================
-           VIEW 2: REPLICATION JOBS (Full Table Explorer with Zero Clipping)
+           VIEW 2: INTERACTIVE PEKKO ACTOR TOPOLOGY
+           =================================================================== -->
+      <div id="view-topology" class="view-pane">
+        <section class="card">
+          <div class="card-header">
+            <div class="card-title-wrap">
+              <span class="card-title">Interactive Pekko Actor Hierarchy &amp; Message Flow Topology</span>
+              <span class="card-desc">Click any Actor node to inspect its live ActorPath, hosting Pod, shard allocation, and wire protocols</span>
+            </div>
+            <div style="display:flex;align-items:center;gap:8px;">
+              <span style="font-size:12px;color:var(--text-muted);">Trace Subscription:</span>
+              <select id="topoTableSelect" onchange="onTopoTableChange()" style="min-width:240px;">
+                <option value="">Cluster-Wide Actor System (All Tables)</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="topo-split">
+            <div class="topo-canvas-wrap">
+              <svg id="actorDagSvg" width="100%" height="380" viewBox="0 0 820 380" style="display:block;max-width:100%;height:auto;"></svg>
+            </div>
+            <div class="topo-inspector" id="actorInspector">
+              <div style="color:var(--text-muted);font-size:12.5px;">Select an Actor node on the graph to inspect its Pekko path, hosting pod, and protocol traffic.</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Per-Table Shard Routing & Shared-Log Lag -->
+        <section class="card">
+          <div class="card-header">
+            <div class="card-title-wrap">
+              <span class="card-title">Per-Table Actor Shard Placement &amp; Shared-Log Lag</span>
+              <span class="card-desc">Deterministic ClusterSharding routing (pekko-cdc-table), heap residency (Hot vs Passivated), and L sequence lag</span>
+            </div>
+          </div>
+          <div class="table-scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>Table Subscription</th>
+                  <th>Phase</th>
+                  <th>Shard ID</th>
+                  <th>Heap Residency</th>
+                  <th>Consumer ACK / Head Seq</th>
+                  <th>Pekko Entity ActorPath</th>
+                </tr>
+              </thead>
+              <tbody id="placementsBody"></tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+
+      <!-- ===================================================================
+           VIEW 3: TABLE SUBSCRIPTIONS
            =================================================================== -->
       <div id="view-tasks" class="view-pane">
         <section class="card">
           <div class="card-header">
             <div class="card-title-wrap">
-              <span class="card-title">Sharded Table Replication Jobs</span>
-              <span class="card-desc">Click any job row to inspect four-domain watermarks, recovery evidence, and full JSON diagnostics</span>
+              <span class="card-title">Table Subscriptions</span>
+              <span class="card-desc">Click any subscription to open full watermark, diagnostic &amp; JSON inspector</span>
             </div>
             <div style="display:flex;gap:8px;align-items:center;">
-              <input type="text" id="searchBox" placeholder="Search source, target, taskId, or generation..." style="width:300px;" oninput="resetPageAndRenderTasks()" />
+              <input type="text" id="searchBox" placeholder="Filter table, target, taskId, generation..." style="width:280px;" oninput="resetPageAndRenderTasks()" />
               <button class="btn btn-primary" onclick="openOnboardModal()">+ Onboard Tables</button>
             </div>
           </div>
@@ -1161,16 +1147,16 @@
           <div class="filter-bar">
             <div class="segmented-pills" id="phaseTabs">
               <button class="seg-pill active" data-phase="ACTIVE" onclick="setPhaseFilter('ACTIVE')">Active / Attention (0)</button>
-              <button class="seg-pill" data-phase="ALL" onclick="setPhaseFilter('ALL')">All Jobs (0)</button>
+              <button class="seg-pill" data-phase="ALL" onclick="setPhaseFilter('ALL')">All (0)</button>
               <button class="seg-pill" data-phase="STREAMING" onclick="setPhaseFilter('STREAMING')">Streaming (0)</button>
-              <button class="seg-pill" data-phase="SCANNING" onclick="setPhaseFilter('SCANNING')">Scanning / Catchup (0)</button>
+              <button class="seg-pill" data-phase="SCANNING" onclick="setPhaseFilter('SCANNING')">Scanning (0)</button>
               <button class="seg-pill" data-phase="QUEUED" onclick="setPhaseFilter('QUEUED')">Queued (0)</button>
               <button class="seg-pill" data-phase="PAUSED" onclick="setPhaseFilter('PAUSED')">Paused (0)</button>
               <button class="seg-pill" data-phase="CANCELED" onclick="setPhaseFilter('CANCELED')">Canceled (0)</button>
             </div>
             <div style="display:flex;align-items:center;gap:8px;font-size:12px;color:var(--text-muted);">
-              <span>Rows per page:</span>
-              <select id="pageSizeSelect" style="height:30px;padding:0 8px;" onchange="resetPageAndRenderTasks()">
+              <span>Page size:</span>
+              <select id="pageSizeSelect" style="height:29px;line-height:27px;" onchange="resetPageAndRenderTasks()">
                 <option value="12" selected>12</option>
                 <option value="25">25</option>
                 <option value="50">50</option>
@@ -1182,21 +1168,19 @@
             <table>
               <thead>
                 <tr>
-                  <th>Replication Pipeline (Source &rarr; Target)</th>
+                  <th>Table Subscription (Source &rarr; Target)</th>
                   <th>Phase &amp; Sink</th>
                   <th>Checkpoint</th>
                   <th>Diagnostic</th>
                   <th class="sticky-actions">Actions</th>
                 </tr>
               </thead>
-              <tbody id="tasksBody">
-                <tr><td colspan="5" style="text-align:center;padding:32px;color:var(--text-muted);">Loading replication jobs...</td></tr>
-              </tbody>
+              <tbody id="tasksBody"></tbody>
             </table>
           </div>
 
           <div class="pagination-bar">
-            <span id="pageSummaryText">Showing 0 of 0 jobs</span>
+            <span id="pageSummaryText">Showing 0 subscriptions</span>
             <div style="display:flex;gap:6px;">
               <button class="btn btn-sm" id="prevPageBtn" onclick="changePage(-1)">&larr; Prev</button>
               <button class="btn btn-sm" id="nextPageBtn" onclick="changePage(1)">Next &rarr;</button>
@@ -1206,86 +1190,95 @@
       </div>
 
       <!-- ===================================================================
-           VIEW 3: CLUSTER NODES (Dedicated Master & TaskManager View)
+           VIEW 4: CAPTURE & WORKER NODES (Deep JVM / GC / Pekko Members)
            =================================================================== -->
       <div id="view-nodes" class="view-pane">
         <section class="card">
           <div class="card-header">
             <div class="card-title-wrap">
-              <span class="card-title">Pekko Cluster Members &mdash; Capture Masters &amp; Worker TaskManagers</span>
-              <span class="card-desc" id="fullNodesMeta">Live JVM heap, CPU cores, sharded entity distribution, and transport counters</span>
+              <span class="card-title">Capture &amp; Worker Nodes &mdash; JVM, GC &amp; Sharding Telemetry</span>
+              <span class="card-desc" id="fullNodesMeta">Live JVM heap, non-heap Metaspace, thread count, GC pauses, and actor counts</span>
             </div>
           </div>
           <div class="table-scroll">
             <table>
               <thead>
                 <tr>
-                  <th>Pod &amp; Endpoint</th>
+                  <th>Node &amp; Artery Endpoint</th>
                   <th>Role</th>
-                  <th>CPU</th>
+                  <th>CPU / Threads</th>
                   <th>JVM Heap</th>
-                  <th>Hot Entities</th>
-                  <th>Applied / Transport</th>
-                  <th>Heartbeat</th>
+                  <th>Non-Heap &amp; GC</th>
+                  <th>Shards / Actors</th>
+                  <th>Uptime</th>
                 </tr>
               </thead>
               <tbody id="fullNodesBody"></tbody>
             </table>
           </div>
         </section>
-      </div>
 
-      <!-- ===================================================================
-           VIEW 4: CAPTURE DOMAINS & SHARED LOG LEDGERS
-           =================================================================== -->
-      <div id="view-captures" class="view-pane">
         <section class="card">
           <div class="card-header">
             <div class="card-title-wrap">
-              <span class="card-title">Upstream Capture Domains &amp; Shared Log (L) Ledgers</span>
-              <span class="card-desc">Authoritative lease epochs (pekko_cdc_capture_owner_v1) and range-partitioned log watermarks (pekko_capture_readers)</span>
+              <span class="card-title">Pekko Cluster Gossip Membership</span>
+              <span class="card-desc" id="pekkoGossipMeta">Live Cluster(system).state members, roles, and leader</span>
             </div>
           </div>
           <div class="table-scroll">
             <table>
               <thead>
                 <tr>
-                  <th>Capture ID</th>
-                  <th>Upstream Database</th>
-                  <th>Admission Status</th>
-                  <th>Active Lease Owner</th>
-                  <th>Epoch</th>
-                  <th>Next Sequence (L)</th>
-                  <th>Shared Log Capacity</th>
+                  <th>Pekko Member Address</th>
+                  <th>Cluster Roles</th>
+                  <th>Member Status</th>
+                  <th>Up Number</th>
+                  <th>Leader</th>
                 </tr>
               </thead>
-              <tbody id="capturesTableBody"></tbody>
+              <tbody id="pekkoMembersBody"></tbody>
             </table>
+          </div>
+        </section>
+      </div>
+
+      <!-- ===================================================================
+           VIEW 5: PARAMETERS & CONFIGURATION
+           =================================================================== -->
+      <div id="view-config" class="view-pane">
+        <section class="card">
+          <div class="card-header">
+            <div class="card-title-wrap">
+              <span class="card-title">Runtime Parameters &amp; Tuning Configuration</span>
+              <span class="card-desc">Effective Pekko Cluster, Artery TCP, Sharding, Capture, Snapshot &amp; JVM parameters (credentials redacted)</span>
+            </div>
+            <input type="text" id="configSearchBox" placeholder="Filter parameter key or value..." style="width:280px;" oninput="renderConfigSections()" />
+          </div>
+          <div class="card-body" id="configSectionsWrap" style="display:flex;flex-direction:column;gap:18px;">
+            <span style="color:var(--text-muted);font-size:12.5px;">Loading runtime configuration...</span>
           </div>
         </section>
       </div>
     </main>
   </div>
 
-  <!-- =======================================================================
-       Right Slide-Over Drawer: Task Inspector & Diagnostics
-       ======================================================================= -->
+  <!-- Right Slide-Over Task Inspector Drawer -->
   <div class="drawer-backdrop" id="inspectorDrawer" onclick="if(event.target===this)closeDrawer()">
     <aside class="drawer">
       <div class="card-header">
         <div class="card-title-wrap">
-          <span class="card-title" id="drawerTitle">Replication Job Inspector</span>
+          <span class="card-title" id="drawerTitle">Subscription Inspector</span>
           <span class="card-desc mono" id="drawerTaskId">-</span>
         </div>
         <button class="btn btn-sm" onclick="closeDrawer()">Close &times;</button>
       </div>
       <div class="drawer-body">
         <div id="drawerActions" style="display:flex;gap:8px;flex-wrap:wrap;"></div>
-        <div id="drawerErrorBanner" style="display:none;padding:12px 14px;border-radius:8px;background:var(--rose-bg);border:1px solid var(--rose-bd);color:var(--rose-fg);font-family:var(--font-mono);font-size:12px;word-break:break-word;"></div>
+        <div id="drawerErrorBanner" style="display:none;padding:11px 13px;border-radius:8px;background:var(--rose-bg);border:1px solid var(--rose-bd);color:var(--rose-fg);font-family:var(--font-mono);font-size:11.5px;word-break:break-word;"></div>
         <div class="kv-grid" id="drawerKvGrid"></div>
         <div>
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
-            <span style="font-size:12px;font-weight:700;color:var(--text-secondary);">RAW CONTROL RECORD (JSON)</span>
+            <span style="font-size:11.5px;font-weight:700;color:var(--text-secondary);">RAW TASK RECORD (JSON)</span>
             <button class="btn btn-sm" onclick="copyDrawerJson()">Copy JSON</button>
           </div>
           <pre class="code-pre" id="drawerJson"></pre>
@@ -1294,15 +1287,13 @@
     </aside>
   </div>
 
-  <!-- =======================================================================
-       Modal: Batch / Single Table Onboarding
-       ======================================================================= -->
+  <!-- Modal: Batch / Single Table Onboarding -->
   <div class="backdrop" id="onboardModal" onclick="if(event.target===this)closeModals()">
     <div class="modal">
       <div class="card-header">
         <div class="card-title-wrap">
-          <span class="card-title">Onboard Replication Tables</span>
-          <span class="card-desc">Discover upstream primary-key tables via JDBC metadata and register sharded replication tasks</span>
+          <span class="card-title">Onboard Upstream Tables</span>
+          <span class="card-desc">Discover upstream primary-key tables via JDBC metadata and register sharded subscriptions</span>
         </div>
         <button class="btn btn-sm" onclick="closeModals()">Close &times;</button>
       </div>
@@ -1313,13 +1304,13 @@
             <input type="text" id="obCaptureId" value="primary" />
           </div>
           <div class="field">
-            <label>Generation Tag</label>
+            <label>Generation</label>
             <input type="text" id="obGeneration" value="gen-1" />
           </div>
         </div>
         <div class="form-grid">
           <div class="field">
-            <label>Upstream Table Regex Pattern</label>
+            <label>Source Table Regex Pattern</label>
             <div style="display:flex;gap:8px;">
               <input type="text" id="obPattern" value=".*" style="flex:1;" />
               <button class="btn" onclick="previewSourceTables()">Discover</button>
@@ -1353,6 +1344,10 @@
 
   <script>
     let allTasks = [];
+    let latestTopology = null;
+    let cachedConfig = null;
+    let selectedActorId = 'table-cdc-sharding';
+    let tracedTaskId = '';
     let currentView = 'overview';
     let currentPhase = 'ACTIVE';
     let currentPage = 1;
@@ -1362,7 +1357,6 @@
     const rateHistory = new Array(36).fill(0);
     let peakRate = 0;
 
-    // Initialize saved theme (default: crisp Flink light mode)
     (function initTheme() {
       const saved = localStorage.getItem('pekko-cdc-ui-theme') || 'light';
       applyTheme(saved);
@@ -1372,6 +1366,7 @@
       document.documentElement.setAttribute('data-theme', theme);
       const btn = document.getElementById('themeBtn');
       if (btn) btn.textContent = theme === 'dark' ? 'Light Mode' : 'Dark Mode';
+      if (latestTopology) renderTopologyGraph(latestTopology);
     }
 
     function toggleTheme() {
@@ -1391,14 +1386,27 @@
       });
 
       const titles = {
-        overview: ['Cluster Overview', 'Aggregated Master & Sharded TaskManager Runtime'],
-        tasks: ['Replication Jobs', 'Per-table sharded state machines, lifecycle controls & diagnostics'],
-        nodes: ['Cluster Nodes', 'Live Capture Master & Worker TaskManager pods'],
-        captures: ['Capture & Shared Log (L)', 'Upstream Debezium readers, lease epochs & range-partitioned log capacity']
+        overview: ['Cluster Overview', 'Pekko Cluster Sharding · Capture (D/L) & Worker (J/T)'],
+        topology: ['Actor Topology', 'Live Pekko Actor hierarchy, ShardRegions, Singletons & Artery wire protocols'],
+        tasks: ['Table Subscriptions', 'Per-table sharded state machines, lifecycle operations & diagnostics'],
+        nodes: ['Capture & Worker Nodes', 'Per-pod JVM heap, Metaspace, GC pauses, threads & Pekko gossip members'],
+        config: ['Parameters & Config', 'Effective Pekko Cluster, Artery, Sharding, Capture & JVM configuration']
       };
       const [t, sub] = titles[view] || titles.overview;
       document.getElementById('topbarTitle').textContent = t;
       document.getElementById('topbarSubtitle').textContent = sub;
+
+      if (view === 'config' && !cachedConfig) {
+        loadConfig();
+      }
+      if (view === 'topology' && latestTopology) {
+        renderTopologyGraph(latestTopology);
+      }
+    }
+
+    function openActorInTopology(actorId) {
+      selectedActorId = actorId;
+      switchView('topology');
     }
 
     function formatBytes(bytes) {
@@ -1407,6 +1415,15 @@
       if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
       if (b < 1024 * 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(1)} MB`;
       return `${(b / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+    }
+
+    function formatDuration(ms) {
+      const sec = Math.max(0, Math.floor(ms / 1000));
+      if (sec < 60) return `${sec}s`;
+      if (sec < 3600) return `${Math.floor(sec / 60)}m ${sec % 60}s`;
+      const h = Math.floor(sec / 3600);
+      const m = Math.floor((sec % 3600) / 60);
+      return `${h}h ${m}m`;
     }
 
     function formatRelativeTime(tsMillis) {
@@ -1418,12 +1435,11 @@
       return `${Math.floor(diffSec / 86400)}d ago`;
     }
 
-    // Condenses K8s pod nodeId like "capture-pekko-cdc-capture-8667489cb6-7znw6-1" -> "pekko-cdc-capture-7znw6"
     function shortNodeName(nodeId) {
       const s = String(nodeId || '');
       const k8sMatch = s.match(/^(?:capture|worker)-(pekko-cdc-(?:capture|worker))-[a-z0-9]+-([a-z0-9]{4,8})-\d+$/);
       if (k8sMatch) return `${k8sMatch[1]}-${k8sMatch[2]}`;
-      return s.length > 28 ? s.slice(0, 26) + '…' : s;
+      return s.length > 26 ? s.slice(0, 24) + '…' : s;
     }
 
     function showToast(msg) {
@@ -1468,13 +1484,50 @@
       return items;
     }
 
+    async function loadConfig() {
+      try {
+        const resp = await fetch('/api/v1/cdc-config');
+        if (resp.ok) {
+          cachedConfig = await resp.json();
+          renderConfigSections();
+        }
+      } catch (_) {}
+    }
+
+    function renderConfigSections() {
+      const wrap = document.getElementById('configSectionsWrap');
+      if (!cachedConfig || !Array.isArray(cachedConfig.sections)) return;
+      const q = (document.getElementById('configSearchBox').value || '').trim().toLowerCase();
+
+      wrap.innerHTML = cachedConfig.sections.map(sec => {
+        const items = (sec.items || []).filter(it =>
+          !q || it.key.toLowerCase().includes(q) || String(it.value).toLowerCase().includes(q)
+        );
+        if (items.length === 0) return '';
+        return `<div style="border:1px solid var(--border);border-radius:8px;overflow:hidden;">
+          <div style="padding:9px 14px;background:var(--bg-subtle);border-bottom:1px solid var(--border);font-weight:700;font-size:12.5px;color:var(--text-main);">
+            ${escapeHtml(sec.title)} <span class="mono" style="color:var(--text-muted);font-weight:500;">(${items.length})</span>
+          </div>
+          <table>
+            <tbody>
+              ${items.map(it => `<tr>
+                <td class="mono" style="width:44%;font-weight:600;color:var(--text-secondary);">${escapeHtml(it.key)}</td>
+                <td class="mono" style="color:var(--text-main);word-break:break-all;">${escapeHtml(it.value)}</td>
+              </tr>`).join('')}
+            </tbody>
+          </table>
+        </div>`;
+      }).join('') || '<div style="color:var(--text-muted);text-align:center;padding:24px;">No configuration keys match your filter.</div>';
+    }
+
     async function refreshAll() {
       try {
-        const [statusResp, clusterResp, metricsResp, capResp, tasks] = await Promise.all([
+        const [statusResp, clusterResp, metricsResp, capResp, topoResp, tasks] = await Promise.all([
           fetch('/api/v1/cdc-status'),
           fetch('/api/v1/cdc-cluster'),
           fetch('/api/v1/cdc-metrics'),
           fetch('/api/v1/cdc-captures'),
+          fetch('/api/v1/cdc-topology'),
           fetchAllTasksPaginated()
         ]);
 
@@ -1482,25 +1535,26 @@
         const cl = clusterResp.ok ? await clusterResp.json() : {};
         const mt = metricsResp.ok ? await metricsResp.json() : {};
         const cp = capResp.ok ? await capResp.json() : { items: [] };
+        if (topoResp.ok) latestTopology = await topoResp.json();
         allTasks = tasks;
 
         const hasClusterNodes = Array.isArray(cl.nodes) && cl.nodes.length > 0;
         const src = hasClusterNodes ? cl : mt;
-        const masterCount = cl.captureMastersActive != null ? cl.captureMastersActive : 1;
-        const workerCount = cl.workerNodesActive != null ? cl.workerNodesActive : 0;
-        const totalNodes = masterCount + workerCount;
+        const capCount = cl.captureNodesActive != null ? cl.captureNodesActive : (cl.captureMastersActive || 1);
+        const wrkCount = cl.workerNodesActive != null ? cl.workerNodesActive : 0;
+        const totalNodes = capCount + wrkCount;
 
         document.getElementById('liveDot').className = 'pulse-dot';
         document.getElementById('sidebarClusterState').textContent =
-          `Master ${st.ownerState || 'ACTIVE'} · ${masterCount}M / ${workerCount}W`;
+          `${st.ownerState || 'ACTIVE'} · ${capCount} Capture / ${wrkCount} Worker`;
         document.getElementById('lastUpdated').textContent = 'Synced ' + new Date().toLocaleTimeString();
 
-        // Sidebar counters
         document.getElementById('navTasksCount').textContent = allTasks.length;
         document.getElementById('navNodesCount').textContent = Array.isArray(cl.nodes) ? cl.nodes.length : totalNodes;
-        document.getElementById('navCapturesCount').textContent = (cp.items || []).length;
+        if (latestTopology && Array.isArray(latestTopology.actors)) {
+          document.getElementById('navActorsCount').textContent = latestTopology.actors.length;
+        }
 
-        // Phase counts
         const counts = {};
         allTasks.forEach(t => { counts[t.phase] = (counts[t.phase] || 0) + 1; });
         const streamingCount = counts['STREAMING'] || 0;
@@ -1508,19 +1562,18 @@
         const queuedCount = counts['QUEUED'] || 0;
         const pausedCount = counts['PAUSED'] || 0;
         const canceledCount = counts['CANCELED'] || 0;
-        const activeOrAttentionCount = allTasks.length - canceledCount;
+        const activeOrAttention = allTasks.length - canceledCount;
 
         const activeActors = src.workerActiveEntities != null ? src.workerActiveEntities : (st.activeSteps || 0);
         const coldPassivated = Math.max(0, streamingCount - activeActors);
 
-        // KPI 1: Cluster Topology
-        document.getElementById('kpiClusterBadge').textContent = `${masterCount}M · ${workerCount}W`;
+        // KPIs
+        document.getElementById('kpiClusterBadge').textContent = `${capCount}C · ${wrkCount}W`;
         document.getElementById('kpiActiveNodes').textContent = `${totalNodes} Online`;
-        document.getElementById('kpiHotEntities').textContent = `${activeActors} hot actors`;
+        document.getElementById('kpiHotEntities').textContent = `${activeActors} hot TableActors`;
         document.getElementById('kpiHeapSummary').textContent =
           `${formatBytes(cl.totalHeapUsedBytes)} / ${formatBytes(cl.totalHeapMaxBytes)}`;
 
-        // KPI 2: Throughput
         const now = Date.now();
         const rowsTotal = src.rowsAppliedTotal || 0;
         let rate = 0;
@@ -1539,11 +1592,10 @@
 
         document.getElementById('kpiPushBadge').textContent = `Push ${ratioPct}%`;
         document.getElementById('kpiApplyRate').innerHTML =
-          `${rate.toLocaleString()} <span style="font-size:14px;font-weight:500;color:var(--text-muted);">groups/s</span>`;
+          `${rate.toLocaleString()} <span style="font-size:13.5px;font-weight:500;color:var(--text-muted);">groups/s</span>`;
         document.getElementById('kpiTotalApplied').textContent = `${rowsTotal.toLocaleString()} applied`;
         document.getElementById('kpiSnapshotRows').textContent = `${(src.snapshotRowsTotal || 0).toLocaleString()} snap`;
 
-        // KPI 3: Shared Log L
         const ledgers = Array.isArray(cl.captureLedgers) ? cl.captureLedgers : [];
         const totalLogUsed = ledgers.reduce((acc, l) => acc + (l.usedBytes || 0), 0);
         const primaryCap = (cp.items || [])[0];
@@ -1553,19 +1605,23 @@
         document.getElementById('kpiPartitionDrops').textContent = `${src.partitionsDroppedTotal || 0} drops`;
         document.getElementById('kpiJournalSaved').textContent = `${(src.journalWritesCoalesced || 0).toLocaleString()} J saved`;
 
-        // KPI 4: Jobs
         document.getElementById('kpiStreamingPill').textContent = `${streamingCount} Streaming`;
-        document.getElementById('kpiTotalJobs').textContent = `${activeOrAttentionCount} Active`;
+        document.getElementById('kpiTotalJobs').textContent = `${activeOrAttention} Active`;
         document.getElementById('kpiPausedCount').textContent = `${pausedCount} paused / ${canceledCount} end`;
         document.getElementById('kpiRetryCount').textContent = `${src.transientRetriesTotal || 0} retry`;
 
-        // Pipeline DAG stats
-        document.getElementById('dagD1').textContent = `${(cp.items || []).length} domain(s) · ${masterCount} Master(s)`;
+        // Latency strip
+        document.getElementById('latP50').textContent = `${Number(cl.sinkP50Ms || 0).toFixed(1)} ms`;
+        document.getElementById('latP95').textContent = `${Number(cl.sinkP95Ms || 0).toFixed(1)} ms`;
+        document.getElementById('latP99').textContent = `${Number(cl.sinkP99Ms || 0).toFixed(1)} ms`;
+
+        // Pipeline summary
+        document.getElementById('dagD1').textContent = `${(cp.items || []).length} domain · ${capCount} Capture pod(s)`;
         document.getElementById('dagD2').textContent = primaryCap ? `db=${primaryCap.database}` : 'GTID + ROW/FULL';
         document.getElementById('dagL1').textContent = `${formatBytes(totalLogUsed)} retained`;
         document.getElementById('dagL2').textContent = `${pushBatches} push / ${pollBatches} poll`;
-        document.getElementById('dagJ1').textContent = `${activeActors} hot / ${coldPassivated} cold`;
-        document.getElementById('dagJ2').textContent = `${workerCount} TaskManager pod(s)`;
+        document.getElementById('dagJ1').textContent = `${activeActors} hot / ${coldPassivated} passivated`;
+        document.getElementById('dagJ2').textContent = `${wrkCount} Worker pod(s)`;
         document.getElementById('dagT1').textContent = `${(src.sinkCommitCount || 0).toLocaleString()} sink commits`;
         document.getElementById('dagT2').textContent = `${src.onlineDdlEvolutionsTotal || 0} online DDL`;
 
@@ -1573,8 +1629,14 @@
         renderSparkline();
         renderPhaseDistribution(streamingCount, scanningCount, queuedCount, pausedCount, canceledCount);
         renderNodes(cl);
-        renderFilterPills(allTasks.length, activeOrAttentionCount, streamingCount, scanningCount, queuedCount, pausedCount, canceledCount);
+        renderFilterPills(allTasks.length, activeOrAttention, streamingCount, scanningCount, queuedCount, pausedCount, canceledCount);
         renderTasks();
+        if (latestTopology) {
+          populateTopoTableSelect(latestTopology);
+          renderTopologyGraph(latestTopology);
+          renderPekkoMembers(latestTopology.pekkoCluster);
+          renderPlacements(latestTopology.tablePlacements || []);
+        }
       } catch (e) {
         document.getElementById('liveDot').className = 'pulse-dot err';
         document.getElementById('sidebarClusterState').textContent = 'Connection Interrupted';
@@ -1584,52 +1646,29 @@
     function renderLedgers(caps, ledgers) {
       const byCap = {};
       ledgers.forEach(l => { byCap[l.captureId] = l; });
-
       const overviewEl = document.getElementById('overviewLedgers');
       if (caps.length === 0) {
         overviewEl.innerHTML = '<span style="color:var(--text-muted);font-size:12px;">No capture domains configured</span>';
-      } else {
-        overviewEl.innerHTML = caps.map(c => {
-          const lg = byCap[c.captureId] || { usedBytes: 0, maxBytes: 134217728, nextSeq: 0, ownerEpoch: '-' };
-          const pct = lg.maxBytes > 0 ? Math.min(100, Math.max(0.5, (lg.usedBytes * 100) / lg.maxBytes)) : 0;
-          const ok = c.readiness === 'ADMISSION_READY';
-          return `<div>
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
-              <div style="display:flex;align-items:center;gap:8px;min-width:0;overflow:hidden;">
-                <strong class="mono">${escapeHtml(c.captureId)}</strong>
-                <span class="mono" style="color:var(--text-muted);font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(c.database)}">${escapeHtml(c.database)}</span>
-              </div>
-              <span class="badge ${ok ? 'badge-emerald' : 'badge-amber'}"><span class="badge-dot"></span>${escapeHtml(ok ? 'READY' : c.readiness)}</span>
-            </div>
-            <div class="mono" style="font-size:11.5px;color:var(--text-secondary);margin-top:5px;">
-              seq <strong>${Number(lg.nextSeq || 0).toLocaleString()}</strong> &middot; epoch ${escapeHtml(lg.ownerEpoch ?? '-')} &middot;
-              <strong>${formatBytes(lg.usedBytes)}</strong> / ${formatBytes(lg.maxBytes)}
-            </div>
-            <div class="progress-track" style="margin-top:6px;"><div class="progress-fill" style="width:${pct.toFixed(1)}%"></div></div>
-          </div>`;
-        }).join('');
+        return;
       }
-
-      const capTable = document.getElementById('capturesTableBody');
-      capTable.innerHTML = caps.map(c => {
-        const lg = byCap[c.captureId] || { usedBytes: 0, maxBytes: 134217728, nextSeq: 0 };
-        const pct = lg.maxBytes > 0 ? Math.min(100, (lg.usedBytes * 100) / lg.maxBytes) : 0;
+      overviewEl.innerHTML = caps.map(c => {
+        const lg = byCap[c.captureId] || { usedBytes: 0, maxBytes: 134217728, nextSeq: 0, ackCheckpointSeq: 0, ownerEpoch: '-' };
+        const pct = lg.maxBytes > 0 ? Math.min(100, Math.max(0.5, (lg.usedBytes * 100) / lg.maxBytes)) : 0;
         const ok = c.readiness === 'ADMISSION_READY';
-        return `<tr>
-          <td class="mono"><strong>${escapeHtml(c.captureId)}</strong></td>
-          <td class="mono">${escapeHtml(c.database)}</td>
-          <td><span class="badge ${ok ? 'badge-emerald' : 'badge-amber'}"><span class="badge-dot"></span>${escapeHtml(c.readiness)}</span></td>
-          <td class="mono" style="color:var(--text-secondary);">${escapeHtml((lg.ownerAttempt || '-').slice(0, 18))}</td>
-          <td class="mono">${escapeHtml(lg.ownerEpoch ?? '-')}</td>
-          <td class="mono"><strong>${Number(lg.nextSeq || 0).toLocaleString()}</strong></td>
-          <td class="meter-cell">
-            <div class="meter-labels">
-              <span>${formatBytes(lg.usedBytes)} / ${formatBytes(lg.maxBytes)}</span>
-              <strong>${pct.toFixed(1)}%</strong>
+        return `<div>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+            <div style="display:flex;align-items:center;gap:8px;min-width:0;overflow:hidden;">
+              <strong class="mono">${escapeHtml(c.captureId)}</strong>
+              <span class="mono" style="color:var(--text-muted);font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(c.database)}">${escapeHtml(c.database)}</span>
             </div>
-            <div class="progress-track"><div class="progress-fill" style="width:${Math.max(1, pct)}%"></div></div>
-          </td>
-        </tr>`;
+            <span class="badge ${ok ? 'badge-emerald' : 'badge-amber'}"><span class="badge-dot"></span>${escapeHtml(ok ? 'READY' : c.readiness)}</span>
+          </div>
+          <div class="mono" style="font-size:11.5px;color:var(--text-secondary);margin-top:5px;">
+            headSeq <strong>${Number(lg.nextSeq || 0).toLocaleString()}</strong> &middot; ackSeq <strong>${Number(lg.ackCheckpointSeq || 0).toLocaleString()}</strong> &middot; epoch ${escapeHtml(lg.ownerEpoch ?? '-')} &middot;
+            <strong>${formatBytes(lg.usedBytes)}</strong> / ${formatBytes(lg.maxBytes)}
+          </div>
+          <div class="progress-track" style="margin-top:6px;"><div class="progress-fill" style="width:${pct.toFixed(1)}%"></div></div>
+        </div>`;
       }).join('');
     }
 
@@ -1637,17 +1676,15 @@
       document.getElementById('sparkPeak').textContent = `Peak: ${peakRate.toLocaleString()} /s`;
       const nonZero = rateHistory.some(v => v > 0);
       document.getElementById('sparkIdleHint').style.display = nonZero ? 'none' : 'flex';
-
       const maxVal = Math.max(10, ...rateHistory);
       const coords = rateHistory.map((v, idx) => {
         const x = (idx / (rateHistory.length - 1)) * 440;
-        const y = 108 - (v / maxVal) * 88;
+        const y = 98 - (v / maxVal) * 78;
         return [x.toFixed(1), y.toFixed(1)];
       });
       const linePts = coords.map(([x, y]) => `${x},${y}`).join(' ');
-      const areaPts = `0,118 ${linePts} 440,118`;
       document.getElementById('sparkLine').setAttribute('points', linePts);
-      document.getElementById('sparkArea').setAttribute('points', areaPts);
+      document.getElementById('sparkArea').setAttribute('points', `0,106 ${linePts} 440,106`);
     }
 
     function renderPhaseDistribution(streaming, scanning, queued, paused, canceled) {
@@ -1661,59 +1698,346 @@
       ];
       document.getElementById('phaseDistBar').innerHTML = segments
         .filter(s => s.count > 0)
-        .map(s => `<div class="dist-seg" style="width:${((s.count * 100) / total).toFixed(2)}%;background:${s.color};" title="${s.label}: ${s.count}"></div>`)
+        .map(s => `<div class="dist-seg" style="width:${((s.count * 100) / total).toFixed(2)}%;background:${s.color};"></div>`)
         .join('');
       document.getElementById('phaseDistLegend').innerHTML = segments
         .map(s => `<span class="dist-item"><span class="dist-swatch" style="background:${s.color}"></span>${s.label}: <strong>${s.count}</strong></span>`)
         .join('');
     }
 
+    function roleBadgeForNode(n) {
+      if (n.role === 'capture') {
+        return n.activeEntities > 0
+          ? '<span class="badge badge-violet"><span class="badge-dot"></span>Capture · Active</span>'
+          : '<span class="badge badge-slate"><span class="badge-dot"></span>Capture · Standby</span>';
+      }
+      return '<span class="badge badge-sky"><span class="badge-dot"></span>Worker</span>';
+    }
+
     function renderNodes(cl) {
       const nodes = Array.isArray(cl.nodes) ? cl.nodes : [];
-      const metaText = `${cl.captureMastersActive || 0} Master(s) · ${cl.workerNodesActive || 0} TaskManager(s) · ${cl.totalCpuCores || 0} vCPU Cores · Total Heap ${formatBytes(cl.totalHeapUsedBytes)} / ${formatBytes(cl.totalHeapMaxBytes)}`;
+      const capN = cl.captureNodesActive != null ? cl.captureNodesActive : (cl.captureMastersActive || 0);
+      const wrkN = cl.workerNodesActive || 0;
+      const metaText = `${capN} Capture · ${wrkN} Worker · ${cl.totalCpuCores || 0} vCPU · Total Heap ${formatBytes(cl.totalHeapUsedBytes)} / ${formatBytes(cl.totalHeapMaxBytes)}`;
       document.getElementById('overviewNodesMeta').textContent = metaText;
       document.getElementById('fullNodesMeta').textContent = metaText;
 
-      const html = nodes.length === 0
-        ? '<tr><td colspan="7" style="text-align:center;padding:24px;color:var(--text-muted);">Single-JVM standalone mode (no cluster node heartbeats yet)</td></tr>'
-        : nodes.map(n => {
-            const isMaster = n.role === 'capture';
-            const roleBadge = isMaster
-              ? '<span class="badge badge-violet"><span class="badge-dot"></span>Master</span>'
-              : '<span class="badge badge-sky"><span class="badge-dot"></span>TaskManager</span>';
-            const pct = n.heapMaxBytes > 0 ? Math.min(100, Math.round((n.heapUsedBytes * 100) / n.heapMaxBytes)) : 0;
-            const barColor = pct > 85 ? '#ef4444' : pct > 65 ? '#f59e0b' : '#0284c7';
-            return `<tr>
-              <td>
-                <div class="cell-primary mono" title="${escapeHtml(n.nodeId)}">${escapeHtml(shortNodeName(n.nodeId))}</div>
-                <div class="cell-sub">${escapeHtml(n.address)}</div>
-              </td>
-              <td>${roleBadge}</td>
-              <td class="mono" style="white-space:nowrap;"><strong>${n.cpuCores}</strong> vCPU</td>
-              <td class="meter-cell">
-                <div class="meter-labels">
-                  <span>${formatBytes(n.heapUsedBytes)} / ${formatBytes(n.heapMaxBytes)}</span>
-                  <strong>${pct}%</strong>
-                </div>
-                <div class="progress-track"><div class="progress-fill" style="width:${Math.max(2, pct)}%;background:${barColor};"></div></div>
-              </td>
-              <td class="mono"><strong>${n.activeEntities}</strong></td>
-              <td class="mono" style="white-space:nowrap;">
-                <div><strong>${(n.rowsAppliedTotal || 0).toLocaleString()}</strong> groups</div>
-                <div class="cell-sub">${n.directPushBatchesTotal || 0} push / ${n.logPollBatchesTotal || 0} poll</div>
-              </td>
-              <td class="mono" style="color:var(--text-muted);white-space:nowrap;">${formatRelativeTime(n.updatedAt)}</td>
-            </tr>`;
-          }).join('');
+      if (nodes.length === 0) {
+        const empty = '<tr><td colspan="7" style="text-align:center;padding:24px;color:var(--text-muted);">No node heartbeats reported yet</td></tr>';
+        document.getElementById('overviewNodesBody').innerHTML = empty;
+        document.getElementById('fullNodesBody').innerHTML = empty;
+        return;
+      }
 
-      document.getElementById('overviewNodesBody').innerHTML = html;
-      document.getElementById('fullNodesBody').innerHTML = html;
+      document.getElementById('overviewNodesBody').innerHTML = nodes.map(n => {
+        const pct = n.heapMaxBytes > 0 ? Math.min(100, Math.round((n.heapUsedBytes * 100) / n.heapMaxBytes)) : 0;
+        const barColor = pct > 85 ? '#ef4444' : pct > 65 ? '#f59e0b' : '#0284c7';
+        const shardText = n.role === 'capture'
+          ? (n.activeEntities > 0 ? '1 domain owner' : 'warm standby')
+          : `${n.hostedShards || 0} shards / ${n.activeEntities} hot`;
+        return `<tr>
+          <td>
+            <div class="cell-primary mono" title="${escapeHtml(n.nodeId)}">${escapeHtml(shortNodeName(n.nodeId))}</div>
+            <div class="cell-sub">${escapeHtml(n.address)}</div>
+          </td>
+          <td>${roleBadgeForNode(n)}</td>
+          <td class="mono" style="white-space:nowrap;"><strong>${n.cpuCores}</strong> vCPU &middot; ${n.liveThreads || '-'} thr</td>
+          <td class="meter-cell">
+            <div class="meter-labels">
+              <span>${formatBytes(n.heapUsedBytes)} / ${formatBytes(n.heapMaxBytes)}</span>
+              <strong>${pct}%</strong>
+            </div>
+            <div class="progress-track"><div class="progress-fill" style="width:${Math.max(2, pct)}%;background:${barColor};"></div></div>
+          </td>
+          <td class="mono" style="white-space:nowrap;">${escapeHtml(shardText)}</td>
+          <td class="mono" style="white-space:nowrap;">
+            <div><strong>${(n.rowsAppliedTotal || 0).toLocaleString()}</strong> applied</div>
+            <div class="cell-sub">${n.directPushBatchesTotal || 0} push / ${n.logPollBatchesTotal || 0} poll</div>
+          </td>
+          <td class="mono" style="color:var(--text-muted);white-space:nowrap;">${formatRelativeTime(n.updatedAt)}</td>
+        </tr>`;
+      }).join('');
+
+      document.getElementById('fullNodesBody').innerHTML = nodes.map(n => {
+        const pct = n.heapMaxBytes > 0 ? Math.min(100, Math.round((n.heapUsedBytes * 100) / n.heapMaxBytes)) : 0;
+        const uptime = formatDuration(Math.max(0, (cl.observedAt || Date.now()) - (n.startedAt || Date.now())));
+        return `<tr>
+          <td>
+            <div class="cell-primary mono" title="${escapeHtml(n.nodeId)}">${escapeHtml(shortNodeName(n.nodeId))}</div>
+            <div class="cell-sub">${escapeHtml(n.address)}</div>
+          </td>
+          <td>${roleBadgeForNode(n)}</td>
+          <td class="mono" style="white-space:nowrap;"><strong>${n.cpuCores}</strong> vCPU / <strong>${n.liveThreads || 0}</strong> threads</td>
+          <td class="meter-cell">
+            <div class="meter-labels">
+              <span>${formatBytes(n.heapUsedBytes)} / ${formatBytes(n.heapMaxBytes)}</span>
+              <strong>${pct}%</strong>
+            </div>
+            <div class="progress-track"><div class="progress-fill" style="width:${Math.max(2, pct)}%;"></div></div>
+          </td>
+          <td class="mono" style="white-space:nowrap;">
+            <div>Meta: <strong>${formatBytes(n.nonHeapUsedBytes || 0)}</strong></div>
+            <div class="cell-sub">GC: ${n.gcCount || 0} runs (${n.gcTimeMs || 0} ms)</div>
+          </td>
+          <td class="mono" style="white-space:nowrap;">
+            <div><strong>${n.activeEntities}</strong> active actors</div>
+            <div class="cell-sub">${n.hostedShards || 0} hosted shards</div>
+          </td>
+          <td class="mono" style="white-space:nowrap;">
+            <div><strong>${uptime}</strong></div>
+            <div class="cell-sub">${formatRelativeTime(n.updatedAt)}</div>
+          </td>
+        </tr>`;
+      }).join('');
     }
 
+    function renderPekkoMembers(pc) {
+      if (!pc) return;
+      const leader = pc.leader || '-';
+      const members = Array.isArray(pc.members) ? pc.members : [];
+      document.getElementById('pekkoGossipMeta').textContent =
+        `ActorSystem: ${pc.systemName || '-'} · Mode: ${pc.mode || '-'} · Leader: ${leader}`;
+      const tbody = document.getElementById('pekkoMembersBody');
+      if (members.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="5" style="text-align:center;padding:20px;color:var(--text-muted);">Standalone mode</td></tr>';
+        return;
+      }
+      tbody.innerHTML = members.map(m => {
+        const isLeader = m.address === leader;
+        const roles = (m.roles || []).map(r =>
+          `<span class="badge ${r === 'capture' ? 'badge-violet' : 'badge-sky'}">${escapeHtml(r)}</span>`
+        ).join(' ');
+        const upOk = m.status === 'Up';
+        return `<tr>
+          <td class="mono"><strong>${escapeHtml(m.address)}</strong></td>
+          <td>${roles}</td>
+          <td><span class="badge ${upOk ? 'badge-emerald' : 'badge-amber'}"><span class="badge-dot"></span>${escapeHtml(m.status)}</span></td>
+          <td class="mono">#${m.upNumber}</td>
+          <td>${isLeader ? '<span class="badge badge-emerald">Leader</span>' : '<span class="mono" style="color:var(--text-muted);">-</span>'}</td>
+        </tr>`;
+      }).join('');
+    }
+
+    /* =========================================================================
+       Interactive Pekko Actor Topology Renderer & Inspector
+       ========================================================================= */
+    function populateTopoTableSelect(topo) {
+      const sel = document.getElementById('topoTableSelect');
+      const placements = topo.tablePlacements || [];
+      const currentVal = sel.value;
+      const opts = ['<option value="">Cluster-Wide Actor System (All Tables)</option>']
+        .concat(placements.map(p =>
+          `<option value="${escapeHtml(p.taskId)}">${escapeHtml(p.table)} → ${escapeHtml(p.targetTable)} (Shard #${p.shardId} · ${p.phase})</option>`
+        ));
+      sel.innerHTML = opts.join('');
+      if (placements.some(p => p.taskId === currentVal)) sel.value = currentVal;
+    }
+
+    function onTopoTableChange() {
+      tracedTaskId = document.getElementById('topoTableSelect').value || '';
+      if (latestTopology) renderTopologyGraph(latestTopology);
+    }
+
+    function renderTopologyGraph(topo) {
+      const svg = document.getElementById('actorDagSvg');
+      if (!svg || !topo || !Array.isArray(topo.actors)) return;
+      const isDark = document.documentElement.getAttribute('data-theme') === 'dark';
+
+      const cardFill = isDark ? '#111827' : '#ffffff';
+      const cardStroke = isDark ? '#334155' : '#cbd5e1';
+      const textPrimary = isDark ? '#f1f5f9' : '#0f172a';
+      const textMuted = isDark ? '#94a3b8' : '#64748b';
+      const edgeIdle = isDark ? '#475569' : '#94a3b8';
+
+      const traced = (topo.tablePlacements || []).find(p => p.taskId === tracedTaskId);
+      const actorsById = {};
+      topo.actors.forEach(a => { actorsById[a.id] = a; });
+
+      const capActor = topo.actors.find(a => a.id.startsWith('capture-domain-')) || topo.actors[0];
+      const logActor = topo.actors.find(a => a.id.startsWith('shared-log-')) || topo.actors[1];
+
+      // Coordinates in 820x380 viewBox (3 logical columns: Left Sources, Center TableActor/ShardRegion, Right Child/Sink Actors)
+      const layout = [
+        { actor: capActor, x: 24,  y: 36,  w: 215, h: 82, accent: '#8b5cf6' },
+        { actor: logActor, x: 24,  y: 152, w: 215, h: 82, accent: '#0284c7' },
+        { actor: actorsById['sharded-task-activator'], x: 24, y: 268, w: 215, h: 78, accent: '#64748b' },
+        {
+          actor: traced ? {
+            id: 'table-cdc-sharding',
+            name: `TableActor[${traced.table}]`,
+            actorType: `Shard #${traced.shardId} (${traced.residency})`,
+            role: 'worker',
+            state: traced.phase,
+            hostNode: traced.workerNode || 'Passivated in DB (0 Heap)',
+            standbyNodes: [],
+            actorPath: traced.actorPath,
+            shardId: traced.shardId,
+            metrics: {
+              table: `${traced.table} -> ${traced.targetTable}`,
+              shardId: traced.shardId,
+              residency: traced.residency,
+              consumerAckSeq: traced.consumerAckSeq,
+              captureHeadSeq: traced.captureHeadSeq,
+              seqLag: traced.seqLag,
+              journalRevision: traced.journalRevision
+            }
+          } : actorsById['table-cdc-sharding'],
+          x: 304, y: 138, w: 222, h: 104, accent: '#10b981'
+        },
+        { actor: actorsById['snapshot-chunk-worker'], x: 588, y: 36,  w: 208, h: 82, accent: '#0ea5e9' },
+        { actor: actorsById['bootstrap-journal'],     x: 588, y: 152, w: 208, h: 82, accent: '#6366f1' },
+        { actor: actorsById['sink-apply-engine'],     x: 588, y: 268, w: 208, h: 82, accent: '#f59e0b' }
+      ].filter(n => n.actor);
+
+      const posMap = {};
+      layout.forEach(item => { posMap[item.actor.id] = item; });
+
+      const edgesHtml = (topo.edges || []).map(e => {
+        const s = posMap[e.from];
+        const t = posMap[e.to];
+        if (!s || !t) return '';
+        let x1 = s.x + s.w, y1 = s.y + s.h / 2;
+        let x2 = t.x,       y2 = t.y + t.h / 2;
+        // Vertical edge from CaptureDomainActor -> SharedLog L
+        if (s.x === t.x) {
+          x1 = s.x + s.w / 2; y1 = s.y + s.h;
+          x2 = t.x + t.w / 2; y2 = t.y;
+        }
+        const activeEdge = e.from === selectedActorId || e.to === selectedActorId;
+        const stroke = activeEdge ? '#0284c7' : edgeIdle;
+        const width = activeEdge ? '2.2' : '1.5';
+        const dash = e.transport.includes('Artery') ? '' : (e.transport.includes('Fallback') ? 'stroke-dasharray="4 3"' : '');
+        const d = s.x === t.x
+          ? `M ${x1} ${y1} L ${x2} ${y2 - 5}`
+          : `M ${x1} ${y1} C ${(x1 + x2) / 2} ${y1}, ${(x1 + x2) / 2} ${y2}, ${x2 - 5} ${y2}`;
+        const mx = (x1 + x2) / 2;
+        const my = (y1 + y2) / 2 - 5;
+        const shortProto = e.protocol.split('.').pop();
+        return `<g>
+          <path d="${d}" fill="none" stroke="${stroke}" stroke-width="${width}" ${dash} marker-end="url(#arrowHead)" />
+          <text x="${mx}" y="${my}" text-anchor="middle" fill="${activeEdge ? '#0284c7' : textMuted}" font-size="9.5" font-family="ui-monospace, monospace" font-weight="600">${escapeHtml(shortProto)}</text>
+        </g>`;
+      }).join('');
+
+      const nodesHtml = layout.map(item => {
+        const a = item.actor;
+        const isSel = a.id === selectedActorId;
+        const hostShort = shortNodeName(a.hostNode || '');
+        return `<g class="actor-svg-node ${isSel ? 'selected' : ''}" onclick="selectTopoActor('${escapeHtml(a.id)}')">
+          <rect class="node-card" x="${item.x}" y="${item.y}" width="${item.w}" height="${item.h}" rx="9" fill="${cardFill}" stroke="${cardStroke}" stroke-width="1.4" />
+          <rect x="${item.x}" y="${item.y}" width="5" height="${item.h}" rx="2.5" fill="${item.accent}" />
+          <text x="${item.x + 14}" y="${item.y + 21}" fill="${item.accent}" font-size="9.5" font-family="ui-monospace, monospace" font-weight="700">${escapeHtml(a.actorType)}</text>
+          <text x="${item.x + 14}" y="${item.y + 41}" fill="${textPrimary}" font-size="12.5" font-weight="700">${escapeHtml(a.name)}</text>
+          <text x="${item.x + 14}" y="${item.y + 60}" fill="${textMuted}" font-size="10.5" font-family="ui-monospace, monospace">${escapeHtml(hostShort)} · ${escapeHtml(a.state)}</text>
+        </g>`;
+      }).join('');
+
+      svg.innerHTML = `
+        <defs>
+          <marker id="arrowHead" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="${edgeIdle}" />
+          </marker>
+        </defs>
+        ${edgesHtml}
+        ${nodesHtml}
+      `;
+
+      const selectedEntry = layout.find(l => l.actor.id === selectedActorId) || layout[3] || layout[0];
+      if (selectedEntry) renderActorInspector(selectedEntry.actor, topo.edges || []);
+    }
+
+    function selectTopoActor(actorId) {
+      selectedActorId = actorId;
+      if (latestTopology) renderTopologyGraph(latestTopology);
+    }
+
+    function renderActorInspector(actor, edges) {
+      const box = document.getElementById('actorInspector');
+      const relatedEdges = edges.filter(e => e.from === actor.id || e.to === actor.id);
+      const metricsEntries = Object.entries(actor.metrics || {});
+      const standbys = Array.isArray(actor.standbyNodes) && actor.standbyNodes.length > 0
+        ? actor.standbyNodes.map(shortNodeName).join(', ')
+        : 'None';
+
+      box.innerHTML = `
+        <div>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+            <span class="badge badge-sky">${escapeHtml(actor.actorType)}</span>
+            <span class="badge badge-emerald"><span class="badge-dot"></span>${escapeHtml(actor.state)}</span>
+          </div>
+          <div style="font-size:15px;font-weight:700;margin-top:8px;">${escapeHtml(actor.name)}</div>
+          <div class="mono" style="font-size:11.5px;color:var(--text-muted);margin-top:2px;">Host: <strong style="color:var(--text-secondary);">${escapeHtml(shortNodeName(actor.hostNode))}</strong> &middot; Standby: ${escapeHtml(standbys)}</div>
+        </div>
+
+        <div>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+            <span style="font-size:10.5px;font-weight:700;color:var(--text-muted);text-transform:uppercase;">Pekko ActorPath / URI</span>
+          </div>
+          <div class="path-box">${escapeHtml(actor.actorPath)}</div>
+        </div>
+
+        <div class="kv-grid">
+          ${metricsEntries.map(([k, v]) => `
+            <div class="kv-item">
+              <div class="kv-label">${escapeHtml(k)}</div>
+              <div class="kv-val">${escapeHtml(v)}</div>
+            </div>
+          `).join('')}
+        </div>
+
+        <div>
+          <div style="font-size:10.5px;font-weight:700;color:var(--text-muted);text-transform:uppercase;margin-bottom:6px;">Wire Protocols &amp; Traffic (${relatedEdges.length})</div>
+          <div style="display:flex;flex-direction:column;gap:6px;">
+            ${relatedEdges.map(e => {
+              const dir = e.from === actor.id ? 'OUT → ' + e.to : 'IN ← ' + e.from;
+              return `<div class="proto-edge-pill">
+                <div style="display:flex;justify-content:space-between;gap:6px;">
+                  <strong class="mono" style="color:var(--brand-text);">${escapeHtml(e.protocol)}</strong>
+                  <span class="mono" style="font-weight:700;">${Number(e.volume || 0).toLocaleString()} ${escapeHtml(e.unit)}</span>
+                </div>
+                <div style="color:var(--text-muted);font-size:11px;">${escapeHtml(dir)} &middot; ${escapeHtml(e.transport)}</div>
+              </div>`;
+            }).join('')}
+          </div>
+        </div>
+      `;
+    }
+
+    function renderPlacements(placements) {
+      const tbody = document.getElementById('placementsBody');
+      if (!placements || placements.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;padding:24px;color:var(--text-muted);">No active or paused table subscriptions</td></tr>';
+        return;
+      }
+      tbody.innerHTML = placements.slice(0, 30).map(p => {
+        const isHot = p.residency === 'HOT_IN_HEAP';
+        const resBadge = isHot
+          ? `<span class="badge badge-emerald"><span class="badge-dot"></span>Hot (${escapeHtml(shortNodeName(p.workerNode))})</span>`
+          : `<span class="badge badge-slate">Cold Passivated (0 Heap)</span>`;
+        return `<tr onclick="document.getElementById('topoTableSelect').value='${escapeHtml(p.taskId)}';onTopoTableChange();" style="cursor:pointer;">
+          <td>
+            <div class="cell-primary"><span>${escapeHtml(p.table)}</span><span class="arrow-muted">&rarr;</span><span>${escapeHtml(p.targetTable)}</span></div>
+            <div class="cell-sub">gen: ${escapeHtml(p.generation)} &middot; journal: ${escapeHtml(p.journalPersistenceId.slice(0, 26))}…</div>
+          </td>
+          <td>${phaseBadgeHtml(p.phase)}</td>
+          <td class="mono"><strong>Shard #${p.shardId}</strong></td>
+          <td>${resBadge}</td>
+          <td class="mono" style="white-space:nowrap;">
+            <div>ack <strong>${Number(p.consumerAckSeq || 0).toLocaleString()}</strong> / head ${Number(p.captureHeadSeq || 0).toLocaleString()}</div>
+            <div class="cell-sub">lag: ${Number(p.seqLag || 0).toLocaleString()} seq</div>
+          </td>
+          <td class="mono" style="font-size:11px;color:var(--text-secondary);max-width:290px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(p.actorPath)}">${escapeHtml(p.actorPath)}</td>
+        </tr>`;
+      }).join('');
+    }
+
+    /* =========================================================================
+       Subscriptions Table & Actions
+       ========================================================================= */
     function renderFilterPills(all, active, streaming, scanning, queued, paused, canceled) {
       const map = {
         ACTIVE: `Active / Attention (${active})`,
-        ALL: `All Jobs (${all})`,
+        ALL: `All (${all})`,
         STREAMING: `Streaming (${streaming})`,
         SCANNING: `Scanning (${scanning})`,
         QUEUED: `Queued (${queued})`,
@@ -1727,21 +2051,9 @@
       });
     }
 
-    function setPhaseFilter(phase) {
-      currentPhase = phase;
-      currentPage = 1;
-      renderTasks();
-    }
-
-    function resetPageAndRenderTasks() {
-      currentPage = 1;
-      renderTasks();
-    }
-
-    function changePage(delta) {
-      currentPage = Math.max(1, currentPage + delta);
-      renderTasks();
-    }
+    function setPhaseFilter(phase) { currentPhase = phase; currentPage = 1; renderTasks(); }
+    function resetPageAndRenderTasks() { currentPage = 1; renderTasks(); }
+    function changePage(delta) { currentPage = Math.max(1, currentPage + delta); renderTasks(); }
 
     function renderTasks() {
       const q = (document.getElementById('searchBox').value || '').trim().toLowerCase();
@@ -1767,14 +2079,14 @@
 
       document.getElementById('pageSummaryText').textContent =
         filtered.length === 0
-          ? '0 matching jobs'
-          : `Showing ${start + 1}–${Math.min(filtered.length, start + pageSize)} of ${filtered.length} jobs (Page ${currentPage}/${totalPages})`;
+          ? '0 matching subscriptions'
+          : `Showing ${start + 1}–${Math.min(filtered.length, start + pageSize)} of ${filtered.length} subscriptions (Page ${currentPage}/${totalPages})`;
       document.getElementById('prevPageBtn').disabled = currentPage <= 1;
       document.getElementById('nextPageBtn').disabled = currentPage >= totalPages;
 
       const tbody = document.getElementById('tasksBody');
       if (pageItems.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="5" style="text-align:center;padding:36px;color:var(--text-muted);">No replication jobs match the current filter</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="5" style="text-align:center;padding:32px;color:var(--text-muted);">No subscriptions match the current filter</td></tr>';
         return;
       }
 
@@ -1782,7 +2094,6 @@
         const shortId = t.taskId.slice(0, 10);
         const diag = t.failureDetail || t.failureCode || '';
         const sinkLabel = t.targetId ? `Sink: ${t.targetId}` : 'Sink: MySQL (default)';
-
         const canPause = t.phase !== 'PAUSED' && t.phase !== 'CANCELED' && t.desiredState !== 'CANCELED';
         const canResume = t.phase === 'PAUSED';
         const canResync = t.phase !== 'CANCELED';
@@ -1790,11 +2101,7 @@
 
         return `<tr onclick="inspectTask('${t.taskId}')" style="cursor:pointer;">
           <td>
-            <div class="cell-primary">
-              <span>${escapeHtml(t.table)}</span>
-              <span class="arrow-muted">&rarr;</span>
-              <span>${escapeHtml(t.targetTable)}</span>
-            </div>
+            <div class="cell-primary"><span>${escapeHtml(t.table)}</span><span class="arrow-muted">&rarr;</span><span>${escapeHtml(t.targetTable)}</span></div>
             <div class="cell-sub">${escapeHtml(shortId)}&hellip; &middot; ${escapeHtml(t.captureId)} &middot; gen: ${escapeHtml(t.generation)}</div>
           </td>
           <td style="white-space:nowrap;">
@@ -1807,7 +2114,7 @@
           </td>
           <td>
             ${diag
-              ? `<span class="diag-chip" style="max-width:155px;" title="${escapeHtml(diag)}">${escapeHtml(diag)}</span>`
+              ? `<span class="diag-chip" title="${escapeHtml(diag)}">${escapeHtml(diag)}</span>`
               : `<span style="color:var(--emerald-fg);font-size:12px;font-weight:600;">Healthy</span>`}
           </td>
           <td class="sticky-actions" onclick="event.stopPropagation()">
@@ -1826,12 +2133,12 @@
       let body = '';
       const headers = {};
       if (action === 'pause') {
-        const reason = prompt('Optional pause reason:', 'Operator maintenance via Master Console');
+        const reason = prompt('Optional pause reason:', 'Operator maintenance');
         if (reason === null) return;
         headers['Content-Type'] = 'application/json';
         body = JSON.stringify({ reason });
       } else if (action === 'cancel') {
-        if (!confirm(`Cancel replication job ${taskId.slice(0, 12)}...?`)) return;
+        if (!confirm(`Cancel subscription ${taskId.slice(0, 12)}...?`)) return;
       } else if (action === 'resync') {
         if (!confirm(`Cancel current generation and start clean lockless resync for ${taskId.slice(0, 12)}...?`)) return;
       }
@@ -1887,10 +2194,11 @@
       const canResync = t.phase !== 'CANCELED';
       const canCancel = t.cancelAllowed;
       document.getElementById('drawerActions').innerHTML = `
-        ${canPause ? `<button class="btn btn-warn" onclick="taskAction('${t.taskId}','pause')">Pause Stream</button>` : ''}
-        ${canResume ? `<button class="btn btn-ok" onclick="taskAction('${t.taskId}','resume')">Resume Stream</button>` : ''}
-        ${canResync ? `<button class="btn" onclick="taskAction('${t.taskId}','resync')">Clean Resync</button>` : ''}
-        ${canCancel ? `<button class="btn btn-danger" onclick="taskAction('${t.taskId}','cancel')">Cancel Job</button>` : ''}
+        <button class="btn" onclick="closeDrawer();document.getElementById('topoTableSelect').value='${escapeHtml(t.taskId)}';switchView('topology');onTopoTableChange();">Trace in Actor Topology</button>
+        ${canPause ? `<button class="btn btn-warn" onclick="taskAction('${t.taskId}','pause')">Pause</button>` : ''}
+        ${canResume ? `<button class="btn btn-ok" onclick="taskAction('${t.taskId}','resume')">Resume</button>` : ''}
+        ${canResync ? `<button class="btn" onclick="taskAction('${t.taskId}','resync')">Resync</button>` : ''}
+        ${canCancel ? `<button class="btn btn-danger" onclick="taskAction('${t.taskId}','cancel')">Cancel</button>` : ''}
       `;
 
       document.getElementById('inspectorDrawer').classList.add('open');
@@ -1898,21 +2206,12 @@
 
     function copyDrawerJson() {
       const txt = document.getElementById('drawerJson').textContent;
-      navigator.clipboard.writeText(txt).then(() => showToast('Copied task JSON to clipboard'));
+      navigator.clipboard.writeText(txt).then(() => showToast('Copied JSON to clipboard'));
     }
 
-    function closeDrawer() {
-      document.getElementById('inspectorDrawer').classList.remove('open');
-    }
-
-    function openOnboardModal() {
-      document.getElementById('discoverPreview').style.display = 'none';
-      document.getElementById('onboardModal').classList.add('open');
-    }
-
-    function closeModals() {
-      document.getElementById('onboardModal').classList.remove('open');
-    }
+    function closeDrawer() { document.getElementById('inspectorDrawer').classList.remove('open'); }
+    function openOnboardModal() { document.getElementById('discoverPreview').style.display = 'none'; document.getElementById('onboardModal').classList.add('open'); }
+    function closeModals() { document.getElementById('onboardModal').classList.remove('open'); }
 
     async function previewSourceTables() {
       const cap = document.getElementById('obCaptureId').value.trim();
@@ -1920,10 +2219,8 @@
       const box = document.getElementById('discoverPreview');
       box.style.display = 'block';
       box.textContent = 'Querying upstream JDBC catalog...';
-      const url = `/api/v1/cdc-captures/${encodeURIComponent(cap)}/tables?pattern=${encodeURIComponent(pat)}`;
-      const resp = await fetch(url);
-      const data = await resp.json();
-      box.textContent = JSON.stringify(data, null, 2);
+      const resp = await fetch(`/api/v1/cdc-captures/${encodeURIComponent(cap)}/tables?pattern=${encodeURIComponent(pat)}`);
+      box.textContent = JSON.stringify(await resp.json(), null, 2);
     }
 
     async function submitBatchTasks() {
@@ -1936,7 +2233,6 @@
       };
       const tid = document.getElementById('obTargetId').value.trim();
       if (tid) payload.targetId = tid;
-
       const resp = await fetch('/api/v1/cdc-tasks/batch', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },

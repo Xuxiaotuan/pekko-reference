@@ -245,13 +245,41 @@ class CdcClusterTelemetrySpec extends AnyWordSpecLike with Matchers with Scalate
         ledgers.head.asJsObject.fields("usedBytes") shouldBe JsNumber(16777216)
       }
 
-      // Verify /api/v1/cdc-metrics ALSO reflects cluster-aggregated counters on Master
+      // Verify /api/v1/cdc-metrics ALSO reflects cluster-aggregated counters on Capture
       Get("/api/v1/cdc-metrics") ~> route ~> check {
         status shouldBe StatusCodes.OK
         val mt = responseAs[String].parseJson.asJsObject.fields
         mt("rowsAppliedTotal") shouldBe JsNumber(25000)
         mt("workerActiveEntities") shouldBe JsNumber(20)
         mt("partitionsDroppedTotal") shouldBe JsNumber(14)
+      }
+
+      // Verify /metrics exports cluster-summed counters + per-node JVM/GC/thread gauges + L watermarks
+      Get("/metrics") ~> route ~> check {
+        status shouldBe StatusCodes.OK
+        val prom = responseAs[String]
+        prom should include("cdc_rows_applied_total 25000")
+        prom should include("pekko_cdc_node_heap_used_bytes")
+        prom should include("pekko_cdc_node_threads_live")
+        prom should include("pekko_cdc_capture_next_seq{capture=\"primary\"} 4200")
+      }
+
+      // Verify /api/v1/cdc-topology returns live Pekko Actor nodes, protocol edges, and shard placement
+      Get("/api/v1/cdc-topology") ~> route ~> check {
+        status shouldBe StatusCodes.OK
+        val topo = responseAs[String].parseJson.asJsObject.fields
+        topo("actors").asInstanceOf[JsArray].elements.size should be >= 6
+        topo("edges").asInstanceOf[JsArray].elements.size should be >= 6
+        topo("tablePlacements").asInstanceOf[JsArray].elements.size shouldBe 1
+      }
+
+      // Verify /api/v1/cdc-config returns categorized runtime parameters with redacted credentials
+      Get("/api/v1/cdc-config") ~> route ~> check {
+        status shouldBe StatusCodes.OK
+        val raw = responseAs[String]
+        raw should include("pekko-cluster")
+        raw should include("********")
+        raw should not include "secret"
       }
 
       // Clean node shutdown immediately removes worker-pod-1 from cluster summary

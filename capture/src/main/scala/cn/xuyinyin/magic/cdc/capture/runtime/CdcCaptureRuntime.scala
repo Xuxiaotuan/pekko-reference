@@ -60,6 +60,8 @@ final class CdcCaptureRuntime(
   private val reconcileBusy = mutable.Set.empty[String]
   private val incarnation   = UUID.randomUUID().toString
 
+  def runtimeIncarnation: String = incarnation
+
   private val heartbeat: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { r =>
     val thread = new Thread(r, "cdc-capture-heartbeat")
     thread.setDaemon(true)

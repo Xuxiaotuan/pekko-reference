@@ -33,6 +33,9 @@ object CdcMetricsRegistry {
   def renderPrometheus(phaseCounts: Map[String, Long] = Map.empty): String =
     CdcMetrics.renderPrometheus(phaseCounts)
 
+  def renderClusterPrometheus(summary: cn.xuyinyin.magic.cdc.config.CdcClusterSummary): String =
+    CdcMetrics.renderClusterPrometheus(summary)
+
   def renderJson(phaseCounts: Map[String, Long] = Map.empty): JsObject =
     CdcMetrics.renderJson(phaseCounts)
 }

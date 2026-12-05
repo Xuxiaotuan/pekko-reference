@@ -1,5 +1,7 @@
 package cn.xuyinyin.magic.cdc.model
 
+import cn.xuyinyin.magic.cdc.config.CdcClusterSummary
+
 import java.util.concurrent.ConcurrentHashMap
 
 import spray.json._
@@ -25,7 +27,12 @@ object CdcMetrics {
       partitionsDroppedTotal: Long,
       controlFramesArchivedTotal: Long,
       workerActiveEntities: Int,
-      sinkCommitCount: Long)
+      sinkCommitCount: Long,
+      captureGroupsAppendedTotal: Long = 0L,
+      captureGcFreedBytesTotal: Long = 0L,
+      sinkP50Ms: Double = 0.0,
+      sinkP95Ms: Double = 0.0,
+      sinkP99Ms: Double = 0.0)
 
   private val rowsAppliedTotal           = new AtomicLong(0L)
   private val snapshotRowsTotal          = new AtomicLong(0L)
@@ -267,7 +274,36 @@ object CdcMetrics {
     sb.toString()
   }
 
-  def snapshotCounters(): NodeCounterSnapshot =
+  def latencyQuantileMs(quantile: Double): Double = {
+    val total = sinkCommitCount.get()
+    if (total <= 0L) 0.0
+    else {
+      val targetRank = math.max(1.0, total.toDouble * quantile)
+      var prevCum    = 0L
+      var prevBound  = 0.0
+      var i          = 0
+      var result     = -1.0
+      while (i < HistogramBoundsMs.length && result < 0.0) {
+        val cum   = sinkCommitBuckets.get(i)
+        val upper = HistogramBoundsMs(i).toDouble
+        if (cum.toDouble >= targetRank) {
+          val bucketCount = math.max(1L, cum - prevCum).toDouble
+          val frac        = (targetRank - prevCum.toDouble) / bucketCount
+          result = BigDecimal(prevBound + frac * (upper - prevBound))
+            .setScale(2, BigDecimal.RoundingMode.HALF_UP)
+            .toDouble
+        }
+        prevCum = cum
+        prevBound = upper
+        i += 1
+      }
+      if (result < 0.0) HistogramBoundsMs.last.toDouble else result
+    }
+  }
+
+  def snapshotCounters(): NodeCounterSnapshot = {
+    val capGroups = captureGroupsTotal.values().asScala.map(_.get()).sum
+    val capFreed  = captureGcFreedBytes.values().asScala.map(_.get()).sum
     NodeCounterSnapshot(
       rowsAppliedTotal = rowsAppliedTotal.get(),
       snapshotRowsTotal = snapshotRowsTotal.get(),
@@ -280,8 +316,194 @@ object CdcMetrics {
       partitionsDroppedTotal = partitionsDroppedTotal.get(),
       controlFramesArchivedTotal = controlFramesArchivedTotal.get(),
       workerActiveEntities = workerActiveEntities.get(),
-      sinkCommitCount = sinkCommitCount.get()
+      sinkCommitCount = sinkCommitCount.get(),
+      captureGroupsAppendedTotal = capGroups,
+      captureGcFreedBytesTotal = capFreed,
+      sinkP50Ms = latencyQuantileMs(0.50),
+      sinkP95Ms = latencyQuantileMs(0.95),
+      sinkP99Ms = latencyQuantileMs(0.99)
     )
+  }
+
+  /**
+   * Renders cluster-aggregated + per-node JVM/GC/Pekko/Ledger Prometheus exposition so scraping
+   * `:8080/metrics` on `pekko-cdc-capture` surfaces complete cluster telemetry.
+   */
+  def renderClusterPrometheus(summary: CdcClusterSummary): String = {
+    val sb = new StringBuilder(6144)
+    sb.append("# HELP cdc_rows_applied_total Cluster-wide incremental CDC groups applied to target tables.\n")
+    sb.append("# TYPE cdc_rows_applied_total counter\n")
+    sb.append(s"cdc_rows_applied_total ${summary.rowsAppliedTotal}\n")
+
+    sb.append("# HELP cdc_snapshot_rows_total Cluster-wide baseline snapshot rows scanned and written.\n")
+    sb.append("# TYPE cdc_snapshot_rows_total counter\n")
+    sb.append(s"cdc_snapshot_rows_total ${summary.snapshotRowsTotal}\n")
+
+    sb.append("# HELP cdc_batches_received_total Cluster-wide incremental batches delivered by transport mode.\n")
+    sb.append("# TYPE cdc_batches_received_total counter\n")
+    sb.append(s"""cdc_batches_received_total{source="direct_push"} ${summary.directPushBatchesTotal}\n""")
+    sb.append(s"""cdc_batches_received_total{source="log_poll"} ${summary.logPollBatchesTotal}\n""")
+
+    sb.append("# HELP cdc_direct_push_hit_ratio Cluster-wide Artery TCP fast-path hit ratio (0.0..1.0).\n")
+    sb.append("# TYPE cdc_direct_push_hit_ratio gauge\n")
+    sb.append(s"cdc_direct_push_hit_ratio ${summary.directPushHitRatio}\n")
+
+    sb.append("# HELP cdc_journal_writes_coalesced_total State DB journal transactions saved by batch coalescing.\n")
+    sb.append("# TYPE cdc_journal_writes_coalesced_total counter\n")
+    sb.append(s"cdc_journal_writes_coalesced_total ${summary.journalWritesCoalesced}\n")
+
+    sb.append("# HELP cdc_transient_retries_total Cluster-wide exponential-backoff transient retries.\n")
+    sb.append("# TYPE cdc_transient_retries_total counter\n")
+    sb.append(s"cdc_transient_retries_total ${summary.transientRetriesTotal}\n")
+
+    sb.append("# HELP cdc_online_ddl_evolutions_total Cluster-wide lossless online DDL evolutions.\n")
+    sb.append("# TYPE cdc_online_ddl_evolutions_total counter\n")
+    sb.append(s"cdc_online_ddl_evolutions_total ${summary.onlineDdlEvolutionsTotal}\n")
+
+    sb.append("# HELP cdc_quota_evictions_total Slow-table spool quota circuit-breaker isolations.\n")
+    sb.append("# TYPE cdc_quota_evictions_total counter\n")
+    sb.append(s"cdc_quota_evictions_total ${summary.quotaEvictionsTotal}\n")
+
+    sb.append("# HELP cdc_capture_log_partitions_dropped_total Sealed range partitions dropped in O(1) DDL time.\n")
+    sb.append("# TYPE cdc_capture_log_partitions_dropped_total counter\n")
+    sb.append(s"cdc_capture_log_partitions_dropped_total ${summary.partitionsDroppedTotal}\n")
+
+    sb.append("# HELP cdc_capture_log_control_archived_total Control/anchor frames rescued prior to partition drop.\n")
+    sb.append("# TYPE cdc_capture_log_control_archived_total counter\n")
+    sb.append(s"cdc_capture_log_control_archived_total ${summary.controlFramesArchivedTotal}\n")
+
+    sb.append("# HELP cdc_worker_active_entities Sharded TableActor entities currently materialized across Workers.\n")
+    sb.append("# TYPE cdc_worker_active_entities gauge\n")
+    sb.append(s"cdc_worker_active_entities ${summary.workerActiveEntities}\n")
+
+    sb.append("# HELP cdc_sink_commit_count_total Cluster-wide atomic target sink batch commits.\n")
+    sb.append("# TYPE cdc_sink_commit_count_total counter\n")
+    sb.append(s"cdc_sink_commit_count_total ${summary.sinkCommitCount}\n")
+
+    sb.append("# HELP cdc_sink_commit_latency_ms Target sink batch commit latency quantiles in milliseconds.\n")
+    sb.append("# TYPE cdc_sink_commit_latency_ms gauge\n")
+    sb.append(s"""cdc_sink_commit_latency_ms{quantile="0.50"} ${summary.sinkP50Ms}\n""")
+    sb.append(s"""cdc_sink_commit_latency_ms{quantile="0.95"} ${summary.sinkP95Ms}\n""")
+    sb.append(s"""cdc_sink_commit_latency_ms{quantile="0.99"} ${summary.sinkP99Ms}\n""")
+
+    sb.append("# HELP pekko_cdc_cluster_nodes_active Active Pekko CDC nodes by role (capture | worker).\n")
+    sb.append("# TYPE pekko_cdc_cluster_nodes_active gauge\n")
+    sb.append(s"""pekko_cdc_cluster_nodes_active{role="capture"} ${summary.captureMastersActive}\n""")
+    sb.append(s"""pekko_cdc_cluster_nodes_active{role="worker"} ${summary.workerNodesActive}\n""")
+
+    if (summary.nodes.nonEmpty) {
+      sb.append("# HELP pekko_cdc_node_heap_used_bytes Per-node JVM heap memory currently used in bytes.\n")
+      sb.append("# TYPE pekko_cdc_node_heap_used_bytes gauge\n")
+      summary.nodes.foreach { n =>
+        sb.append(s"""pekko_cdc_node_heap_used_bytes{node="${esc(n.nodeId)}",role="${esc(n.role)}",address="${esc(
+            n.address)}"} ${n.heapUsedBytes}\n""")
+      }
+
+      sb.append("# HELP pekko_cdc_node_heap_max_bytes Per-node JVM maximum heap capacity in bytes.\n")
+      sb.append("# TYPE pekko_cdc_node_heap_max_bytes gauge\n")
+      summary.nodes.foreach { n =>
+        sb.append(s"""pekko_cdc_node_heap_max_bytes{node="${esc(n.nodeId)}",role="${esc(
+            n.role)}"} ${n.heapMaxBytes}\n""")
+      }
+
+      sb.append("# HELP pekko_cdc_node_nonheap_used_bytes Per-node JVM non-heap (Metaspace/CodeCache) bytes.\n")
+      sb.append("# TYPE pekko_cdc_node_nonheap_used_bytes gauge\n")
+      summary.nodes.foreach { n =>
+        sb.append(s"""pekko_cdc_node_nonheap_used_bytes{node="${esc(n.nodeId)}",role="${esc(
+            n.role)}"} ${n.nonHeapUsedBytes}\n""")
+      }
+
+      sb.append("# HELP pekko_cdc_node_threads_live Per-node live JVM thread count.\n")
+      sb.append("# TYPE pekko_cdc_node_threads_live gauge\n")
+      summary.nodes.foreach { n =>
+        sb.append(s"""pekko_cdc_node_threads_live{node="${esc(n.nodeId)}",role="${esc(n.role)}"} ${n.liveThreads}\n""")
+      }
+
+      sb.append("# HELP pekko_cdc_node_gc_collections_total Per-node cumulative JVM GC collection count.\n")
+      sb.append("# TYPE pekko_cdc_node_gc_collections_total counter\n")
+      summary.nodes.foreach { n =>
+        sb.append(s"""pekko_cdc_node_gc_collections_total{node="${esc(n.nodeId)}",role="${esc(
+            n.role)}"} ${n.gcCount}\n""")
+      }
+
+      sb.append("# HELP pekko_cdc_node_gc_time_ms_total Per-node cumulative JVM GC pause time in milliseconds.\n")
+      sb.append("# TYPE pekko_cdc_node_gc_time_ms_total counter\n")
+      summary.nodes.foreach { n =>
+        sb.append(s"""pekko_cdc_node_gc_time_ms_total{node="${esc(n.nodeId)}",role="${esc(n.role)}"} ${n.gcTimeMs}\n""")
+      }
+
+      sb.append("# HELP pekko_cdc_node_uptime_seconds Per-node JVM process uptime in seconds.\n")
+      sb.append("# TYPE pekko_cdc_node_uptime_seconds gauge\n")
+      summary.nodes.foreach { n =>
+        val upSec = math.max(0L, (summary.observedAt - n.startedAt) / 1000L)
+        sb.append(s"""pekko_cdc_node_uptime_seconds{node="${esc(n.nodeId)}",role="${esc(n.role)}"} $upSec\n""")
+      }
+
+      sb.append("# HELP pekko_cdc_node_active_actors Per-node materialized Pekko CDC domain/table actors.\n")
+      sb.append("# TYPE pekko_cdc_node_active_actors gauge\n")
+      summary.nodes.foreach { n =>
+        sb.append(s"""pekko_cdc_node_active_actors{node="${esc(n.nodeId)}",role="${esc(
+            n.role)}"} ${n.activeEntities}\n""")
+      }
+
+      sb.append("# HELP pekko_cdc_node_hosted_shards Per-node hosted Pekko Cluster Sharding shards.\n")
+      sb.append("# TYPE pekko_cdc_node_hosted_shards gauge\n")
+      summary.nodes.foreach { n =>
+        sb.append(s"""pekko_cdc_node_hosted_shards{node="${esc(n.nodeId)}",role="${esc(
+            n.role)}"} ${n.hostedShards}\n""")
+      }
+    }
+
+    if (summary.captureLedgers.nonEmpty) {
+      sb.append("# HELP cdc_capture_log_used_bytes Current bytes retained in pekko_capture_log.\n")
+      sb.append("# TYPE cdc_capture_log_used_bytes gauge\n")
+      summary.captureLedgers.foreach { l =>
+        sb.append(s"""cdc_capture_log_used_bytes{capture="${esc(l.captureId)}"} ${l.usedBytes}\n""")
+      }
+
+      sb.append("# HELP cdc_capture_log_max_bytes Configured capacity ceiling for pekko_capture_log.\n")
+      sb.append("# TYPE cdc_capture_log_max_bytes gauge\n")
+      summary.captureLedgers.foreach { l =>
+        sb.append(s"""cdc_capture_log_max_bytes{capture="${esc(l.captureId)}"} ${l.maxBytes}\n""")
+      }
+
+      sb.append("# HELP pekko_cdc_capture_next_seq Authoritative next sequence cursor in pekko_capture_readers.\n")
+      sb.append("# TYPE pekko_cdc_capture_next_seq counter\n")
+      summary.captureLedgers.foreach { l =>
+        sb.append(s"""pekko_cdc_capture_next_seq{capture="${esc(l.captureId)}"} ${l.nextSeq}\n""")
+      }
+
+      sb.append("# HELP pekko_cdc_capture_ack_checkpoint_seq Global folded ACK safe ceiling sequence.\n")
+      sb.append("# TYPE pekko_cdc_capture_ack_checkpoint_seq gauge\n")
+      summary.captureLedgers.foreach { l =>
+        sb.append(s"""pekko_cdc_capture_ack_checkpoint_seq{capture="${esc(l.captureId)}"} ${l.ackCheckpointSeq}\n""")
+      }
+
+      sb.append("# HELP pekko_cdc_capture_owner_epoch Monotonic fenced lease epoch per capture domain.\n")
+      sb.append("# TYPE pekko_cdc_capture_owner_epoch gauge\n")
+      summary.captureLedgers.foreach { l =>
+        sb.append(s"""pekko_cdc_capture_owner_epoch{capture="${esc(l.captureId)}",state="${esc(
+            l.ownerState.getOrElse("UNKNOWN"))}"} ${l.ownerEpoch.getOrElse(0L)}\n""")
+      }
+
+      sb.append("# HELP pekko_cdc_capture_subscriptions_active Open subscriptions registered in L.\n")
+      sb.append("# TYPE pekko_cdc_capture_subscriptions_active gauge\n")
+      summary.captureLedgers.foreach { l =>
+        sb.append(s"""pekko_cdc_capture_subscriptions_active{capture="${esc(
+            l.captureId)}"} ${l.activeSubscriptions}\n""")
+      }
+    }
+
+    if (summary.tasksByPhase.nonEmpty) {
+      sb.append("# HELP cdc_tasks_by_phase Current number of table subscriptions in each lifecycle phase.\n")
+      sb.append("# TYPE cdc_tasks_by_phase gauge\n")
+      summary.tasksByPhase.toVector.sortBy(_._1).foreach { case (ph, n) =>
+        sb.append(s"""cdc_tasks_by_phase{phase="${esc(ph)}"} $n\n""")
+      }
+    }
+
+    sb.toString()
+  }
 
   def renderJson(phaseCounts: Map[String, Long] = Map.empty): JsObject = {
     val push  = pushBatchesTotal.get()
