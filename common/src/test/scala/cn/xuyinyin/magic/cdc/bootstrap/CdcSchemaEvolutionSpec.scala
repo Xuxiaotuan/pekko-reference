@@ -14,24 +14,30 @@ class CdcSchemaEvolutionSpec extends AnyFlatSpec with Matchers {
   private def schemaJson(columns: Vector[String], pk: Vector[String] = Vector("id")): String =
     s"""{"primaryKeyColumnNames":[${pk.map(k => s""""$k"""").mkString(",")}],"columns":[${columns.mkString(",")}]}"""
 
-  private val idCol      = s"""{"name":"id","jdbcType":${Types.INTEGER},"typeName":"INT","optional":false}"""
-  private val amountCol  = s"""{"name":"amount","jdbcType":${Types.INTEGER},"typeName":"INT","optional":false}"""
-  private val noteCol32  = s"""{"name":"note","jdbcType":${Types.VARCHAR},"typeName":"VARCHAR","optional":true,"length":32,"charsetName":"utf8mb4"}"""
-  private val noteCol128 = s"""{"name":"note","jdbcType":${Types.VARCHAR},"typeName":"VARCHAR","optional":true,"length":128,"charsetName":"utf8mb4"}"""
-  private val extraCol   = s"""{"name":"tag","jdbcType":${Types.VARCHAR},"typeName":"VARCHAR","optional":true,"length":64,"charsetName":"utf8mb4"}"""
+  private val idCol     = s"""{"name":"id","jdbcType":${Types.INTEGER},"typeName":"INT","optional":false}"""
+  private val amountCol = s"""{"name":"amount","jdbcType":${Types.INTEGER},"typeName":"INT","optional":false}"""
+  private val noteCol32 =
+    s"""{"name":"note","jdbcType":${Types.VARCHAR},"typeName":"VARCHAR","optional":true,"length":32,"charsetName":"utf8mb4"}"""
+  private val noteCol128 =
+    s"""{"name":"note","jdbcType":${Types.VARCHAR},"typeName":"VARCHAR","optional":true,"length":128,"charsetName":"utf8mb4"}"""
+  private val extraCol =
+    s"""{"name":"tag","jdbcType":${Types.VARCHAR},"typeName":"VARCHAR","optional":true,"length":64,"charsetName":"utf8mb4"}"""
 
   "CdcSchemaEvolution" should "plan safe additive and widening online MySQL DDL" in {
-    val v1 = schemaJson(Vector(idCol, amountCol, noteCol32))
+    val v1        = schemaJson(Vector(idCol, amountCol, noteCol32))
     val amountBig = s"""{"name":"amount","jdbcType":${Types.BIGINT},"typeName":"BIGINT","optional":false}"""
-    val v2 = schemaJson(Vector(idCol, amountBig, noteCol128, extraCol))
+    val v2        = schemaJson(Vector(idCol, amountBig, noteCol128, extraCol))
 
     val result = BootstrapSchemaCompatibility.planEvolution("orders_06", v1, v2, mysqlDialect = true)
     result match {
       case SchemaEvolutionResult.EvolutionPlanned(plan) =>
         plan.changes.size shouldBe 3
-        plan.ddlStatements should contain("ALTER TABLE `orders_06` MODIFY COLUMN `amount` BIGINT NOT NULL, ALGORITHM=INPLACE, LOCK=NONE")
-        plan.ddlStatements should contain("ALTER TABLE `orders_06` MODIFY COLUMN `note` VARCHAR(128) NULL, ALGORITHM=INPLACE, LOCK=NONE")
-        plan.ddlStatements should contain("ALTER TABLE `orders_06` ADD COLUMN `tag` VARCHAR(64) NULL, ALGORITHM=INPLACE, LOCK=NONE")
+        plan.ddlStatements should contain(
+          "ALTER TABLE `orders_06` MODIFY COLUMN `amount` BIGINT NOT NULL, ALGORITHM=INPLACE, LOCK=NONE")
+        plan.ddlStatements should contain(
+          "ALTER TABLE `orders_06` MODIFY COLUMN `note` VARCHAR(128) NULL, ALGORITHM=INPLACE, LOCK=NONE")
+        plan.ddlStatements should contain(
+          "ALTER TABLE `orders_06` ADD COLUMN `tag` VARCHAR(64) NULL, ALGORITHM=INPLACE, LOCK=NONE")
       case other =>
         fail(s"expected EvolutionPlanned, got $other")
     }
@@ -43,8 +49,9 @@ class CdcSchemaEvolutionSpec extends AnyFlatSpec with Matchers {
     // 1. Primary key change
     val pkChanged = schemaJson(Vector(idCol, amountCol, noteCol128), pk = Vector("id", "amount"))
     BootstrapSchemaCompatibility.planEvolution("orders_06", v1, pkChanged) match {
-      case SchemaEvolutionResult.EvolutionRejected(reasons) => reasons.exists(_.startsWith("PRIMARY_KEY_CHANGED")) shouldBe true
-      case other                                            => fail(s"expected rejection, got $other")
+      case SchemaEvolutionResult.EvolutionRejected(reasons) =>
+        reasons.exists(_.startsWith("PRIMARY_KEY_CHANGED")) shouldBe true
+      case other => fail(s"expected rejection, got $other")
     }
 
     // 2. VARCHAR shrinking
@@ -55,11 +62,12 @@ class CdcSchemaEvolutionSpec extends AnyFlatSpec with Matchers {
     }
 
     // 3. ADD NOT NULL without default
-    val badAdd = s"""{"name":"strict_col","jdbcType":${Types.INTEGER},"typeName":"INT","optional":false}"""
+    val badAdd     = s"""{"name":"strict_col","jdbcType":${Types.INTEGER},"typeName":"INT","optional":false}"""
     val withBadAdd = schemaJson(Vector(idCol, amountCol, noteCol128, badAdd))
     BootstrapSchemaCompatibility.planEvolution("orders_06", v1, withBadAdd) match {
-      case SchemaEvolutionResult.EvolutionRejected(reasons) => reasons should contain("ADD_NOT_NULL_WITHOUT_DEFAULT:strict_col")
-      case other                                            => fail(s"expected rejection, got $other")
+      case SchemaEvolutionResult.EvolutionRejected(reasons) =>
+        reasons should contain("ADD_NOT_NULL_WITHOUT_DEFAULT:strict_col")
+      case other => fail(s"expected rejection, got $other")
     }
 
     // 4. DROP COLUMN rejected by default, allowed when opted in
@@ -68,7 +76,11 @@ class CdcSchemaEvolutionSpec extends AnyFlatSpec with Matchers {
       case SchemaEvolutionResult.EvolutionRejected(reasons) => reasons should contain("DROP_COLUMN_DISABLED:note")
       case other                                            => fail(s"expected rejection, got $other")
     }
-    BootstrapSchemaCompatibility.planEvolution("orders_06", v1, dropped, SchemaEvolutionPolicy(allowDropColumn = true)) match {
+    BootstrapSchemaCompatibility.planEvolution(
+      "orders_06",
+      v1,
+      dropped,
+      SchemaEvolutionPolicy(allowDropColumn = true)) match {
       case SchemaEvolutionResult.EvolutionPlanned(plan) => plan.ddlStatements.head should include("DROP COLUMN `note`")
       case other                                        => fail(s"expected planned drop, got $other")
     }
@@ -108,7 +120,8 @@ class CdcSchemaEvolutionSpec extends AnyFlatSpec with Matchers {
     try {
       val s = verify.createStatement()
       try {
-        s.execute("INSERT INTO orders_06(id, amount, note, tag) VALUES(2, 9999999999, 'widened-note-value-past-32-characters', 'v2')")
+        s.execute(
+          "INSERT INTO orders_06(id, amount, note, tag) VALUES(2, 9999999999, 'widened-note-value-past-32-characters', 'v2')")
         val rs = s.executeQuery("SELECT amount, tag FROM orders_06 WHERE id=2")
         try {
           rs.next() shouldBe true

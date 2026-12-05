@@ -1,7 +1,5 @@
 package cn.xuyinyin.magic.cdc.bootstrap
 
-import cn.xuyinyin.magic.cdc.model._
-
 import org.scalatest.wordspec.AnyWordSpec
 import org.scalatest.matchers.should.Matchers
 import cn.xuyinyin.magic.tags.ExternalIntegration
@@ -13,7 +11,11 @@ class BootstrapStoreSpec extends AnyWordSpec with Matchers {
     "seal pages once, reject content reuse and recheck stored bytes" taggedAs ExternalIntegration in {
       if (!sys.env.get("RUN_SHARED_CAPTURE_MATRIX").contains("1")) cancel("dedicated MySQL required")
       val s = new BootstrapStore(
-        () => DriverManager.getConnection(sys.env("CAPTURE_STATE_URL"), sys.env("CDC_WINDOW_MYSQL_USER"), sys.env("CDC_WINDOW_MYSQL_PASSWORD")),
+        () =>
+          DriverManager.getConnection(
+            sys.env("CAPTURE_STATE_URL"),
+            sys.env("CDC_WINDOW_MYSQL_USER"),
+            sys.env("CDC_WINDOW_MYSQL_PASSWORD")),
         "bootstrap_" + System.nanoTime(),
         100000)
       s.initialize("definition")
@@ -29,9 +31,13 @@ class BootstrapStoreSpec extends AnyWordSpec with Matchers {
     }
     "refuse to reset capacity when a material registry disappears" taggedAs ExternalIntegration in {
       if (!sys.env.get("RUN_SHARED_CAPTURE_MATRIX").contains("1")) cancel("dedicated MySQL required")
-      def open() = DriverManager.getConnection(sys.env("CAPTURE_STATE_URL"), sys.env("CDC_WINDOW_MYSQL_USER"), sys.env("CDC_WINDOW_MYSQL_PASSWORD"))
-      val id     = "lost_registry_" + System.nanoTime(); val s = new BootstrapStore(() => open(), id, 2000)
-      s.initialize("definition"); s.register("w", "{}"); s.rawPage("w", 0, Vector(JsObject("id" -> JsNumber(1), "v" -> JsString("x" * 900))))
+      def open() = DriverManager.getConnection(
+        sys.env("CAPTURE_STATE_URL"),
+        sys.env("CDC_WINDOW_MYSQL_USER"),
+        sys.env("CDC_WINDOW_MYSQL_PASSWORD"))
+      val id = "lost_registry_" + System.nanoTime(); val s = new BootstrapStore(() => open(), id, 2000)
+      s.initialize("definition"); s.register("w", "{}");
+      s.rawPage("w", 0, Vector(JsObject("id" -> JsNumber(1), "v" -> JsString("x" * 900))))
       val c = open();
       try {
         val q = c.prepareStatement("DELETE FROM pekko_bootstrap_storage WHERE bootstrap_id=?");

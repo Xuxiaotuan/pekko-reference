@@ -72,7 +72,7 @@ def id(protocol: MySQLCdcGroupProtocol, e: MySQLCdcEnvelope): String = {
 
 ### 1.3 磁盘格式：`pekko_capture_log` 表结构与 `Z1:` 透明压缩
 
-组装好的事件组通过 `MySQLCaptureStore` 写入状态库的 `pekko_capture_log`（即持久日志 `L`）。表结构定义在 [`MySQLCaptureStore.scala:202`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/capture/MySQLCaptureStore.scala)：
+组装好的事件组通过 `MySQLCaptureStore` 写入状态库的 `pekko_capture_log`（即持久日志 `L`）。表结构定义在 [`CaptureStoreSchema.scala:83-102`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/capture/CaptureStoreSchema.scala)：
 
 ```sql
 CREATE TABLE pekko_capture_log (
@@ -95,7 +95,7 @@ CREATE TABLE pekko_capture_log (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 ```
 
-注意 `payload` 与 `digest` 两个字段的配合方式（`MySQLCaptureStore.scala:232-277` + [`CapturePayloadCodec.scala:20-36`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/capture/CapturePayloadCodec.scala)）：
+注意 `payload` 与 `digest` 两个字段的配合方式（[`MySQLCaptureStore.scala:107-175`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/capture/MySQLCaptureStore.scala) + [`CapturePayloadCodec.scala:20-36`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/capture/CapturePayloadCodec.scala)）：
 - 写入前先在原始规范化 JSON 上算出 `digest`；
 - 随后若 `kind == "GROUP"` 且长度 `>= 256` 字节，经 `Deflater.BEST_SPEED` 压缩加 `"Z1:"` 前缀（压不小则保留原串，线上实测单帧平均约 `600B`）存入 `payload`；
 - 读取 `frame()` 时先透明解压还原出逻辑 JSON，再重新计算 `frameDigest` 与 `digest` 列比对。这样既把状态库的磁盘与网络 I/O 压小，又没有改变上层恢复与对账协议看到的逻辑字节串。
@@ -121,7 +121,7 @@ CREATE TABLE pekko_capture_log (
 解法非常干净——在捕获端落盘时，为每个订阅顺手维护最后一个发出的帧序号，把全局跳号串成**订阅私有的单向链表**：
 
 ```scala
-// SharedMySQLCapture.scala:547-554
+// SharedMySQLCapture.scala:604-614
 batch.zip(appended).foreach { case ((_, onCovered), (_, metaOpt)) =>
   val meta = metaOpt.getOrElse(throw new IllegalArgumentException("group lost its durable route"))
   val prev = lastPushedSeqBySub.getOrElse(meta.subscriptionId, 0L)
@@ -177,7 +177,7 @@ if (first != null) {
 
 ## 3 目标端落库：同事务账本、分桶并发与状态库写合并
 
-批次拿到手之后，进入整条链路最关键的一步：`MySQLCdcApplyEngine.commitBatchConfigured`（[`MySQLCdcApplyEngine.scala:88-253`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/sink/MySQLCdcApplyEngine.scala)）。
+批次拿到手之后，进入整条链路最关键的一步：`MySQLCdcApplyEngine.commitBatchConfigured`（[`MySQLCdcApplyEngine.scala:96-286`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/sink/MySQLCdcApplyEngine.scala)）。
 
 ### 3.1 为什么不能省掉 `pekko_sync_cdc_group_ledger`？
 
@@ -194,7 +194,7 @@ if (first != null) {
    ```
    核对当前任务仍然是这张目标表的唯一合法持有者且 `schema_id` 一致。如果任务其实已经被取消或目标表已被新任务接管，旧 Worker 在途的残留批次会在这一步直接被挡回去回滚。
 
-完整的单事务落库骨架如下（`MySQLCdcApplyEngine.scala:128-207`）：
+完整的单事务落库骨架如下（`MySQLCdcApplyEngine.scala:166-255` + [`GroupLedgerStore.scala:26-57`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/sink/GroupLedgerStore.scala)）：
 
 ```scala
 connection.setAutoCommit(false)
@@ -230,7 +230,7 @@ if (toApply.isEmpty) {
 
 单连接串行跑 `executeBatch()` 时，吞吐受限于单条 TCP 连接在目标 MySQL 上的往返延迟。能不能把一个 128 行的批次拆给 4 条连接并发写？
 
-看代码在 `MySQLCdcApplyEngine.scala:160` 给出的准入条件：
+看代码在 `MySQLCdcApplyEngine.scala:205` 给出的准入条件：
 
 ```scala
 else if (config.applyParallelism > 1 && toApply.size >= 16 && toApply.forall(_._3.size == 1)) {

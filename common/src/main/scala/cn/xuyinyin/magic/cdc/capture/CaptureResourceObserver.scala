@@ -37,7 +37,7 @@ object CaptureResourceObserver {
         args.zipWithIndex.foreach { case (v, i) => q.setObject(i + 1, v) }
         val r = q.executeQuery()
         try {
-          val out = Vector.newBuilder[Vector[String]]
+          val out     = Vector.newBuilder[Vector[String]]
           val columns = r.getMetaData.getColumnCount
           while (r.next()) out += (1 to columns).map(r.getString).toVector
           out.result()
@@ -53,7 +53,8 @@ object CaptureResourceObserver {
         val grants = rows(c, "SHOW GRANTS").flatten
         require(
           grants.exists { g =>
-            val global = g.takeWhile(_ != '\n').toUpperCase(java.util.Locale.ROOT).split(" ON \\*\\.\\* ").headOption.getOrElse("")
+            val global =
+              g.takeWhile(_ != '\n').toUpperCase(java.util.Locale.ROOT).split(" ON \\*\\.\\* ").headOption.getOrElse("")
             g.toUpperCase(java.util.Locale.ROOT).contains(" ON *.* ") &&
             (global.contains("ALL PRIVILEGES") || global.stripPrefix("GRANT ").split(",").exists(_.trim == "PROCESS"))
           },
@@ -73,7 +74,9 @@ object CaptureResourceObserver {
       require(identity == Vector(a.id.toString, a.uuid, a.id.toString), "original observer anchor lost")
     }
     private def sessions(a: Anchor, user: String, ignored: Set[Long]): Vector[Long] =
-      rows(a.c, "SELECT ID FROM information_schema.PROCESSLIST WHERE USER=?", Vector(user)).map(_.head.toLong).filterNot(ignored)
+      rows(a.c, "SELECT ID FROM information_schema.PROCESSLIST WHERE USER=?", Vector(user))
+        .map(_.head.toLong)
+        .filterNot(ignored)
     private def transactions(a: Anchor, user: String): Vector[Long] =
       // An orphan with no visible account cannot safely be attributed to another service.
       rows(

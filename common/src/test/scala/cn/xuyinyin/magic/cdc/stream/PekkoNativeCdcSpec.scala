@@ -31,17 +31,16 @@ class PekkoNativeCdcSpec extends AnyFlatSpec with Matchers {
 
   private def clusterActorSystem(name: String): ActorSystem[Nothing] = {
     val cfg = ConfigFactory
-      .parseString(
-        """
-          |pekko.actor.provider = cluster
-          |pekko.remote.artery.canonical.hostname = "127.0.0.1"
-          |pekko.remote.artery.canonical.port = 0
-          |pekko.cluster.seed-nodes = []
-          |pekko.cluster.sharding.state-store-mode = ddata
-          |pekko.cluster.sharding.remember-entities = off
-          |pekko.coordinated-shutdown.phases.cluster-sharding-shutdown-region.timeout = 2s
-          |pekko.cluster.jmx.multi-mbeans-in-same-jvm = on
-          |""".stripMargin)
+      .parseString("""
+                     |pekko.actor.provider = cluster
+                     |pekko.remote.artery.canonical.hostname = "127.0.0.1"
+                     |pekko.remote.artery.canonical.port = 0
+                     |pekko.cluster.seed-nodes = []
+                     |pekko.cluster.sharding.state-store-mode = ddata
+                     |pekko.cluster.sharding.remember-entities = off
+                     |pekko.coordinated-shutdown.phases.cluster-sharding-shutdown-region.timeout = 2s
+                     |pekko.cluster.jmx.multi-mbeans-in-same-jvm = on
+                     |""".stripMargin)
       .withFallback(ConfigFactory.load())
     ActorSystem[Nothing](Behaviors.empty, name, cfg)
   }
@@ -49,25 +48,53 @@ class PekkoNativeCdcSpec extends AnyFlatSpec with Matchers {
   private def fakeGraph(
       tableId: String,
       activations: AtomicInteger,
-      failStream: Boolean = false)(implicit system: ActorSystem[_]): TableCdcGraph = {
+      failStream: Boolean = false
+    )(implicit system: ActorSystem[_]): TableCdcGraph = {
     implicit val ec: ExecutionContext = system.executionContext
     implicit val mat                  = SystemMaterializer(system).materializer
     val capture = new TableGraphCapture {
-      override def tableSource(sub: String, node: String, execId: String, after: Long, seq: Long, bs: Int, cid: String)(implicit ec: ExecutionContext): Source[CdcCapturedBatch, NotUsed] = {
+      override def tableSource(
+          sub: String,
+          node: String,
+          execId: String,
+          after: Long,
+          seq: Long,
+          bs: Int,
+          cid: String
+        )(implicit ec: ExecutionContext): Source[CdcCapturedBatch, NotUsed] = {
         activations.incrementAndGet()
         if (failStream) Source.failed(new IllegalStateException("injected-stream-failure"))
         else Source.maybe[CdcCapturedBatch].mapMaterializedValue(_ => NotUsed)
       }
-      override def acknowledgeTableBatch(sub: String, node: String, cid: String, batch: CdcCapturedBatch, rev: Long)(implicit ec: ExecutionContext): Future[Done] =
+      override def acknowledgeTableBatch(
+          sub: String,
+          node: String,
+          cid: String,
+          batch: CdcCapturedBatch,
+          rev: Long
+        )(implicit ec: ExecutionContext): Future[Done] =
         Future.successful(Done)
     }
     val sink = new TableGraphSink {
-      override def commit(sub: String, execId: String, batch: CdcCapturedBatch)(implicit ec: ExecutionContext): Future[BatchCommitResult] =
-        Future.successful(Committed(BatchCheckpoint(batch.sourceNodeId, batch.partitionId, batch.batchSequence, batch.batchId, SourceCursor("L", batch.cursor.value, "{}"), 1, 1)))
+      override def commit(
+          sub: String,
+          execId: String,
+          batch: CdcCapturedBatch
+        )(implicit ec: ExecutionContext): Future[BatchCommitResult] =
+        Future.successful(
+          Committed(
+            BatchCheckpoint(
+              batch.sourceNodeId,
+              batch.partitionId,
+              batch.batchSequence,
+              batch.batchId,
+              SourceCursor("L", batch.cursor.value, "{}"),
+              1,
+              1)))
     }
     val journal = new TableGraphJournal {
       override def persist(cp: BatchCheckpoint)(implicit ec: ExecutionContext): Future[Long] = Future.successful(1L)
-      override def latest: Option[BatchCheckpoint] = None
+      override def latest: Option[BatchCheckpoint]                                           = None
     }
     new TableCdcGraph(capture, TableGraphSettings(tableId, "src", "exec-1", "a" * 64), sink, journal)
   }
@@ -131,10 +158,10 @@ class PekkoNativeCdcSpec extends AnyFlatSpec with Matchers {
   }
 
   "UnifiedTableCdcStream" should "execute ParallelSnapshot ++ FiniteReplay(B..F) ++ LiveTail(F..) with online DDL and T->J->ACK order" in {
-    val system = localActorSystem("unified-cdc-stream")
+    val system                        = localActorSystem("unified-cdc-stream")
     implicit val ec: ExecutionContext = system.executionContext
     implicit val mat                  = SystemMaterializer(system).materializer
-    val url = s"jdbc:h2:mem:unified_stream_${UUID.randomUUID().toString.replace("-", "_")};DB_CLOSE_DELAY=-1"
+    val url  = s"jdbc:h2:mem:unified_stream_${UUID.randomUUID().toString.replace("-", "_")};DB_CLOSE_DELAY=-1"
     val open = () => DriverManager.getConnection(url, "sa", "")
 
     try {
@@ -166,23 +193,64 @@ class PekkoNativeCdcSpec extends AnyFlatSpec with Matchers {
         mysqlDialect = false,
         onEvolved = (_, _, _) => order.synchronized { order += "DDL"; () })
 
-      val ranges = (0L until 8L).map(i => ChunkRange(i, if (i == 0) None else Some((i * 100).toString), ((i + 1) * 100).toString)).toVector
-      val replayBatch = CdcCapturedBatch("src", "p0", 1L, "replay-1", CdcCaptureCursor("L", """{"sequence":10}""", "{}"), Vector("""{"id":1}"""))
-      val tailBatch   = CdcCapturedBatch("src", "p0", 2L, "tail-1", CdcCaptureCursor("L", """{"sequence":20}""", "{}"), Vector("""{"id":2}"""))
+      val ranges = (0L until 8L)
+        .map(i => ChunkRange(i, if (i == 0) None else Some((i * 100).toString), ((i + 1) * 100).toString))
+        .toVector
+      val replayBatch = CdcCapturedBatch(
+        "src",
+        "p0",
+        1L,
+        "replay-1",
+        CdcCaptureCursor("L", """{"sequence":10}""", "{}"),
+        Vector("""{"id":1}"""))
+      val tailBatch = CdcCapturedBatch(
+        "src",
+        "p0",
+        2L,
+        "tail-1",
+        CdcCaptureCursor("L", """{"sequence":20}""", "{}"),
+        Vector("""{"id":2}"""))
 
       val capture = new TableGraphCapture {
-        override def tableSource(sub: String, node: String, execId: String, after: Long, seq: Long, bs: Int, cid: String)(implicit ec: ExecutionContext): Source[CdcCapturedBatch, NotUsed] =
+        override def tableSource(
+            sub: String,
+            node: String,
+            execId: String,
+            after: Long,
+            seq: Long,
+            bs: Int,
+            cid: String
+          )(implicit ec: ExecutionContext): Source[CdcCapturedBatch, NotUsed] =
           Source.empty
-        override def acknowledgeTableBatch(sub: String, node: String, cid: String, batch: CdcCapturedBatch, rev: Long)(implicit ec: ExecutionContext): Future[Done] = {
+        override def acknowledgeTableBatch(
+            sub: String,
+            node: String,
+            cid: String,
+            batch: CdcCapturedBatch,
+            rev: Long
+          )(implicit ec: ExecutionContext): Future[Done] = {
           order.synchronized(order += s"ACK:${batch.batchId}")
           if (batch.batchId == "replay-1") latestSch.set(schemaV2)
           Future.successful(Done)
         }
       }
       val sink = new TableGraphSink {
-        override def commit(sub: String, execId: String, batch: CdcCapturedBatch)(implicit ec: ExecutionContext): Future[BatchCommitResult] = {
+        override def commit(
+            sub: String,
+            execId: String,
+            batch: CdcCapturedBatch
+          )(implicit ec: ExecutionContext): Future[BatchCommitResult] = {
           order.synchronized(order += s"T:${batch.batchId}")
-          Future.successful(Committed(BatchCheckpoint(batch.sourceNodeId, batch.partitionId, batch.batchSequence, batch.batchId, SourceCursor("L", batch.cursor.value, "{}"), 1, 1)))
+          Future.successful(
+            Committed(
+              BatchCheckpoint(
+                batch.sourceNodeId,
+                batch.partitionId,
+                batch.batchSequence,
+                batch.batchId,
+                SourceCursor("L", batch.cursor.value, "{}"),
+                1,
+                1)))
         }
       }
       val latestCp = new AtomicReference[Option[BatchCheckpoint]](None)
@@ -200,7 +268,8 @@ class PekkoNativeCdcSpec extends AnyFlatSpec with Matchers {
         settings = TableGraphSettings("sub-1", "src", "exec-1", "a" * 64),
         snapshotRanges = ranges,
         snapshotParallelism = 4,
-        runSnapshotChunk = r => Future(ChunkSealResult(r, s"w-${r.index}", MySQLCdcGroup.hash(s"chunk-${r.index}"), 100, 1L)),
+        runSnapshotChunk =
+          r => Future(ChunkSealResult(r, s"w-${r.index}", MySQLCdcGroup.hash(s"chunk-${r.index}"), 100, 1L)),
         finiteReplaySource = () => Source.single(replayBatch),
         liveTailSource = () => Source.single(tailBatch),
         capture = capture,
@@ -213,7 +282,14 @@ class PekkoNativeCdcSpec extends AnyFlatSpec with Matchers {
       Await.result(matStream.completion, 15.seconds)
       phases.toVector shouldBe Vector(TablePhase.Initializing, TablePhase.CatchingUp, TablePhase.Streaming)
       matStream.completionRoot().nonEmpty shouldBe true
-      order.toVector shouldBe Vector("T:replay-1", "J:replay-1", "ACK:replay-1", "DDL", "T:tail-1", "J:tail-1", "ACK:tail-1")
+      order.toVector shouldBe Vector(
+        "T:replay-1",
+        "J:replay-1",
+        "ACK:replay-1",
+        "DDL",
+        "T:tail-1",
+        "J:tail-1",
+        "ACK:tail-1")
     } finally {
       system.terminate()
       Await.result(system.whenTerminated, 10.seconds)

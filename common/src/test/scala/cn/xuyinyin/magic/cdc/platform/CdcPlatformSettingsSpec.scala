@@ -23,7 +23,8 @@ class CdcPlatformSettingsSpec extends STSpec {
       CdcPlatformSettings.load(ConfigFactory.empty()) shouldBe None
     }
     "accept the capture-only runtime role" in {
-      val cfg = materialConfig("").withValue("pekko.cdc.cdc-platform.runtime-role", ConfigValueFactory.fromAnyRef("capture"))
+      val cfg =
+        materialConfig("").withValue("pekko.cdc.cdc-platform.runtime-role", ConfigValueFactory.fromAnyRef("capture"))
       CdcPlatformSettings.load(cfg).get.runtimeRole shouldBe "capture"
     }
     "reject configuration that reuses the control account as the exclusive SDK account" in {
@@ -57,8 +58,19 @@ class CdcPlatformSettingsSpec extends STSpec {
       intercept[CdcPlatformException](CdcPlatformSettings.load(cfg)).code shouldBe "INVALID_EXCLUSIVE_SDK_ACCOUNT"
     }
     "reject two capture domains that reuse an exclusive source or state account" in {
-      val control = MySQLCdcStateConfig("jdbc:mysql://127.0.0.1:14376/state", "control", "control-secret", "offsets", "history", 0)
-      val source = MySQLCdcSourceConfig("first", "127.0.0.1", 14375, "source", "pekko_capture_control", "source_sdk", "source-secret", 4810, 128, 100)
+      val control =
+        MySQLCdcStateConfig("jdbc:mysql://127.0.0.1:14376/state", "control", "control-secret", "offsets", "history", 0)
+      val source = MySQLCdcSourceConfig(
+        "first",
+        "127.0.0.1",
+        14375,
+        "source",
+        "pekko_capture_control",
+        "source_sdk",
+        "source-secret",
+        4810,
+        128,
+        100)
       val first = CdcCaptureSettings(
         "first",
         source,
@@ -71,14 +83,29 @@ class CdcPlatformSettingsSpec extends STSpec {
         source = source.copy(connectorId = "second"),
         sdkState = control.copy(username = "sdk_two", password = "sdk-secret"))
       intercept[CdcPlatformException](
-        CdcPlatformSettings(Vector(first, sharedSource), CdcPlatformLimits())).code shouldBe "INVALID_EXCLUSIVE_SDK_ACCOUNT"
+        CdcPlatformSettings(
+          Vector(first, sharedSource),
+          CdcPlatformLimits())).code shouldBe "INVALID_EXCLUSIVE_SDK_ACCOUNT"
       val sharedState = first.copy(id = "second", source = source.copy(connectorId = "second", username = "source_two"))
       intercept[CdcPlatformException](
-        CdcPlatformSettings(Vector(first, sharedState), CdcPlatformLimits())).code shouldBe "INVALID_EXCLUSIVE_SDK_ACCOUNT"
+        CdcPlatformSettings(
+          Vector(first, sharedState),
+          CdcPlatformLimits())).code shouldBe "INVALID_EXCLUSIVE_SDK_ACCOUNT"
     }
     "reject an empty SDK password and a half-specified observer identity" in {
-      val control = MySQLCdcStateConfig("jdbc:mysql://127.0.0.1:14376/state", "control", "control-secret", "offsets", "history", 0)
-      val source = MySQLCdcSourceConfig("first", "127.0.0.1", 14375, "source", "pekko_capture_control", "source_sdk", "source-secret", 4810, 128, 100)
+      val control =
+        MySQLCdcStateConfig("jdbc:mysql://127.0.0.1:14376/state", "control", "control-secret", "offsets", "history", 0)
+      val source = MySQLCdcSourceConfig(
+        "first",
+        "127.0.0.1",
+        14375,
+        "source",
+        "pekko_capture_control",
+        "source_sdk",
+        "source-secret",
+        4810,
+        128,
+        100)
       intercept[CdcPlatformException](
         CdcCaptureSettings(
           "first",
@@ -108,7 +135,8 @@ class CdcPlatformSettingsSpec extends STSpec {
     }
     "bind a configured material account to the existing state endpoint and redact it from settings" in {
       val settings = CdcPlatformSettings
-        .load(materialConfig("material-state-username=\"spool\",material-state-password=\"spool-secret\",exclusive-material-account=true"))
+        .load(materialConfig(
+          "material-state-username=\"spool\",material-state-password=\"spool-secret\",exclusive-material-account=true"))
         .get
       val c = settings.captures.head
       c.materialState.map(_.jdbcUrl) shouldBe Some(c.controlState.jdbcUrl)
@@ -132,11 +160,18 @@ class CdcPlatformSettingsSpec extends STSpec {
       for (other <- Vector(
           c.copy(source = c.source.copy(username = "spool"), sourceLineage = c.stateLineage),
           c.copy(source = c.source.copy(host = "127.0.0.1", port = 14376, username = "spool")),
-          c.copy(sourceLineage = c.stateLineage, sourceObserverUsername = Some("spool"), sourceObserverPassword = Some("pw")),
-          c.copy(sourceLineage = c.stateLineage, sourceControllerUsername = Some("spool"), sourceControllerPassword = Some("pw"))
+          c.copy(
+            sourceLineage = c.stateLineage,
+            sourceObserverUsername = Some("spool"),
+            sourceObserverPassword = Some("pw")),
+          c.copy(
+            sourceLineage = c.stateLineage,
+            sourceControllerUsername = Some("spool"),
+            sourceControllerPassword = Some("pw"))
         )) intercept[CdcPlatformException](CdcPlatformSettings(Vector(other), CdcPlatformLimits()))
       settings.requireMaterialInfrastructureIsolation(Vector(c.stateLineage -> "journal", "another-uuid" -> "spool"))
-      intercept[CdcPlatformException](settings.requireMaterialInfrastructureIsolation(Vector(c.stateLineage -> "spool")))
+      intercept[CdcPlatformException](
+        settings.requireMaterialInfrastructureIsolation(Vector(c.stateLineage -> "spool")))
     }
   }
 }

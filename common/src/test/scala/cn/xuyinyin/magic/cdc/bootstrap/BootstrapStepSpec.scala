@@ -1,7 +1,5 @@
 package cn.xuyinyin.magic.cdc.bootstrap
 
-import cn.xuyinyin.magic.cdc.model._
-
 import org.scalatest.wordspec.AnyWordSpec
 import org.scalatest.matchers.should.Matchers
 
@@ -26,9 +24,13 @@ class BootstrapStepSpec extends AnyWordSpec with Matchers {
       clean.recoveryAttempts shouldBe 2
     }
     "allow only the Journal's sticky cancel transition after a clean step" in {
-      BootstrapStepContinuation.matches(clean, clean.copy(revision = 18, phase = "CANCELING", cancelRequested = true)) shouldBe true
+      BootstrapStepContinuation.matches(
+        clean,
+        clean.copy(revision = 18, phase = "CANCELING", cancelRequested = true)) shouldBe true
       BootstrapStepContinuation.matches(clean, clean.copy(revision = 18, cancelRequested = true)) shouldBe false
-      BootstrapStepContinuation.matches(clean, clean.copy(revision = 16, phase = "CANCELING", cancelRequested = true)) shouldBe false
+      BootstrapStepContinuation.matches(
+        clean,
+        clean.copy(revision = 16, phase = "CANCELING", cancelRequested = true)) shouldBe false
     }
     "reject a changed execution, definition, accepted page or late checkpoint" in {
       Vector(
@@ -49,7 +51,13 @@ class BootstrapStepSpec extends AnyWordSpec with Matchers {
     }
     "discard an unsealed read view even when the scheduling grant was clean" in {
       val retry =
-        clean.copy(phase = "SCANNING", window = Some("range_0_0"), manifest = None, upper = Some("64"), nextLower = Some("32"), recoveryAttempts = 1)
+        clean.copy(
+          phase = "SCANNING",
+          window = Some("range_0_0"),
+          manifest = None,
+          upper = Some("64"),
+          nextLower = Some("32"),
+          recoveryAttempts = 1)
       // A retryable source failure can close all JDBC successfully while its RAW
       // pages still belong to the ended RR transaction. Clean release is not a seal.
       BootstrapStepContinuation.matches(retry, retry) shouldBe true
@@ -61,7 +69,9 @@ class BootstrapStepSpec extends AnyWordSpec with Matchers {
     "reject a missing seal once the Journal accepted its manifest or target pages" in {
       val window = clean.copy(phase = "SCANNING", window = Some("range_0_0"), manifest = None, appliedPage = 0)
       intercept[IllegalArgumentException] {
-        BootstrapStepContinuation.needsReadViewRecovery(window.copy(manifest = Some("sealed-output-hash")), windowSealed = false)
+        BootstrapStepContinuation.needsReadViewRecovery(
+          window.copy(manifest = Some("sealed-output-hash")),
+          windowSealed = false)
       }
       intercept[IllegalArgumentException] {
         BootstrapStepContinuation.needsReadViewRecovery(window.copy(appliedPage = 1), windowSealed = false)
@@ -79,7 +89,11 @@ class BootstrapStepSpec extends AnyWordSpec with Matchers {
       idle.terminal shouldBe false
       idle.paused shouldBe false
       idle.didWork shouldBe false
-      val unknown = BootstrapStepResult(clean.copy(phase = "PAUSED"), didWork = false, releaseConfirmed = false, nextDelayMillis = 0)
+      val unknown = BootstrapStepResult(
+        clean.copy(phase = "PAUSED"),
+        didWork = false,
+        releaseConfirmed = false,
+        nextDelayMillis = 0)
       unknown.terminal shouldBe true
       unknown.paused shouldBe true
       unknown.releaseConfirmed shouldBe false

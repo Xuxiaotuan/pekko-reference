@@ -6,7 +6,12 @@ import scala.concurrent.Future
 import spray.json._
 
 final class CdcPlatformException(val code: String) extends IllegalStateException(code)
-final case class CdcTaskRequest(requestId: String, captureId: String, table: String, generation: String, targetTable: String) {
+final case class CdcTaskRequest(
+    requestId: String,
+    captureId: String,
+    table: String,
+    generation: String,
+    targetTable: String) {
   def validate(): Unit = {
     def valid(value: String, pattern: String) = value != null && value.matches(pattern)
     if (!valid(requestId, "[A-Za-z0-9_-]{1,128}") || !valid(captureId, "[A-Za-z0-9_-]{1,64}") ||
@@ -25,7 +30,7 @@ final case class CdcTaskRequest(requestId: String, captureId: String, table: Str
 
   def fingerprint: String = MySQLCdcGroup.hash(canonical)
 
-  def taskId: String      = MySQLCdcGroup.hash(captureId + "|" + requestId)
+  def taskId: String = MySQLCdcGroup.hash(captureId + "|" + requestId)
 }
 final case class CdcTaskView(
     taskId: String,
@@ -53,8 +58,18 @@ final case class CdcTaskView(
     retryCount: Int = 0)
 final case class CdcTaskAcceptance(task: CdcTaskView, created: Boolean)
 final case class CdcTaskPage(items: Vector[CdcTaskView], nextAfter: Option[String])
-final case class CdcPlatformStatus(enabled: Boolean, ownerState: String, reason: Option[String], activeSteps: Int, maxActiveSteps: Int)
-final case class CdcCaptureView(captureId: String, database: String, readiness: String, runtimeHealth: String, reason: Option[String])
+final case class CdcPlatformStatus(
+    enabled: Boolean,
+    ownerState: String,
+    reason: Option[String],
+    activeSteps: Int,
+    maxActiveSteps: Int)
+final case class CdcCaptureView(
+    captureId: String,
+    database: String,
+    readiness: String,
+    runtimeHealth: String,
+    reason: Option[String])
 trait CdcTaskService {
   def status: CdcPlatformStatus
 
@@ -98,7 +113,7 @@ final private[cdc] case class CdcTaskRecord(
 private[cdc] object CdcProgressJson extends DefaultJsonProtocol {
   implicit val progressFormat: RootJsonFormat[BootstrapProgress] = jsonFormat22(BootstrapProgress.apply)
 
-  def encode(progress: BootstrapProgress): String                = progress.toJson.compactPrint
+  def encode(progress: BootstrapProgress): String = progress.toJson.compactPrint
 
-  def decode(value: String): BootstrapProgress                   = value.parseJson.convertTo[BootstrapProgress]
+  def decode(value: String): BootstrapProgress = value.parseJson.convertTo[BootstrapProgress]
 }

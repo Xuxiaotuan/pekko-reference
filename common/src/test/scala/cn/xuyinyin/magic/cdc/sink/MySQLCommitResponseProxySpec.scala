@@ -1,6 +1,7 @@
 package cn.xuyinyin.magic.cdc.sink
 
-import java.io.{ByteArrayInputStream, EOFException, InputStream}
+import java.io.{ByteArrayInputStream, EOFException}
+
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
 

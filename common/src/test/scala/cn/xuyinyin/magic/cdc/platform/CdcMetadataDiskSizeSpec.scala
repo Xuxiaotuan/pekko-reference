@@ -14,7 +14,8 @@ private[cdc] object CdcMetadataDiskSize {
         case e: UncheckedIOException if retries < 2 && (e.getCause match {
               case lost: NoSuchFileException =>
                 val path = Path.of(lost.getFile).toAbsolutePath.normalize()
-                path.getParent == root.toAbsolutePath.normalize().resolve("#innodb_redo") && path.getFileName.toString.startsWith("#ib_redo")
+                path.getParent == root.toAbsolutePath.normalize().resolve("#innodb_redo") && path.getFileName.toString
+                  .startsWith("#ib_redo")
               case _ => false
             }) =>
           retries += 1
@@ -31,7 +32,8 @@ class CdcMetadataDiskSizeSpec extends STSpec {
         root,
         () => {
           calls += 1
-          if (calls == 1) throw new UncheckedIOException(new NoSuchFileException(root.resolve("#innodb_redo/#ib_redo305").toString))
+          if (calls == 1)
+            throw new UncheckedIOException(new NoSuchFileException(root.resolve("#innodb_redo/#ib_redo305").toString))
           1024L
         })
       result.bytes shouldBe 1024L; result.retries shouldBe 1; calls shouldBe 2

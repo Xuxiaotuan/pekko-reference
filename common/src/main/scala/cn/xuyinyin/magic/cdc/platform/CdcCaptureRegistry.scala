@@ -1,6 +1,12 @@
 package cn.xuyinyin.magic.cdc.platform
 
-import cn.xuyinyin.magic.cdc.capture.{CaptureReleaseEvidence, CaptureResourceObserver, DebeziumEngineFactory, MySQLCaptureStore, SharedMySQLCapture}
+import cn.xuyinyin.magic.cdc.capture.{
+  CaptureReleaseEvidence,
+  CaptureResourceObserver,
+  DebeziumEngineFactory,
+  MySQLCaptureStore,
+  SharedMySQLCapture
+}
 import org.apache.pekko.actor.typed.ActorSystem
 import spray.json._
 
@@ -14,7 +20,7 @@ import scala.util.control.NonFatal
  * Owns capture domain lifecycle: Reader initialization, periodic health/evidence
  * refresh, and release verification.
  */
-private[cdc] final class CdcCaptureRegistry(
+final private[cdc] class CdcCaptureRegistry(
     settings: CdcPlatformSettings,
     system: ActorSystem[_],
     jdbcConnections: CdcJdbcConnections,
@@ -31,7 +37,8 @@ private[cdc] final class CdcCaptureRegistry(
   private val closing                = mutable.Map.empty[String, Future[CaptureReleaseEvidence]]
   private val nextEvidence           = mutable.Map.empty[String, Long]
   @volatile private var observations = Map.empty[String, Long]
-  @volatile private var captureViews = settings.captures.map(c => CdcCaptureView(c.id, c.source.database, "NEW", "WAITING", None))
+  @volatile private var captureViews =
+    settings.captures.map(c => CdcCaptureView(c.id, c.source.database, "NEW", "WAITING", None))
 
   def liveCount: Int = synchronized(capturesById.size)
 
@@ -42,7 +49,10 @@ private[cdc] final class CdcCaptureRegistry(
   def captures: Vector[CdcCaptureView] = {
     if (stopping.get()) captureViews.map(_.copy(readiness = "STOPPING", runtimeHealth = "UNKNOWN"))
     else if (!captureEnabled) captureViews
-    else { val current = System.nanoTime(); captureViews.map(v => CdcCaptureHealth.current(v, observations.get(v.captureId), current)) }
+    else {
+      val current = System.nanoTime();
+      captureViews.map(v => CdcCaptureHealth.current(v, observations.get(v.captureId), current))
+    }
   }
 
   def dispatchCaptureIds: Set[String] =
@@ -82,8 +92,8 @@ private[cdc] final class CdcCaptureRegistry(
   }
 
   private def markCaptureReady(captureId: String): Unit = synchronized {
-    captureViews =
-      captureViews.map(view => if (view.captureId == captureId) view.copy(readiness = "ADMISSION_READY", runtimeHealth = "HEALTHY") else view)
+    captureViews = captureViews.map(view =>
+      if (view.captureId == captureId) view.copy(readiness = "ADMISSION_READY", runtimeHealth = "HEALTHY") else view)
   }
 
   private def awaitCaptureReady(captureId: String, reader: SharedMySQLCapture): Unit = {
@@ -152,7 +162,12 @@ private[cdc] final class CdcCaptureRegistry(
 
   private def scheduleEvidenceRefresh(): Unit = {
     if (!stopping.get())
-      try refresh.scheduleWithFixedDelay(new Runnable { def run(): Unit = refreshCaptures() }, 0L, 250L, TimeUnit.MILLISECONDS)
+      try
+        refresh.scheduleWithFixedDelay(
+          new Runnable { def run(): Unit = refreshCaptures() },
+          0L,
+          250L,
+          TimeUnit.MILLISECONDS)
       catch { case _: java.util.concurrent.RejectedExecutionException if stopping.get() => () }
   }
 
@@ -176,7 +191,13 @@ private[cdc] final class CdcCaptureRegistry(
                 else "UNKNOWN",
                 e.reasonCode)
             } catch {
-              case NonFatal(_) => CdcCaptureView(c.settings.id, c.settings.source.database, "UNKNOWN", "UNKNOWN", Some("CAPTURE_UNAVAILABLE"))
+              case NonFatal(_) =>
+                CdcCaptureView(
+                  c.settings.id,
+                  c.settings.source.database,
+                  "UNKNOWN",
+                  "UNKNOWN",
+                  Some("CAPTURE_UNAVAILABLE"))
             }
           observations = observations.updated(c.settings.id, System.nanoTime())
           captureViews = captureViews.map(old => if (old.captureId == view.captureId) view else old)

@@ -116,7 +116,15 @@ final class CaptureLogPhysicalReclaimer(
     if (!decision.eligible) {
       PhysicalReclaimResult(compactionId, "SKIPPED", decision.reason, decision.metrics, decision.metrics, now)
     } else if (policy.dryRun) {
-      recordAudit(c, compactionId, decision.metrics, decision.metrics, decision.logicalReclaimedBytes, "DRY_RUN", "DRY_RUN_ELIGIBLE", now)
+      recordAudit(
+        c,
+        compactionId,
+        decision.metrics,
+        decision.metrics,
+        decision.logicalReclaimedBytes,
+        "DRY_RUN",
+        "DRY_RUN_ELIGIBLE",
+        now)
       PhysicalReclaimResult(compactionId, "DRY_RUN", "DRY_RUN_ELIGIBLE", decision.metrics, decision.metrics, now)
     } else {
       try {
@@ -155,7 +163,10 @@ final class CaptureLogPhysicalReclaimer(
     val metrics = inspectTableSpace(c)
     val activeOps =
       if (tableExists(c, "pekko_capture_gc_operations_v1"))
-        query(c, "SELECT COUNT(*) AS n FROM pekko_capture_gc_operations_v1 WHERE capture_id=? AND phase<>'DONE'", captureId).head("n").toInt
+        query(
+          c,
+          "SELECT COUNT(*) AS n FROM pekko_capture_gc_operations_v1 WHERE capture_id=? AND phase<>'DONE'",
+          captureId).head("n").toInt
       else 0
     val lastCompactedAt =
       query(
@@ -175,7 +186,12 @@ final class CaptureLogPhysicalReclaimer(
     else if (lastCompactedAt > 0L && now - lastCompactedAt < policy.cooldownMillis)
       PhysicalReclaimDecision(eligible = false, "COOLDOWN_ACTIVE", metrics, logicalReclaimed, activeOps)
     else if (logicalReclaimed < policy.minReclaimedBytes)
-      PhysicalReclaimDecision(eligible = false, "LOGICAL_RECLAIMED_BELOW_THRESHOLD", metrics, logicalReclaimed, activeOps)
+      PhysicalReclaimDecision(
+        eligible = false,
+        "LOGICAL_RECLAIMED_BELOW_THRESHOLD",
+        metrics,
+        logicalReclaimed,
+        activeOps)
     else if (metrics.freeBytes < policy.minFreeBytes)
       PhysicalReclaimDecision(eligible = false, "FREE_BYTES_BELOW_THRESHOLD", metrics, logicalReclaimed, activeOps)
     else if (metrics.fragmentationRatio < policy.minFragmentationRatio)

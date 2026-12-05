@@ -1,8 +1,7 @@
 package cn.xuyinyin.magic.cdc.capture
 
+import cn.xuyinyin.magic.cdc.model.CdcMetrics
 import cn.xuyinyin.magic.cdc.platform.{CdcCaptureSettings, CdcConnectionPool, CdcPlatformSettings, CdcPoolSettings}
-import cn.xuyinyin.magic.cdc.capture.{CaptureSubscription, MySQLCaptureStore, SharedMySQLCapture}
-import cn.xuyinyin.magic.cdc.capture.DebeziumEngineFactory
 import java.sql.Connection
 import java.util.UUID
 import java.util.concurrent.{Executors, ScheduledExecutorService, TimeUnit}
@@ -10,7 +9,11 @@ import scala.collection.mutable
 import scala.concurrent.{ExecutionContext, Future}
 
 object CdcCaptureRuntime {
-  private[cdc] final case class Entry(config: CdcCaptureSettings, lease: CaptureLease, store: MySQLCaptureStore, reader: SharedMySQLCapture)
+  final private[cdc] case class Entry(
+      config: CdcCaptureSettings,
+      lease: CaptureLease,
+      store: MySQLCaptureStore,
+      reader: SharedMySQLCapture)
 
   private[cdc] def requireIncarnation(current: CaptureLease, requested: String): CaptureLease = {
     require(requested.nonEmpty && requested == current.incarnation, "capture incarnation is stale")
@@ -38,13 +41,15 @@ final class CdcCaptureRuntime(
     thread.setDaemon(true)
     thread
   })
-  private val lastPhysicalReclaimAt = mutable.Map.empty[String, Long]
+  private val lastPhysicalReclaimAt   = mutable.Map.empty[String, Long]
   private val lastReconciledUpdatedAt = mutable.Map.empty[String, Long]
-  private val startupWakeState        = mutable.Map.empty[String, (Long, Int, Long)] // captureId -> (startedAtMs, nextSlot, lastPulseAtMs)
+  private val startupWakeState =
+    mutable.Map.empty[String, (Long, Int, Long)] // captureId -> (startedAtMs, nextSlot, lastPulseAtMs)
   private val entries       = mutable.Map.empty[String, Entry]
   private val reconcileBusy = mutable.Set.empty[String]
   private val incarnation   = UUID.randomUUID().toString
-  private val pools         = new CdcConnectionPool(CdcPoolSettings(maxPoolSize = 4, minIdle = 1, poolNamePrefix = "cdc-capture"))
+  private val pools = new CdcConnectionPool(
+    CdcPoolSettings(maxPoolSize = 4, minIdle = 1, poolNamePrefix = "cdc-capture"))
 
   private def openState(config: CdcCaptureSettings): Connection =
     pools.open("sdk-state", config.sdkState.jdbcUrl, config.sdkState.username, config.sdkState.password)
@@ -52,13 +57,12 @@ final class CdcCaptureRuntime(
   private def openControl(config: CdcCaptureSettings): Connection =
     pools.open("control", config.controlState.jdbcUrl, config.controlState.username, config.controlState.password)
 
-  private def openSource(config: CdcCaptureSettings): Connection =
-    pools.open(
-      "source",
-      s"jdbc:mysql://${config.source.host}:${config.source.port}/${config.source.database}?useSSL=false&allowPublicKeyRetrieval=true&connectionTimeZone=UTC&connectTimeout=5000&socketTimeout=5000",
-      config.source.username,
-      config.source.password,
-      maxPoolSize = 2)
+  private def openSource(config: CdcCaptureSettings): Connection = {
+    val sourceUrl =
+      s"jdbc:mysql://${config.source.host}:${config.source.port}/${config.source.database}" +
+        "?useSSL=false&allowPublicKeyRetrieval=true&connectionTimeZone=UTC&connectTimeout=5000&socketTimeout=5000"
+    pools.open("source", sourceUrl, config.source.username, config.source.password, maxPoolSize = 2)
+  }
 
   /**
    * Publish the Reader fact after its Capture State transaction has returned.
@@ -67,14 +71,30 @@ final class CdcCaptureRuntime(
   private def publishSubscription(entry: Entry, subscription: CaptureSubscription): Unit = {
     val connection = openControl(entry.config)
     try {
-      val update = connection.prepareStatement(
-        "UPDATE pekko_cdc_capture_subscription_v1 SET state=?,capture_readiness=?,owner_attempt=?,capture_owner_epoch=?,capture_lease_id=?,control_revision=control_revision+1,updated_at=? WHERE capture_id=? AND task_id=? AND (state<>? OR capture_readiness<>? OR COALESCE(owner_attempt,'')<>? OR COALESCE(capture_owner_epoch,-1)<>? OR COALESCE(capture_lease_id,'')<>?)")
+      val updateSql =
+        """UPDATE pekko_cdc_capture_subscription_v1
+          |SET state = ?,
+          |    capture_readiness = ?,
+          |    owner_attempt = ?,
+          |    capture_owner_epoch = ?,
+          |    capture_lease_id = ?,
+          |    control_revision = control_revision + 1,
+          |    updated_at = ?
+          |WHERE capture_id = ? AND task_id = ?
+          |  AND (state <> ?
+          |    OR capture_readiness <> ?
+          |    OR COALESCE(owner_attempt, '') <> ?
+          |    OR COALESCE(capture_owner_epoch, -1) <> ?
+          |    OR COALESCE(capture_lease_id, '') <> ?)""".stripMargin
+      val update = connection.prepareStatement(updateSql)
       try {
         update.setString(1, subscription.status)
         update.setString(2, subscription.status)
         update.setString(3, entry.lease.ownerAttempt)
         update.setLong(4, entry.lease.ownerEpoch)
-        entry.lease.leaseId match { case Some(value) => update.setString(5, value); case None => update.setObject(5, null) }
+        entry.lease.leaseId match {
+          case Some(value) => update.setString(5, value); case None => update.setObject(5, null)
+        }
         update.setLong(6, System.currentTimeMillis())
         update.setString(7, entry.config.id)
         update.setString(8, subscription.requestId)
@@ -82,7 +102,9 @@ final class CdcCaptureRuntime(
         update.setString(10, subscription.status)
         update.setString(11, entry.lease.ownerAttempt)
         update.setLong(12, entry.lease.ownerEpoch)
-        entry.lease.leaseId match { case Some(value) => update.setString(13, value); case None => update.setString(13, "") }
+        entry.lease.leaseId match {
+          case Some(value) => update.setString(13, value); case None => update.setString(13, "")
+        }
         update.executeUpdate()
       } finally update.close()
       val syncTask = connection.prepareStatement(
@@ -127,7 +149,10 @@ final class CdcCaptureRuntime(
         if (Set("ACQUIRING", "ACTIVE", "UNKNOWN")(snapshot.state) &&
           sourceLockFree(config, snapshot.lease.ownerAttempt) && sourceTransactionsDrained(config)) {
           require(leases.releaseCapture(snapshot.lease, "STOPPED"), "stale capture owner changed during recovery")
-          logger.warn("CDC capture owner recovered after source lock release capture={} oldAttempt={}", config.id, snapshot.lease.ownerAttempt)
+          logger.warn(
+            "CDC capture owner recovered after source lock release capture={} oldAttempt={}",
+            config.id,
+            snapshot.lease.ownerAttempt)
           leases.acquireCapture(config.id, config.sourceLineage, incarnation)
         } else None
       }
@@ -145,12 +170,14 @@ final class CdcCaptureRuntime(
         } else {
           try {
             if (entry.reader.pulseStartupWake(incarnation, slot)) {
-              logger.info("CDC capture emitted idle-source WAKE pulse capture={} slot={}", entry.config.id, Int.box(slot))
+              logger
+                .info("CDC capture emitted idle-source WAKE pulse capture={} slot={}", entry.config.id, Int.box(slot))
               startupWakeState.update(entry.config.id, (startedAt, slot + 1, nowMs))
             }
           } catch {
             case error: Throwable =>
-              logger.debug("CDC capture startup WAKE pulse skipped capture={} reason={}", entry.config.id, error.getMessage)
+              logger
+                .debug("CDC capture startup WAKE pulse skipped capture={} reason={}", entry.config.id, error.getMessage)
           }
         }
       }
@@ -205,7 +232,11 @@ final class CdcCaptureRuntime(
                 entry.store.subscription(requestId).foreach(publishSubscription(entry, _))
               } catch {
                 case error: Throwable =>
-                  logger.warn("CDC capture cancellation deferred capture={} request={} reason={}", entry.config.id, requestId, error.toString)
+                  logger.warn(
+                    "CDC capture cancellation deferred capture={} request={} reason={}",
+                    entry.config.id,
+                    requestId,
+                    error.toString)
               }
             }
             entry.store.subscription(requestId).foreach { subscription =>
@@ -214,7 +245,11 @@ final class CdcCaptureRuntime(
                 catch {
                   case error: Throwable =>
                     logger
-                      .warn("CDC capture readiness projection deferred capture={} request={} reason={}", entry.config.id, requestId, error.toString)
+                      .warn(
+                        "CDC capture readiness projection deferred capture={} request={} reason={}",
+                        entry.config.id,
+                        requestId,
+                        error.toString)
                 }
             }
           }
@@ -230,11 +265,23 @@ final class CdcCaptureRuntime(
    * A second control request must stop retrying when an older generation is
    * still effective. The existing subscription remains untouched.
    */
-  private def pauseConflictingProjection(entry: Entry, requestId: String, table: String, generation: String, active: CaptureSubscription): Unit = {
+  private def pauseConflictingProjection(
+      entry: Entry,
+      requestId: String,
+      table: String,
+      generation: String,
+      active: CaptureSubscription): Unit = {
     val connection = openControl(entry.config)
     try {
-      val update = connection.prepareStatement(
-        "UPDATE pekko_cdc_capture_subscription_v1 SET state='PAUSED',capture_readiness='PAUSED',initialization_evidence=?,control_revision=control_revision+1,updated_at=? WHERE capture_id=? AND task_id=? AND state NOT IN ('PAUSED','CANCELED')")
+      val pauseSql =
+        """UPDATE pekko_cdc_capture_subscription_v1
+          |SET state = 'PAUSED',
+          |    capture_readiness = 'PAUSED',
+          |    initialization_evidence = ?,
+          |    control_revision = control_revision + 1,
+          |    updated_at = ?
+          |WHERE capture_id = ? AND task_id = ? AND state NOT IN ('PAUSED', 'CANCELED')""".stripMargin
+      val update = connection.prepareStatement(pauseSql)
       try {
         update.setString(
           1,
@@ -283,17 +330,18 @@ final class CdcCaptureRuntime(
   private def entry(captureId: String): Entry =
     entries.getOrElse(captureId, throw new IllegalArgumentException("capture runtime is not started: " + captureId))
 
-  override def acquire(captureId: String, sourceLineage: String, requestedIncarnation: String): Future[CaptureLease] = Future {
-    synchronized {
-      entries
-        .get(captureId)
-        .map(entry => CdcCaptureRuntime.requireIncarnation(entry.lease, requestedIncarnation))
-        .getOrElse(
-          leases
-            .acquireCapture(captureId, sourceLineage, requestedIncarnation)
-            .getOrElse(throw new IllegalStateException("capture owner is not available: " + captureId)))
+  override def acquire(captureId: String, sourceLineage: String, requestedIncarnation: String): Future[CaptureLease] =
+    Future {
+      synchronized {
+        entries
+          .get(captureId)
+          .map(entry => CdcCaptureRuntime.requireIncarnation(entry.lease, requestedIncarnation))
+          .getOrElse(
+            leases
+              .acquireCapture(captureId, sourceLineage, requestedIncarnation)
+              .getOrElse(throw new IllegalStateException("capture owner is not available: " + captureId)))
+      }
     }
-  }
 
   override def renew(lease: CaptureLease): Future[Boolean] = Future(leases.renewCapture(lease, leaseTtlMillis))
 
@@ -303,21 +351,31 @@ final class CdcCaptureRuntime(
       require(leases.renewCapture(e.lease, leaseTtlMillis), "capture lease is stale")
       val subscription = e.reader.subscribe(request.requestId, request.tableName, request.generation)
       publishSubscription(e, subscription)
-      CaptureSubscriptionResult(request.captureId, subscription.requestId, subscription.table, subscription.generation, subscription.status)
+      CaptureSubscriptionResult(
+        request.captureId,
+        subscription.requestId,
+        subscription.table,
+        subscription.generation,
+        subscription.status)
     }
   }
 
-  override def cancelSubscription(captureId: String, requestId: String, reason: String): Future[CaptureSubscriptionResult] = Future {
+  override def cancelSubscription(
+      captureId: String,
+      requestId: String,
+      reason: String): Future[CaptureSubscriptionResult] = Future {
     synchronized {
       val e = entry(captureId)
       require(reason.nonEmpty, "cancellation reason is required")
       require(leases.renewCapture(e.lease, leaseTtlMillis), "capture lease is stale")
-      val current = e.store.subscription(requestId).getOrElse(throw new IllegalArgumentException("unknown subscription: " + requestId))
+      val current = e.store
+        .subscription(requestId)
+        .getOrElse(throw new IllegalArgumentException("unknown subscription: " + requestId))
       current.status match {
         case "B_PENDING"                    => e.reader.cancelPending(requestId)
         case "CAPTURE_READY"                => e.reader.unsubscribe(requestId)
         case "CAPTURE_STOPPED" | "CANCELED" => ()
-        case other                          => throw new IllegalStateException("subscription cannot be canceled from " + other)
+        case other => throw new IllegalStateException("subscription cannot be canceled from " + other)
       }
       val result = e.store.subscription(requestId).getOrElse(current)
       publishSubscription(e, result)
@@ -338,18 +396,20 @@ final class CdcCaptureRuntime(
     if (schedulersStarted.compareAndSet(false, true)) {
       leases.initialize()
       heartbeat.scheduleWithFixedDelay(
-        () => try renewLeases()
-        catch {
-          case error: Throwable => logger.warn("CDC capture heartbeat failed", error)
-        },
+        () =>
+          try renewLeases()
+          catch {
+            case error: Throwable => logger.warn("CDC capture heartbeat failed", error)
+          },
         1000L,
         1000L,
         TimeUnit.MILLISECONDS)
       gcScheduler.scheduleWithFixedDelay(
-        () => try runBackgroundGc()
-        catch {
-          case error: Throwable => logger.warn("CDC capture background GC failed", error)
-        },
+        () =>
+          try runBackgroundGc()
+          catch {
+            case error: Throwable => logger.warn("CDC capture background GC failed", error)
+          },
         10L,
         15L,
         TimeUnit.SECONDS)
@@ -363,7 +423,9 @@ final class CdcCaptureRuntime(
   def startDomain(captureId: String): Boolean = synchronized {
     startSchedulerOnly()
     if (entries.contains(captureId)) return true
-    val config = settings.captures.find(_.id == captureId).getOrElse(throw new IllegalArgumentException("unknown captureId: " + captureId))
+    val config = settings.captures
+      .find(_.id == captureId)
+      .getOrElse(throw new IllegalArgumentException("unknown captureId: " + captureId))
     acquireLease(config) match {
       case None => false
       case Some(lease) =>
@@ -386,7 +448,8 @@ final class CdcCaptureRuntime(
             var ackRound        = 0
             var moreAcks        = true
             while (moreAcks && ackRound < 25) {
-              val (ackDel, ackFree, rem) = store.checkpointAndReclaimHistoricalAcks(retainRecentAcks = 256, maxDeleteRows = 10000)
+              val (ackDel, ackFree, rem) =
+                store.checkpointAndReclaimHistoricalAcks(retainRecentAcks = 256, maxDeleteRows = 10000)
               totalAckDeleted += ackDel
               totalAckFreed += ackFree
               ackRemaining = rem
@@ -463,15 +526,23 @@ final class CdcCaptureRuntime(
             Long.box(entry.config.perTableMaxLogBytes))
           try {
             entry.reader.unsubscribe(subId)
-            cn.xuyinyin.magic.cdc.platform.CdcMetricsRegistry.recordQuotaEviction()
+            CdcMetrics.recordQuotaEviction()
             entry.store.subscription(subId).foreach(publishSubscription(entry, _))
             val ctrl = openControl(entry.config)
             try {
               val now = System.currentTimeMillis()
               val detail =
                 s"SUBSCRIPTION_LOG_QUOTA_EXCEEDED: table=$tbl unconsumed backlog=${backlogBytes / 1048576}MiB exceeded quota=${entry.config.perTableMaxLogBytes / 1048576}MiB"
-              val q = ctrl.prepareStatement(
-                "UPDATE pekko_cdc_tasks_v1 SET phase='PAUSED',runtime_health='PAUSED',failure_code='subscription_log_quota_exceeded',failure_detail=?,observed_at=?,schedulable=FALSE WHERE task_id=?")
+              val quotaPauseSql =
+                """UPDATE pekko_cdc_tasks_v1
+                  |SET phase = 'PAUSED',
+                  |    runtime_health = 'PAUSED',
+                  |    failure_code = 'subscription_log_quota_exceeded',
+                  |    failure_detail = ?,
+                  |    observed_at = ?,
+                  |    schedulable = FALSE
+                  |WHERE task_id = ?""".stripMargin
+              val q = ctrl.prepareStatement(quotaPauseSql)
               try {
                 q.setString(1, detail)
                 q.setLong(2, now)
@@ -481,7 +552,11 @@ final class CdcCaptureRuntime(
             } finally ctrl.close()
           } catch {
             case err: Throwable =>
-              logger.warn("CDC slow-table circuit breaker deferred capture={} subscription={} reason={}", entry.config.id, subId, err.getMessage)
+              logger.warn(
+                "CDC slow-table circuit breaker deferred capture={} subscription={} reason={}",
+                entry.config.id,
+                subId,
+                err.getMessage)
           }
         }
       } catch {
@@ -510,12 +585,9 @@ final class CdcCaptureRuntime(
           Long.box(totalFreed),
           Long.box(remaining))
       }
-      val (ackDeleted, ackFreed, ackRem) = entry.store.checkpointAndReclaimHistoricalAcks(retainRecentAcks = 256, maxDeleteRows = 10000)
-      cn.xuyinyin.magic.cdc.platform.CdcMetricsRegistry.updateCaptureLogUsage(
-        entry.config.id,
-        ackRem,
-        entry.config.maxLogBytes,
-        totalFreed + ackFreed)
+      val (ackDeleted, ackFreed, ackRem) =
+        entry.store.checkpointAndReclaimHistoricalAcks(retainRecentAcks = 256, maxDeleteRows = 10000)
+      CdcMetrics.updateCaptureLogUsage(entry.config.id, ackRem, entry.config.maxLogBytes, totalFreed + ackFreed)
       if (ackDeleted > 0) {
         logger.info(
           "CDC capture ACK checkpoint GC reclaimed capture={} deletedAcks={} freedBytes={} remainingUsedBytes={}",
@@ -532,7 +604,10 @@ final class CdcCaptureRuntime(
           val reclaimer = new CaptureLogPhysicalReclaimer(
             () => openState(entry.config),
             entry.config.id,
-            PhysicalReclaimPolicy(minReclaimedBytes = 0L, minFreeBytes = 32L * 1024 * 1024, minFragmentationRatio = 0.25))
+            PhysicalReclaimPolicy(
+              minReclaimedBytes = 0L,
+              minFreeBytes = 32L * 1024 * 1024,
+              minFragmentationRatio = 0.25))
           reclaimer.initialize()
           val res = reclaimer.reclaim(now)
           if (res.status != "SKIPPED") {

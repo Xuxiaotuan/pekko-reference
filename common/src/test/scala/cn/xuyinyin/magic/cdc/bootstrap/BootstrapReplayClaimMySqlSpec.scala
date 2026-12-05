@@ -20,7 +20,8 @@ class BootstrapReplayClaimMySqlSpec extends AnyWordSpec with Matchers {
   "managed bootstrap replay" should {
     "lock and validate its target claim and retain committed group evidence after an unknown reply" taggedAs ExternalIntegration in {
       if (!sys.env.get("RUN_SHARED_CAPTURE_MATRIX").contains("1")) cancel("dedicated MySQL required")
-      val url                = sys.env("CAPTURE_STATE_URL"); require(url.contains(":25822/") && url.contains("pekko_test_shared_state"))
+      val url = sys.env("CAPTURE_STATE_URL");
+      require(url.contains(":25822/") && url.contains("pekko_test_shared_state"))
       val user               = sys.env("CDC_WINDOW_MYSQL_USER"); val password = sys.env("CDC_WINDOW_MYSQL_PASSWORD")
       def open(): Connection = DriverManager.getConnection(url, user, password)
       def sql(s: String): Unit = {
@@ -49,9 +50,10 @@ class BootstrapReplayClaimMySqlSpec extends AnyWordSpec with Matchers {
         "CREATE TABLE IF NOT EXISTS pekko_sync_cdc_group_ledger(group_id VARCHAR(64) PRIMARY KEY,evidence LONGTEXT NOT NULL,committed_at TIMESTAMP(6) DEFAULT CURRENT_TIMESTAMP(6)) ENGINE=InnoDB")
       val schema =
         """{"primaryKeyColumnNames":["id"],"columns":[{"name":"id","jdbcType":-5,"typeName":"BIGINT"},{"name":"label","jdbcType":12,"typeName":"VARCHAR"}]}"""
-      val codec        = new BootstrapRowCodec(schema); new BootstrapTarget(() => open(), table, codec, id).claim()
-      val targetConfig = MySQLCdcApplyConfig.trusted("127.0.0.1", 25822, "pekko_test_shared_state", table, user, password)
-      val protocol     = MySQLCdcGroupProtocol(id, "g1", "source-lineage")
+      val codec = new BootstrapRowCodec(schema); new BootstrapTarget(() => open(), table, codec, id).claim()
+      val targetConfig =
+        MySQLCdcApplyConfig.trusted("127.0.0.1", 25822, "pekko_test_shared_state", table, user, password)
+      val protocol = MySQLCdcGroupProtocol(id, "g1", "source-lineage")
       val identity = MySQLCdcGroup.canonical(
         JsObject(
           "version"           -> JsNumber(2),
@@ -72,7 +74,15 @@ class BootstrapReplayClaimMySqlSpec extends AnyWordSpec with Matchers {
           JsObject("id" -> JsNumber(n)),
           None,
           Some(JsObject("id" -> JsNumber(n), "label" -> JsString("row-" + n))),
-          MySQLCdcSourcePosition(connector, "source_db", "orders", false, Some("binlog.000001"), Some(100L + n), Some(0), None))
+          MySQLCdcSourcePosition(
+            connector,
+            "source_db",
+            "orders",
+            false,
+            Some("binlog.000001"),
+            Some(100L + n),
+            Some(0),
+            None))
         val group     = MySQLCdcGroup(MySQLCdcGroup.id(protocol, env), Vector("single.c" -> env))
         val partition = "mysql-cdc:" + connector
         SourceBatch(
@@ -117,7 +127,8 @@ class BootstrapReplayClaimMySqlSpec extends AnyWordSpec with Matchers {
             })
           .asInstanceOf[Connection]
       val locking =
-        new BootstrapReplaySink(_ => wrapped(open(), () => { locked.countDown(); require(release.await(10, TimeUnit.SECONDS)) }, () => ()))
+        new BootstrapReplaySink(_ =>
+          wrapped(open(), () => { locked.countDown(); require(release.await(10, TimeUnit.SECONDS)) }, () => ()))
       val pending = locking.commitBatchConfigured(targetConfig, id, "execution", first, first.rows, _ => ())
       try {
         require(locked.await(10, TimeUnit.SECONDS), "target commit did not reach lock window")
@@ -126,14 +137,17 @@ class BootstrapReplayClaimMySqlSpec extends AnyWordSpec with Matchers {
           val q = other.createStatement();
           try {
             q.execute("SET SESSION innodb_lock_wait_timeout=1")
-            intercept[SQLException](q.executeUpdate(s"UPDATE pekko_bootstrap_targets SET table_name='other_table' WHERE bootstrap_id='$id'"))
+            intercept[SQLException](
+              q.executeUpdate(s"UPDATE pekko_bootstrap_targets SET table_name='other_table' WHERE bootstrap_id='$id'"))
           } finally q.close()
         } finally other.close()
       } finally release.countDown()
       Await.result(pending, 15.seconds) shouldBe a[Committed]
-      val second  = batch(2);
-      val unknown = new BootstrapReplaySink(_ => wrapped(open(), () => (), () => throw new SQLRecoverableException("commit reply lost", "08S01")))
-      val failure = intercept[CdcExecutionException](run(unknown, second)); failure.failure.code shouldBe ExecutionFailure.CommitUnknown
+      val second = batch(2);
+      val unknown = new BootstrapReplaySink(_ =>
+        wrapped(open(), () => (), () => throw new SQLRecoverableException("commit reply lost", "08S01")))
+      val failure = intercept[CdcExecutionException](run(unknown, second));
+      failure.failure.code shouldBe ExecutionFailure.CommitUnknown
       run(plain, second) shouldBe a[AlreadyCommitted]
       scalar(s"SELECT COUNT(*) FROM `$table` WHERE (id=1 AND label='row-1') OR (id=2 AND label='row-2')") shouldBe 2L
       scalar(s"SELECT COUNT(*) FROM `$table`") shouldBe 2L

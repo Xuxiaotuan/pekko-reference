@@ -1,7 +1,5 @@
 package cn.xuyinyin.magic.cdc.capture
 
-import cn.xuyinyin.magic.cdc.model._
-
 import cn.xuyinyin.magic.cdc.capture._
 import cn.xuyinyin.magic.testkit.STSpec
 
@@ -25,7 +23,8 @@ class CaptureStartupGuardSpec extends STSpec {
   "startup recovery" should {
     "allow a new domain while rejecting an uncertain legacy marker" in {
       CaptureStartupGuard.classify(facts) shouldBe None
-      CaptureStartupGuard.classify(facts.copy(existingDomain = true, controlPresent = true, hasUnboundMarkers = true)) shouldBe Some(
+      CaptureStartupGuard.classify(
+        facts.copy(existingDomain = true, controlPresent = true, hasUnboundMarkers = true)) shouldBe Some(
         "UNBOUND_MARKER_UNPROVEN")
     }
     "pause an existing B with INITIAL before any SDK restart" in {
@@ -36,22 +35,32 @@ class CaptureStartupGuardSpec extends STSpec {
           hasBoundaries = true,
           hasEvidence = true,
           historyPresent = true,
-          checkpoint = CaptureCheckpoint.decode("capture", Vector(checkpointKey -> """{"file":"binlog.000003","pos":120,"snapshot":"INITIAL"}""")),
+          checkpoint = CaptureCheckpoint
+            .decode("capture", Vector(checkpointKey -> """{"file":"binlog.000003","pos":120,"snapshot":"INITIAL"}""")),
           coverageVerified = true)) shouldBe Some("INITIAL_WITH_COMMITMENT")
     }
     "never rebuild an old missing control table or silently replace missing D" in {
       CaptureStartupGuard.classify(facts.copy(existingDomain = true)) shouldBe Some("CONTROL_TABLE_MISSING")
-      CaptureStartupGuard.classify(facts.copy(existingDomain = true, controlPresent = true, hasEvidence = true, historyPresent = true)) shouldBe Some(
+      CaptureStartupGuard.classify(
+        facts
+          .copy(existingDomain = true, controlPresent = true, hasEvidence = true, historyPresent = true)) shouldBe Some(
         "CHECKPOINT_MISSING")
     }
     "require history and L coverage for a completed checkpoint" in {
-      val old = facts.copy(existingDomain = true, controlPresent = true, hasEvidence = true, hasBoundaries = true, checkpoint = checkpoint())
+      val old = facts.copy(
+        existingDomain = true,
+        controlPresent = true,
+        hasEvidence = true,
+        hasBoundaries = true,
+        checkpoint = checkpoint())
       CaptureStartupGuard.classify(old) shouldBe Some("SCHEMA_HISTORY_MISSING")
       CaptureStartupGuard.classify(old.copy(historyPresent = true)) shouldBe Some("CHECKPOINT_UNCOVERED")
       CaptureStartupGuard.classify(old.copy(historyPresent = true, coverageVerified = true)) shouldBe None
     }
     "allow an incomplete schema-only start without an accepted boundary" in {
-      val initial = CaptureCheckpoint.decode("capture", Vector(checkpointKey -> """{"file":"binlog.000003","pos":120,"snapshot":"INITIAL"}"""))
+      val initial = CaptureCheckpoint.decode(
+        "capture",
+        Vector(checkpointKey -> """{"file":"binlog.000003","pos":120,"snapshot":"INITIAL"}"""))
       CaptureStartupGuard.classify(
         facts.copy(
           existingDomain = true,
@@ -64,7 +73,9 @@ class CaptureStartupGuardSpec extends STSpec {
   }
   "checkpoint decoding" should {
     "reject ambiguous keys, wrong partitions and unknown snapshot states" in {
-      CaptureCheckpoint.decode("capture", Vector(checkpointKey -> "{}", checkpointKey -> "{}")).status shouldBe "INVALID"
+      CaptureCheckpoint
+        .decode("capture", Vector(checkpointKey -> "{}", checkpointKey -> "{}"))
+        .status shouldBe "INVALID"
       CaptureCheckpoint
         .decode("capture", Vector("""["capture",{"server":"other"}]""" -> """{"file":"binlog.000003","pos":120}"""))
         .status shouldBe "INVALID"

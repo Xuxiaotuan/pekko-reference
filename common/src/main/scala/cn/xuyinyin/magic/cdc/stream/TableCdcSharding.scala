@@ -29,7 +29,8 @@ object TableCdcSharding {
       catchUpForTable: String => Option[() => Future[Done]] = _ => None,
       role: Option[String] = None,
       onTransientRetry: (String, Int, String, String) => Unit = (_, _, _, _) => (),
-      onPermanentPause: (String, String, String) => Unit = (_, _, _) => ()): ActorRef[ShardingEnvelope[TableActor.Command]] = {
+      onPermanentPause: (String, String, String) => Unit = (_, _, _) => ())
+      : ActorRef[ShardingEnvelope[TableActor.Command]] = {
     val sharding = ClusterSharding(system)
     val baseEntity = Entity(TypeKey) { entityContext =>
       val tableId = entityContext.entityId

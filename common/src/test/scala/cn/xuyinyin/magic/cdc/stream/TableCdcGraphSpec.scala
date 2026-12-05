@@ -18,21 +18,27 @@ import scala.concurrent.duration._
 
 class TableCdcGraphSpec extends AnyWordSpec with Matchers {
   private def localConfig() =
-    com.typesafe.config.ConfigFactory.parseString("pekko.actor.provider = local").withFallback(com.typesafe.config.ConfigFactory.load())
+    com.typesafe.config.ConfigFactory
+      .parseString("pekko.actor.provider = local")
+      .withFallback(com.typesafe.config.ConfigFactory.load())
 
   "a table CDC graph" should {
     "materialize source, sink, journal and ACK as one independently stoppable stream" in {
-      implicit val system: ActorSystem[Nothing] = ActorSystem[Nothing](Behaviors.empty, "table-graph-test", localConfig())
-      implicit val ec: ExecutionContext         = system.executionContext
-      implicit val materializer                 = SystemMaterializer(system).materializer
-      val acknowledged                          = new AtomicInteger(0)
-      val order                                 = scala.collection.mutable.ArrayBuffer.empty[String]
+      implicit val system: ActorSystem[Nothing] =
+        ActorSystem[Nothing](Behaviors.empty, "table-graph-test", localConfig())
+      implicit val ec: ExecutionContext = system.executionContext
+      implicit val materializer         = SystemMaterializer(system).materializer
+      val acknowledged                  = new AtomicInteger(0)
+      val order                         = scala.collection.mutable.ArrayBuffer.empty[String]
       val batch = CdcCapturedBatch(
         "source-1",
         "mysql-cdc:capture",
         0,
         "batch-1",
-        CdcCaptureCursor("mysql.capture.groups.v1", JsObject("sequence" -> JsNumber(1), "version" -> JsNumber(1)).compactPrint, "{}"),
+        CdcCaptureCursor(
+          "mysql.capture.groups.v1",
+          JsObject("sequence" -> JsNumber(1), "version" -> JsNumber(1)).compactPrint,
+          "{}"),
         Vector("{\"id\":1}"))
       val capture = new FakeCapture(batch, acknowledged, Some(order))
       val journal = new RecordingJournal(Some(order))
@@ -56,7 +62,8 @@ class TableCdcGraphSpec extends AnyWordSpec with Matchers {
         }
       }
       val graph =
-        TableCdcGraphRuntime.fromGraph(new TableCdcGraph(capture, TableGraphSettings("sub-1", "source-1", "execution-1", "a" * 64), sink, journal))
+        TableCdcGraphRuntime.fromGraph(
+          new TableCdcGraph(capture, TableGraphSettings("sub-1", "source-1", "execution-1", "a" * 64), sink, journal))
       val materialized = graph.materialize()
       Await.result(materialized.completion, 5.seconds) shouldBe Done
       acknowledged.get() shouldBe 1
@@ -68,15 +75,19 @@ class TableCdcGraphSpec extends AnyWordSpec with Matchers {
     }
 
     "release table ownership after stop so the graph can be materialized again" in {
-      implicit val system: ActorSystem[Nothing] = ActorSystem[Nothing](Behaviors.empty, "table-actor-test", localConfig())
-      implicit val ec: ExecutionContext         = system.executionContext
-      implicit val materializer                 = SystemMaterializer(system).materializer
+      implicit val system: ActorSystem[Nothing] =
+        ActorSystem[Nothing](Behaviors.empty, "table-actor-test", localConfig())
+      implicit val ec: ExecutionContext = system.executionContext
+      implicit val materializer         = SystemMaterializer(system).materializer
       val batch = CdcCapturedBatch(
         "source-1",
         "mysql-cdc:capture",
         0,
         "batch-1",
-        CdcCaptureCursor("mysql.capture.groups.v1", JsObject("sequence" -> JsNumber(1), "version" -> JsNumber(1)).compactPrint, "{}"),
+        CdcCaptureCursor(
+          "mysql.capture.groups.v1",
+          JsObject("sequence" -> JsNumber(1), "version" -> JsNumber(1)).compactPrint,
+          "{}"),
         Vector("{\"id\":1}"))
       val capture = new FakeCapture(batch, new AtomicInteger(0))
       val journal = new RecordingJournal
@@ -98,7 +109,8 @@ class TableCdcGraphSpec extends AnyWordSpec with Matchers {
                 b.rows.size)))
       }
       val actor = system.systemActorOf(
-        TableActor(() => new TableCdcGraph(capture, TableGraphSettings("sub-1", "source-1", "execution-1", "b" * 64), sink, journal)),
+        TableActor(() =>
+          new TableCdcGraph(capture, TableGraphSettings("sub-1", "source-1", "execution-1", "b" * 64), sink, journal)),
         "table-owner")
       val probe = org.apache.pekko.actor.testkit.typed.scaladsl.TestProbe[TableActor.Reply]()(system)
       actor ! TableActor.Start(probe.ref)
@@ -116,7 +128,8 @@ class TableCdcGraphSpec extends AnyWordSpec with Matchers {
     }
   }
 
-  final private class RecordingJournal(order: Option[scala.collection.mutable.ArrayBuffer[String]] = None) extends TableGraphJournal {
+  final private class RecordingJournal(order: Option[scala.collection.mutable.ArrayBuffer[String]] = None)
+      extends TableGraphJournal {
     @volatile private var value: Option[BatchCheckpoint] = None
     override def persist(checkpoint: BatchCheckpoint)(implicit ec: ExecutionContext): Future[Long] = {
       order.foreach(buffer => buffer.synchronized { buffer += "J" }); value = Some(checkpoint); Future.successful(1L)
@@ -149,7 +162,8 @@ class TableCdcGraphSpec extends AnyWordSpec with Matchers {
         b: CdcCapturedBatch,
         journalRevision: Long
       )(implicit ec: ExecutionContext): Future[Done] = {
-      acknowledged.incrementAndGet(); order.foreach(buffer => buffer.synchronized { buffer += "L" }); Future.successful(Done)
+      acknowledged.incrementAndGet(); order.foreach(buffer => buffer.synchronized { buffer += "L" });
+      Future.successful(Done)
     }
   }
 }

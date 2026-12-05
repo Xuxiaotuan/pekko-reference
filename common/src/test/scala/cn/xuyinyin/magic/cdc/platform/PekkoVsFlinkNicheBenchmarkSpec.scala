@@ -34,18 +34,17 @@ final class PekkoVsFlinkNicheBenchmarkSpec extends AnyWordSpec with Matchers {
 
   private def shardingConfig(): com.typesafe.config.Config =
     ConfigFactory
-      .parseString(
-        """
-          |pekko.actor.provider = cluster
-          |pekko.remote.artery.canonical.hostname = "127.0.0.1"
-          |pekko.remote.artery.canonical.port = 0
-          |pekko.cluster.seed-nodes = []
-          |pekko.cluster.roles = ["worker"]
-          |pekko.cluster.sharding.role = "worker"
-          |pekko.cluster.sharding.remember-entities = off
-          |pekko.cluster.sharding.state-store-mode = ddata
-          |pekko.cluster.jmx.multi-mbeans-in-same-jvm = on
-          |""".stripMargin)
+      .parseString("""
+                     |pekko.actor.provider = cluster
+                     |pekko.remote.artery.canonical.hostname = "127.0.0.1"
+                     |pekko.remote.artery.canonical.port = 0
+                     |pekko.cluster.seed-nodes = []
+                     |pekko.cluster.roles = ["worker"]
+                     |pekko.cluster.sharding.role = "worker"
+                     |pekko.cluster.sharding.remember-entities = off
+                     |pekko.cluster.sharding.state-store-mode = ddata
+                     |pekko.cluster.jmx.multi-mbeans-in-same-jvm = on
+                     |""".stripMargin)
       .withFallback(ConfigFactory.load())
 
   private def percentile(sorted: Array[Long], p: Double): Long =
@@ -59,7 +58,7 @@ final class PekkoVsFlinkNicheBenchmarkSpec extends AnyWordSpec with Matchers {
       commitCounter: AtomicInteger,
       latenciesNanos: ArrayBuffer[Long],
       evolver: TableGraphSchemaEvolver = TableGraphSchemaEvolver.NoOp): TableCdcGraph = {
-    implicit val mat = SystemMaterializer(system).materializer
+    implicit val mat                  = SystemMaterializer(system).materializer
     implicit val ec: ExecutionContext = system.executionContext
     val capture = new TableGraphCapture {
       override def tableSource(
@@ -69,10 +68,17 @@ final class PekkoVsFlinkNicheBenchmarkSpec extends AnyWordSpec with Matchers {
           after: Long,
           sequence: Long,
           batchSize: Int,
-          consumerId: String)(implicit ec: ExecutionContext): Source[CdcCapturedBatch, NotUsed] = {
+          consumerId: String
+        )(implicit ec: ExecutionContext): Source[CdcCapturedBatch, NotUsed] = {
         val batches = (1 to batchesToEmit).map { seq =>
           val cursor = CdcCaptureCursor("mysql.capture.groups.v1", s"seq-$seq", s"upper-$seq")
-          CdcCapturedBatch(sourceNodeId, subscriptionId, seq.toLong, s"$tableId-b-$seq", cursor, Vector(s"""{"id":$seq}"""))
+          CdcCapturedBatch(
+            sourceNodeId,
+            subscriptionId,
+            seq.toLong,
+            s"$tableId-b-$seq",
+            cursor,
+            Vector(s"""{"id":$seq}"""))
         }
         Source(batches)
       }
@@ -82,22 +88,36 @@ final class PekkoVsFlinkNicheBenchmarkSpec extends AnyWordSpec with Matchers {
           sourceNodeId: String,
           consumerId: String,
           batch: CdcCapturedBatch,
-          journalRevision: Long)(implicit ec: ExecutionContext): Future[Done] =
+          journalRevision: Long
+        )(implicit ec: ExecutionContext): Future[Done] =
         Future.successful(Done)
     }
 
     val sink = new TableGraphSink {
-      override def commit(subscriptionId: String, executionId: String, batch: CdcCapturedBatch)(implicit ec: ExecutionContext): Future[BatchCommitResult] = {
+      override def commit(
+          subscriptionId: String,
+          executionId: String,
+          batch: CdcCapturedBatch
+        )(implicit ec: ExecutionContext): Future[BatchCommitResult] = {
         val t0 = System.nanoTime()
         commitCounter.incrementAndGet()
         val dt = System.nanoTime() - t0
         latenciesNanos.synchronized(latenciesNanos += dt)
-        Future.successful(Committed(BatchCheckpoint(batch.sourceNodeId, batch.partitionId, batch.batchSequence, batch.batchId, batch.toSourceBatch.cursor, 1, 1)))
+        Future.successful(
+          Committed(
+            BatchCheckpoint(
+              batch.sourceNodeId,
+              batch.partitionId,
+              batch.batchSequence,
+              batch.batchId,
+              batch.toSourceBatch.cursor,
+              1,
+              1)))
       }
     }
 
     val journal = new TableGraphJournal {
-      private val rev                  = new AtomicLong(0L)
+      private val rev                                     = new AtomicLong(0L)
       @volatile private var last: Option[BatchCheckpoint] = None
       override def latest: Option[BatchCheckpoint]        = last
       override def persist(checkpoint: BatchCheckpoint)(implicit ec: ExecutionContext): Future[Long] = {
@@ -107,7 +127,13 @@ final class PekkoVsFlinkNicheBenchmarkSpec extends AnyWordSpec with Matchers {
       }
     }
 
-    new TableCdcGraph(capture, TableGraphSettings(tableId, "src", "exec", "a" * 64), sink, journal, system.executionContext, evolver)
+    new TableCdcGraph(
+      capture,
+      TableGraphSettings(tableId, "src", "exec", "a" * 64),
+      sink,
+      journal,
+      system.executionContext,
+      evolver)
   }
 
   "Pekko CDC v2 niche dominance benchmark" should {
@@ -146,7 +172,7 @@ final class PekkoVsFlinkNicheBenchmarkSpec extends AnyWordSpec with Matchers {
       val system = ActorSystem[Nothing](Behaviors.empty, "niche-10k-sharding", shardingConfig())
       try {
         implicit val timeout: Timeout = Timeout(5.seconds)
-        val cluster = Cluster(system)
+        val cluster                   = Cluster(system)
         cluster.manager ! Join(cluster.selfMember.address)
 
         val activatedEntities = new AtomicInteger(0)
@@ -163,19 +189,23 @@ final class PekkoVsFlinkNicheBenchmarkSpec extends AnyWordSpec with Matchers {
           role = Some("worker"))
 
         // Activate only 20 hot tables out of 10,000 cataloged tables
-        val activationTimesNanos = (1 to 20).map { i =>
-          val taskId = f"$i%064x"
-          val ref    = TableCdcSharding.entityRef(system, taskId)
-          val start  = System.nanoTime()
-          val reply  = Await.result(ref.ask[TableActor.Reply](TableActor.Start(_)), 5.seconds)
-          reply shouldBe TableActor.Started
-          System.nanoTime() - start
-        }.toArray.sorted
+        val activationTimesNanos = (1 to 20)
+          .map { i =>
+            val taskId = f"$i%064x"
+            val ref    = TableCdcSharding.entityRef(system, taskId)
+            val start  = System.nanoTime()
+            val reply  = Await.result(ref.ask[TableActor.Reply](TableActor.Start(_)), 5.seconds)
+            reply shouldBe TableActor.Started
+            System.nanoTime() - start
+          }
+          .toArray
+          .sorted
 
         // Verify ONLY 20 entities were materialized (9,980 cold tables = 0 Actors, 0 heap)
         activatedEntities.get() shouldBe 20
         val p99ActivateMs = percentile(activationTimesNanos, 0.99) / 1000000.0
-        println(f"[NICHE-BENCH-1] 10,000 cold-table catalog indexed in ${catalogMs}ms; 20 hot tables activated (9,980 cold = 0 Actors), cold->warm P99 = ${p99ActivateMs}%.2fms")
+        println(
+          f"[NICHE-BENCH-1] 10,000 cold-table catalog indexed in ${catalogMs}ms; 20 hot tables activated (9,980 cold = 0 Actors), cold->warm P99 = ${p99ActivateMs}%.2fms")
       } finally {
         system.terminate()
         Await.result(system.whenTerminated, 10.seconds)
@@ -200,16 +230,22 @@ final class PekkoVsFlinkNicheBenchmarkSpec extends AnyWordSpec with Matchers {
 
         // Launch 1 bad table that encounters an unsafe narrowing DDL (BIGINT -> INT) mid-stream
         val unsafeEvolver = new TableGraphSchemaEvolver {
-          override def ensureSchema(subscriptionId: String, batch: CdcCapturedBatch)(implicit ec: ExecutionContext): Future[Done] = {
+          override def ensureSchema(
+              subscriptionId: String,
+              batch: CdcCapturedBatch
+            )(implicit ec: ExecutionContext): Future[Done] = {
             val _ = (subscriptionId, ec)
             if (batch.batchSequence == 5L)
-              Future.failed(new CdcSchemaEvolutionException(Vector("UNSAFE_TYPE_NARROWING: BIGINT -> INT blocked (Fail-Closed)")))
+              Future.failed(
+                new CdcSchemaEvolutionException(Vector("UNSAFE_TYPE_NARROWING: BIGINT -> INT blocked (Fail-Closed)")))
             else Future.successful(Done)
           }
         }
         val badCounter   = new AtomicInteger(0)
         val badLatencies = ArrayBuffer.empty[Long]
-        val badMat       = buildInMemoryGraph("orders_bad", system, batchesToEmit = 50, badCounter, badLatencies, unsafeEvolver).materialize()
+        val badMat =
+          buildInMemoryGraph("orders_bad", system, batchesToEmit = 50, badCounter, badLatencies, unsafeEvolver)
+            .materialize()
 
         val badResult = Await.result(badMat.completion.failed, 5.seconds)
         badResult shouldBe a[CdcSchemaEvolutionException]
@@ -223,7 +259,8 @@ final class PekkoVsFlinkNicheBenchmarkSpec extends AnyWordSpec with Matchers {
         val totalHealthy = (1 to 20).map(i => healthyCommits.get(s"healthy_$i").get()).sum
         totalHealthy shouldBe 1000
         val sortedUs = healthyLatencies.toArray.sorted.map(_ / 1000L)
-        println(f"[NICHE-BENCH-2] 1 bad table Fail-Closed on unsafe DDL (batch 5); 20/20 healthy tables completed 1,000/1,000 batches (0%% blast radius, 0 restarts, P99=${percentile(sortedUs, 0.99)}us)")
+        println(
+          f"[NICHE-BENCH-2] 1 bad table Fail-Closed on unsafe DDL (batch 5); 20/20 healthy tables completed 1,000/1,000 batches (0%% blast radius, 0 restarts, P99=${percentile(sortedUs, 0.99)}us)")
       } finally {
         system.terminate()
         Await.result(system.whenTerminated, 10.seconds)

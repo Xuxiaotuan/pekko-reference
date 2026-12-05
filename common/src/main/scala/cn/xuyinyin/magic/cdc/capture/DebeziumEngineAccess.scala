@@ -139,14 +139,15 @@ private[magic] object RealDebeziumEngineAccess {
       }
   }
 
-  def defaultEngineBuilder(properties: Properties, lifecycle: DebeziumEngine.ConnectorCallback = null): EngineBuilder = (consumer, completion) => {
-    val builder = DebeziumEngine
-      .create[SourceRecord, Connect](ChangeEventFormat.of[Connect](classOf[Connect]))
-      .using(properties)
-      .using(completion)
-    if (lifecycle != null) builder.using(lifecycle)
-    builder.notifying(consumer).build()
-  }
+  def defaultEngineBuilder(properties: Properties, lifecycle: DebeziumEngine.ConnectorCallback = null): EngineBuilder =
+    (consumer, completion) => {
+      val builder = DebeziumEngine
+        .create[SourceRecord, Connect](ChangeEventFormat.of[Connect](classOf[Connect]))
+        .using(properties)
+        .using(completion)
+      if (lifecycle != null) builder.using(lifecycle)
+      builder.notifying(consumer).build()
+    }
 
   def threadFactory(): ThreadFactory = (runnable: Runnable) => {
     val thread = new Thread(

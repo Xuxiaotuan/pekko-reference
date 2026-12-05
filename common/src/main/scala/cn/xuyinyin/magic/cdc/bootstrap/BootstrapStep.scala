@@ -36,11 +36,22 @@ final case class BootstrapStepResult(
     validationComplete: Boolean = true) {
   require(nextDelayMillis >= 0)
 
-  def phase: String     = progress.phase
+  def phase: String = progress.phase
 
   def terminal: Boolean = phase == "PAUSED" || phase == "CANCELED"
 
-  def paused: Boolean   = phase == "PAUSED"
+  def paused: Boolean = phase == "PAUSED"
+}
+
+/**
+ * Canonical per-table initialization/recovery lifecycle seam implemented by `BootstrapRunner`.
+ */
+trait TableGraphLifecycle {
+  def state: BootstrapProgress
+
+  def step(stop: () => Boolean, continuation: Option[BootstrapProgress]): BootstrapStepResult
+
+  def run(stop: () => Boolean): Unit
 }
 
 object BootstrapStepContinuation {
@@ -63,7 +74,10 @@ object BootstrapStepContinuation {
    */
   def needsReadViewRecovery(progress: BootstrapProgress, windowSealed: Boolean): Boolean = {
     val lostView = progress.window.nonEmpty && !windowSealed
-    if (lostView) require(progress.manifest.isEmpty && progress.appliedPage == 0, "accepted bootstrap seal missing; source reread forbidden")
+    if (lostView)
+      require(
+        progress.manifest.isEmpty && progress.appliedPage == 0,
+        "accepted bootstrap seal missing; source reread forbidden")
     lostView
   }
 
@@ -78,9 +92,15 @@ object BootstrapStepContinuation {
         current.revision > clean.revision &&
         (current.deltaAfter > clean.deltaAfter || current.batchSequence > clean.batchSequence) &&
         current.deltaAfter >= clean.deltaAfter && current.batchSequence >= clean.batchSequence &&
-        current.copy(revision = clean.revision, deltaAfter = clean.deltaAfter, batchSequence = clean.batchSequence) == clean
+        current.copy(
+          revision = clean.revision,
+          deltaAfter = clean.deltaAfter,
+          batchSequence = clean.batchSequence) == clean
     clean == current || streamingProgress ||
-      (!clean.cancelRequested && current.cancelRequested && current.phase == "CANCELING" &&
-        current.revision > clean.revision && current == clean.copy(revision = current.revision, phase = "CANCELING", cancelRequested = true))
+    (!clean.cancelRequested && current.cancelRequested && current.phase == "CANCELING" &&
+      current.revision > clean.revision && current == clean.copy(
+        revision = current.revision,
+        phase = "CANCELING",
+        cancelRequested = true))
   }
 }

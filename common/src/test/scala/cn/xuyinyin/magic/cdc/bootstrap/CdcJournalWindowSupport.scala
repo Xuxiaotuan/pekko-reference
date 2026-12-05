@@ -101,13 +101,21 @@ private[cdc] object CdcJournalWindowSupport extends DefaultJsonProtocol {
     connection.setAutoCommit(false)
     executeSql(connection, "UPDATE source_rows SET revision=2,label='after-cut',amount=-123.4500,note='' WHERE id=1")
     executeSql(connection, "DELETE FROM source_rows WHERE id=64")
-    executeSql(connection, "INSERT INTO source_rows VALUES (65,'新增🙂',99999999999999.9999,NULL,'2026-10-18 23:59:59.999999',2)")
+    executeSql(
+      connection,
+      "INSERT INTO source_rows VALUES (65,'新增🙂',99999999999999.9999,NULL,'2026-10-18 23:59:59.999999',2)")
     connection.commit()
   }
-  def offsetState(settings: Settings, schema: String, connector: String): JsArray = withConnection(settings, schema) { connection =>
-    val suffix = MessageDigest.getInstance("SHA-256").digest(connector.getBytes(UTF_8)).map(b => f"${b & 0xFF}%02x").mkString.take(32)
-    val table  = s"debezium_offset_storage_$suffix"
-    query(connection, s"SELECT offset_key,offset_val FROM `$table` ORDER BY offset_key")
+  def offsetState(settings: Settings, schema: String, connector: String): JsArray = withConnection(settings, schema) {
+    connection =>
+      val suffix = MessageDigest
+        .getInstance("SHA-256")
+        .digest(connector.getBytes(UTF_8))
+        .map(b => f"${b & 0xFF}%02x")
+        .mkString
+        .take(32)
+      val table = s"debezium_offset_storage_$suffix"
+      query(connection, s"SELECT offset_key,offset_val FROM `$table` ORDER BY offset_key")
   }
   def comparison(settings: Settings, schema: String): JsObject = withConnection(settings, schema) { connection =>
     connection.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ)
@@ -115,12 +123,17 @@ private[cdc] object CdcJournalWindowSupport extends DefaultJsonProtocol {
     val source = query(connection, "SELECT * FROM source_rows ORDER BY id")
     val target = query(connection, "SELECT * FROM target_rows ORDER BY id")
     connection.commit()
-    def indexed(rows: JsArray) = rows.elements.map(_.asJsObject).map(row => row.fields("id").convertTo[String] -> row).toMap
-    val left                   = indexed(source); val right = indexed(target)
+    def indexed(rows: JsArray) =
+      rows.elements.map(_.asJsObject).map(row => row.fields("id").convertTo[String] -> row).toMap
+    val left = indexed(source); val right = indexed(target)
     val differences = (left.keySet intersect right.keySet).toVector.sorted.flatMap { id =>
       left(id).fields.toVector.sortBy(_._1).collect {
         case (field, value) if right(id).fields(field) != value =>
-          JsObject("id" -> JsString(id), "field" -> JsString(field), "source" -> value, "target" -> right(id).fields(field))
+          JsObject(
+            "id"     -> JsString(id),
+            "field"  -> JsString(field),
+            "source" -> value,
+            "target" -> right(id).fields(field))
       }
     }
     val missing = (left.keySet -- right.keySet).toVector.sorted.map(JsString(_))
@@ -137,9 +150,9 @@ private[cdc] object CdcJournalWindowSupport extends DefaultJsonProtocol {
       "equal"            -> JsBoolean(missing.isEmpty && extra.isEmpty && differences.isEmpty))
   }
   def evidence(settings: Settings, schema: String, connector: String, j: JsObject): JsObject = JsObject(
-    "T"          -> withConnection(settings, schema)(query(_, "SELECT * FROM pekko_sync_batch_ledger ORDER BY batch_sequence")),
-    "J"          -> j,
-    "D"          -> offsetState(settings, schema, connector),
+    "T" -> withConnection(settings, schema)(query(_, "SELECT * FROM pekko_sync_batch_ledger ORDER BY batch_sequence")),
+    "J" -> j,
+    "D" -> offsetState(settings, schema, connector),
     "comparison" -> comparison(settings, schema),
     "audit"      -> withConnection(settings, schema)(query(_, "SELECT * FROM target_audit ORDER BY audit_id")))
   def journalCheckpoint(state: JsObject): JsObject = state
@@ -163,7 +176,9 @@ private[cdc] object CdcJournalWindowSupport extends DefaultJsonProtocol {
     "cursor"   -> batch.cursor.value.parseJson,
     "rows"     -> JsArray(batch.rows.map(_.parseJson)))
   def emit(kind: String, fields: (String, JsValue)*): Unit = synchronized {
-    println("WINDOW " + JsObject(fields.toMap ++ Map("kind" -> JsString(kind), "at" -> JsString(java.time.Instant.now().toString))).compactPrint)
+    println(
+      "WINDOW " + JsObject(
+        fields.toMap ++ Map("kind" -> JsString(kind), "at" -> JsString(java.time.Instant.now().toString))).compactPrint)
     System.out.flush()
   }
   def write(directory: Path, name: String, value: JsValue): Unit = {
@@ -216,6 +231,8 @@ private[cdc] object CdcJournalWindowSupport extends DefaultJsonProtocol {
       require(process.waitFor(30, TimeUnit.SECONDS), s"child failed to exit; see $log")
       drain.join(5000); process.exitValue()
     }
-    def kill(): Unit = { if (process.isAlive) { process.destroyForcibly(); process.waitFor(20, TimeUnit.SECONDS) }; drain.join(5000) }
+    def kill(): Unit = {
+      if (process.isAlive) { process.destroyForcibly(); process.waitFor(20, TimeUnit.SECONDS) }; drain.join(5000)
+    }
   }
 }

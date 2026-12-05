@@ -2,7 +2,13 @@ package cn.xuyinyin.magic.cdc.platform
 
 import cn.xuyinyin.magic.cdc.bootstrap._
 import cn.xuyinyin.magic.cdc.model.{BatchCheckpoint, Committed}
-import cn.xuyinyin.magic.cdc.stream.{BootstrapJournalTableGraph, TableCdcGraph, TableCdcGraphRuntime, TableGraphSettings, TableGraphSink}
+import cn.xuyinyin.magic.cdc.stream.{
+  BootstrapJournalTableGraph,
+  TableCdcGraph,
+  TableCdcGraphRuntime,
+  TableGraphSettings,
+  TableGraphSink
+}
 import cn.xuyinyin.magic.cdc.capture._
 import org.apache.pekko.actor.typed.{ActorRef, ActorSystem}
 import org.apache.pekko.stream.SystemMaterializer
@@ -11,24 +17,27 @@ import spray.json._
 import java.util.UUID
 import scala.concurrent.ExecutionContext
 
-private[cdc] final case class CdcCaptureHandle(settings: CdcCaptureSettings, store: MySQLCaptureStore, reader: SharedMySQLCapture)
+final private[cdc] case class CdcCaptureHandle(
+    settings: CdcCaptureSettings,
+    store: MySQLCaptureStore,
+    reader: SharedMySQLCapture)
 
-private[cdc] final case class CdcTableSession(
+final private[cdc] case class CdcTableSession(
     graph: TableCdcGraphRuntime,
     journal: ActorRef[BootstrapJournal.Command],
     target: BootstrapTarget)
 
 /** Builds one table's Journal, snapshot runner and materialized tail graph. */
-private[cdc] final class CdcTableSessionFactory(
+final private[cdc] class CdcTableSessionFactory(
     system: ActorSystem[_],
     jdbc: CdcJdbcConnections,
     admission: BootstrapAdmission,
     graphBlockingEc: ExecutionContext,
     observe: (String, JsObject) => Unit) {
 
-  private implicit val actorEc: ExecutionContext                         = system.executionContext
-  private implicit val scheduler: org.apache.pekko.actor.typed.Scheduler = system.scheduler
-  private val verifierCache                                              = new java.util.concurrent.ConcurrentHashMap[String, BootstrapJournalProgressVerifier]()
+  implicit private val actorEc: ExecutionContext                         = system.executionContext
+  implicit private val scheduler: org.apache.pekko.actor.typed.Scheduler = system.scheduler
+  private val verifierCache = new java.util.concurrent.ConcurrentHashMap[String, BootstrapJournalProgressVerifier]()
 
   def create(
       task: CdcTaskRequest,
@@ -37,8 +46,10 @@ private[cdc] final class CdcTableSessionFactory(
       stopJournal: ActorRef[BootstrapJournal.Command] => Unit,
       extraObserve: (String, JsObject) => Unit = (_, _) => (),
       onGraphClosed: () => Unit = () => ()): CdcTableSession = {
-    val codec   = new BootstrapRowCodec(capture.store.schema(task.table).getOrElse(throw new CdcPlatformException("SCHEMA_NOT_READY")).definition)
-    val journal = system.systemActorOf(BootstrapJournal(task.captureId + "-" + id), "cdc-journal-" + UUID.randomUUID().toString)
+    val codec = new BootstrapRowCodec(
+      capture.store.schema(task.table).getOrElse(throw new CdcPlatformException("SCHEMA_NOT_READY")).definition)
+    val journal =
+      system.systemActorOf(BootstrapJournal(task.captureId + "-" + id), "cdc-journal-" + UUID.randomUUID().toString)
 
     try {
       val access = new BootstrapJournalAccess(journal)
@@ -56,12 +67,14 @@ private[cdc] final class CdcTableSessionFactory(
         capture.settings.bootstrapLimits.windowRows,
         capture.settings.bootstrapLimits.windowBytes,
         onEvent)
-      val sink             = new BootstrapReplaySink(_ => jdbc.state(capture.settings)).bind(CdcTargetConfig.forTarget(capture.settings, task.targetTable))
+      val sink = new BootstrapReplaySink(_ => jdbc.state(capture.settings))
+        .bind(CdcTargetConfig.forTarget(capture.settings, task.targetTable))
       val progressVerifier = createProgressVerifier(capture)
       val isCluster =
         system.settings.config.hasPath("pekko.actor.provider") &&
           system.settings.config.getString("pekko.actor.provider") == "cluster"
-      val distExecutor: Option[(Long, Vector[ChunkRange], () => Boolean) => Option[(Vector[ChunkSealResult], Set[String])]] =
+      val distExecutor
+          : Option[(Long, Vector[ChunkRange], () => Boolean) => Option[(Vector[ChunkSealResult], Set[String])]] =
         if (!isCluster || !capture.settings.bootstrapLimits.fastSnapshot) None
         else
           Some { (rev, ranges, canceled) =>
@@ -95,19 +108,36 @@ private[cdc] final class CdcTableSessionFactory(
         distExecutor)(ExecutionContext.parasitic)
       val consumerId = CaptureConsumerIdentity.bootstrap(capture.store.captureId, id, task.generation)
       val graphSink = new TableGraphSink {
-        override def commit(subscriptionId: String, executionId: String, batch: CdcCapturedBatch)(implicit ec: ExecutionContext) =
-          sink.commitBatch(subscriptionId, executionId, batch, _ => ())(ec).map { _ =>
-            val cursor = cn.xuyinyin.magic.cdc.model.SourceCursor(batch.cursor.kind, batch.cursor.value, batch.cursor.upperBound)
-            Committed(BatchCheckpoint(batch.sourceNodeId, batch.partitionId, batch.batchSequence, batch.batchId, cursor, batch.rows.size, batch.rows.size))
-          }(ExecutionContext.parasitic)
+        override def commit(
+            subscriptionId: String,
+            executionId: String,
+            batch: CdcCapturedBatch
+          )(implicit ec: ExecutionContext) =
+          sink
+            .commitBatch(subscriptionId, executionId, batch, _ => ())(ec)
+            .map { _ =>
+              val cursor =
+                cn.xuyinyin.magic.cdc.model.SourceCursor(batch.cursor.kind, batch.cursor.value, batch.cursor.upperBound)
+              Committed(
+                BatchCheckpoint(
+                  batch.sourceNodeId,
+                  batch.partitionId,
+                  batch.batchSequence,
+                  batch.batchId,
+                  cursor,
+                  batch.rows.size,
+                  batch.rows.size))
+            }(ExecutionContext.parasitic)
       }
       val graphJournal = new BootstrapJournalTableGraph(
         access,
-        receipt => progressVerifier.foreach { verifier =>
-          capture.store.projectBootstrapVerified(consumerId, id, task.generation, runner.state.definition, receipt, verifier)
-        })
+        receipt =>
+          progressVerifier.foreach { verifier =>
+            capture.store
+              .projectBootstrapVerified(consumerId, id, task.generation, runner.state.definition, receipt, verifier)
+          })
       implicit val materializer: org.apache.pekko.stream.Materializer = SystemMaterializer(system).materializer
-      val currentState = runner.state
+      val currentState                                                = runner.state
       val activeExecId = if (currentState.executionId.nonEmpty) currentState.executionId else id
       // V4-5: Wire OnlineDdlTableGraphEvolver into production streaming graph so lossless ADD COLUMN / type widening
       // evolves target DDL online and updates `pekko_bootstrap_targets.schema_id` with zero downtime!
@@ -142,7 +172,8 @@ private[cdc] final class CdcTableSessionFactory(
               "toSchema"   -> JsString(to.schemaId),
               "ddls"       -> JsArray(audit.ddlStatements.map(JsString(_)))))
         },
-        resolveSchemaById = sid => scala.util.Try(CdcTableSchema.parse(capture.store.schemaVersion(task.table, sid).definition)).toOption)
+        resolveSchemaById = sid =>
+          scala.util.Try(CdcTableSchema.parse(capture.store.schemaVersion(task.table, sid).definition)).toOption)
 
       val graph = new TableCdcGraph(
         capture.reader,
@@ -165,8 +196,9 @@ private[cdc] final class CdcTableSessionFactory(
         })
       CdcTableSession(TableCdcGraphRuntime.fromSnapshot(runner, Some(graph)), journal, target)
     } catch {
-      case e: Throwable => stopJournal(journal)
-      throw e
+      case e: Throwable =>
+        stopJournal(journal)
+        throw e
     }
   }
 

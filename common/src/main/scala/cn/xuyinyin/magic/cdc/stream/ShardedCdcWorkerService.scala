@@ -31,11 +31,11 @@ final class ShardedCdcWorkerService(
     settings: CdcPlatformSettings)
     extends CdcTaskService {
 
-  private val logger                              = Logger(getClass)
-  private implicit val ec: ExecutionContext       = system.executionContext
-  private implicit val askTimeout: Timeout        = Timeout(15.seconds)
-  private val activeLocalEntities                 = new AtomicInteger(0)
-  @volatile private var stopping                  = false
+  private val logger                        = Logger(getClass)
+  implicit private val ec: ExecutionContext = system.executionContext
+  implicit private val askTimeout: Timeout  = Timeout(15.seconds)
+  private val activeLocalEntities           = new AtomicInteger(0)
+  @volatile private var stopping            = false
 
   // Initialize shared-log capture readers (captureEnabled = false on worker role)
   store.initialize()
@@ -83,7 +83,7 @@ final class ShardedCdcWorkerService(
           record.definition,
           taskId,
           onPhaseDetail = (phase, failureCode, failureDetail) => {
-            val health = if (phase == "STREAMING") "HEALTHY" else if (phase == "PAUSED") "PAUSED" else "VERIFYING"
+            val health     = if (phase == "STREAMING") "HEALTHY" else if (phase == "PAUSED") "PAUSED" else "VERIFYING"
             val resetRetry = if (phase == "STREAMING") Some(0) else None
             store.updatePhase(taskId, phase, health, failureCode, System.currentTimeMillis(), failureDetail, resetRetry)
           })
@@ -98,14 +98,23 @@ final class ShardedCdcWorkerService(
         store.get(taskId).foreach { v =>
           if (v.phase == "PAUSED") {
             val resumePhase = if (v.initializationEvidence.nonEmpty) "STREAMING" else "QUEUED"
-            store.updatePhase(taskId, resumePhase, "RETRYING", Some(code), System.currentTimeMillis(), Some(detail), Some(attempt))
+            store.updatePhase(
+              taskId,
+              resumePhase,
+              "RETRYING",
+              Some(code),
+              System.currentTimeMillis(),
+              Some(detail),
+              Some(attempt))
           }
         }
       } catch { case NonFatal(e) => logger.debug("Failed to record retry for taskId={}: {}", taskId, e.getMessage) }
     },
     onPermanentPause = (taskId, code, detail) => {
       try store.updatePhase(taskId, "PAUSED", "PAUSED", Some(code), System.currentTimeMillis(), Some(detail))
-      catch { case NonFatal(e) => logger.debug("Failed to record permanent pause for taskId={}: {}", taskId, e.getMessage) }
+      catch {
+        case NonFatal(e) => logger.debug("Failed to record permanent pause for taskId={}: {}", taskId, e.getMessage)
+      }
     })
 
   // ClusterSingleton reconciler: routes RUNNING non-PAUSED tasks into Cluster Sharding
@@ -130,14 +139,21 @@ final class ShardedCdcWorkerService(
                   if (task.phase == "STREAMING") replyTo => TableActor.StartRecovered(replyTo)
                   else replyTo => TableActor.Start(replyTo)
                 ref.ask[TableActor.Reply](cmd).onComplete { res =>
-                  logger.info("Sharded TableActor reconcile taskId={} table={} phase={} result={}", task.taskId.take(12), task.table, task.phase, res)
+                  logger.info(
+                    "Sharded TableActor reconcile taskId={} table={} phase={} result={}",
+                    task.taskId.take(12),
+                    task.table,
+                    task.phase,
+                    res)
                 }
                 routed += 1
               }
             after = page.nextAfter
             if (after.isEmpty) done = true
           }
-          ctx.log.info("ShardedTaskActivator reconciled active RUNNING tasks routed={} across Pekko Cluster Sharding", routed)
+          ctx.log.info(
+            "ShardedTaskActivator reconciled active RUNNING tasks routed={} across Pekko Cluster Sharding",
+            routed)
         } catch {
           case NonFatal(e) =>
             ctx.log.warn("ShardedTaskActivator reconcile failed (will retry in 30s): {}", e.getMessage)

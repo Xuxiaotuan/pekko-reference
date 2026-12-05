@@ -1,50 +1,36 @@
 package cn.xuyinyin.magic.cdc.stream
 
-import cn.xuyinyin.magic.cdc.bootstrap.{BootstrapProgress, BootstrapStepResult}
+import cn.xuyinyin.magic.cdc.bootstrap.{BootstrapProgress, BootstrapStepResult, TableGraphLifecycle}
 import java.util.concurrent.atomic.AtomicReference
 import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.concurrent.duration._
 
-/**
- * Canonical per-table execution seam.
- *
- * BootstrapRunner remains the bounded LOW/HIGH/F state machine. After the
- * Journal enters STREAMING, the materialized TableCdcGraph owns the tail
- * source, target commit, Journal update and L projection behind this seam.
- */
-trait TableGraphLifecycle {
-  def state: BootstrapProgress
-
-  def step(stop: () => Boolean, continuation: Option[BootstrapProgress]): BootstrapStepResult
-
-  def run(stop: () => Boolean): Unit
-}
-
 /** Explicit execution mode replacing the dual-Option (lifecycle, graph) representation. */
-private sealed trait TableGraphMode
+sealed private trait TableGraphMode
 private object TableGraphMode {
-  final case class SnapshotOnly(lifecycle: TableGraphLifecycle)                            extends TableGraphMode
+  final case class SnapshotOnly(lifecycle: TableGraphLifecycle) extends TableGraphMode
 
-  final case class SnapshotWithTail(lifecycle: TableGraphLifecycle, graph: TableCdcGraph)  extends TableGraphMode
+  final case class SnapshotWithTail(lifecycle: TableGraphLifecycle, graph: TableCdcGraph) extends TableGraphMode
 
-  final case class GraphOnly(graph: TableCdcGraph)                                         extends TableGraphMode
+  final case class GraphOnly(graph: TableCdcGraph) extends TableGraphMode
 }
 
 /** Owns the lifecycle decision and the optional materialized stream. */
-private final class TableGraphController(mode: TableGraphMode) {
+final private class TableGraphController(mode: TableGraphMode) {
 
   private val materialized = new AtomicReference[Option[TableGraphMaterialized]](None)
 
   private def requireLifecycle: TableGraphLifecycle = mode match {
     case TableGraphMode.SnapshotOnly(lifecycle)        => lifecycle
     case TableGraphMode.SnapshotWithTail(lifecycle, _) => lifecycle
-    case TableGraphMode.GraphOnly(_)                   => throw new IllegalStateException("table graph lifecycle is unavailable")
+    case TableGraphMode.GraphOnly(_) => throw new IllegalStateException("table graph lifecycle is unavailable")
   }
 
   private def requireGraph: TableCdcGraph = mode match {
     case TableGraphMode.SnapshotWithTail(_, graph) => graph
     case TableGraphMode.GraphOnly(graph)           => graph
-    case TableGraphMode.SnapshotOnly(_)            => throw new IllegalStateException("materialized table graph is unavailable for bootstrap runtime")
+    case TableGraphMode.SnapshotOnly(_) =>
+      throw new IllegalStateException("materialized table graph is unavailable for bootstrap runtime")
   }
 
   def tailGraph: Option[TableCdcGraph] = mode match {
@@ -56,7 +42,7 @@ private final class TableGraphController(mode: TableGraphMode) {
   def state: BootstrapProgress = mode match {
     case TableGraphMode.SnapshotOnly(lifecycle)        => lifecycle.state
     case TableGraphMode.SnapshotWithTail(lifecycle, _) => lifecycle.state
-    case TableGraphMode.GraphOnly(_)                   => throw new IllegalStateException("table graph state is unavailable")
+    case TableGraphMode.GraphOnly(_) => throw new IllegalStateException("table graph state is unavailable")
   }
 
   def step(stop: () => Boolean, continuation: Option[BootstrapProgress]): BootstrapStepResult = {
@@ -91,7 +77,8 @@ private final class TableGraphController(mode: TableGraphMode) {
   private def runStreamingStep(
       activeLifecycle: TableGraphLifecycle,
       graph: TableCdcGraph,
-      stop: () => Boolean)(implicit ec: ExecutionContext): BootstrapStepResult = {
+      stop: () => Boolean
+    )(implicit ec: ExecutionContext): BootstrapStepResult = {
     if (stop()) stopMaterialized()
     else if (materialized.get().exists(_.failure().nonEmpty)) {
       val failure = materialized.getAndSet(None).flatMap(_.failure()).get
@@ -117,12 +104,14 @@ final class TableCdcGraphRuntime private (controller: TableGraphController) {
 
   /** True while the streaming graph owns the live tail and Journal handoff. */
   def materializedActive: Boolean = controller.materializedActive
+
   /** Stop the tail graph before cancellation, GC sealing, or owner release. */
   def stopMaterialized(): Unit = controller.stopMaterialized()
 
   def materialize(): TableGraphMaterialized = controller.materialize()
 
-  def materializeRecovered()(implicit ec: ExecutionContext): Future[TableGraphMaterialized] = controller.materializeRecovered()
+  def materializeRecovered()(implicit ec: ExecutionContext): Future[TableGraphMaterialized] =
+    controller.materializeRecovered()
 }
 
 object TableCdcGraphRuntime {

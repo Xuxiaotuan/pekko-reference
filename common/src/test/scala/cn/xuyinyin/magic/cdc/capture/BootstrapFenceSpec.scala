@@ -1,7 +1,5 @@
 package cn.xuyinyin.magic.cdc.capture
 
-import cn.xuyinyin.magic.cdc.model._
-
 import cn.xuyinyin.magic.cdc.capture._
 import cn.xuyinyin.magic.tags.ExternalIntegration
 import java.sql.DriverManager
@@ -13,7 +11,11 @@ class BootstrapFenceSpec extends AnyWordSpec with Matchers {
     "require durable original prefix coverage and retain immutable marker meaning" taggedAs ExternalIntegration in {
       if (!sys.env.get("RUN_SHARED_CAPTURE_MATRIX").contains("1")) cancel("dedicated MySQL required")
       val store = new MySQLCaptureStore(
-        () => DriverManager.getConnection(sys.env("CAPTURE_STATE_URL"), sys.env("CDC_WINDOW_MYSQL_USER"), sys.env("CDC_WINDOW_MYSQL_PASSWORD")),
+        () =>
+          DriverManager.getConnection(
+            sys.env("CAPTURE_STATE_URL"),
+            sys.env("CDC_WINDOW_MYSQL_USER"),
+            sys.env("CDC_WINDOW_MYSQL_PASSWORD")),
         "fence_" + System.nanoTime(),
         "lineage",
         1000000)

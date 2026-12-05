@@ -17,7 +17,10 @@ private[persistence] object JournalEventProof {
     val id = c.createStatement(); id.setQueryTimeout(5)
     try {
       val r = id.executeQuery("SELECT @@server_uuid,DATABASE()")
-      try require(r.next() && r.getString(1) == uuid && r.getString(2) == database && !r.next(), "CDC Journal database changed")
+      try
+        require(
+          r.next() && r.getString(1) == uuid && r.getString(2) == database && !r.next(),
+          "CDC Journal database changed")
       finally r.close()
     } finally id.close()
     val q = c.prepareStatement(

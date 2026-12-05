@@ -48,9 +48,16 @@ object ExecutionFailure {
   def sanitizeDetail(error: Throwable): String = {
     val raw = Option(error)
       .map { e =>
-        val root = Iterator.iterate(Option(e))(_.flatMap(x => Option(x.getCause))).take(16).takeWhile(_.nonEmpty).flatten.toVector.lastOption.getOrElse(e)
-        val cls  = root.getClass.getSimpleName
-        val msg  = Option(root.getMessage).orElse(Option(e.getMessage)).getOrElse(cls)
+        val root = Iterator
+          .iterate(Option(e))(_.flatMap(x => Option(x.getCause)))
+          .take(16)
+          .takeWhile(_.nonEmpty)
+          .flatten
+          .toVector
+          .lastOption
+          .getOrElse(e)
+        val cls = root.getClass.getSimpleName
+        val msg = Option(root.getMessage).orElse(Option(e.getMessage)).getOrElse(cls)
         s"$cls: $msg"
       }
       .getOrElse("unknown")
@@ -66,13 +73,11 @@ object ExecutionFailure {
     else if (isTransientMessage(message)) Transient
     else if (message.contains("target already belongs to another initialization")) TargetConflict
     else if (message.contains("SUBSCRIPTION_LOG_QUOTA_EXCEEDED")) QuotaExceeded
-    else if (
-      message.contains("schema") ||
+    else if (message.contains("schema") ||
       message.contains("DDL") ||
       message.contains("bootstrap key") ||
       message.contains("bootstrap columns") ||
-      message.contains("SCHEMA_EVOLUTION_REJECTED")
-    ) SchemaIncompatible
+      message.contains("SCHEMA_EVOLUTION_REJECTED")) SchemaIncompatible
     else Unclassified
 
   def from(error: Throwable, stage: String): ExecutionFailure = {
@@ -83,19 +88,21 @@ object ExecutionFailure {
       .flatten
       .toVector
     val summary = sanitizeDetail(error)
-    chain.collectFirst { case e: CdcExecutionException =>
-      if (e.failure.detail.nonEmpty) e.failure else e.failure.copy(detail = Some(summary))
-    }.getOrElse {
-      val sqlTransient = chain.collect { case s: SQLException => s }.exists { s =>
-        Option(s.getSQLState).exists(v => v.startsWith("08") || v.startsWith("40")) ||
-        Set(1040, 1158, 1159, 1160, 1161, 1205, 1213).contains(s.getErrorCode)
+    chain
+      .collectFirst { case e: CdcExecutionException =>
+        if (e.failure.detail.nonEmpty) e.failure else e.failure.copy(detail = Some(summary))
       }
-      val msgCombined = chain.flatMap(e => Option(e.getMessage)).mkString(" | ")
-      val code =
-        if (sqlTransient) Transient
-        else classifyMessage(msgCombined + " | " + summary)
-      ExecutionFailure(code, stage, detail = Some(summary))
-    }
+      .getOrElse {
+        val sqlTransient = chain.collect { case s: SQLException => s }.exists { s =>
+          Option(s.getSQLState).exists(v => v.startsWith("08") || v.startsWith("40")) ||
+          Set(1040, 1158, 1159, 1160, 1161, 1205, 1213).contains(s.getErrorCode)
+        }
+        val msgCombined = chain.flatMap(e => Option(e.getMessage)).mkString(" | ")
+        val code =
+          if (sqlTransient) Transient
+          else classifyMessage(msgCombined + " | " + summary)
+        ExecutionFailure(code, stage, detail = Some(summary))
+      }
   }
 }
 

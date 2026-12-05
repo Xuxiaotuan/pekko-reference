@@ -1,5 +1,6 @@
 package cn.xuyinyin.magic.cdc.capture
 
+import cn.xuyinyin.magic.cdc.model.JsonFields._
 import cn.xuyinyin.magic.cdc.model.{MySQLCdcEnvelope, MySQLCdcGroup}
 import spray.json._
 
@@ -15,18 +16,17 @@ final case class CapturePoint(file: String, position: Long, row: Int) {
     f > 0 || (f == 0 && (position > other.position || (position == other.position && row > other.row)))
   }
 
-  def json: String = MySQLCdcGroup.canonical(JsObject("file" -> JsString(file), "position" -> JsNumber(position), "row" -> JsNumber(row)))
+  def json: String = MySQLCdcGroup.canonical(
+    JsObject("file" -> JsString(file), "position" -> JsNumber(position), "row" -> JsNumber(row)))
 }
 object CapturePoint {
   def parse(s: String): CapturePoint = {
-    val f = s.parseJson.asJsObject.fields
-    CapturePoint(
-      f("file").asInstanceOf[JsString].value,
-      f("position").asInstanceOf[JsNumber].value.toLongExact,
-      f("row").asInstanceOf[JsNumber].value.toIntExact)
+    val obj = s.parseJson.asJsObject
+    CapturePoint(obj.str("file"), obj.long("position"), obj.int("row"))
   }
 
-  def from(e: MySQLCdcEnvelope): CapturePoint = CapturePoint(e.source.file.get, e.source.position.get, e.source.row.get)
+  def from(e: MySQLCdcEnvelope): CapturePoint =
+    CapturePoint(e.source.file.get, e.source.position.get, e.source.row.get)
 }
 final case class CaptureSubscription(
     requestId: String,
@@ -54,24 +54,3 @@ final case class CaptureFence(
     sequence: Option[Long],
     covered: Boolean,
     obsolete: Boolean = false)
-
-/**
- * In-memory fast-path push message sent from Capture to the sharded TableActor over Pekko Cluster.
- * `prevSubscriptionSeq` forms a per-subscription causal link so Workers detect any gap across
- * interleaved tables/ACKs and transparently fall back to durable `pekko_capture_log`.
- */
-final case class PushedCaptureGroup(
-    subscriptionId: String,
-    table: String,
-    schemaId: String,
-    sequence: Long,
-    prevSubscriptionSeq: Long,
-    payload: String,
-    prebound: Boolean = false)
-    extends cn.xuyinyin.magic.cdc.model.CborSerializable
-
-/** Phase 6: Binary Deflate-compressed batch envelope sent from Capture to TableActor over Artery TCP. */
-final case class CompressedPushBatch(
-    subscriptionId: String,
-    compressedBytes: Array[Byte])
-    extends cn.xuyinyin.magic.cdc.model.CborSerializable

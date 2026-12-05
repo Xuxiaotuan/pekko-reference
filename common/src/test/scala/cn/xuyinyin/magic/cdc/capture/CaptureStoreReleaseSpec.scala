@@ -1,8 +1,5 @@
 package cn.xuyinyin.magic.cdc.capture
 
-import cn.xuyinyin.magic.cdc.capture._
-import cn.xuyinyin.magic.cdc.model._
-
 import cn.xuyinyin.magic.cdc.capture.MySQLCaptureStore
 import cn.xuyinyin.magic.testkit.STSpec
 import cn.xuyinyin.magic.cdc.model.{CdcExecutionException, ExecutionFailure}
@@ -18,7 +15,9 @@ class CaptureStoreReleaseSpec extends STSpec {
     try {
       if (withTable) {
         val q = setup.createStatement()
-        try q.execute("CREATE TABLE pekko_capture_schemas(capture_id VARCHAR, table_name VARCHAR, schema_id VARCHAR, definition CLOB)")
+        try
+          q.execute(
+            "CREATE TABLE pekko_capture_schemas(capture_id VARCHAR, table_name VARCHAR, schema_id VARCHAR, definition CLOB)")
         finally q.close()
       }
     } finally setup.close()

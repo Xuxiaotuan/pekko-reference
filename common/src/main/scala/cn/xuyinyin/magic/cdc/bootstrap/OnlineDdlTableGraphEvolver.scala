@@ -20,7 +20,10 @@ trait TableGraphSchemaEvolver {
 
 object TableGraphSchemaEvolver {
   val NoOp: TableGraphSchemaEvolver = new TableGraphSchemaEvolver {
-    override def ensureSchema(subscriptionId: String, batch: CdcCapturedBatch)(implicit ec: ExecutionContext): Future[Done] =
+    override def ensureSchema(
+        subscriptionId: String,
+        batch: CdcCapturedBatch
+      )(implicit ec: ExecutionContext): Future[Done] =
       Future.successful(Done)
   }
 }
@@ -48,7 +51,10 @@ final class OnlineDdlTableGraphEvolver(
 
   def currentSchema: CdcTableSchema = activeSchema.get()
 
-  override def ensureSchema(subscriptionId: String, batch: CdcCapturedBatch)(implicit ec: ExecutionContext): Future[Done] = Future {
+  override def ensureSchema(
+      subscriptionId: String,
+      batch: CdcCapturedBatch
+    )(implicit ec: ExecutionContext): Future[Done] = Future {
     val batchSchemaOpt = scala.util
       .Try(
         batch.cursor.upperBound.parseJson.asJsObject.fields

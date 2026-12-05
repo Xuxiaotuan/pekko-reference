@@ -1,8 +1,5 @@
 package cn.xuyinyin.magic.cdc.capture
 
-import cn.xuyinyin.magic.cdc.capture._
-import cn.xuyinyin.magic.cdc.model._
-
 import cn.xuyinyin.magic.tags.ExternalIntegration
 import java.lang.reflect.{InvocationHandler, InvocationTargetException, Method, Proxy}
 import java.sql.{Connection, DriverManager}
@@ -16,8 +13,8 @@ class SourceFenceMarkerWriterMySqlSpec extends AnyWordSpec with Matchers {
     "reject stale proofs and write the marker on the locked transaction" taggedAs ExternalIntegration in {
       if (!sys.env.get("RUN_SOURCE_FENCE_WRITER").contains("1")) cancel("isolated MySQL required")
       require(sys.env.get("CDC_LAB_EXCLUSIVE_LEASE").contains("source-fence-writer"))
-      val url                = sys.env("CAPTURE_TEST_URL"); require(url.contains("pekko_test_shared_wire") && !url.contains(":3306/"))
-      val user               = sys.env("CDC_WINDOW_MYSQL_USER"); val password = sys.env("CDC_WINDOW_MYSQL_PASSWORD")
+      val url  = sys.env("CAPTURE_TEST_URL"); require(url.contains("pekko_test_shared_wire") && !url.contains(":3306/"))
+      val user = sys.env("CDC_WINDOW_MYSQL_USER"); val password = sys.env("CDC_WINDOW_MYSQL_PASSWORD")
       def open(): Connection = DriverManager.getConnection(url, user, password)
       def exec(c: Connection, sql: String): Unit = {
         val q = c.createStatement();
@@ -60,9 +57,23 @@ class SourceFenceMarkerWriterMySqlSpec extends AnyWordSpec with Matchers {
           op: String,
           table: String,
           db: String = "pekko_test_shared_wire"): Unit =
-        try { method.invoke(singleton.get, c, id, uuid, db, Long.box(epoch), token, Long.box(version), op, "SUBSCRIBE", table, "g1"); () }
-        catch { case e: InvocationTargetException => throw e.getCause }
-      val c = open(); val check = open(); val stale = open(); val id = "guard_" + UUID.randomUUID().toString.replace("-", "").take(10)
+        try {
+          method.invoke(
+            singleton.get,
+            c,
+            id,
+            uuid,
+            db,
+            Long.box(epoch),
+            token,
+            Long.box(version),
+            op,
+            "SUBSCRIBE",
+            table,
+            "g1"); ()
+        } catch { case e: InvocationTargetException => throw e.getCause }
+      val c  = open(); val check = open(); val stale = open();
+      val id = "guard_" + UUID.randomUUID().toString.replace("-", "").take(10)
       try {
         val uuid = get(c, "SELECT @@server_uuid")
         exec(
@@ -71,24 +82,32 @@ class SourceFenceMarkerWriterMySqlSpec extends AnyWordSpec with Matchers {
         exec(
           c,
           "CREATE TABLE IF NOT EXISTS pekko_capture_source_fence_v1(capture_id VARCHAR(64) PRIMARY KEY,source_uuid VARCHAR(64) NOT NULL,epoch BIGINT NOT NULL,owner_token VARCHAR(128) NOT NULL,version BIGINT NOT NULL,state VARCHAR(16) NOT NULL) ENGINE=InnoDB")
-        val q = c.prepareStatement("INSERT INTO pekko_capture_source_fence_v1 VALUES(?,?,7,'secret-test-token',13,'FENCED')")
+        val q =
+          c.prepareStatement("INSERT INTO pekko_capture_source_fence_v1 VALUES(?,?,7,'secret-test-token',13,'FENCED')")
         try { q.setString(1, id); q.setString(2, uuid); q.executeUpdate() }
         finally q.close()
         intercept[IllegalArgumentException](write(c, id, uuid, 7, "secret-test-token", 13, "auto-" + id, "orders"))
         c.setAutoCommit(false)
-        intercept[IllegalArgumentException](write(c, "missing-" + id, uuid, 7, "secret-test-token", 13, "missing-" + id, "orders")); c.rollback()
-        intercept[IllegalArgumentException](write(c, id, uuid, 7, "secret-test-token", 12, "stale-" + id, "orders")); c.rollback()
-        intercept[IllegalArgumentException](write(c, id, uuid, 8, "secret-test-token", 13, "epoch-" + id, "orders")); c.rollback()
-        intercept[IllegalArgumentException](write(c, id, uuid, 7, "wrong-token", 13, "token-" + id, "orders")); c.rollback()
-        intercept[IllegalArgumentException](write(c, id, "wrong-uuid", 7, "secret-test-token", 13, "uuid-" + id, "orders")); c.rollback()
-        intercept[IllegalArgumentException](write(c, id, uuid, 7, "secret-test-token", 13, "db-" + id, "orders", "wrong_database")); c.rollback()
+        intercept[IllegalArgumentException](
+          write(c, "missing-" + id, uuid, 7, "secret-test-token", 13, "missing-" + id, "orders")); c.rollback()
+        intercept[IllegalArgumentException](write(c, id, uuid, 7, "secret-test-token", 12, "stale-" + id, "orders"));
+        c.rollback()
+        intercept[IllegalArgumentException](write(c, id, uuid, 8, "secret-test-token", 13, "epoch-" + id, "orders"));
+        c.rollback()
+        intercept[IllegalArgumentException](write(c, id, uuid, 7, "wrong-token", 13, "token-" + id, "orders"));
+        c.rollback()
+        intercept[IllegalArgumentException](
+          write(c, id, "wrong-uuid", 7, "secret-test-token", 13, "uuid-" + id, "orders")); c.rollback()
+        intercept[IllegalArgumentException](
+          write(c, id, uuid, 7, "secret-test-token", 13, "db-" + id, "orders", "wrong_database")); c.rollback()
         get(check, s"SELECT COUNT(*) FROM pekko_capture_control WHERE operation_id LIKE '%$id'") shouldBe "0"
         stale.setAutoCommit(false)
         get(stale, s"SELECT COUNT(*) FROM pekko_capture_control WHERE operation_id='ok-$id'") shouldBe "0"
         write(c, id, uuid, 7, "secret-test-token", 13, "ok-" + id, "orders")
         get(check, s"SELECT COUNT(*) FROM pekko_capture_control WHERE operation_id='ok-$id'") shouldBe "0"
         exec(check, "SET SESSION innodb_lock_wait_timeout=1")
-        val locked = intercept[java.sql.SQLException](exec(check, s"UPDATE pekko_capture_source_fence_v1 SET version=14 WHERE capture_id='$id'"))
+        val locked = intercept[java.sql.SQLException](
+          exec(check, s"UPDATE pekko_capture_source_fence_v1 SET version=14 WHERE capture_id='$id'"))
         locked.getErrorCode shouldBe 1205
         c.commit()
         get(check, s"SELECT COUNT(*) FROM pekko_capture_control WHERE operation_id='ok-$id'") shouldBe "1"
@@ -96,9 +115,11 @@ class SourceFenceMarkerWriterMySqlSpec extends AnyWordSpec with Matchers {
         get(stale, s"SELECT COUNT(*) FROM pekko_capture_control WHERE operation_id='ok-$id'") shouldBe "0"
         write(stale, id, uuid, 7, "secret-test-token", 13, "ok-" + id, "orders")
         stale.rollback()
-        intercept[IllegalArgumentException](write(c, id, uuid, 7, "secret-test-token", 13, "ok-" + id, "other")); c.rollback()
+        intercept[IllegalArgumentException](write(c, id, uuid, 7, "secret-test-token", 13, "ok-" + id, "other"));
+        c.rollback()
         get(check, s"SELECT table_name FROM pekko_capture_control WHERE operation_id='ok-$id'") shouldBe "orders"
-        intercept[IllegalArgumentException](write(c, id, uuid, 7, "secret-test-token", 13, ("ok-" + id).toUpperCase, "orders"))
+        intercept[IllegalArgumentException](
+          write(c, id, uuid, 7, "secret-test-token", 13, ("ok-" + id).toUpperCase, "orders"))
         c.rollback()
         write(c, id, uuid, 7, "secret-test-token", 13, "rollback-" + id, "orders")
         intercept[IllegalArgumentException](write(c, id, uuid, 7, "wrong-token", 13, "bad-" + id, "orders"))
@@ -117,7 +138,8 @@ class SourceFenceMarkerWriterMySqlSpec extends AnyWordSpec with Matchers {
               }
             })
           .asInstanceOf[Connection]
-        val uncertain = intercept[IllegalArgumentException](write(wrapper, id, uuid, 7, "wrong-token", 13, "close-" + id, "orders"))
+        val uncertain =
+          intercept[IllegalArgumentException](write(wrapper, id, uuid, 7, "wrong-token", 13, "close-" + id, "orders"))
         uncertain.getSuppressed.exists(_.getMessage == "injected rollback failure") shouldBe true
         broken.isClosed shouldBe true
       } finally {

@@ -1,7 +1,6 @@
 package cn.xuyinyin.magic.cdc.capture
 
 import cn.xuyinyin.magic.cdc.capture._
-import cn.xuyinyin.magic.cdc.model._
 
 import cn.xuyinyin.magic.testkit.STSpec
 import io.debezium.engine.{DebeziumEngine, RecordChangeEvent}
@@ -22,7 +21,8 @@ class DebeziumTerminationEvidenceSpec extends STSpec {
           new DebeziumEngine[RecordChangeEvent[SourceRecord]] {
             def run(): Unit = { entered.countDown(); startRelease.await(); stop.await() }
             def close(): Unit = {
-              attempts.incrementAndGet(); if (startRelease.getCount > 0) throw new IllegalStateException("tasks are starting"); stop.countDown()
+              attempts.incrementAndGet();
+              if (startRelease.getCount > 0) throw new IllegalStateException("tasks are starting"); stop.countDown()
             }
           })
       implicit val ec: ExecutionContext = ExecutionContext.global

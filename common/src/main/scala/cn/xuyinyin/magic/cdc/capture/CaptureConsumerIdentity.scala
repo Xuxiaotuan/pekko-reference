@@ -12,6 +12,11 @@ private[magic] object CaptureConsumerIdentity {
         "subscription" -> JsString(subscription),
         "generation"   -> JsString(generation))))
 
-  def workflow(capture: String, subscription: String, node: String, execution: String): String = MySQLCdcGroup.hash(MySQLCdcGroup.canonical(
-    JsObject("capture" -> JsString(capture), "subscription" -> JsString(subscription), "node" -> JsString(node), "execution" -> JsString(execution))))
+  def workflow(capture: String, subscription: String, node: String, execution: String): String = MySQLCdcGroup.hash(
+    MySQLCdcGroup.canonical(
+      JsObject(
+        "capture"      -> JsString(capture),
+        "subscription" -> JsString(subscription),
+        "node"         -> JsString(node),
+        "execution"    -> JsString(execution))))
 }

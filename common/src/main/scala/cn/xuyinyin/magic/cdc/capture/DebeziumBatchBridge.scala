@@ -81,7 +81,8 @@ final class DebeziumBatchBridge {
           monitor.wait()
           ensureOpen()
         }
-        entry = new BatchEntry(nextDeliveryToken(), batchId, rows, cursorValue, commitHandle, new CompletableFuture[Unit]())
+        entry =
+          new BatchEntry(nextDeliveryToken(), batchId, rows, cursorValue, commitHandle, new CompletableFuture[Unit]())
         pending += entry.deliveryToken -> entry
         if (!queue.offer(Some(entry))) {
           pending -= entry.deliveryToken

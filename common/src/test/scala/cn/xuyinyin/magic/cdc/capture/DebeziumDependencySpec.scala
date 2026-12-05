@@ -1,7 +1,6 @@
 package cn.xuyinyin.magic.cdc.capture
 
 import cn.xuyinyin.magic.cdc.capture._
-import cn.xuyinyin.magic.cdc.model._
 
 import cn.xuyinyin.magic.testkit.STSpec
 
@@ -14,9 +13,13 @@ class DebeziumDependencySpec extends STSpec {
       val access = new RealDebeziumEngineAccess(
         new java.util.Properties(),
         (_, callback) =>
-          new io.debezium.engine.DebeziumEngine[io.debezium.engine.RecordChangeEvent[org.apache.kafka.connect.source.SourceRecord]] {
+          new io.debezium.engine.DebeziumEngine[
+            io.debezium.engine.RecordChangeEvent[org.apache.kafka.connect.source.SourceRecord]] {
             def run(): Unit =
-              callback.handle(false, "secret", new IllegalStateException("secret", new java.sql.SQLRecoverableException("secret", "08S01")))
+              callback.handle(
+                false,
+                "secret",
+                new IllegalStateException("secret", new java.sql.SQLRecoverableException("secret", "08S01")))
             def close(): Unit = ()
           })
       val result = access.start(new DebeziumBatchConsumer {

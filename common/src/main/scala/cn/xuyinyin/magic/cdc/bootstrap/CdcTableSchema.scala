@@ -31,38 +31,46 @@ object CdcTableSchema {
   def parse(schemaJson: String): CdcTableSchema = {
     val root   = schemaJson.parseJson.asJsObject
     val fields = root.fields
-    val columns = fields("columns").asInstanceOf[JsArray].elements.map { elem =>
-      val f = elem.asJsObject.fields
-      def optInt(key: String): Option[Int] = f.get(key).flatMap {
-        case JsNull      => None
-        case JsNumber(v) => Some(v.toIntExact)
-        case JsString(s) => Some(s.toInt)
-        case other       => throw new IllegalArgumentException(s"invalid numeric schema field $key: $other")
+    val columns = fields("columns")
+      .asInstanceOf[JsArray]
+      .elements
+      .map { elem =>
+        val f = elem.asJsObject.fields
+        def optInt(key: String): Option[Int] = f.get(key).flatMap {
+          case JsNull      => None
+          case JsNumber(v) => Some(v.toIntExact)
+          case JsString(s) => Some(s.toInt)
+          case other       => throw new IllegalArgumentException(s"invalid numeric schema field $key: $other")
+        }
+        def optStr(key: String): Option[String] = f.get(key).flatMap {
+          case JsNull      => None
+          case JsString(s) => Some(s)
+          case other       => Some(other.compactPrint)
+        }
+        CdcColumnSpec(
+          name = f("name").asInstanceOf[JsString].value,
+          jdbcType = f("jdbcType").asInstanceOf[JsNumber].value.toInt,
+          typeName = optStr("typeName").getOrElse(""),
+          optional = f.get("optional").forall {
+            case JsBoolean(b) => b
+            case _            => true
+          },
+          length = optInt("length"),
+          scale = optInt("scale"),
+          charsetName = optStr("charsetName"),
+          defaultValue = optStr("defaultValue"),
+          generated = f.get("generated").contains(JsBoolean(true)))
       }
-      def optStr(key: String): Option[String] = f.get(key).flatMap {
-        case JsNull      => None
-        case JsString(s) => Some(s)
-        case other       => Some(other.compactPrint)
-      }
-      CdcColumnSpec(
-        name = f("name").asInstanceOf[JsString].value,
-        jdbcType = f("jdbcType").asInstanceOf[JsNumber].value.toInt,
-        typeName = optStr("typeName").getOrElse(""),
-        optional = f.get("optional").forall {
-          case JsBoolean(b) => b
-          case _            => true
-        },
-        length = optInt("length"),
-        scale = optInt("scale"),
-        charsetName = optStr("charsetName"),
-        defaultValue = optStr("defaultValue"),
-        generated = f.get("generated").contains(JsBoolean(true)))
-    }.toVector
+      .toVector
 
-    val pk = fields("primaryKeyColumnNames").asInstanceOf[JsArray].elements.map {
-      case JsString(s) => s
-      case other       => throw new IllegalArgumentException(s"invalid primary key column: $other")
-    }.toVector
+    val pk = fields("primaryKeyColumnNames")
+      .asInstanceOf[JsArray]
+      .elements
+      .map {
+        case JsString(s) => s
+        case other       => throw new IllegalArgumentException(s"invalid primary key column: $other")
+      }
+      .toVector
 
     val schemaId = MySQLCdcGroup.hash(MySQLCdcGroup.canonical(root))
     CdcTableSchema(columns, pk, schemaId)
@@ -91,6 +99,6 @@ object CdcTableSchema {
       else "TIMESTAMP"
     case Types.BOOLEAN => "BOOLEAN"
     case Types.BIT     => if (mysqlDialect) "BIT(1)" else "BOOLEAN"
-    case other         => throw new IllegalArgumentException(s"unsupported JDBC type for online DDL: $other (${col.typeName})")
+    case other => throw new IllegalArgumentException(s"unsupported JDBC type for online DDL: $other (${col.typeName})")
   }
 }

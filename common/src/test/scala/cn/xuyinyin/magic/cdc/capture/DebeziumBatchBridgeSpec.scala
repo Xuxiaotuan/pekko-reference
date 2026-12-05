@@ -1,12 +1,19 @@
 package cn.xuyinyin.magic.cdc.capture
 
 import cn.xuyinyin.magic.cdc.capture._
-import cn.xuyinyin.magic.cdc.model._
 
 import cn.xuyinyin.magic.testkit.STSpec
 
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
-import java.util.concurrent.{Callable, ConcurrentLinkedQueue, ExecutionException, Executors, ExecutorService, Future, TimeUnit}
+import java.util.concurrent.{
+  Callable,
+  ConcurrentLinkedQueue,
+  ExecutionException,
+  Executors,
+  ExecutorService,
+  Future,
+  TimeUnit
+}
 import scala.jdk.CollectionConverters._
 
 class DebeziumBatchBridgeSpec extends STSpec {
@@ -361,7 +368,8 @@ class DebeziumBatchBridgeSpec extends STSpec {
         intercept[IllegalStateException](bridge.take())
         intercept[IllegalStateException](bridge.publish("later", Vector.empty, "later", new CountingHandle))
         intercept[IllegalStateException](bridge.acknowledge(batch.deliveryToken, s"ack-$attempt"))
-        intercept[IllegalStateException](bridge.fail(batch.deliveryToken, s"ack-$attempt", new RuntimeException("later")))
+        intercept[IllegalStateException](
+          bridge.fail(batch.deliveryToken, s"ack-$attempt", new RuntimeException("later")))
       }
     }
   }

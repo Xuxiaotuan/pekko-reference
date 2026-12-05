@@ -1,8 +1,5 @@
 package cn.xuyinyin.magic.cdc.capture
 
-import cn.xuyinyin.magic.cdc.capture._
-import cn.xuyinyin.magic.cdc.model._
-
 import cn.xuyinyin.magic.tags.ExternalIntegration
 import java.nio.file.{Files, Path}
 import java.sql.{Connection, DriverManager, SQLException}
@@ -36,7 +33,8 @@ class VersionLockProbeSpec extends AnyWordSpec with Matchers {
       }
       val suffix   = UUID.randomUUID().toString.replace("-", "").take(10); val versions = "version_lock_" + suffix;
       val controls = "controls_lock_" + suffix; val permits                             = "permit_lock_" + suffix
-      val admin = open(sourceUrl); val old = open(sourceUrl); val guard = open(sourceUrl); val other = open(sourceUrl); val state = open(stateUrl)
+      val admin = open(sourceUrl); val old = open(sourceUrl); val guard = open(sourceUrl); val other = open(sourceUrl);
+      val state = open(stateUrl)
       try {
         executeSetup(admin, versions, controls, suffix)
         exec(state, s"CREATE TABLE $permits(id INT PRIMARY KEY,version BIGINT NOT NULL) ENGINE=InnoDB")
@@ -68,7 +66,8 @@ class VersionLockProbeSpec extends AnyWordSpec with Matchers {
           "newWriterLockTimeout"    -> JsNumber(blockedNew.getErrorCode),
           "testStateRowVersion"     -> JsString(persisted),
           "versionAfterLockRelease" -> JsString(afterRelease),
-          "scope" -> JsString("MySQL source row lock and test-only state row; no guardian, Journal, actual D, production permit, Sink or restart"))
+          "scope" -> JsString(
+            "MySQL source row lock and test-only state row; no guardian, Journal, actual D, production permit, Sink or restart"))
         Files.writeString(output.resolve("result.json"), evidence.prettyPrint)
       } finally { old.close(); guard.close(); other.close(); state.close(); admin.close() }
     }
@@ -82,6 +81,7 @@ class VersionLockProbeSpec extends AnyWordSpec with Matchers {
     exec(s"CREATE TABLE $versions(id INT PRIMARY KEY,version BIGINT NOT NULL) ENGINE=InnoDB")
     exec(s"INSERT INTO $versions VALUES(1,0)")
     exec(s"CREATE TABLE $controls(operation_id VARCHAR(16) PRIMARY KEY) ENGINE=InnoDB")
-    exec(s"CREATE TRIGGER lock_ins_$suffix AFTER INSERT ON $controls FOR EACH ROW UPDATE $versions SET version=version+1 WHERE id=1")
+    exec(
+      s"CREATE TRIGGER lock_ins_$suffix AFTER INSERT ON $controls FOR EACH ROW UPDATE $versions SET version=version+1 WHERE id=1")
   }
 }

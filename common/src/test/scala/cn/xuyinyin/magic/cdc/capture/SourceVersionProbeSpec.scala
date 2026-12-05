@@ -1,8 +1,5 @@
 package cn.xuyinyin.magic.cdc.capture
 
-import cn.xuyinyin.magic.cdc.capture._
-import cn.xuyinyin.magic.cdc.model._
-
 import cn.xuyinyin.magic.tags.ExternalIntegration
 import java.nio.file.{Files, Path}
 import java.sql.{Connection, DriverManager}
@@ -17,7 +14,8 @@ class SourceVersionProbeSpec extends AnyWordSpec with Matchers {
     "detect a changed snapshot and demonstrate late commit after a version check" taggedAs ExternalIntegration in {
       if (!sys.env.get("RUN_SOURCE_VERSION_PROBE").contains("1")) cancel("private MySQL fixture required")
       require(sys.env.get("CDC_LAB_EXCLUSIVE_LEASE").contains("marker-probe"))
-      val url = sys.env("CAPTURE_TEST_URL"); val user = sys.env("CDC_WINDOW_MYSQL_USER"); val password = sys.env("CDC_WINDOW_MYSQL_PASSWORD")
+      val url      = sys.env("CAPTURE_TEST_URL"); val user = sys.env("CDC_WINDOW_MYSQL_USER");
+      val password = sys.env("CDC_WINDOW_MYSQL_PASSWORD")
       require(url.contains("pekko_test_shared_wire") && !url.contains(":3306/"))
       def connection(): Connection = DriverManager.getConnection(url, user, password)
       def execute(c: Connection, sql: String): Unit = {
@@ -33,13 +31,16 @@ class SourceVersionProbeSpec extends AnyWordSpec with Matchers {
           finally r.close()
         } finally q.close()
       }
-      val id = UUID.randomUUID().toString.replace("-", "").take(10); val controls = "proof_controls_" + id; val versions = "proof_versions_" + id
+      val id       = UUID.randomUUID().toString.replace("-", "").take(10); val controls = "proof_controls_" + id;
+      val versions = "proof_versions_" + id
       val admin = connection(); val scan = connection(); val writer = connection(); val check = connection()
       try {
         execute(admin, s"CREATE TABLE $versions(id INT PRIMARY KEY,version BIGINT NOT NULL) ENGINE=InnoDB")
         execute(admin, s"INSERT INTO $versions VALUES(1,0)")
         execute(admin, s"CREATE TABLE $controls(operation_id VARCHAR(16) PRIMARY KEY) ENGINE=InnoDB")
-        execute(admin, s"CREATE TRIGGER ins_$id AFTER INSERT ON $controls FOR EACH ROW UPDATE $versions SET version=version+1 WHERE id=1")
+        execute(
+          admin,
+          s"CREATE TRIGGER ins_$id AFTER INSERT ON $controls FOR EACH ROW UPDATE $versions SET version=version+1 WHERE id=1")
         execute(admin, s"INSERT INTO $controls VALUES('b'),('d')")
         scan.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ); scan.setAutoCommit(false)
         val initial = scalar(scan, s"SELECT version FROM $versions WHERE id=1")
@@ -48,7 +49,8 @@ class SourceVersionProbeSpec extends AnyWordSpec with Matchers {
         execute(writer, s"INSERT INTO $controls VALUES('a')")
         val current      = scalar(check, s"SELECT version FROM $versions WHERE id=1")
         val sameSnapshot = scalar(scan, s"SELECT version FROM $versions WHERE id=1")
-        val resumed      = scalar(check, s"SELECT operation_id FROM $controls WHERE operation_id>'$first' ORDER BY operation_id LIMIT 1")
+        val resumed =
+          scalar(check, s"SELECT operation_id FROM $controls WHERE operation_id>'$first' ORDER BY operation_id LIMIT 1")
         current.toLong should be > initial.toLong
         sameSnapshot shouldBe initial
         resumed shouldBe "d"
@@ -79,7 +81,7 @@ class SourceVersionProbeSpec extends AnyWordSpec with Matchers {
           "versionAfterLateCommit"       -> JsString(afterLateCommit),
           "sourceUuid"                   -> JsString(scalar(admin, "SELECT @@server_uuid")),
           "mysqlVersion"                 -> JsString(scalar(admin, "SELECT @@version")),
-          "scope"                        -> JsString("source JDBC transactions only; no Reader, Journal, Sink, grant or production protocol"))
+          "scope" -> JsString("source JDBC transactions only; no Reader, Journal, Sink, grant or production protocol"))
         Files.writeString(out.resolve("result.json"), result.prettyPrint)
       } finally { scan.close(); writer.close(); check.close(); admin.close() }
     }

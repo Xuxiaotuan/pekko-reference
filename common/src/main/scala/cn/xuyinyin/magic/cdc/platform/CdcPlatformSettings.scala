@@ -24,7 +24,8 @@ final case class CdcCaptureSettings(
     materialState: Option[MySQLCdcStateConfig] = None,
     perTableMaxLogBytes: Long = 128L * 1024 * 1024) {
   override def toString: String = s"CdcCaptureSettings($id,${source.database},<credentials-redacted>)"
-  if (sourceObserverUsername.isDefined != sourceObserverPassword.isDefined || sourceObserverUsername.exists(_.isEmpty) || sourceObserverPassword
+  if (sourceObserverUsername.isDefined != sourceObserverPassword.isDefined || sourceObserverUsername.exists(
+      _.isEmpty) || sourceObserverPassword
       .exists(_.isEmpty))
     throw new CdcPlatformException("INVALID_OBSERVER_ACCOUNT")
   if (sourceControllerUsername.isDefined != sourceControllerPassword.isDefined || sourceControllerUsername.exists(
@@ -32,10 +33,12 @@ final case class CdcCaptureSettings(
     throw new CdcPlatformException("INVALID_CONTROLLER_ACCOUNT")
   if (sourceFenceV2 && (sourceObserverUsername.isEmpty || sourceObserverUsername.contains(source.username)))
     throw new CdcPlatformException("INVALID_OBSERVER_ACCOUNT")
-  if (sdkState.password.isEmpty || sdkState.username == controlState.username) throw new CdcPlatformException("INVALID_EXCLUSIVE_SDK_ACCOUNT")
+  if (sdkState.password.isEmpty || sdkState.username == controlState.username)
+    throw new CdcPlatformException("INVALID_EXCLUSIVE_SDK_ACCOUNT")
   if (materialState.exists(m =>
       m.jdbcUrl != controlState.jdbcUrl || m.username.trim.isEmpty || m.password.isEmpty ||
-        m.username == controlState.username || m.username == sdkState.username)) throw new CdcPlatformException("INVALID_EXCLUSIVE_MATERIAL_ACCOUNT")
+        m.username == controlState.username || m.username == sdkState.username))
+    throw new CdcPlatformException("INVALID_EXCLUSIVE_MATERIAL_ACCOUNT")
   private val stateUri       = URI.create(controlState.jdbcUrl.stripPrefix("jdbc:"))
   val targetHost: String     = Option(stateUri.getHost).getOrElse(throw new CdcPlatformException("INVALID_STATE_JDBC"))
   val targetPort: Int        = if (stateUri.getPort > 0) stateUri.getPort else 3306
@@ -53,9 +56,11 @@ final case class CdcPlatformSettings(
       captures.map(_.controlState.jdbcUrl).distinct.size == 1 && pollIntervalMillis > 0)
 
   private def duplicate[A](values: Vector[A]) = values.distinct.size != values.size
-  if (duplicate(captures.map(c => (c.source.host.toLowerCase(java.util.Locale.ROOT), c.source.port, c.source.username))) ||
+  if (duplicate(
+      captures.map(c => (c.source.host.toLowerCase(java.util.Locale.ROOT), c.source.port, c.source.username))) ||
     duplicate(captures.map(c => (c.sourceLineage.toLowerCase(java.util.Locale.ROOT), c.source.username))) ||
-    duplicate(captures.map(c => (c.targetHost.toLowerCase(java.util.Locale.ROOT), c.targetPort, c.sdkState.username))) ||
+    duplicate(
+      captures.map(c => (c.targetHost.toLowerCase(java.util.Locale.ROOT), c.targetPort, c.sdkState.username))) ||
     duplicate(captures.map(c => (c.stateLineage.toLowerCase(java.util.Locale.ROOT), c.sdkState.username))))
     throw new CdcPlatformException("INVALID_EXCLUSIVE_SDK_ACCOUNT")
   private val stateAccounts =
@@ -66,9 +71,11 @@ final case class CdcPlatformSettings(
   if (captures.exists { owner =>
       owner.materialState.exists { material =>
         captures.exists { other =>
-          val sameEndpoint = owner.targetHost.equalsIgnoreCase(other.source.host) && owner.targetPort == other.source.port
+          val sameEndpoint =
+            owner.targetHost.equalsIgnoreCase(other.source.host) && owner.targetPort == other.source.port
           val sameInstance = owner.stateLineage.equalsIgnoreCase(other.sourceLineage)
-          (sameEndpoint || sameInstance) && (Set(other.source.username) ++ other.sourceObserverUsername ++ other.sourceControllerUsername) (
+          (sameEndpoint || sameInstance) && (Set(
+            other.source.username) ++ other.sourceObserverUsername ++ other.sourceControllerUsername) (
             material.username)
         }
       }
@@ -88,7 +95,7 @@ object CdcPlatformSettings {
     if (!root.hasPath(path + ".enabled") || !root.getBoolean(path + ".enabled")) None
     else {
       val cfg                                  = root.getConfig(path)
-      val control = MySQLCdcStateConfig.load(root)
+      val control                              = MySQLCdcStateConfig.load(root)
       def number(c: Config, k: String, d: Int) = if (c.hasPath(k)) c.getInt(k) else d
       def long(c: Config, k: String, d: Long)  = if (c.hasPath(k)) c.getLong(k) else d
       val captures = cfg.getConfigList("captures").asScala.toVector.map { c =>
@@ -99,7 +106,8 @@ object CdcPlatformSettings {
           v
         }
         val sdkUser = c.getString("sdk-state-username")
-        if (!c.hasPath("exclusive-sdk-accounts") || !c.getBoolean("exclusive-sdk-accounts") || sdkUser == control.username)
+        if (!c.hasPath("exclusive-sdk-accounts") || !c.getBoolean(
+            "exclusive-sdk-accounts") || sdkUser == control.username)
           throw new CdcPlatformException("INVALID_EXCLUSIVE_SDK_ACCOUNT")
         val source = MySQLCdcSourceConfig(
           id,
@@ -112,18 +120,23 @@ object CdcPlatformSettings {
           c.getLong("server-id"),
           number(c, "batch-size", 128),
           100)
-        if (!id.matches("[A-Za-z0-9_-]{1,64}") || !source.database.matches("[A-Za-z_][A-Za-z0-9_]*") || source.host.isEmpty ||
+        if (!id.matches("[A-Za-z0-9_-]{1,64}") || !source.database.matches(
+            "[A-Za-z_][A-Za-z0-9_]*") || source.host.isEmpty ||
           source.port < 1 || source.port > 65535 || source.serverId <= 0 || source.serverId > 4294967295L || source.username.isEmpty || source.password.isEmpty)
           throw new CdcPlatformException("INVALID_CAPTURE_CONFIGURATION")
         val hasMaterialUser     = c.hasPath("material-state-username")
         val hasMaterialPassword = c.hasPath("material-state-password")
         val hasMaterialFlag     = c.hasPath("exclusive-material-account")
-        if (hasMaterialUser != hasMaterialPassword || (hasMaterialUser && (!hasMaterialFlag || !c.getBoolean("exclusive-material-account"))) ||
+        if (hasMaterialUser != hasMaterialPassword || (hasMaterialUser && (!hasMaterialFlag || !c.getBoolean(
+            "exclusive-material-account"))) ||
           (!hasMaterialUser && hasMaterialFlag && c.getBoolean("exclusive-material-account")))
           throw new CdcPlatformException("INVALID_EXCLUSIVE_MATERIAL_ACCOUNT")
         val material =
           if (hasMaterialUser)
-            Some(control.copy(username = c.getString("material-state-username"), password = c.getString("material-state-password")))
+            Some(
+              control.copy(
+                username = c.getString("material-state-username"),
+                password = c.getString("material-state-password")))
           else None
         CdcCaptureSettings(
           id,

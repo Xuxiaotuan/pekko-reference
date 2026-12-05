@@ -16,7 +16,9 @@ final case class CdcPoolSettings(
     maxLifetimeMs: Long = 300000L,
     poolNamePrefix: String = "cdc-pool") {
   require(maxPoolSize > 0 && minIdle >= 0 && minIdle <= maxPoolSize, "invalid CDC pool sizing")
-  require(connectionTimeoutMs >= 250L && idleTimeoutMs >= 10000L && maxLifetimeMs >= 30000L, "invalid CDC pool timeouts")
+  require(
+    connectionTimeoutMs >= 250L && idleTimeoutMs >= 10000L && maxLifetimeMs >= 30000L,
+    "invalid CDC pool timeouts")
 }
 
 final case class CdcPoolStats(

@@ -128,7 +128,7 @@ ORDER BY `tenant_id`,`order_no` LIMIT ?
 
 面对几十万到上千万行的大表，我们更关心怎么把集群里所有 Worker Pod 的网卡和连接池全用起来。
 
-打开 `fast-snapshot = true` 后，`BootstrapRunner.scanStep`（[`BootstrapRunner.scala:255-315`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/bootstrap/BootstrapRunner.scala)）彻底省掉了每个窗口前后的 `LOW / HIGH` 围栏和中间 Spool 表，交给 `SnapshotChunkWorker.executeAcrossCluster`（[`SnapshotChunkWorker.scala:80-161`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/stream/SnapshotChunkWorker.scala)）执行跨节点扇出：
+打开 `fast-snapshot = true` 后，`BootstrapSnapshotStrategy.executeFastParallel`（[`BootstrapSnapshotStrategy.scala:20-118`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/bootstrap/BootstrapSnapshotStrategy.scala)）彻底省掉了每个窗口前后的 `LOW / HIGH` 围栏和中间 Spool 表，交给 `SnapshotChunkWorker.executeAcrossCluster`（[`SnapshotChunkWorker.scala:79-170`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/stream/SnapshotChunkWorker.scala)）执行跨节点扇出：
 
 ```scala
 // SnapshotChunkWorker.scala:103-156（核心调度逻辑）
@@ -184,10 +184,10 @@ Binlog 时间轴:  B (seq=100) ───────────► t_i (切片 
 `SharedMySQLCapture.rememberSchemas` 解析到 Debezium 表结构变更事件时，`MySQLCaptureStore.rememberSchema` 为新结构算出规范化 SHA-256 指纹 `schemaId`，同时把历史每个版本的完整列定义保留在版本库中（可通过 `store.schemaVersion(table, schemaId)` 按指纹精确反查）；此后追加进 `pekko_capture_log` 的每一行 `GROUP` 记录，都在 `schema_id` 列写死该事件发生那一刻生效的指纹。
 
 ### 第二步：读取侧在 `schemaId` 变化的精确位置切开批次
-看 [`CapturedLogReader.scala:131-135`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/capture/CapturedLogReader.scala) 从 `L` 读一批数据的写法（上一篇看过的内存快路 `CaptureTableGraphAccess.scala:67, 86` 也有完全对称的拦截）：
+看 [`CapturedLogReader.scala:120-126`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/capture/CapturedLogReader.scala) 从 `L` 读一批数据的写法（上一篇看过的内存快路 `CaptureTableGraphAccess.scala:67, 86` 也有完全对称的拦截）：
 
 ```scala
-// CapturedLogReader.scala:132-135
+// CapturedLogReader.scala:122-125
 val batchSchemaId = allEntries.head.schemaId
 val entries       = allEntries.takeWhile(_.schemaId == batchSchemaId)
 val idJson        = identityForSchema(id, sub, batchSchemaId)

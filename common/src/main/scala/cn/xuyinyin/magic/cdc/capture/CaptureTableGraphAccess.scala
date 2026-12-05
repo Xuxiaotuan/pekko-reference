@@ -1,6 +1,7 @@
 package cn.xuyinyin.magic.cdc.capture
 
-import cn.xuyinyin.magic.cdc.stream.TableGraphCapture
+import cn.xuyinyin.magic.cdc.model.JsonFields._
+import cn.xuyinyin.magic.cdc.model.{CdcMetrics, TableGraphCapture}
 import org.apache.pekko.{Done, NotUsed}
 import org.apache.pekko.stream.scaladsl.Source
 import spray.json._
@@ -18,7 +19,7 @@ import scala.concurrent.{ExecutionContext, Future}
  *   - Fallback path: on startup, rebalance, gap, or non-cluster mode, transparently reads from durable
  *     `pekko_capture_log` (`CapturedLogReader.readBatch`) so zero events are ever lost or skipped.
  */
-private[cdc] final class CaptureTableGraphAccess(store: MySQLCaptureStore, database: String) extends TableGraphCapture {
+final private[cdc] class CaptureTableGraphAccess(store: MySQLCaptureStore, database: String) extends TableGraphCapture {
   private val readersBySub = new java.util.concurrent.ConcurrentHashMap[String, CapturedLogReader]()
 
   override def tableSource(
@@ -28,7 +29,8 @@ private[cdc] final class CaptureTableGraphAccess(store: MySQLCaptureStore, datab
       after: Long,
       sequence: Long,
       batchSize: Int,
-      consumerId: String)(implicit ec: ExecutionContext): Source[CdcCapturedBatch, NotUsed] =
+      consumerId: String
+    )(implicit ec: ExecutionContext): Source[CdcCapturedBatch, NotUsed] =
     tableSourceWithPush(subscriptionId, sourceNodeId, executionId, after, sequence, batchSize, consumerId)._1
 
   override def tableSourceWithPush(
@@ -38,12 +40,14 @@ private[cdc] final class CaptureTableGraphAccess(store: MySQLCaptureStore, datab
       after: Long,
       sequence: Long,
       batchSize: Int,
-      consumerId: String)(implicit ec: ExecutionContext): (Source[CdcCapturedBatch, NotUsed], Vector[PushedCaptureGroup] => Unit) = {
-    require(subscriptionId.nonEmpty && sourceNodeId.nonEmpty && executionId.nonEmpty && consumerId.matches("[a-f0-9]{64}"))
+      consumerId: String
+    )(implicit ec: ExecutionContext): (Source[CdcCapturedBatch, NotUsed], Vector[PushedCaptureGroup] => Unit) = {
+    require(
+      subscriptionId.nonEmpty && sourceNodeId.nonEmpty && executionId.nonEmpty && consumerId.matches("[a-f0-9]{64}"))
     require(batchSize > 0 && batchSize <= 1000 && after >= 0 && sequence >= 0)
     val consumerKind = if (sourceNodeId == "bootstrap") "BOOTSTRAP" else "WORKFLOW"
     store.registerConsumer(consumerId, consumerKind, subscriptionId, sourceNodeId, after)
-    val reader    = new CapturedLogReader(store, database)
+    val reader = new CapturedLogReader(store, database)
     readersBySub.put(subscriptionId, reader)
     val pushQueue = new LinkedBlockingQueue[PushedCaptureGroup](8192)
     val offerPushed: Vector[PushedCaptureGroup] => Unit = { groups =>
@@ -99,16 +103,23 @@ private[cdc] final class CaptureTableGraphAccess(store: MySQLCaptureStore, datab
 
             val fastGroups = contiguous.result()
             if (fastGroups.nonEmpty) {
-              cn.xuyinyin.magic.cdc.platform.CdcMetricsRegistry.recordBatchSource(fromDirectPush = true)
+              CdcMetrics.recordBatchSource(fromDirectPush = true)
               val batch = reader.batchFromPushed(subscriptionId, fastGroups, sourceNodeId, executionId, nextSequence)
               Some(((fastGroups.last.sequence, nextSequence + 1L), Some(batch)))
             } else {
               // Gap or stale push: fall back immediately to durable pekko_capture_log
               pushQueue.clear()
-              reader.readBatch(subscriptionId, current, batchSize, sourceNodeId, executionId, nextSequence, Some(consumerId)) match {
+              reader.readBatch(
+                subscriptionId,
+                current,
+                batchSize,
+                sourceNodeId,
+                executionId,
+                nextSequence,
+                Some(consumerId)) match {
                 case Some(batch) =>
-                  cn.xuyinyin.magic.cdc.platform.CdcMetricsRegistry.recordBatchSource(fromDirectPush = false)
-                  val nextAfter = batch.cursor.value.parseJson.asJsObject.fields("sequence").asInstanceOf[JsNumber].value.toLongExact
+                  CdcMetrics.recordBatchSource(fromDirectPush = false)
+                  val nextAfter = batch.cursor.value.parseJson.asJsObject.long("sequence")
                   Some(((nextAfter, nextSequence + 1L), Some(batch)))
                 case None =>
                   Some(((current, nextSequence), None))
@@ -116,10 +127,17 @@ private[cdc] final class CaptureTableGraphAccess(store: MySQLCaptureStore, datab
             }
           } else {
             // No push within 50ms: poll durable pekko_capture_log (handles catch-up & non-cluster mode)
-            reader.readBatch(subscriptionId, current, batchSize, sourceNodeId, executionId, nextSequence, Some(consumerId)) match {
+            reader.readBatch(
+              subscriptionId,
+              current,
+              batchSize,
+              sourceNodeId,
+              executionId,
+              nextSequence,
+              Some(consumerId)) match {
               case Some(batch) =>
-                cn.xuyinyin.magic.cdc.platform.CdcMetricsRegistry.recordBatchSource(fromDirectPush = false)
-                val nextAfter = batch.cursor.value.parseJson.asJsObject.fields("sequence").asInstanceOf[JsNumber].value.toLongExact
+                CdcMetrics.recordBatchSource(fromDirectPush = false)
+                val nextAfter = batch.cursor.value.parseJson.asJsObject.long("sequence")
                 Some(((nextAfter, nextSequence + 1L), Some(batch)))
               case None =>
                 Some(((current, nextSequence), None))
@@ -138,12 +156,20 @@ private[cdc] final class CaptureTableGraphAccess(store: MySQLCaptureStore, datab
       sourceNodeId: String,
       consumerId: String,
       batch: CdcCapturedBatch,
-      journalRevision: Long)(implicit ec: ExecutionContext): Future[Done] = Future {
+      journalRevision: Long
+    )(implicit ec: ExecutionContext): Future[Done] = Future {
     require(consumerId.matches("[a-f0-9]{64}") && journalRevision >= 0)
     val reader       = readersBySub.computeIfAbsent(subscriptionId, _ => new CapturedLogReader(store, database))
     val floor        = reader.resumePosition(subscriptionId, batch.cursor)
     val consumerKind = if (sourceNodeId == "bootstrap") "BOOTSTRAP" else "WORKFLOW"
-    store.projectConsumerJournal(consumerId, consumerKind, subscriptionId, sourceNodeId, floor, journalRevision, batch.batchId)
+    store.projectConsumerJournal(
+      consumerId,
+      consumerKind,
+      subscriptionId,
+      sourceNodeId,
+      floor,
+      journalRevision,
+      batch.batchId)
     Done
   }
 }

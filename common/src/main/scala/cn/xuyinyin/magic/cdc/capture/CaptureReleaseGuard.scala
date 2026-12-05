@@ -63,20 +63,30 @@ final class CaptureReleaseGuard(
   @volatile private var ownerFailure                = false
   private var first: Future[CaptureReleaseEvidence] = null
   private var current =
-    CaptureReleaseEvidence(attempt, operation, false, "UNKNOWN", "UNKNOWN", false, false, Some("CLOSE_IN_PROGRESS"), System.currentTimeMillis())
+    CaptureReleaseEvidence(
+      attempt,
+      operation,
+      false,
+      "UNKNOWN",
+      "UNKNOWN",
+      false,
+      false,
+      Some("CLOSE_IN_PROGRESS"),
+      System.currentTimeMillis())
 
   def evidence: CaptureReleaseEvidence = synchronized(current)
 
-  private def update(local: String = "UNKNOWN", server: String = "UNKNOWN", reason: Option[String]): Unit = synchronized {
-    val released = ownerConfirmed() && !ownerFailure
-    current = current.copy(
-      localTermination = local,
-      serverRelease = server,
-      ownerReleased = released,
-      reusable = local == "CONFIRMED" && server == "CONFIRMED" && released && observerClosed.get(),
-      reasonCode = reason,
-      observedAt = System.currentTimeMillis())
-  }
+  private def update(local: String = "UNKNOWN", server: String = "UNKNOWN", reason: Option[String]): Unit =
+    synchronized {
+      val released = ownerConfirmed() && !ownerFailure
+      current = current.copy(
+        localTermination = local,
+        serverRelease = server,
+        ownerReleased = released,
+        reusable = local == "CONFIRMED" && server == "CONFIRMED" && released && observerClosed.get(),
+        reasonCode = reason,
+        observedAt = System.currentTimeMillis())
+    }
 
   def request(): Future[CaptureReleaseEvidence] = synchronized {
     if (first == null) first = launch()
@@ -108,8 +118,10 @@ final class CaptureReleaseGuard(
               try { closeLocal(); localReturned.set(true) }
               catch { case NonFatal(_) => localFailure = true; update(reason = Some("LOCAL_RELEASE_UNKNOWN")) }
             }
-            while (!localFailure && localReturned.get() && !localConfirmed() && System.nanoTime() < localDeadline) Thread.sleep(5)
-            if (localFailure || !localReturned.get() || !localConfirmed()) update(reason = Some("LOCAL_RELEASE_UNKNOWN"))
+            while (!localFailure && localReturned.get() && !localConfirmed() && System.nanoTime() < localDeadline)
+              Thread.sleep(5)
+            if (localFailure || !localReturned.get() || !localConfirmed())
+              update(reason = Some("LOCAL_RELEASE_UNKNOWN"))
             else {
               update(local = "CONFIRMED", reason = Some("SERVER_RELEASE_UNKNOWN"))
               val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(budget.serverMillis)
@@ -134,10 +146,12 @@ final class CaptureReleaseGuard(
                       observerClosed.set(true)
                       update(local = "CONFIRMED", server = "CONFIRMED", reason = None)
                       continue = false
-                    } else update(local = "CONFIRMED", reason = finalCheck.reason.orElse(Some("SERVER_RELEASE_UNKNOWN")))
+                    } else
+                      update(local = "CONFIRMED", reason = finalCheck.reason.orElse(Some("SERVER_RELEASE_UNKNOWN")))
                   }
                 } else update(local = "CONFIRMED", reason = observed.reason.orElse(Some("SERVER_RELEASE_UNKNOWN")))
-                if (continue && (System.nanoTime() >= deadline || observed.reason.contains("OBSERVER_UNAVAILABLE"))) continue = false
+                if (continue && (System.nanoTime() >= deadline || observed.reason.contains("OBSERVER_UNAVAILABLE")))
+                  continue = false
                 // INNODB_TRX uses a shared cache refreshed only after an idle interval.
                 // Polling faster than that interval can keep an already ended transaction visible.
                 if (continue) {
@@ -148,8 +162,9 @@ final class CaptureReleaseGuard(
               }
             }
           } catch {
-            case _: InterruptedException => Thread.currentThread().interrupt()
-            update(reason = Some("CLOSE_INTERRUPTED"))
+            case _: InterruptedException =>
+              Thread.currentThread().interrupt()
+              update(reason = Some("CLOSE_INTERRUPTED"))
             case NonFatal(_) =>
               update(
                 local = if (localReturned.get() && !localFailure && localConfirmed()) "CONFIRMED" else "UNKNOWN",
@@ -158,10 +173,11 @@ final class CaptureReleaseGuard(
         }
       })
     catch {
-      case NonFatal(_) => busy.set(false)
-      timer.cancel(false)
-      update(reason = Some("CLOSE_WORKER_CAPACITY_UNKNOWN"))
-      result.trySuccess(evidence)
+      case NonFatal(_) =>
+        busy.set(false)
+        timer.cancel(false)
+        update(reason = Some("CLOSE_WORKER_CAPACITY_UNKNOWN"))
+        result.trySuccess(evidence)
     }
     result.future
   }

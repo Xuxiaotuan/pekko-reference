@@ -1,26 +1,13 @@
 package cn.xuyinyin.magic.cdc.capture
 
-import cn.xuyinyin.magic.cdc.model.{MySQLCdcGroup, MySQLCdcGroupProtocol, SourceBatch, SourceCursor}
+import cn.xuyinyin.magic.cdc.model.{MySQLCdcGroup, MySQLCdcGroupProtocol}
 import spray.json._
-
-final case class CdcCaptureCursor(kind: String, value: String, upperBound: String) {
-  def toSourceCursor: SourceCursor = SourceCursor(kind, value, upperBound)
-}
-
-final case class CdcCapturedBatch(
-    sourceNodeId: String,
-    partitionId: String,
-    batchSequence: Long,
-    batchId: String,
-    cursor: CdcCaptureCursor,
-    rows: Vector[String]) {
-  def toSourceBatch: SourceBatch = SourceBatch(sourceNodeId, partitionId, batchSequence, batchId, cursor.toSourceCursor, rows)
-}
 
 /** Bounded reads from L supporting dynamic schema evolution (`schemaId` per batch) and composite PKs. */
 final class CapturedLogReader(store: MySQLCaptureStore, database: String) {
-  private val kind          = "mysql.capture.groups.v1"
-  private val subCache      = new java.util.concurrent.ConcurrentHashMap[String, (CaptureSubscription, MySQLCdcGroupProtocol)]()
+  private val kind = "mysql.capture.groups.v1"
+  private val subCache =
+    new java.util.concurrent.ConcurrentHashMap[String, (CaptureSubscription, MySQLCdcGroupProtocol)]()
   private val identityCache = new java.util.concurrent.ConcurrentHashMap[String, String]() // key: s"$id|$schemaId"
 
   private def cachedSub(id: String): (CaptureSubscription, MySQLCdcGroupProtocol) =
@@ -45,7 +32,8 @@ final class CapturedLogReader(store: MySQLCaptureStore, database: String) {
           f("columns")
             .asInstanceOf[JsArray]
             .elements
-            .map(c => JsObject(c.asJsObject.fields.filter { case (k, _) => Set("name", "jdbcType", "typeName").contains(k) })))
+            .map(c =>
+              JsObject(c.asJsObject.fields.filter { case (k, _) => Set("name", "jdbcType", "typeName").contains(k) })))
         val baseFields = Map[String, JsValue](
           "version"           -> JsNumber(2),
           "connectorId"       -> JsString(store.captureId),
@@ -94,7 +82,7 @@ final class CapturedLogReader(store: MySQLCaptureStore, database: String) {
   }
 
   def identity(id: String): String = {
-    val (sub, _) = cachedSub(id)
+    val (sub, _)        = cachedSub(id)
     val currentSchemaId = store.schema(sub.table).map(_.id).getOrElse(sub.schemaId)
     identityForSchema(id, sub, currentSchemaId)
   }
@@ -105,7 +93,9 @@ final class CapturedLogReader(store: MySQLCaptureStore, database: String) {
       .get("schemaFingerprint")
       .collect { case JsString(s) => s }
       .getOrElse(sub.schemaId)
-    require(cursor.kind == kind && cursor.upperBound == identityForSchema(id, sub, cursorSchemaId), "capture checkpoint identity mismatch")
+    require(
+      cursor.kind == kind && cursor.upperBound == identityForSchema(id, sub, cursorSchemaId),
+      "capture checkpoint identity mismatch")
     val f = cursor.value.parseJson.asJsObject.fields
     require(
       f("captureId") == JsString(store.captureId) && f("subscriptionId") == JsString(id) && f("version") == JsNumber(1),
@@ -125,7 +115,7 @@ final class CapturedLogReader(store: MySQLCaptureStore, database: String) {
       sequence: Long,
       consumer: Option[String] = None): Option[CdcCapturedBatch] = {
     val (sub, protocol) = cachedSub(id)
-    val allEntries      = consumer.map(store.readForConsumer(id, after, limit, _)).getOrElse(store.read(id, after, limit))
+    val allEntries = consumer.map(store.readForConsumer(id, after, limit, _)).getOrElse(store.read(id, after, limit))
     if (allEntries.isEmpty) None
     else {
       // Split cleanly at schema boundaries so OnlineDdlTableGraphEvolver evolves target DDL right before the new-schema batch!

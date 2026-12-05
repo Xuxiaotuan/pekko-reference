@@ -15,13 +15,13 @@ import scala.util.{Failure, Success}
 /** Elements flowing through the declarative batch-to-stream Pekko Streams pipeline. */
 sealed trait UnifiedTableElement
 object UnifiedTableElement {
-  final case class SnapshotChunk(chunk: ChunkSealResult)      extends UnifiedTableElement
+  final case class SnapshotChunk(chunk: ChunkSealResult) extends UnifiedTableElement
 
-  final case class PhaseEntered(phase: TablePhase)            extends UnifiedTableElement
+  final case class PhaseEntered(phase: TablePhase) extends UnifiedTableElement
 
-  final case class ReplayBatch(batch: CdcCapturedBatch)       extends UnifiedTableElement
+  final case class ReplayBatch(batch: CdcCapturedBatch) extends UnifiedTableElement
 
-  final case class StreamingBatch(batch: CdcCapturedBatch)    extends UnifiedTableElement
+  final case class StreamingBatch(batch: CdcCapturedBatch) extends UnifiedTableElement
 }
 
 final case class UnifiedStreamMaterialized(
@@ -63,10 +63,10 @@ object UnifiedTableCdcStream {
       ec: ExecutionContext): UnifiedStreamMaterialized = {
     require(snapshotParallelism >= 1 && snapshotParallelism <= 16, "snapshotParallelism must be within [1, 16]")
 
-    val phaseRef      = new AtomicReference[TablePhase](TablePhase.Idle)
-    val rootRef       = new AtomicReference[Option[String]](None)
-    val failureRef    = new AtomicReference[Option[Throwable]](None)
-    val sealedChunks  = scala.collection.mutable.ArrayBuffer.empty[ChunkSealResult]
+    val phaseRef     = new AtomicReference[TablePhase](TablePhase.Idle)
+    val rootRef      = new AtomicReference[Option[String]](None)
+    val failureRef   = new AtomicReference[Option[Throwable]](None)
+    val sealedChunks = scala.collection.mutable.ArrayBuffer.empty[ChunkSealResult]
 
     def setPhase(next: TablePhase): Unit = {
       phaseRef.set(next)
@@ -105,7 +105,12 @@ object UnifiedTableCdcStream {
           }
           journal.persist(checkpoint).flatMap { revision =>
             capture
-              .acknowledgeTableBatch(settings.subscriptionId, settings.sourceNodeId, settings.consumerId, batch, revision)
+              .acknowledgeTableBatch(
+                settings.subscriptionId,
+                settings.sourceNodeId,
+                settings.consumerId,
+                batch,
+                revision)
               .flatMap(_ => journal.afterAck(checkpoint, revision))
           }
         }

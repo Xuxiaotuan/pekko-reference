@@ -1,7 +1,6 @@
 package cn.xuyinyin.magic.cdc.capture
 
 import cn.xuyinyin.magic.cdc.capture._
-import cn.xuyinyin.magic.cdc.model._
 
 import cn.xuyinyin.magic.cdc.model.MySQLCdcGroup
 import org.scalatest.matchers.should.Matchers
@@ -28,7 +27,8 @@ class CaptureAckProofSpec extends AnyWordSpec with Matchers {
       val offset    = JsObject("file" -> JsString("binlog.000001"), "pos" -> JsNumber(100))
       val canonical = MySQLCdcGroup.canonical(offset)
       def frame(n: Long): Map[String, String] = {
-        val parent = if (n == 1) JsNull else JsObject("sequence" -> JsNumber(n - 1), "digest" -> JsString(s"digest-${n - 1}"))
+        val parent =
+          if (n == 1) JsNull else JsObject("sequence" -> JsNumber(n - 1), "digest" -> JsString(s"digest-${n - 1}"))
         Map(
           "kind"       -> "ACK",
           "digest"     -> s"digest-$n",
@@ -63,7 +63,9 @@ class CaptureAckProofSpec extends AnyWordSpec with Matchers {
       intercept[IllegalArgumentException](inspect(4, corrupted))
       val alien = frames.updated(3L, ack("a3", JsNull, Vector.empty))
       inspect(3, alien).anchorInChain shouldBe false
-      val moved = frames.updated(3L, ack("a3", ref(1, "a1"), Vector.empty, JsObject("file" -> JsString("binlog.000001"), "pos" -> JsNumber(101))))
+      val moved = frames.updated(
+        3L,
+        ack("a3", ref(1, "a1"), Vector.empty, JsObject("file" -> JsString("binlog.000001"), "pos" -> JsNumber(101))))
       intercept[IllegalArgumentException](inspect(3, moved))
     }
   }

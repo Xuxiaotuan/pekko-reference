@@ -45,18 +45,24 @@ class CdcTaskRoutesSpec extends AnyWordSpecLike with Matchers with ScalatestRout
     "targetTable" -> JsString(definition.targetTable))
 
   private class Service extends CdcTaskService {
-    var submissions                                  = Vector.empty[CdcTaskRequest]
-    var pages                                        = Vector.empty[(Option[String], Int)]
-    var cancelFailure: Option[Throwable]             = None
-    var cancelIds                                    = Vector.empty[String]
-    def status                                       = CdcPlatformStatus(true, "ACTIVE", None, 0, 2)
-    def captures()                                   = Future.successful(Vector(CdcCaptureView("capture-a", "shop", "STARTING", "UNKNOWN", None)))
-    def submit(value: CdcTaskRequest)                = { submissions :+= value; Future.successful(CdcTaskAcceptance(view, submissions.size == 1)) }
-    def get(id: String)                              = Future.successful(if (id == view.taskId) Some(view) else None)
-    def listAfter(after: Option[String], limit: Int) = { pages :+= after -> limit; Future.successful(CdcTaskPage(Vector(view), Some(view.taskId))) }
+    var submissions                      = Vector.empty[CdcTaskRequest]
+    var pages                            = Vector.empty[(Option[String], Int)]
+    var cancelFailure: Option[Throwable] = None
+    var cancelIds                        = Vector.empty[String]
+    def status                           = CdcPlatformStatus(true, "ACTIVE", None, 0, 2)
+    def captures() = Future.successful(Vector(CdcCaptureView("capture-a", "shop", "STARTING", "UNKNOWN", None)))
+    def submit(value: CdcTaskRequest) = {
+      submissions :+= value; Future.successful(CdcTaskAcceptance(view, submissions.size == 1))
+    }
+    def get(id: String) = Future.successful(if (id == view.taskId) Some(view) else None)
+    def listAfter(after: Option[String], limit: Int) = {
+      pages :+= after -> limit; Future.successful(CdcTaskPage(Vector(view), Some(view.taskId)))
+    }
     def cancel(id: String) = {
       cancelIds :+= id
-      cancelFailure.map(Future.failed[CdcTaskView]).getOrElse(Future.successful(view.copy(desiredState = "CANCELED", phase = "CANCELING")))
+      cancelFailure
+        .map(Future.failed[CdcTaskView])
+        .getOrElse(Future.successful(view.copy(desiredState = "CANCELED", phase = "CANCELING")))
     }
   }
 
@@ -64,7 +70,8 @@ class CdcTaskRoutesSpec extends AnyWordSpecLike with Matchers with ScalatestRout
     "report an unconfigured platform as unavailable instead of returning demo tasks" in {
       Get("/api/v1/cdc-tasks") ~> new CdcTaskRoutes(None)(system.dispatcher).routes ~> check {
         status shouldBe StatusCodes.ServiceUnavailable
-        responseAs[String].parseJson.asJsObject.fields("error").asJsObject.fields("code") shouldBe JsString("CDC_PLATFORM_DISABLED")
+        responseAs[String].parseJson.asJsObject.fields("error").asJsObject.fields("code") shouldBe JsString(
+          "CDC_PLATFORM_DISABLED")
       }
     }
     "accept the durable command without claiming capture or initialization readiness" in {

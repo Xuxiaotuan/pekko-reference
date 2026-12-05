@@ -1,7 +1,5 @@
 package cn.xuyinyin.magic.cdc.bootstrap
 
-import cn.xuyinyin.magic.cdc.model._
-
 import org.scalatest.wordspec.AnyWordSpec
 import org.scalatest.matchers.should.Matchers
 import spray.json._
@@ -18,7 +16,8 @@ class BootstrapProtocolSpec extends AnyWordSpec with Matchers {
       f.result shouldBe Vector(JsObject("id" -> JsNumber(30), "v" -> JsString("new")))
     }
     "bound retained logical bytes and reject incomplete row images" in {
-      intercept[IllegalArgumentException](new BootstrapFold(None, "100", 4).snapshot(Vector(JsObject("id" -> JsNumber(1)))))
+      intercept[IllegalArgumentException](
+        new BootstrapFold(None, "100", 4).snapshot(Vector(JsObject("id" -> JsNumber(1)))))
     }
   }
   "bootstrap phases" should {

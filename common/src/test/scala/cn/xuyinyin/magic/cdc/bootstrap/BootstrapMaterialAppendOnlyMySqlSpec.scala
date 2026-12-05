@@ -1,7 +1,5 @@
 package cn.xuyinyin.magic.cdc.bootstrap
 
-import cn.xuyinyin.magic.cdc.model._
-
 import cn.xuyinyin.magic.tags.ExternalIntegration
 import java.sql.{Connection, DriverManager, SQLException}
 import java.util.UUID
@@ -109,7 +107,8 @@ class BootstrapMaterialAppendOnlyMySqlSpec extends AnyWordSpec with Matchers {
       val malformed = adminOpen()
       try exec(malformed, "ALTER TABLE pekko_bootstrap_pages ADD COLUMN unexpected_extra INT NULL")
       finally malformed.close()
-      val rejected = intercept[IllegalArgumentException](new BootstrapStore(() => writerOpen(), "other", 1024 * 1024).initialize("{}"))
+      val rejected = intercept[IllegalArgumentException](
+        new BootstrapStore(() => writerOpen(), "other", 1024 * 1024).initialize("{}"))
       rejected.getMessage should include("bootstrap material schema conflict")
       val registry = writerOpen()
       try {
@@ -125,7 +124,8 @@ class BootstrapMaterialAppendOnlyMySqlSpec extends AnyWordSpec with Matchers {
         try exec(c, sql)
         finally c.close()
       }
-      def rejectSchema(): Unit = intercept[IllegalArgumentException](new BootstrapStore(() => writerOpen(), "other", 1024 * 1024).initialize("{}"))
+      def rejectSchema(): Unit = intercept[IllegalArgumentException](
+        new BootstrapStore(() => writerOpen(), "other", 1024 * 1024).initialize("{}"))
       ddl("ALTER TABLE pekko_bootstrap_pages DROP COLUMN unexpected_extra")
       ddl("ALTER TABLE pekko_bootstrap_pages MODIFY COLUMN page_kind VARCHAR(32) NOT NULL")
       rejectSchema()
@@ -133,10 +133,13 @@ class BootstrapMaterialAppendOnlyMySqlSpec extends AnyWordSpec with Matchers {
       ddl("ALTER TABLE pekko_bootstrap_windows MODIFY COLUMN manifest_hash CHAR(64) NOT NULL")
       rejectSchema()
       ddl("ALTER TABLE pekko_bootstrap_windows MODIFY COLUMN manifest_hash CHAR(64) NULL")
-      ddl("ALTER TABLE pekko_bootstrap_pages MODIFY COLUMN payload LONGTEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NOT NULL")
+      ddl(
+        "ALTER TABLE pekko_bootstrap_pages MODIFY COLUMN payload LONGTEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NOT NULL")
       rejectSchema()
-      ddl("ALTER TABLE pekko_bootstrap_pages MODIFY COLUMN payload LONGTEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL")
-      ddl("ALTER TABLE pekko_bootstrap_pages DROP PRIMARY KEY, ADD PRIMARY KEY(bootstrap_id,window_id,page_index,page_kind)")
+      ddl(
+        "ALTER TABLE pekko_bootstrap_pages MODIFY COLUMN payload LONGTEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL")
+      ddl(
+        "ALTER TABLE pekko_bootstrap_pages DROP PRIMARY KEY, ADD PRIMARY KEY(bootstrap_id,window_id,page_index,page_kind)")
       rejectSchema()
       info(
         s"isolated_schema=$schema; limited_writer_mutations_rejected=${mutations.size}; fresh_sessions=true; privileged_ddl_bypass=true; corrupted_page_rejected=true; malformed_schema_rejected_before_registry=true; wrong_length_nullability_collation_key_rejected=true")

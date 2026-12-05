@@ -1,8 +1,5 @@
 package cn.xuyinyin.magic.cdc.capture
 
-import cn.xuyinyin.magic.cdc.capture._
-import cn.xuyinyin.magic.cdc.model._
-
 import cn.xuyinyin.magic.cdc.capture.CaptureSnapshotMonitor
 import cn.xuyinyin.magic.testkit.STSpec
 import java.lang.management.ManagementFactory
@@ -20,7 +17,8 @@ class CaptureConnectionHealthSpec extends STSpec {
       val connected = new AtomicBoolean(true)
       val name      = new ObjectName(s"debezium.mysql:type=connector-metrics,context=streaming,server=$id")
       val bean = new DynamicMBean {
-        def getAttribute(n: String): AnyRef  = if (n == "Connected") Boolean.box(connected.get()) else throw new AttributeNotFoundException(n)
+        def getAttribute(n: String): AnyRef =
+          if (n == "Connected") Boolean.box(connected.get()) else throw new AttributeNotFoundException(n)
         def setAttribute(a: Attribute): Unit = throw new AttributeNotFoundException(a.getName)
         def getAttributes(names: Array[String]): AttributeList = {
           val list = new AttributeList(); names.foreach(n => list.add(new Attribute(n, getAttribute(n)))); list

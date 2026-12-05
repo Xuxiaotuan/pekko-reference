@@ -16,16 +16,24 @@ object CaptureCheckpoint {
     try {
       require(rows.size == 1, "checkpoint partition is not unique")
       val (key, value) = rows.head
-      require(key.parseJson == JsArray(JsString(captureId), JsObject("server" -> JsString(captureId))), "checkpoint partition mismatch")
+      require(
+        key.parseJson == JsArray(JsString(captureId), JsObject("server" -> JsString(captureId))),
+        "checkpoint partition mismatch")
       val f = value.parseJson.asJsObject.fields
-      require(f.get("file").exists { case JsString(s) => s.matches(".+\\.[0-9]+"); case _ => false }, "checkpoint file missing")
-      require(f.get("pos").exists { case JsNumber(n) => n.isValidLong && n >= 4; case _ => false }, "checkpoint position invalid")
+      require(
+        f.get("file").exists { case JsString(s) => s.matches(".+\\.[0-9]+"); case _ => false },
+        "checkpoint file missing")
+      require(
+        f.get("pos").exists { case JsNumber(n) => n.isValidLong && n >= 4; case _ => false },
+        "checkpoint position invalid")
       Vector("row", "event").foreach(k =>
-        require(f.get(k).forall { case JsNumber(n) => n.isValidLong && n >= 0; case _ => false }, "checkpoint skip invalid"))
+        require(
+          f.get(k).forall { case JsNumber(n) => n.isValidLong && n >= 0; case _ => false },
+          "checkpoint skip invalid"))
       val status = f.get("snapshot") match {
         case Some(JsString("INITIAL"))                               => "INITIAL"
         case None | Some(JsBoolean(false)) | Some(JsString("false")) => "COMPLETE"
-        case _                                                       => throw new IllegalArgumentException("unknown checkpoint snapshot state")
+        case _ => throw new IllegalArgumentException("unknown checkpoint snapshot state")
       }
       CaptureCheckpoint(status, Some(value))
     } catch { case NonFatal(_) => CaptureCheckpoint("INVALID", None, Some("CHECKPOINT_INVALID")) }
@@ -42,7 +50,8 @@ final case class CaptureRecoveryFacts(
     checkpoint: CaptureCheckpoint,
     coverageVerified: Boolean)
 
-final class CaptureAdmissionException(val code: String, cause: Throwable = null) extends IllegalStateException(code, cause)
+final class CaptureAdmissionException(val code: String, cause: Throwable = null)
+    extends IllegalStateException(code, cause)
 
 object CaptureStartupGuard {
   def classify(f: CaptureRecoveryFacts): Option[String] = {
@@ -51,12 +60,19 @@ object CaptureStartupGuard {
     else if (f.hasBoundaries && f.checkpoint.status == "INITIAL") Some("INITIAL_WITH_COMMITMENT")
     else if (f.hasUnboundMarkers) Some("UNBOUND_MARKER_UNPROVEN")
     else if ((f.hasEvidence || f.hasBoundaries) && f.checkpoint.status == "MISSING") Some("CHECKPOINT_MISSING")
-    else if ((f.hasEvidence || f.hasBoundaries || f.checkpoint.status == "COMPLETE") && !f.historyPresent) Some("SCHEMA_HISTORY_MISSING")
+    else if ((f.hasEvidence || f.hasBoundaries || f.checkpoint.status == "COMPLETE") && !f.historyPresent)
+      Some("SCHEMA_HISTORY_MISSING")
     else if (f.checkpoint.status != "MISSING" && !f.coverageVerified) Some("CHECKPOINT_UNCOVERED")
     else None
   }
 
-  def ready(snapshot: String, loaded: String, current: CaptureCheckpoint, floor: Long, durableAck: Long, confirmedAck: Long): Boolean =
+  def ready(
+      snapshot: String,
+      loaded: String,
+      current: CaptureCheckpoint,
+      floor: Long,
+      durableAck: Long,
+      confirmedAck: Long): Boolean =
     (snapshot == "COMPLETED" || (snapshot == "SKIPPED" && loaded == "COMPLETE")) && current.status == "COMPLETE" &&
       durableAck > floor && durableAck <= confirmedAck
 }
@@ -73,7 +89,7 @@ final case class CaptureStartupEvidence(
     confirmedAck: Long)
 
 final class CaptureStartupState(attempt: String) {
-  private var current                  = CaptureStartupEvidence(attempt, "NEW", None, "MISSING", "UNKNOWN", "MISSING", 0, 0, 0)
+  private var current = CaptureStartupEvidence(attempt, "NEW", None, "MISSING", "UNKNOWN", "MISSING", 0, 0, 0)
 
   def evidence: CaptureStartupEvidence = synchronized(current)
 
@@ -94,7 +110,8 @@ final class CaptureStartupState(attempt: String) {
 
   def observed(snapshot: String, checkpoint: CaptureCheckpoint, durable: Long, confirmed: Long): Unit = synchronized {
     if (Set("STARTING", "ADMISSION_READY").contains(current.phase)) {
-      val allowed = CaptureStartupGuard.ready(snapshot, current.loadedCheckpoint, checkpoint, current.ackFloor, durable, confirmed)
+      val allowed =
+        CaptureStartupGuard.ready(snapshot, current.loadedCheckpoint, checkpoint, current.ackFloor, durable, confirmed)
       current = current.copy(
         phase = if (allowed) "ADMISSION_READY" else "STARTING",
         reasonCode = if (allowed) None else Some("CAPTURE_STARTING"),

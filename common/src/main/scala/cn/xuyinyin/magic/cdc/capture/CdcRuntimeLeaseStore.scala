@@ -11,14 +11,17 @@ object CdcRuntimeSchemaVersion {
   val taskChecksum  = "cdc-task-store-v4-capture-readiness-projection"
 
   def record(connection: Connection, version: Int, checksum: String): Unit = {
-    val select = connection.prepareStatement("SELECT checksum FROM pekko_cdc_runtime_schema_version WHERE version=? FOR UPDATE")
+    val select =
+      connection.prepareStatement("SELECT checksum FROM pekko_cdc_runtime_schema_version WHERE version=? FOR UPDATE")
     try {
       select.setInt(1, version)
       val rows = select.executeQuery()
       try {
-        if (rows.next()) require(rows.getString(1) == checksum, s"runtime schema checksum conflict for version $version")
+        if (rows.next())
+          require(rows.getString(1) == checksum, s"runtime schema checksum conflict for version $version")
         else {
-          val insert = connection.prepareStatement("INSERT INTO pekko_cdc_runtime_schema_version(version,checksum,applied_at) VALUES(?,?,?)")
+          val insert = connection.prepareStatement(
+            "INSERT INTO pekko_cdc_runtime_schema_version(version,checksum,applied_at) VALUES(?,?,?)")
           try {
             insert.setInt(1, version)
             insert.setString(2, checksum)
@@ -61,16 +64,67 @@ final class CdcRuntimeLeaseStore(open: () => Connection) {
 
   def initialize(): Unit = transaction { connection =>
     val ddl = Vector(
-      "CREATE TABLE IF NOT EXISTS pekko_cdc_runtime_schema_version(version INT PRIMARY KEY,checksum CHAR(64) NOT NULL,applied_at BIGINT NOT NULL)",
-      "CREATE TABLE IF NOT EXISTS pekko_cdc_capture_subscription_v1(task_id CHAR(64) PRIMARY KEY,capture_id VARCHAR(64) NOT NULL,request_id VARCHAR(128) NOT NULL,table_name VARCHAR(128) NOT NULL,generation VARCHAR(128) NOT NULL,desired_state VARCHAR(32) NOT NULL,state VARCHAR(32) NOT NULL,control_revision BIGINT NOT NULL,capture_readiness VARCHAR(32) NOT NULL,initialization_evidence LONGTEXT NULL,b_offset LONGTEXT NULL,high_offset LONGTEXT NULL,f_offset LONGTEXT NULL,k_offset LONGTEXT NULL,owner_attempt VARCHAR(128) NULL,capture_owner_epoch BIGINT NULL,capture_lease_id VARCHAR(128) NULL,readiness_digest CHAR(64) NULL,updated_at BIGINT NOT NULL,UNIQUE(capture_id,table_name,generation),INDEX subscription_reconcile(capture_id,desired_state,state))",
-      "CREATE TABLE IF NOT EXISTS pekko_cdc_capture_owner_v1(capture_id VARCHAR(64) PRIMARY KEY,source_lineage VARCHAR(255) NOT NULL,owner_attempt VARCHAR(128) NOT NULL,owner_epoch BIGINT NOT NULL,incarnation VARCHAR(128) NOT NULL,state VARCHAR(32) NOT NULL,reader_session VARCHAR(128) NULL,source_offset_digest CHAR(64) NULL,release_proof_id VARCHAR(128) NULL,lease_expires_at BIGINT NULL,last_heartbeat_at BIGINT NULL,control_revision BIGINT NOT NULL DEFAULT 0,fence_token_hash CHAR(64) NULL,lease_id VARCHAR(128) NULL,drain_started_at BIGINT NULL,drain_deadline_at BIGINT NULL,failure_code VARCHAR(64) NULL,last_l_seq BIGINT NULL,last_source_epoch BIGINT NULL,updated_at BIGINT NOT NULL,UNIQUE(capture_id,owner_attempt))"
+      """CREATE TABLE IF NOT EXISTS pekko_cdc_runtime_schema_version(
+        |  version    INT PRIMARY KEY,
+        |  checksum   CHAR(64) NOT NULL,
+        |  applied_at BIGINT NOT NULL
+        |)""".stripMargin,
+      """CREATE TABLE IF NOT EXISTS pekko_cdc_capture_subscription_v1(
+        |  task_id                 CHAR(64) PRIMARY KEY,
+        |  capture_id              VARCHAR(64) NOT NULL,
+        |  request_id              VARCHAR(128) NOT NULL,
+        |  table_name              VARCHAR(128) NOT NULL,
+        |  generation              VARCHAR(128) NOT NULL,
+        |  desired_state           VARCHAR(32) NOT NULL,
+        |  state                   VARCHAR(32) NOT NULL,
+        |  control_revision        BIGINT NOT NULL,
+        |  capture_readiness       VARCHAR(32) NOT NULL,
+        |  initialization_evidence LONGTEXT NULL,
+        |  b_offset                LONGTEXT NULL,
+        |  high_offset             LONGTEXT NULL,
+        |  f_offset                LONGTEXT NULL,
+        |  k_offset                LONGTEXT NULL,
+        |  owner_attempt           VARCHAR(128) NULL,
+        |  capture_owner_epoch     BIGINT NULL,
+        |  capture_lease_id        VARCHAR(128) NULL,
+        |  readiness_digest        CHAR(64) NULL,
+        |  updated_at              BIGINT NOT NULL,
+        |  UNIQUE(capture_id, table_name, generation),
+        |  INDEX subscription_reconcile(capture_id, desired_state, state)
+        |)""".stripMargin,
+      """CREATE TABLE IF NOT EXISTS pekko_cdc_capture_owner_v1(
+        |  capture_id           VARCHAR(64) PRIMARY KEY,
+        |  source_lineage       VARCHAR(255) NOT NULL,
+        |  owner_attempt        VARCHAR(128) NOT NULL,
+        |  owner_epoch          BIGINT NOT NULL,
+        |  incarnation          VARCHAR(128) NOT NULL,
+        |  state                VARCHAR(32) NOT NULL,
+        |  reader_session       VARCHAR(128) NULL,
+        |  source_offset_digest CHAR(64) NULL,
+        |  release_proof_id     VARCHAR(128) NULL,
+        |  lease_expires_at     BIGINT NULL,
+        |  last_heartbeat_at    BIGINT NULL,
+        |  control_revision     BIGINT NOT NULL DEFAULT 0,
+        |  fence_token_hash     CHAR(64) NULL,
+        |  lease_id             VARCHAR(128) NULL,
+        |  drain_started_at     BIGINT NULL,
+        |  drain_deadline_at    BIGINT NULL,
+        |  failure_code         VARCHAR(64) NULL,
+        |  last_l_seq           BIGINT NULL,
+        |  last_source_epoch    BIGINT NULL,
+        |  updated_at           BIGINT NOT NULL,
+        |  UNIQUE(capture_id, owner_attempt)
+        |)""".stripMargin
     )
     ddl.foreach { sql =>
       val statement = connection.createStatement()
       try statement.executeUpdate(sql)
       finally statement.close()
     }
-    CdcRuntimeSchemaVersion.record(connection, CdcRuntimeSchemaVersion.leaseVersion, CdcRuntimeSchemaVersion.leaseChecksum)
+    CdcRuntimeSchemaVersion.record(
+      connection,
+      CdcRuntimeSchemaVersion.leaseVersion,
+      CdcRuntimeSchemaVersion.leaseChecksum)
   }
 
   private def queryOne(statement: PreparedStatement): Option[Map[String, String]] = {
@@ -89,7 +143,8 @@ final class CdcRuntimeLeaseStore(open: () => Connection) {
   def acquireCapture(captureId: String, sourceLineage: String, incarnation: String): Option[CaptureLease] =
     transaction { connection =>
       val current =
-        connection.prepareStatement("SELECT owner_attempt,owner_epoch,state FROM pekko_cdc_capture_owner_v1 WHERE capture_id=? FOR UPDATE")
+        connection.prepareStatement(
+          "SELECT owner_attempt,owner_epoch,state FROM pekko_cdc_capture_owner_v1 WHERE capture_id=? FOR UPDATE")
       current.setString(1, captureId)
       val row =
         try queryOne(current)
@@ -158,7 +213,9 @@ final class CdcRuntimeLeaseStore(open: () => Connection) {
       statement.setLong(6, lease.ownerEpoch)
       statement.setString(7, lease.incarnation)
       statement.setLong(8, now)
-      lease.leaseId match { case Some(value) => statement.setString(9, value); case None => statement.setObject(9, null) }
+      lease.leaseId match {
+        case Some(value) => statement.setString(9, value); case None => statement.setObject(9, null)
+      }
       statement.executeUpdate() == 1
     } finally statement.close()
   }
@@ -166,8 +223,12 @@ final class CdcRuntimeLeaseStore(open: () => Connection) {
   def releaseCapture(lease: CaptureLease, state: String = "STOPPED"): Boolean = {
     require(Set("DRAINING", "STOPPED", "UNKNOWN").contains(state), "invalid capture release state")
     transaction { connection =>
-      val statement = connection.prepareStatement(
-        "UPDATE pekko_cdc_capture_owner_v1 SET state=?,lease_expires_at=NULL,updated_at=? WHERE capture_id=? AND owner_attempt=? AND owner_epoch=? AND incarnation=? AND (lease_id IS NULL OR lease_id=?)")
+      val sql =
+        """UPDATE pekko_cdc_capture_owner_v1
+          |SET state = ?, lease_expires_at = NULL, updated_at = ?
+          |WHERE capture_id = ? AND owner_attempt = ? AND owner_epoch = ? AND incarnation = ?
+          |  AND (lease_id IS NULL OR lease_id = ?)""".stripMargin
+      val statement = connection.prepareStatement(sql)
       try {
         statement.setString(1, state)
         statement.setLong(2, System.currentTimeMillis())
@@ -175,7 +236,9 @@ final class CdcRuntimeLeaseStore(open: () => Connection) {
         statement.setString(4, lease.ownerAttempt)
         statement.setLong(5, lease.ownerEpoch)
         statement.setString(6, lease.incarnation)
-        lease.leaseId match { case Some(value) => statement.setString(7, value); case None => statement.setObject(7, null) }
+        lease.leaseId match {
+          case Some(value) => statement.setString(7, value); case None => statement.setObject(7, null)
+        }
         statement.executeUpdate() == 1
       } finally statement.close()
     }
@@ -183,8 +246,12 @@ final class CdcRuntimeLeaseStore(open: () => Connection) {
 
   private def updateCaptureState(lease: CaptureLease, expected: String, next: String): Boolean =
     transaction { connection =>
-      val statement = connection.prepareStatement(
-        "UPDATE pekko_cdc_capture_owner_v1 SET state=?,lease_expires_at=NULL,updated_at=? WHERE capture_id=? AND owner_attempt=? AND owner_epoch=? AND state=? AND incarnation=? AND (lease_id IS NULL OR lease_id=?)")
+      val sql =
+        """UPDATE pekko_cdc_capture_owner_v1
+          |SET state = ?, lease_expires_at = NULL, updated_at = ?
+          |WHERE capture_id = ? AND owner_attempt = ? AND owner_epoch = ? AND state = ? AND incarnation = ?
+          |  AND (lease_id IS NULL OR lease_id = ?)""".stripMargin
+      val statement = connection.prepareStatement(sql)
       try {
         statement.setString(1, next)
         statement.setLong(2, System.currentTimeMillis())
@@ -193,7 +260,9 @@ final class CdcRuntimeLeaseStore(open: () => Connection) {
         statement.setLong(5, lease.ownerEpoch)
         statement.setString(6, expected)
         statement.setString(7, lease.incarnation)
-        lease.leaseId match { case Some(value) => statement.setString(8, value); case None => statement.setObject(8, null) }
+        lease.leaseId match {
+          case Some(value) => statement.setString(8, value); case None => statement.setObject(8, null)
+        }
         statement.executeUpdate() == 1
       } finally statement.close()
     }

@@ -1,6 +1,5 @@
 package cn.xuyinyin.magic.cdc.model
 
-import cn.xuyinyin.magic.cdc.capture.CdcCapturedBatch
 import scala.concurrent.{ExecutionContext, Future}
 
 /** A successful result means the target commit has completed. */

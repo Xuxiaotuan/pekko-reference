@@ -18,7 +18,8 @@ object BootstrapPhases {
     "PAUSED"           -> Set.empty[String])
 
   def allowed(from: String, to: String): Boolean = edges.contains(from) && (from == to ||
-    (from != "CANCELED" && to == "PAUSED") || (from != "CANCELED" && from != "PAUSED" && to == "CANCELING") || edges(from).contains(to))
+    (from != "CANCELED" && to == "PAUSED") || (from != "CANCELED" && from != "PAUSED" && to == "CANCELING") || edges(
+      from).contains(to))
 }
 
 /** Bounded logical contents, not a promise about total JVM heap. Never marks source groups applied. */
@@ -35,7 +36,9 @@ final class BootstrapFold(lower: Option[String], upper: String, maxBytes: Long, 
   private def within(k: BigDecimal) = lower.forall(k > BigDecimal(_)) && k <= BigDecimal(upper)
 
   private def replace(k: BigDecimal, value: Option[JsObject]): Unit = {
-    rows.remove(k).foreach(r => bytes -= MySQLCdcGroup.canonical(r).getBytes(java.nio.charset.StandardCharsets.UTF_8).length)
+    rows
+      .remove(k)
+      .foreach(r => bytes -= MySQLCdcGroup.canonical(r).getBytes(java.nio.charset.StandardCharsets.UTF_8).length)
     value.foreach { r =>
       val n = MySQLCdcGroup.canonical(r).getBytes(java.nio.charset.StandardCharsets.UTF_8).length
       require(bytes + n <= maxBytes, "bootstrap window byte budget exhausted")

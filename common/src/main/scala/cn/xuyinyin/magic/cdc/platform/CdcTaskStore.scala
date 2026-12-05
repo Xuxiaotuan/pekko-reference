@@ -27,14 +27,30 @@ final class CdcTaskStore(
 
   /** Projects only the capture-owned fields so CaptureRuntime stays decoupled from worker scheduling. */
   private def syncCaptureSubscription(c: Connection, id: String, now: Long): Unit = {
-    query(
-      c,
-      "SELECT task_id,capture_id,request_id,table_name,generation,desired_state,phase,control_revision,capture_readiness,initialization_evidence FROM pekko_cdc_tasks_v1 WHERE task_id=?",
-      id).headOption.foreach { r =>
+    val selectSql =
+      """SELECT task_id, capture_id, request_id, table_name, generation,
+        |       desired_state, phase, control_revision, capture_readiness, initialization_evidence
+        |FROM pekko_cdc_tasks_v1 WHERE task_id = ?""".stripMargin
+    val upsertSql =
+      """INSERT INTO pekko_cdc_capture_subscription_v1(
+        |  task_id, capture_id, request_id, table_name, generation,
+        |  desired_state, state, control_revision, capture_readiness, initialization_evidence, updated_at
+        |) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        |ON DUPLICATE KEY UPDATE
+        |  capture_id              = VALUES(capture_id),
+        |  request_id              = VALUES(request_id),
+        |  table_name              = VALUES(table_name),
+        |  generation              = VALUES(generation),
+        |  desired_state           = VALUES(desired_state),
+        |  state                   = VALUES(state),
+        |  control_revision        = VALUES(control_revision),
+        |  capture_readiness       = VALUES(capture_readiness),
+        |  initialization_evidence = VALUES(initialization_evidence),
+        |  updated_at              = VALUES(updated_at)""".stripMargin
+    query(c, selectSql, id).headOption.foreach { r =>
       update(
         c,
-        "INSERT INTO pekko_cdc_capture_subscription_v1(task_id,capture_id,request_id,table_name,generation,desired_state,state,control_revision,capture_readiness,initialization_evidence,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?) " +
-          "ON DUPLICATE KEY UPDATE capture_id=VALUES(capture_id),request_id=VALUES(request_id),table_name=VALUES(table_name),generation=VALUES(generation),desired_state=VALUES(desired_state),state=VALUES(state),control_revision=VALUES(control_revision),capture_readiness=VALUES(capture_readiness),initialization_evidence=VALUES(initialization_evidence),updated_at=VALUES(updated_at)",
+        upsertSql,
         r("task_id"),
         r("capture_id"),
         r("request_id"),
@@ -91,7 +107,8 @@ final class CdcTaskStore(
       "SELECT t.*, COALESCE(s.capture_readiness, t.capture_readiness) AS live_capture_readiness " +
         "FROM pekko_cdc_tasks_v1 t LEFT JOIN pekko_cdc_capture_subscription_v1 s ON s.task_id=t.task_id WHERE t.task_id=?" +
         (if (lock) " FOR UPDATE OF t" else ""),
-      id).headOption.map(m => record(m.updated("capture_readiness", m.getOrElse("live_capture_readiness", m("capture_readiness")))))
+      id).headOption.map(m =>
+      record(m.updated("capture_readiness", m.getOrElse("live_capture_readiness", m("capture_readiness")))))
 
   def submit(request: CdcTaskRequest, now: Long): CdcTaskAcceptance = {
     request.validate()
@@ -109,9 +126,15 @@ final class CdcTaskStore(
                 request.table,
                 request.generation).nonEmpty)
               throw new CdcPlatformException("CONFLICT")
+            val insertTaskSql =
+              """INSERT INTO pekko_cdc_tasks_v1(
+                |  task_id, capture_id, request_id, table_name, generation, target_table, definition_hash,
+                |  desired_state, control_revision, phase, journal_revision, capture_readiness,
+                |  runtime_health, release_status, observed_at, due_at, work_pool, schedulable
+                |) VALUES(?, ?, ?, ?, ?, ?, ?, 'RUNNING', 1, 'QUEUED', 0, 'UNKNOWN', 'WAITING', 'RELEASED', ?, ?, 'SNAPSHOT', TRUE)""".stripMargin
             update(
               c,
-              "INSERT INTO pekko_cdc_tasks_v1(task_id,capture_id,request_id,table_name,generation,target_table,definition_hash,desired_state,control_revision,phase,journal_revision,capture_readiness,runtime_health,release_status,observed_at,due_at,work_pool,schedulable) VALUES(?,?,?,?,?,?,?,'RUNNING',1,'QUEUED',0,'UNKNOWN','WAITING','RELEASED',?,?,'SNAPSHOT',TRUE)",
+              insertTaskSql,
               request.taskId,
               request.captureId,
               request.requestId,
@@ -125,10 +148,13 @@ final class CdcTaskStore(
             CdcTaskAcceptance(row(c, request.taskId).get.view, true)
         }
       }
-    catch { case e: SQLException if Option(e.getSQLState).exists(_.startsWith("23")) => throw new CdcPlatformException("CONFLICT") }
+    catch {
+      case e: SQLException if Option(e.getSQLState).exists(_.startsWith("23")) =>
+        throw new CdcPlatformException("CONFLICT")
+    }
   }
 
-  def get(id: String): Option[CdcTaskView]                      = { validateId(id); connection(c => row(c, id).map(_.view)) }
+  def get(id: String): Option[CdcTaskView] = { validateId(id); connection(c => row(c, id).map(_.view)) }
 
   private[cdc] def getRecord(id: String): Option[CdcTaskRecord] = { validateId(id); connection(c => row(c, id)) }
 
@@ -180,7 +206,8 @@ final class CdcTaskStore(
   }
 
   def listAfter(after: Option[String], limit: Int): CdcTaskPage = {
-    if (limit < 1 || limit > 100 || after.exists(x => !x.matches("[a-f0-9]{64}"))) throw new CdcPlatformException("INVALID_PAGE")
+    if (limit < 1 || limit > 100 || after.exists(x => !x.matches("[a-f0-9]{64}")))
+      throw new CdcPlatformException("INVALID_PAGE")
     connection { c =>
       val rows = query(
         c,
@@ -203,9 +230,19 @@ final class CdcTaskStore(
       if (v.releaseStatus == "UNKNOWN") throw new CdcPlatformException("CANCEL_NOT_PERMITTED")
       if (v.desiredState != "CANCELED" && v.phase != "CANCELED") {
         val immediate = (v.executionId.isEmpty && v.phase == "QUEUED") || v.phase == "PAUSED"
+        val cancelTaskSql =
+          """UPDATE pekko_cdc_tasks_v1
+            |SET desired_state = 'CANCELED',
+            |    control_revision = control_revision + 1,
+            |    phase = ?,
+            |    cancel_evidence = ?,
+            |    observed_at = ?,
+            |    due_at = ?,
+            |    schedulable = ?
+            |WHERE task_id = ?""".stripMargin
         update(
           c,
-          "UPDATE pekko_cdc_tasks_v1 SET desired_state='CANCELED',control_revision=control_revision+1,phase=?,cancel_evidence=?,observed_at=?,due_at=?,schedulable=? WHERE task_id=?",
+          cancelTaskSql,
           if (immediate) "CANCELED" else "CANCELING",
           if (immediate) "PREEXEC_CANCEL" else v.cancellationEvidence.orNull,
           now,
@@ -231,24 +268,36 @@ final class CdcTaskStore(
       if (v.desiredState == "CANCELED" || v.phase == "CANCELED") throw new CdcPlatformException("CONFLICT")
       if (v.releaseStatus == "UNKNOWN") throw new CdcPlatformException("OWNER_RELEASE_UNPROVEN")
       val targetPhase = if (v.initializationEvidence.nonEmpty) "STREAMING" else "QUEUED"
-      update(
-        c,
-        "UPDATE pekko_cdc_tasks_v1 SET desired_state='RUNNING',control_revision=control_revision+1,phase=?,runtime_health='WAITING',failure_code=NULL,failure_detail=NULL,retry_count=0,observed_at=?,due_at=?,schedulable=TRUE WHERE task_id=?",
-        targetPhase,
-        now,
-        now,
-        id)
-      // Also unpause capture subscription projection if it was paused transiently
-      update(
-        c,
-        "UPDATE pekko_cdc_capture_subscription_v1 SET desired_state='RUNNING',state=CASE WHEN state='PAUSED' THEN 'QUEUED' ELSE state END,capture_readiness=CASE WHEN capture_readiness='PAUSED' THEN 'UNKNOWN' ELSE capture_readiness END,control_revision=control_revision+1,updated_at=? WHERE task_id=?",
-        now,
-        id)
+      val resumeTaskSql =
+        """UPDATE pekko_cdc_tasks_v1
+          |SET desired_state = 'RUNNING',
+          |    control_revision = control_revision + 1,
+          |    phase = ?,
+          |    runtime_health = 'WAITING',
+          |    failure_code = NULL,
+          |    failure_detail = NULL,
+          |    retry_count = 0,
+          |    observed_at = ?,
+          |    due_at = ?,
+          |    schedulable = TRUE
+          |WHERE task_id = ?""".stripMargin
+      update(c, resumeTaskSql, targetPhase, now, now, id)
+      val resumeSubSql =
+        """UPDATE pekko_cdc_capture_subscription_v1
+          |SET desired_state = 'RUNNING',
+          |    state = CASE WHEN state = 'PAUSED' THEN 'QUEUED' ELSE state END,
+          |    capture_readiness = CASE WHEN capture_readiness = 'PAUSED' THEN 'UNKNOWN' ELSE capture_readiness END,
+          |    control_revision = control_revision + 1,
+          |    updated_at = ?
+          |WHERE task_id = ?""".stripMargin
+      update(c, resumeSubSql, now, id)
       row(c, id).get.view
     }
   }
 
   def counts: Map[String, Long] = connection { c =>
-    query(c, "SELECT phase,COUNT(*) AS n FROM pekko_cdc_tasks_v1 GROUP BY phase").map(r => r("phase") -> r("n").toLong).toMap
+    query(c, "SELECT phase,COUNT(*) AS n FROM pekko_cdc_tasks_v1 GROUP BY phase")
+      .map(r => r("phase") -> r("n").toLong)
+      .toMap
   }
 }

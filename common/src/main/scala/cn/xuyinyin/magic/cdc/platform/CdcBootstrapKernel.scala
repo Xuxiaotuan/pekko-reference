@@ -44,8 +44,10 @@ final class CdcBootstrapKernel(
     settings.limits.snapshotSteps,
     settings.limits.snapshotSteps + settings.limits.tailSteps,
     settings.limits.snapshotSteps + settings.limits.tailSteps)
-  private val tableSessionFactory = new CdcTableSessionFactory(system, jdbcConnections, admission, graphBlockingEc, observe)
-  private val captureRegistry     = new CdcCaptureRegistry(settings, system, jdbcConnections, observe, engineFactory, captureEnabled, stopping)
+  private val tableSessionFactory =
+    new CdcTableSessionFactory(system, jdbcConnections, admission, graphBlockingEc, observe)
+  private val captureRegistry =
+    new CdcCaptureRegistry(settings, system, jdbcConnections, observe, engineFactory, captureEnabled, stopping)
 
   def captures: Vector[CdcCaptureView] = captureRegistry.captures
 
@@ -80,7 +82,8 @@ final class CdcBootstrapKernel(
       pageRows: Int): Future[(String, Int, Long)] = Future {
     val t0     = System.nanoTime()
     val handle = captureRegistry.handle(task.captureId)
-    val codec  = new BootstrapRowCodec(handle.store.schema(task.table).getOrElse(throw new CdcPlatformException("SCHEMA_NOT_READY")).definition)
+    val codec = new BootstrapRowCodec(
+      handle.store.schema(task.table).getOrElse(throw new CdcPlatformException("SCHEMA_NOT_READY")).definition)
     val source = new BootstrapSnapshot(
       () => jdbcConnections.source(handle.settings),
       task.table,
@@ -95,7 +98,7 @@ final class CdcBootstrapKernel(
     }
     val elapsedMs = math.max(1L, (System.nanoTime() - t0) / 1000000L)
     CdcMetricsRegistry.recordSnapshotRows(scanned)
-    val digest    = cn.xuyinyin.magic.cdc.model.MySQLCdcGroup.hash(s"$windowId|${lower.getOrElse("")}|$upper|$scanned")
+    val digest = cn.xuyinyin.magic.cdc.model.MySQLCdcGroup.hash(s"$windowId|${lower.getOrElse("")}|$upper|$scanned")
     logger.info(
       "Distributed snapshot chunk completed on this Worker taskId={} table={} window={} rows={} elapsedMs={}",
       taskId.take(12),
@@ -134,16 +137,27 @@ final class CdcBootstrapKernel(
       })
     try {
       val runtime: TableCdcGraphRuntime = session.graph
-      var current = runtime.state
+      var current                       = runtime.state
       if (current.phase == "STREAMING") {
-        logger.info("Bootstrap already STREAMING taskId={} table={} target={} deltaAfter={}", taskId.take(12), task.table, task.targetTable, Long.box(current.deltaAfter))
+        logger.info(
+          "Bootstrap already STREAMING taskId={} table={} target={} deltaAfter={}",
+          taskId.take(12),
+          task.table,
+          task.targetTable,
+          Long.box(current.deltaAfter))
         onPhase("STREAMING", None)
         Done
       } else {
-        logger.info("Bootstrap starting taskId={} table={} target={} initialPhase={}", taskId.take(12), task.table, task.targetTable, current.phase)
+        logger.info(
+          "Bootstrap starting taskId={} table={} target={} initialPhase={}",
+          taskId.take(12),
+          task.table,
+          task.targetTable,
+          current.phase)
         var continuation: Option[BootstrapProgress] = None
-        var lastPhase = current.phase
-        while (!stopping.get() && current.phase != "STREAMING" && current.phase != "PAUSED" && current.phase != "CANCELED") {
+        var lastPhase                               = current.phase
+        while (!stopping
+            .get() && current.phase != "STREAMING" && current.phase != "PAUSED" && current.phase != "CANCELED") {
           val result = runtime.step(() => stopping.get(), continuation)
           current = result.progress
           if (result.releaseConfirmed) continuation = Some(current)
@@ -181,7 +195,13 @@ final class CdcBootstrapKernel(
             if (reason == cn.xuyinyin.magic.cdc.model.ExecutionFailure.Unclassified)
               cn.xuyinyin.magic.cdc.model.ExecutionFailure.classifyMessage(detail)
             else reason
-          logger.warn("Bootstrap halted taskId={} table={} phase={} code={} detail={}", taskId.take(12), task.table, current.phase, richCode, detail)
+          logger.warn(
+            "Bootstrap halted taskId={} table={} phase={} code={} detail={}",
+            taskId.take(12),
+            task.table,
+            current.phase,
+            richCode,
+            detail)
           onPhase(current.phase, Some(richCode))
           onPhaseDetail(current.phase, Some(richCode), Some(detail))
           throw new IllegalStateException(s"bootstrap halted in phase=${current.phase} code=$richCode: $detail")

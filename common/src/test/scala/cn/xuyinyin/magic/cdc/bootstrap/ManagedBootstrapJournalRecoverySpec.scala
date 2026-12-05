@@ -20,7 +20,7 @@ class ManagedBootstrapJournalRecoverySpec extends AnyWordSpec with Matchers {
     "survive actor restarts in a real MySQL Journal" taggedAs ExternalIntegration in {
       if (!sys.env.get("RUN_CDC_MANAGED_JOURNAL").contains("1")) cancel("dedicated MySQL required")
       require(sys.env.get("CDC_LAB_EXCLUSIVE_LEASE").exists(_.nonEmpty))
-      val url      = sys.env("CDC_MANAGED_TEST_JDBC_URL"); require(url.contains("/pekko_test_"), "dedicated schema required")
+      val url = sys.env("CDC_MANAGED_TEST_JDBC_URL"); require(url.contains("/pekko_test_"), "dedicated schema required")
       val user     = sys.env("CDC_MANAGED_TEST_USER"); val password = sys.env("CDC_MANAGED_TEST_PASSWORD")
       val expected = sys.env("CAPTURE_EXPECT_STATE_UUID")
       val check    = DriverManager.getConnection(url, user, password)
@@ -44,28 +44,42 @@ class ManagedBootstrapJournalRecoverySpec extends AnyWordSpec with Matchers {
             "pekko-persistence-jdbc.shared-databases.slick.db.password" -> password,
             "pekko.remote.artery.canonical.port"                        -> Int.box(0)).asJava)
         .withFallback(ConfigFactory.load("application-test"))
-      val kit                                                        = ActorTestKit("cdc-b-journal-" + UUID.randomUUID().toString.take(8), config)
+      val kit = ActorTestKit("cdc-b-journal-" + UUID.randomUUID().toString.take(8), config)
       implicit val ec: scala.concurrent.ExecutionContext             = kit.system.executionContext
       implicit val scheduler: org.apache.pekko.actor.typed.Scheduler = kit.system.scheduler
       val id                                                         = "b-real-" + UUID.randomUUID().toString
-      def actor() = kit.spawn(BootstrapJournal(id, (p, _) => Future.successful(Set("test-permit", "replacement-permit")(p))))
+      def actor() =
+        kit.spawn(BootstrapJournal(id, (p, _) => Future.successful(Set("test-permit", "replacement-permit")(p))))
       try {
         val first = actor(); val access = new BootstrapJournalAccess(first)
         val paused = Await.result(
-          access.update(_.copy(phase = "PAUSED", definition = "definition", executionId = "execution", failure = Some("local_release_unconfirmed"))),
+          access.update(
+            _.copy(
+              phase = "PAUSED",
+              definition = "definition",
+              executionId = "execution",
+              failure = Some("local_release_unconfirmed"))),
           15.seconds)
         kit.stop(first)
         val second = actor(); val recovered = new BootstrapJournalAccess(second)
         Await.result(recovered.read(), 15.seconds) shouldBe paused
-        Await.result(recovered.resumePendingB(paused.revision, "execution", "definition", "invalid"), 15.seconds) shouldBe "REJECTED"
-        Await.result(recovered.resumePendingB(paused.revision, "execution", "definition", "test-permit"), 15.seconds) shouldBe "ACCEPTED"
+        Await.result(
+          recovered.resumePendingB(paused.revision, "execution", "definition", "invalid"),
+          15.seconds) shouldBe "REJECTED"
+        Await.result(
+          recovered.resumePendingB(paused.revision, "execution", "definition", "test-permit"),
+          15.seconds) shouldBe "ACCEPTED"
         val resumed = Await.result(recovered.read(), 15.seconds); resumed.phase shouldBe "QUEUED"
         resumed.recoveryPermit shouldBe Some("test-permit")
         kit.stop(second)
         val third = actor(); val thirdAccess = new BootstrapJournalAccess(third)
         val after = Await.result(thirdAccess.read(), 15.seconds); after shouldBe resumed
-        Await.result(thirdAccess.resumePendingB(after.revision, "execution", "definition", "invalid"), 15.seconds) shouldBe "REJECTED"
-        Await.result(thirdAccess.resumePendingB(after.revision, "execution", "definition", "replacement-permit"), 15.seconds) shouldBe "ACCEPTED"
+        Await.result(
+          thirdAccess.resumePendingB(after.revision, "execution", "definition", "invalid"),
+          15.seconds) shouldBe "REJECTED"
+        Await.result(
+          thirdAccess.resumePendingB(after.revision, "execution", "definition", "replacement-permit"),
+          15.seconds) shouldBe "ACCEPTED"
         kit.stop(third)
         val fourth = actor(); val rebound = Await.result(new BootstrapJournalAccess(fourth).read(), 15.seconds)
         rebound.recoveryPermit shouldBe Some("replacement-permit")
@@ -73,7 +87,8 @@ class ManagedBootstrapJournalRecoverySpec extends AnyWordSpec with Matchers {
         val connection = DriverManager.getConnection(url, user, password)
         val journalRows =
           try {
-            val q = connection.prepareStatement("SELECT sequence_number FROM event_journal WHERE persistence_id=? ORDER BY sequence_number")
+            val q = connection.prepareStatement(
+              "SELECT sequence_number FROM event_journal WHERE persistence_id=? ORDER BY sequence_number")
             try {
               q.setString(1, "bootstrap-v1-" + id); val rs = q.executeQuery(); val b = Vector.newBuilder[JsValue];
               try while (rs.next()) b += JsNumber(rs.getLong(1))
@@ -82,8 +97,8 @@ class ManagedBootstrapJournalRecoverySpec extends AnyWordSpec with Matchers {
           } finally connection.close()
         journalRows shouldBe Vector(JsNumber(1), JsNumber(2), JsNumber(3))
         val result = JsObject(
-          "scope"                  -> JsString("real MySQL Actor Journal; injected permit validator; no guardian, Reader or Sink"),
-          "serverUuid"             -> JsString(expected),
+          "scope"      -> JsString("real MySQL Actor Journal; injected permit validator; no guardian, Reader or Sink"),
+          "serverUuid" -> JsString(expected),
           "persistenceId"          -> JsString("bootstrap-v1-" + id),
           "pausedRevision"         -> JsNumber(paused.revision),
           "resumedRevision"        -> JsNumber(after.revision),

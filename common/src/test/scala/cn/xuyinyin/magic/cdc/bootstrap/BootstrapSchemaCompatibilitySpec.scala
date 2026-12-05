@@ -1,7 +1,5 @@
 package cn.xuyinyin.magic.cdc.bootstrap
 
-import cn.xuyinyin.magic.cdc.model._
-
 import java.sql.Types
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec

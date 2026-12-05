@@ -17,7 +17,11 @@ import spray.json._
  */
 final class BootstrapReplaySink(open: MySQLCdcApplyConfig => Connection = BootstrapReplaySink.open) {
   private val delegate = new MySQLCdcApplyEngine {
-    override protected[magic] def beforeTargetWrite(c: Connection, config: MySQLCdcApplyConfig, bootstrap: String, b: SourceBatch): Unit = {
+    override protected[magic] def beforeTargetWrite(
+        c: Connection,
+        config: MySQLCdcApplyConfig,
+        bootstrap: String,
+        b: SourceBatch): Unit = {
       val identity = b.cursor.upperBound.parseJson.asJsObject.fields
       val schema = identity
         .get("schemaFingerprint")
@@ -25,16 +29,19 @@ final class BootstrapReplaySink(open: MySQLCdcApplyConfig => Connection = Bootst
         .filter(_.matches("[a-f0-9]{64}"))
         .getOrElse(throw new IllegalArgumentException("bootstrap replay schema missing"))
       val protocol =
-        MySQLCdcGroupProtocol.parse(identity.getOrElse("groupProtocol", throw new IllegalArgumentException("bootstrap replay protocol missing")))
+        MySQLCdcGroupProtocol.parse(
+          identity.getOrElse("groupProtocol", throw new IllegalArgumentException("bootstrap replay protocol missing")))
       require(protocol.replicationId == bootstrap, "bootstrap replay subscription changed")
-      val q = c.prepareStatement("SELECT bootstrap_id,table_name,schema_id FROM pekko_bootstrap_targets WHERE target_key=? FOR UPDATE")
+      val q = c.prepareStatement(
+        "SELECT bootstrap_id,table_name,schema_id FROM pekko_bootstrap_targets WHERE target_key=? FOR UPDATE")
       q.setQueryTimeout(30)
       try {
         q.setString(1, MySQLCdcGroup.hash(config.table))
         val r = q.executeQuery()
         try {
           require(
-            r.next() && r.getString(1) == bootstrap && r.getString(2) == config.table && r.getString(3) == schema && !r.next(),
+            r.next() && r.getString(1) == bootstrap && r.getString(2) == config.table && r.getString(3) == schema && !r
+              .next(),
             "bootstrap replay target claim missing or changed")
         } finally r.close()
       } finally q.close()
@@ -66,8 +73,13 @@ final class BootstrapReplaySink(open: MySQLCdcApplyConfig => Connection = Bootst
       if (tracker.hasUnconfirmedClose)
         Failure(
           new CdcExecutionException(
-            ExecutionFailure(ExecutionFailure.ReleaseUnknown, "bootstrap-replay-close", Some(batch.batchId), releaseConfirmed = false),
-            Option(tracker.closeError.get()).getOrElse(new IllegalStateException("replay connection close not confirmed"))))
+            ExecutionFailure(
+              ExecutionFailure.ReleaseUnknown,
+              "bootstrap-replay-close",
+              Some(batch.batchId),
+              releaseConfirmed = false),
+            Option(tracker.closeError.get())
+              .getOrElse(new IllegalStateException("replay connection close not confirmed"))))
       else result
     }(ExecutionContext.parasitic)
   }

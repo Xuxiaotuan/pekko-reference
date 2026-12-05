@@ -1,8 +1,5 @@
 package cn.xuyinyin.magic.cdc.capture
 
-import cn.xuyinyin.magic.cdc.model._
-
-import cn.xuyinyin.magic.cdc.capture._
 import cn.xuyinyin.magic.testkit.STSpec
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -11,7 +8,11 @@ class CaptureReleaseInspectionSpec extends STSpec {
     "read cached evidence without stopping a capture or opening JDBC" in {
       val stopped = new AtomicInteger(); val opened = new AtomicInteger()
       val store =
-        new MySQLCaptureStore(() => { opened.incrementAndGet(); throw new AssertionError("inspection opened JDBC") }, "inspect", "lineage", 1024)
+        new MySQLCaptureStore(
+          () => { opened.incrementAndGet(); throw new AssertionError("inspection opened JDBC") },
+          "inspect",
+          "lineage",
+          1024)
       val capture = new SharedMySQLCapture(
         MySQLCdcSourceConfig("inspect", "localhost", 3306, "db", "a", "user", "secret", 10001, 128, 100),
         MySQLCdcStateConfig("jdbc:h2:mem:inspect", "sa", "", "offsets", "history", 0),

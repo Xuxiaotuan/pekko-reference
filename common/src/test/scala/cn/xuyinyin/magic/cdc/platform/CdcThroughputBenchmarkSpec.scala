@@ -2,7 +2,13 @@ package cn.xuyinyin.magic.cdc.platform
 
 import cn.xuyinyin.magic.cdc.bootstrap.BootstrapJdbc
 import cn.xuyinyin.magic.cdc.model.{BatchCheckpoint, BatchCommitResult, Committed, SourceCursor}
-import cn.xuyinyin.magic.cdc.stream.{TableCdcGraph, TableGraphCapture, TableGraphJournal, TableGraphSettings, TableGraphSink}
+import cn.xuyinyin.magic.cdc.stream.{
+  TableCdcGraph,
+  TableGraphCapture,
+  TableGraphJournal,
+  TableGraphSettings,
+  TableGraphSink
+}
 import cn.xuyinyin.magic.cdc.capture._
 import org.apache.pekko.{Done, NotUsed}
 import org.apache.pekko.actor.typed.ActorSystem
@@ -24,8 +30,8 @@ class CdcThroughputBenchmarkSpec extends AnyFlatSpec with Matchers {
   private def h2Url(name: String): String = s"jdbc:h2:mem:$name;DB_CLOSE_DELAY=-1"
 
   "CdcConnectionPool" should "outperform raw DriverManager connections on repeated control-plane queries" in {
-    val url  = h2Url("cdc_bench_pool_" + UUID.randomUUID().toString.replace("-", "_"))
-    val pool = new CdcConnectionPool(CdcPoolSettings(maxPoolSize = 4, minIdle = 2, poolNamePrefix = "bench"))
+    val url        = h2Url("cdc_bench_pool_" + UUID.randomUUID().toString.replace("-", "_"))
+    val pool       = new CdcConnectionPool(CdcPoolSettings(maxPoolSize = 4, minIdle = 2, poolNamePrefix = "bench"))
     val iterations = 300
     try {
       // Warmup
@@ -34,16 +40,22 @@ class CdcThroughputBenchmarkSpec extends AnyFlatSpec with Matchers {
       val rawStart = System.nanoTime()
       (1 to iterations).foreach { _ =>
         val c = DriverManager.getConnection(url, "sa", "")
-        try { val s = c.createStatement(); try s.executeQuery("SELECT 1").close() finally s.close() }
-        finally c.close()
+        try {
+          val s = c.createStatement();
+          try s.executeQuery("SELECT 1").close()
+          finally s.close()
+        } finally c.close()
       }
       val rawElapsedMs = math.max(1L, (System.nanoTime() - rawStart) / 1000000L)
 
       val poolStart = System.nanoTime()
       (1 to iterations).foreach { _ =>
         val c = pool.open("control", url, "sa", "")
-        try { val s = c.createStatement(); try s.executeQuery("SELECT 1").close() finally s.close() }
-        finally c.close()
+        try {
+          val s = c.createStatement();
+          try s.executeQuery("SELECT 1").close()
+          finally s.close()
+        } finally c.close()
       }
       val poolElapsedMs = math.max(1L, (System.nanoTime() - poolStart) / 1000000L)
 
@@ -54,15 +66,15 @@ class CdcThroughputBenchmarkSpec extends AnyFlatSpec with Matchers {
   }
 
   "TableCdcGraph" should "sustain high-throughput ordered batch commits across Source -> Sink -> Journal -> ACK" in {
-    val system = ActorSystem[Nothing](Behaviors.empty, "cdc-bench-graph")
+    val system                        = ActorSystem[Nothing](Behaviors.empty, "cdc-bench-graph")
     implicit val ec: ExecutionContext = system.executionContext
-    implicit val mat = SystemMaterializer(system).materializer
+    implicit val mat                  = SystemMaterializer(system).materializer
     try {
-      val batchCount    = 500
-      val rowsPerBatch  = 50
-      val ackedCount    = new AtomicInteger(0)
-      val lastSequence  = new AtomicLong(0L)
-      val latestRef     = new AtomicReference[Option[BatchCheckpoint]](None)
+      val batchCount   = 500
+      val rowsPerBatch = 50
+      val ackedCount   = new AtomicInteger(0)
+      val lastSequence = new AtomicLong(0L)
+      val latestRef    = new AtomicReference[Option[BatchCheckpoint]](None)
 
       val batches = (1 to batchCount).map { seq =>
         val rows = (1 to rowsPerBatch).map { r =>
@@ -74,7 +86,10 @@ class CdcThroughputBenchmarkSpec extends AnyFlatSpec with Matchers {
           "mysql-cdc:capture",
           seq.toLong,
           s"batch-$seq",
-          CdcCaptureCursor("mysql.capture.groups.v1", JsObject("sequence" -> JsNumber(seq.toLong), "version" -> JsNumber(1)).compactPrint, "{}"),
+          CdcCaptureCursor(
+            "mysql.capture.groups.v1",
+            JsObject("sequence" -> JsNumber(seq.toLong), "version" -> JsNumber(1)).compactPrint,
+            "{}"),
           rows)
       }.toVector
 
@@ -86,7 +101,8 @@ class CdcThroughputBenchmarkSpec extends AnyFlatSpec with Matchers {
             after: Long,
             sequence: Long,
             batchSize: Int,
-            consumerId: String)(implicit ec: ExecutionContext): Source[CdcCapturedBatch, NotUsed] =
+            consumerId: String
+          )(implicit ec: ExecutionContext): Source[CdcCapturedBatch, NotUsed] =
           Source(batches)
 
         override def acknowledgeTableBatch(
@@ -94,7 +110,8 @@ class CdcThroughputBenchmarkSpec extends AnyFlatSpec with Matchers {
             sourceNodeId: String,
             consumerId: String,
             batch: CdcCapturedBatch,
-            journalRevision: Long)(implicit ec: ExecutionContext): Future[Done] = {
+            journalRevision: Long
+          )(implicit ec: ExecutionContext): Future[Done] = {
           ackedCount.incrementAndGet()
           lastSequence.set(batch.batchSequence)
           Future.successful(Done)
@@ -102,7 +119,11 @@ class CdcThroughputBenchmarkSpec extends AnyFlatSpec with Matchers {
       }
 
       val sink = new TableGraphSink {
-        override def commit(subscriptionId: String, executionId: String, batch: CdcCapturedBatch)(implicit ec: ExecutionContext): Future[BatchCommitResult] =
+        override def commit(
+            subscriptionId: String,
+            executionId: String,
+            batch: CdcCapturedBatch
+          )(implicit ec: ExecutionContext): Future[BatchCommitResult] =
           Future.successful(
             Committed(
               BatchCheckpoint(
@@ -130,7 +151,8 @@ class CdcThroughputBenchmarkSpec extends AnyFlatSpec with Matchers {
       Await.result(matGraph.completion, 30.seconds)
       val elapsedSec = math.max(0.001, (System.nanoTime() - start) / 1e9)
       val totalRows  = batchCount * rowsPerBatch
-      info(f"TableCdcGraph throughput: $batchCount batches ($totalRows rows) in ${elapsedSec}%.3fs => ${totalRows / elapsedSec}%.0f rows/s")
+      info(
+        f"TableCdcGraph throughput: $batchCount batches ($totalRows rows) in ${elapsedSec}%.3fs => ${totalRows / elapsedSec}%.0f rows/s")
 
       ackedCount.get() shouldBe batchCount
       lastSequence.get() shouldBe batchCount.toLong
@@ -146,11 +168,14 @@ class CdcThroughputBenchmarkSpec extends AnyFlatSpec with Matchers {
     val open = () => DriverManager.getConnection(url, "sa", "")
     val jdbc = new BootstrapJdbc(open, 2)
     jdbc.connection { c =>
-      jdbc.update(c, "CREATE TABLE pekko_capture_gc_operations_v1(capture_id VARCHAR(64),operation_id VARCHAR(64),phase VARCHAR(24),reclaimed_bytes BIGINT)")
+      jdbc.update(
+        c,
+        "CREATE TABLE pekko_capture_gc_operations_v1(capture_id VARCHAR(64),operation_id VARCHAR(64),phase VARCHAR(24),reclaimed_bytes BIGINT)")
       jdbc.update(c, "INSERT INTO pekko_capture_gc_operations_v1 VALUES('cap-1','op-1','DELETING',104857600)")
     }
 
-    var currentMetrics = TableSpaceMetrics(dataBytes = 100L * 1024 * 1024, indexBytes = 20L * 1024 * 1024, freeBytes = 80L * 1024 * 1024)
+    var currentMetrics =
+      TableSpaceMetrics(dataBytes = 100L * 1024 * 1024, indexBytes = 20L * 1024 * 1024, freeBytes = 80L * 1024 * 1024)
     val compactedCalls = new AtomicInteger(0)
     val policy = PhysicalReclaimPolicy(
       minReclaimedBytes = 50L * 1024 * 1024,
@@ -175,7 +200,8 @@ class CdcThroughputBenchmarkSpec extends AnyFlatSpec with Matchers {
     compactedCalls.get() shouldBe 0
 
     // 2. Complete logical GC operation -> eligible and compacts
-    jdbc.connection(c => jdbc.update(c, "UPDATE pekko_capture_gc_operations_v1 SET phase='DONE' WHERE operation_id='op-1'"))
+    jdbc.connection(c =>
+      jdbc.update(c, "UPDATE pekko_capture_gc_operations_v1 SET phase='DONE' WHERE operation_id='op-1'"))
     val compacted = reclaimer.reclaim(now = 2000L)
     compacted.status shouldBe "COMPACTED"
     compacted.beforeMetrics.freeBytes shouldBe 80L * 1024 * 1024

@@ -108,7 +108,9 @@ object MySQLCdcEnvelope {
     try Right(body)
     catch {
       case error: DecodeException => Left(CdcDecodeFailure(error.getMessage))
-      case NonFatal(error) => Left(CdcDecodeFailure(s"malformed CDC value: ${Option(error.getMessage).getOrElse(error.getClass.getSimpleName)}"))
+      case NonFatal(error) =>
+        Left(
+          CdcDecodeFailure(s"malformed CDC value: ${Option(error.getMessage).getOrElse(error.getClass.getSimpleName)}"))
     }
 
   private def decodeData(record: SourceRecord, connectorId: String): MySQLCdcEnvelope = {
@@ -156,7 +158,12 @@ object MySQLCdcEnvelope {
   private def convertStruct(expected: Schema, value: Struct, path: String): JsObject = {
     requireType(expected, Schema.Type.STRUCT, path)
     requireStructSchema(expected, value, path)
-    JsObject(expected.fields().asScala.map(f => f.name() -> convert(f.schema(), value.getWithoutDefault(f.name()), s"$path.${f.name()}")).toMap)
+    JsObject(
+      expected
+        .fields()
+        .asScala
+        .map(f => f.name() -> convert(f.schema(), value.getWithoutDefault(f.name()), s"$path.${f.name()}"))
+        .toMap)
   }
 
   private def convert(schema: Schema, value: Any, path: String): JsValue = {
@@ -189,11 +196,16 @@ object MySQLCdcEnvelope {
   }
 
   private def primitive(schema: Schema, value: Any, path: String): JsValue = schema.`type`() match {
-    case Schema.Type.BOOLEAN => value match { case v: java.lang.Boolean => JsBoolean(v); case _ => wrong(path, schema, value) }
-    case Schema.Type.INT8    => value match { case v: java.lang.Byte => JsNumber(v.longValue()); case _ => wrong(path, schema, value) }
-    case Schema.Type.INT16   => value match { case v: java.lang.Short => JsNumber(v.longValue()); case _ => wrong(path, schema, value) }
-    case Schema.Type.INT32   => value match { case v: java.lang.Integer => JsNumber(v.longValue()); case _ => wrong(path, schema, value) }
-    case Schema.Type.INT64   => value match { case v: java.lang.Long => JsNumber(v.longValue()); case _ => wrong(path, schema, value) }
+    case Schema.Type.BOOLEAN =>
+      value match { case v: java.lang.Boolean => JsBoolean(v); case _ => wrong(path, schema, value) }
+    case Schema.Type.INT8 =>
+      value match { case v: java.lang.Byte => JsNumber(v.longValue()); case _ => wrong(path, schema, value) }
+    case Schema.Type.INT16 =>
+      value match { case v: java.lang.Short => JsNumber(v.longValue()); case _ => wrong(path, schema, value) }
+    case Schema.Type.INT32 =>
+      value match { case v: java.lang.Integer => JsNumber(v.longValue()); case _ => wrong(path, schema, value) }
+    case Schema.Type.INT64 =>
+      value match { case v: java.lang.Long => JsNumber(v.longValue()); case _ => wrong(path, schema, value) }
     case Schema.Type.FLOAT32 =>
       value match {
         case v: java.lang.Float if java.lang.Float.isFinite(v) => JsNumber(BigDecimal.decimal(v.floatValue()))
@@ -247,12 +259,17 @@ object MySQLCdcEnvelope {
     }
   }
 
-  private def dbzTime(s: Schema, value: Any, path: String, nanosPerUnit: Long, formatter: DateTimeFormatter): JsString = {
+  private def dbzTime(
+      s: Schema,
+      value: Any,
+      path: String,
+      nanosPerUnit: Long,
+      formatter: DateTimeFormatter): JsString = {
     val units = (s.`type`(), value) match {
       case (Schema.Type.INT32, v: java.lang.Integer)  => v.longValue()
       case (Schema.Type.INT64, v: java.lang.Long)     => v.longValue()
       case (Schema.Type.INT32 | Schema.Type.INT64, _) => wrong(path, s, value)
-      case (other, _)                                 => fail(s"$path temporal schema must be INT32 or INT64, got $other")
+      case (other, _) => fail(s"$path temporal schema must be INT32 or INT64, got $other")
     }
     val nanos =
       try Math.multiplyExact(units, nanosPerUnit)
@@ -261,7 +278,12 @@ object MySQLCdcEnvelope {
     JsString(formatter.format(LocalTime.ofNanoOfDay(nanos)))
   }
 
-  private def dbzTimestamp(s: Schema, value: Any, path: String, unitsPerSecond: Long, formatter: DateTimeFormatter): JsString = {
+  private def dbzTimestamp(
+      s: Schema,
+      value: Any,
+      path: String,
+      unitsPerSecond: Long,
+      formatter: DateTimeFormatter): JsString = {
     requireType(s, Schema.Type.INT64, path)
     val units = value match {
       case v: java.lang.Long => v.longValue()
@@ -308,7 +330,10 @@ object MySQLCdcEnvelope {
     after.foreach(scalars(_, "envelope.after"))
     requireImages(op, before, after)
     val source = jsonObject(root, "source", "envelope")
-    exact(source, Set("connectorId", "database", "table", "snapshot", "file", "position", "row", "eventTimestampMillis"), "envelope.source")
+    exact(
+      source,
+      Set("connectorId", "database", "table", "snapshot", "file", "position", "row", "eventTimestampMillis"),
+      "envelope.source")
     val result = MySQLCdcSourcePosition(
       jsonString(source, "connectorId", "envelope.source"),
       jsonString(source, "database", "envelope.source"),
@@ -359,9 +384,9 @@ object MySQLCdcEnvelope {
       case (Schema.Type.BOOLEAN, Some(v: java.lang.Boolean))                     => v
       case (Schema.Type.STRING, Some("false"))                                   => false
       case (Schema.Type.STRING, Some("true" | "first" | "last" | "incremental")) => true
-      case (Schema.Type.STRING, Some(v))                                         => fail(s"source.snapshot has unsupported value: $v")
-      case (_, None)                                                             => false
-      case _ => wrong("source.snapshot", f.schema(), value.getWithoutDefault(f.name()))
+      case (Schema.Type.STRING, Some(v)) => fail(s"source.snapshot has unsupported value: $v")
+      case (_, None)                     => false
+      case _                             => wrong("source.snapshot", f.schema(), value.getWithoutDefault(f.name()))
     }
   }
 
@@ -404,16 +429,21 @@ object MySQLCdcEnvelope {
   private def requiredStruct(value: Struct, name: String, path: String): Struct = {
     val f = field(value.schema(), name, path)
     requireType(f.schema(), Schema.Type.STRUCT, s"$path.$name")
-    val result = Option(value.getWithoutDefault(f.name())).map(struct(_, s"$path.$name")).getOrElse(fail(s"$path.$name is required"))
+    val result = Option(value.getWithoutDefault(f.name()))
+      .map(struct(_, s"$path.$name"))
+      .getOrElse(fail(s"$path.$name is required"))
     requireStructSchema(f.schema(), result, s"$path.$name")
     result
   }
 
-  private def schema(value: Schema, path: String): Schema         = Option(value).getOrElse(fail(s"$path schema is required"))
+  private def schema(value: Schema, path: String): Schema = Option(value).getOrElse(fail(s"$path schema is required"))
 
-  private def field(s: Schema, name: String, path: String): Field = Option(s.field(name)).getOrElse(fail(s"$path.$name schema field is required"))
+  private def field(s: Schema, name: String, path: String): Field =
+    Option(s.field(name)).getOrElse(fail(s"$path.$name schema field is required"))
 
-  private def struct(value: Any, path: String): Struct            = value match { case v: Struct => v; case _ => fail(s"$path must be a Struct") }
+  private def struct(value: Any, path: String): Struct = value match {
+    case v: Struct => v; case _ => fail(s"$path must be a Struct")
+  }
 
   private def requireStructSchema(expected: Schema, value: Struct, path: String): Unit =
     if (value.schema() != expected) fail(s"$path Struct schema does not match declared schema")
@@ -421,39 +451,42 @@ object MySQLCdcEnvelope {
   private def requireType(s: Schema, expected: Schema.Type, path: String): Unit =
     if (s.`type`() != expected) fail(s"$path schema must be $expected, got ${s.`type`()}")
 
-  private def nonEmpty(value: String, path: String): String = { if (value == null || value.isEmpty) fail(s"$path must not be empty"); value }
+  private def nonEmpty(value: String, path: String): String = {
+    if (value == null || value.isEmpty) fail(s"$path must not be empty"); value
+  }
 
   private def wrong(path: String, s: Schema, value: Any): Nothing =
-    fail(s"$path value ${Option(value).map(_.getClass.getName).getOrElse("null")} does not match Connect schema ${s.`type`()}")
+    fail(
+      s"$path value ${Option(value).map(_.getClass.getName).getOrElse("null")} does not match Connect schema ${s.`type`()}")
 
   private def exact(v: JsObject, expected: Set[String], path: String): Unit =
     if (v.fields.keySet != expected) fail(s"$path fields must be exactly ${expected.toVector.sorted.mkString(", ")}")
 
   private def jsonObject(v: JsObject, name: String, path: String): JsObject = v.fields.get(name) match {
     case Some(result: JsObject) => result
-    case _ => fail(s"$path.$name must be an object")
+    case _                      => fail(s"$path.$name must be an object")
   }
 
   private def optionalObject(v: JsObject, name: String, path: String): Option[JsObject] = v.fields.get(name) match {
-    case Some(JsNull) => None
+    case Some(JsNull)           => None
     case Some(result: JsObject) => Some(result)
-    case _ => fail(s"$path.$name must be an object or null")
+    case _                      => fail(s"$path.$name must be an object or null")
   }
 
   private def jsonString(v: JsObject, name: String, path: String): String = v.fields.get(name) match {
     case Some(JsString(result)) => nonEmpty(result, s"$path.$name")
-    case _ => fail(s"$path.$name must be a non-empty string")
+    case _                      => fail(s"$path.$name must be a non-empty string")
   }
 
   private def optionalJsonString(v: JsObject, name: String, path: String): Option[String] = v.fields.get(name) match {
-    case Some(JsNull) => None
+    case Some(JsNull)           => None
     case Some(JsString(result)) => Some(result)
-    case _ => fail(s"$path.$name must be a string or null")
+    case _                      => fail(s"$path.$name must be a string or null")
   }
 
   private def boolean(v: JsObject, name: String, path: String): Boolean = v.fields.get(name) match {
     case Some(JsBoolean(result)) => result
-    case _ => fail(s"$path.$name must be a boolean")
+    case _                       => fail(s"$path.$name must be a boolean")
   }
 
   private def int(v: JsObject, name: String, path: String): Int = v.fields.get(name) match {

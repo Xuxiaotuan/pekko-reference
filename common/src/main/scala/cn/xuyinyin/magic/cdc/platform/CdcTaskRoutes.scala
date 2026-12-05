@@ -62,8 +62,10 @@ final class CdcTaskRoutes(service: Option[CdcTaskService])(implicit ec: Executio
 
   private def failure(error: Throwable): (StatusCode, JsValue) = {
     val code = error match {
-      case e: CdcPlatformException if invalid(e.code) || conflicts(e.code) || unavailable(e.code) || e.code == "NOT_FOUND" => e.code
-      case _                                                                                                               => "STORAGE_UNAVAILABLE"
+      case e: CdcPlatformException
+          if invalid(e.code) || conflicts(e.code) || unavailable(e.code) || e.code == "NOT_FOUND" =>
+        e.code
+      case _ => "STORAGE_UNAVAILABLE"
     }
     val http =
       if (invalid(code)) StatusCodes.BadRequest
@@ -94,12 +96,19 @@ final class CdcTaskRoutes(service: Option[CdcTaskService])(implicit ec: Executio
     if (!value.matches("[A-Za-z0-9_-]{1,128}")) throw new CdcPlatformException("INVALID_TASK_ID")
 
   private def definition(value: JsValue): CdcTaskRequest = {
-    val fields = value match { case o: JsObject => o.fields; case _ => throw new CdcPlatformException("INVALID_DEFINITION") }
-    val names  = Set("requestId", "captureId", "table", "generation", "targetTable")
+    val fields = value match {
+      case o: JsObject => o.fields; case _ => throw new CdcPlatformException("INVALID_DEFINITION")
+    }
+    val names = Set("requestId", "captureId", "table", "generation", "targetTable")
     if (fields.keySet != names || fields.values.exists { case JsString(_) => false; case _ => true })
       throw new CdcPlatformException("INVALID_DEFINITION")
     def string(name: String) = fields(name).asInstanceOf[JsString].value
-    val request              = CdcTaskRequest(string("requestId"), string("captureId"), string("table"), string("generation"), string("targetTable"))
+    val request = CdcTaskRequest(
+      string("requestId"),
+      string("captureId"),
+      string("table"),
+      string("generation"),
+      string("targetTable"))
     request.validate()
     request
   }
@@ -150,64 +159,74 @@ final class CdcTaskRoutes(service: Option[CdcTaskService])(implicit ec: Executio
             }
           },
           path("cdc-captures") {
-          get { withService(s => completeResult(s.captures().map(rows => StatusCodes.OK -> JsObject("items" -> JsArray(rows.map(capture)))))) }
-        },
-        pathPrefix("cdc-tasks") {
-          withService { runtime =>
-            concat(
-              pathEndOrSingleSlash {
-                concat(
+            get {
+              withService(s =>
+                completeResult(
+                  s.captures().map(rows => StatusCodes.OK -> JsObject("items" -> JsArray(rows.map(capture))))))
+            }
+          },
+          pathPrefix("cdc-tasks") {
+            withService { runtime =>
+              concat(
+                pathEndOrSingleSlash {
+                  concat(
+                    post {
+                      entity(as[JsValue]) { body =>
+                        completeResult {
+                          runtime
+                            .submit(definition(body))
+                            .map(accepted =>
+                              StatusCodes.Accepted -> JsObject(
+                                "task"    -> view(accepted.task),
+                                "created" -> JsBoolean(accepted.created)))
+                        }
+                      }
+                    },
+                    get {
+                      parameters("after".?, "pageSize".as[Int].withDefault(50)) { (after, limit) =>
+                        completeResult {
+                          if (limit < 1 || limit > 100) throw new CdcPlatformException("INVALID_PAGE")
+                          after.foreach(identifier)
+                          runtime
+                            .listAfter(after, limit)
+                            .map(page =>
+                              StatusCodes.OK -> JsObject(
+                                "items"     -> JsArray(page.items.map(view)),
+                                "nextAfter" -> optional(page.nextAfter)))
+                        }
+                      }
+                    }
+                  )
+                },
+                path(Segment / "cancel") { id =>
                   post {
-                    entity(as[JsValue]) { body =>
-                      completeResult {
-                        runtime
-                          .submit(definition(body))
-                          .map(accepted => StatusCodes.Accepted -> JsObject("task" -> view(accepted.task), "created" -> JsBoolean(accepted.created)))
-                      }
+                    completeResult {
+                      identifier(id)
+                      runtime.cancel(id).map(task => StatusCodes.Accepted -> view(task))
                     }
-                  },
+                  }
+                },
+                path(Segment / "resume") { id =>
+                  post {
+                    completeResult {
+                      identifier(id)
+                      runtime.resume(id).map(task => StatusCodes.Accepted -> view(task))
+                    }
+                  }
+                },
+                path(Segment) { id =>
                   get {
-                    parameters("after".?, "pageSize".as[Int].withDefault(50)) { (after, limit) =>
-                      completeResult {
-                        if (limit < 1 || limit > 100) throw new CdcPlatformException("INVALID_PAGE")
-                        after.foreach(identifier)
-                        runtime
-                          .listAfter(after, limit)
-                          .map(page => StatusCodes.OK -> JsObject("items" -> JsArray(page.items.map(view)), "nextAfter" -> optional(page.nextAfter)))
+                    completeResult {
+                      identifier(id)
+                      runtime.get(id).map {
+                        case Some(task) => StatusCodes.OK -> view(task)
+                        case None       => failure(new CdcPlatformException("NOT_FOUND"))
                       }
                     }
                   }
-                )
-              },
-              path(Segment / "cancel") { id =>
-                post {
-                  completeResult {
-                    identifier(id)
-                    runtime.cancel(id).map(task => StatusCodes.Accepted -> view(task))
-                  }
                 }
-              },
-              path(Segment / "resume") { id =>
-                post {
-                  completeResult {
-                    identifier(id)
-                    runtime.resume(id).map(task => StatusCodes.Accepted -> view(task))
-                  }
-                }
-              },
-              path(Segment) { id =>
-                get {
-                  completeResult {
-                    identifier(id)
-                    runtime.get(id).map {
-                      case Some(task) => StatusCodes.OK -> view(task)
-                      case None       => failure(new CdcPlatformException("NOT_FOUND"))
-                    }
-                  }
-                }
-              }
-            )
-          }
+              )
+            }
           }
         )
       }

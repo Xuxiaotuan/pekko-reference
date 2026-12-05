@@ -148,12 +148,12 @@ flowchart LR
 
 ### 3.1 Cluster Sharding 热备路由与 MySQL `GET_LOCK` 互斥
 
-集群层由 `CaptureDomainSharding`（[`CaptureDomainSharding.scala:32-86`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/capture/CaptureDomainSharding.scala)）管理：`pekko-cdc-capture` 启动双副本或更多副本，每个 `captureId` 作为一个分片实体路由到其中一个节点激活，其余副本保持热备（Warm Standby）。主副本宕机或滚动发版时，分片自动漂移到存活副本拉起，省去了冷启动容器和 JVM 预热的几十秒开销（实测切换约 `542ms`）。
+集群层由 `CaptureDomainSharding`（[`CaptureDomainSharding.scala:23-86`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/capture/CaptureDomainSharding.scala)）管理：`pekko-cdc-capture` 启动双副本或更多副本，每个 `captureId` 作为一个分片实体路由到其中一个节点激活，其余副本保持热备（Warm Standby）。主副本宕机或滚动发版时，分片自动漂移到存活副本拉起，省去了冷启动容器和 JVM 预热的几十秒开销（实测切换约 `542ms`）。
 
 但集群分片在网络抖动窗口内不能绝对排除短暂的双实例重叠，因此真正的写互斥落在 `SharedMySQLCapture.start()` 的状态库连接上：
 
 ```scala
-// common/src/main/scala/cn/xuyinyin/magic/cdc/capture/SharedMySQLCapture.scala:450-481（核心检查逻辑）
+// common/src/main/scala/cn/xuyinyin/magic/cdc/capture/SharedMySQLCapture.scala:520-532（核心检查逻辑）
 owner = stateConnection()
 val stateUuid = query(owner, "SELECT @@server_uuid").head
 require(stateUuid != sourceUuid,
@@ -176,10 +176,10 @@ require(query(owner, s"SELECT GET_LOCK('$lockName', 0)").head == "1",
 - **控制表标记（`SUBSCRIBE / STOP / LOW / HIGH / F`）**必须等到后续收到所属 MySQL 事务的 `END` 元数据事件才能完成绑定；
 - **修改主键的 `DELETE` 半组**可能落在本轮回调末尾，而配对的 `CREATE` 落在下一轮回调开头，必须等下一轮回调拼成完整组落盘后，本轮回调才算全部覆盖。
 
-因此，`SharedMySQLCapture` 用一个定长 `pending` 队列维护未确认回调（[`SharedMySQLCapture.scala:526-564`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/capture/SharedMySQLCapture.scala)）：
+因此，`SharedMySQLCapture` 用一个定长 `pending` 队列维护未确认回调（[`SharedMySQLCapture.scala:580-625`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/capture/SharedMySQLCapture.scala)）：
 
 ```scala
-// SharedMySQLCapture.scala:532-538
+// SharedMySQLCapture.scala:583-595
 require(records.nonEmpty && pending.size < 8, "retained callback budget exceeded")
 val bytes = records.iterator.map(r => Option(r.value()).fold(0L)(...)).sum
 require(pending.map(_.bytes).sum + bytes <= 16L * 1024 * 1024, "retained callback bytes exceeded")
@@ -189,7 +189,7 @@ nextCallback += 1
 pending.enqueue(p)
 ```
 
-每条 `SourceRecord` 进入处理路径时绑定一个闭包 `val done = () => { p.remaining -= 1 }`。普通组在 `flushStagedGroups()` 批量写入 `pekko_capture_log` 返回序号后调用 `onCovered()` 递减 `remaining`；跨回调标记或半组则在后续回调闭合它的那一刻才回调旧 `Pending` 的 `done()`。最后，确认函数只看队头（[`SharedMySQLCapture.scala:714-725`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/capture/SharedMySQLCapture.scala)）：
+每条 `SourceRecord` 进入处理路径时绑定一个闭包 `val done = () => { p.remaining -= 1 }`。普通组在 `flushStagedGroups()` 批量写入 `pekko_capture_log` 返回序号后调用 `onCovered()` 递减 `remaining`；跨回调标记或半组则在后续回调闭合它的那一刻才回调旧 `Pending` 的 `done()`。最后，确认函数只看队头（[`SharedMySQLCapture.scala:792-803`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/capture/SharedMySQLCapture.scala)）：
 
 ```scala
 private def acknowledgeCoveredCallbacks(): Unit = {
@@ -242,11 +242,11 @@ Callback #1: 含事务 END(tx=T99) + 普通行 r2
 
 ### 4.1 `TableActor` 只管状态转移，绝不碰 JDBC
 
-在 `ShardedCdcWorkerService.scala:54-97` 中，`TableCdcSharding` 按 `taskId` 将活跃表均匀哈希到集群所有 Worker 节点上。翻开 `TableActor.scala`，你会发现整个 600 多行的状态机里没有任何一个 `java.sql.Connection` 引用，也没有一处 `Await.result`——所有耗时动作全部通过 `context.pipeToSelf` 投递给异步 Future，Actor 本身只在微秒级内完成状态切换：
+在 `ShardedCdcWorkerService.scala:54-97` 中，`TableCdcSharding` 按 `taskId` 将活跃表均匀哈希到集群所有 Worker 节点上。翻开 `TableActor.scala`，你会发现整个 440 多行的状态机里没有任何一个 `java.sql.Connection` 引用，也没有一处 `Await.result`——所有耗时动作全部通过 `context.pipeToSelf` 投递给异步 Future，Actor 本身只在微秒级内完成状态切换：
 
-- **瞬态故障退避重连**：当收到流异常 `StreamCompleted(Left(reason))` 时，`handleFailureOrRetry`（[`TableActor.scala:141-167`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/stream/TableActor.scala)）调用 `ExecutionFailure.classifyMessage(reason)` 做错误分类。若是连接闪断、死锁回滚、`CommitUnknown` 等可重试错误（`ExecutionFailure.Retryable`），Actor 在内部启动退避定时器 `min(30L, 1L << min(attempt - 1, 5))`（1s、2s、4s……最高 30s，最多 8 次），到点自动拉起恢复；
+- **瞬态故障退避重连**：当收到流异常 `StreamCompleted(Left(reason))` 时，`handleFailureOrRetry`（[`TableActor.scala:123-150`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/stream/TableActor.scala)）调用 `ExecutionFailure.classifyMessage(reason)` 做错误分类。若是连接闪断、死锁回滚、`CommitUnknown` 等可重试错误（`ExecutionFailure.Retryable`），Actor 在内部启动退避定时器 `min(30L, 1L << min(attempt - 1, 5))`（1s、2s、4s……最高 30s，最多 8 次），到点自动拉起恢复；
 - **非兼容错误原地冻结**：若是字段窄化/删列（`schema_incompatible`）、账本冲突（`protocol_conflict`）或重试预算耗尽，立即调用 `onPermanentPause` 将控制表置为 `PAUSED`（自动抹除异常栈里的数据库密码），当前表停机待命，同节点的其他 `TableActor` 毫发无损；
-- **空闲钝化（Passivation）**：处于 `Idle` 状态的实体自动挂载 `IdleTimeout`（默认 30 分钟，`TableActor.scala:230-237`），到期向 Shard 发送 `ClusterSharding.Passivate(context.self)` 优雅停止，把长期不动的表从堆内存里彻底清退。
+- **空闲钝化（Passivation）**：处于 `Idle` 状态的实体自动挂载 `IdleTimeout`（默认 30 分钟，`TableActor.scala:219-225`），到期向 Shard 发送 `ClusterSharding.Passivate(context.self)` 优雅停止，把长期不动的表从堆内存里彻底清退。
 
 ### 4.2 阻塞线程池与七角色连接池隔离
 
@@ -274,7 +274,7 @@ private val graphBlockingEc: ExecutionContext =
 
 如果 `runBootstrapUntilStreaming` 结束时没有销毁 `journal_1`，或者 `TableCdcGraph` 流停止/钝化时没有销毁 `journal_2`，`/system` 守护树下就会同时存活多个指向同一 `persistenceId` 的事件溯源 Actor——不仅随重连/钝化持续泄漏内存，还会破坏事件溯源的单写者假设。
 
-修复后的交接边界在 [`CdcBootstrapKernel.scala:55-68, 126-194`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/platform/CdcBootstrapKernel.scala) 与 [`TableCdcGraph.scala:95-133`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/stream/TableCdcGraph.scala) 中写得很死：
+修复后的交接边界在 [`CdcBootstrapKernel.scala:57-72, 116-205`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/platform/CdcBootstrapKernel.scala) 与 [`TableCdcGraph.scala:82-125`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/stream/TableCdcGraph.scala) 中写得很死：
 1. `runBootstrapUntilStreaming` 在 `try ... finally` 块末尾立即向临时日志 Actor 发送 `session.journal ! BootstrapJournal.Stop`，确保函数返回前旧实例已退出；
 2. `TableCdcGraph` 接收幂等关闭钩子 `onClosed`（通过 `AtomicBoolean` 保证无论流正常结束、`materializeRecovered` 恢复失败还是异常中止都恰好触发一次），在流终止瞬间销毁常驻 `BootstrapJournal` 并扣减 Worker 活跃实体计数 `activeLocalEntities`。
 

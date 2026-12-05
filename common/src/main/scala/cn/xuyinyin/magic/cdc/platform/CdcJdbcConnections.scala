@@ -7,7 +7,7 @@ import java.sql.Connection
  * Role-isolated HikariCP connection provider for state, source, captureLog and material roles.
  * Reuses pooled TCP/MySQL connections instead of opening a new DriverManager handshake per query.
  */
-private[cdc] final class CdcJdbcConnections(
+final private[cdc] class CdcJdbcConnections(
     poolSettings: CdcPoolSettings = CdcPoolSettings(maxPoolSize = 32, minIdle = 4, poolNamePrefix = "cdc-runtime"))
     extends AutoCloseable {
 
@@ -26,10 +26,11 @@ private[cdc] final class CdcJdbcConnections(
 
   def source(capture: CdcCaptureSettings, observer: Boolean = false): Connection = {
     val (role, username, password) =
-      if (observer) (
-        "source-observer",
-        capture.sourceObserverUsername.getOrElse(capture.source.username),
-        capture.sourceObserverPassword.getOrElse(capture.source.password))
+      if (observer)
+        (
+          "source-observer",
+          capture.sourceObserverUsername.getOrElse(capture.source.username),
+          capture.sourceObserverPassword.getOrElse(capture.source.password))
       else ("source", capture.source.username, capture.source.password)
 
     pool.open(
@@ -45,7 +46,9 @@ private[cdc] final class CdcJdbcConnections(
   def requireStateIdentity(capture: CdcCaptureSettings): Unit = {
     val jdbc = new BootstrapJdbc(() => state(capture), 1)
     jdbc.connection { connection =>
-      require(jdbc.query(connection, "SELECT @@server_uuid AS uuid").head("uuid") == capture.stateLineage, "CDC platform state lineage changed")
+      require(
+        jdbc.query(connection, "SELECT @@server_uuid AS uuid").head("uuid") == capture.stateLineage,
+        "CDC platform state lineage changed")
     }
   }
 

@@ -22,7 +22,7 @@ import scala.util.control.NonFatal
  */
 object CaptureDomainSharding {
 
-  sealed trait Command extends CborSerializable
+  sealed trait Command     extends CborSerializable
   case object EnsureActive extends Command
   case object RetryAcquire extends Command
   case object StopDomain   extends Command
@@ -75,10 +75,9 @@ object CaptureDomainSharding {
                 runtime.stopDomain(captureId)
                 Behaviors.stopped
             }
-            .receiveSignal {
-              case (_, org.apache.pekko.actor.typed.PostStop) =>
-                runtime.stopDomain(captureId)
-                Behaviors.same
+            .receiveSignal { case (_, org.apache.pekko.actor.typed.PostStop) =>
+              runtime.stopDomain(captureId)
+              Behaviors.same
             }
 
         standby()

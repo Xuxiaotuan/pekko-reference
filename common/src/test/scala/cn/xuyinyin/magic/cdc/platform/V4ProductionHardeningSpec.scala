@@ -18,7 +18,8 @@ final class V4ProductionHardeningSpec extends AnyWordSpec with Matchers with Sca
 
   private def h2Open(dbName: String) = {
     Class.forName("org.h2.Driver")
-    () => DriverManager.getConnection(s"jdbc:h2:mem:$dbName;MODE=MySQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1", "sa", "")
+    () =>
+      DriverManager.getConnection(s"jdbc:h2:mem:$dbName;MODE=MySQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1", "sa", "")
   }
 
   "V4-2 ExecutionFailure rich classifier" should {
@@ -34,12 +35,18 @@ final class V4ProductionHardeningSpec extends AnyWordSpec with Matchers with Sca
     }
 
     "classify schema incompatibility and target ownership conflicts distinctly from unclassified" in {
-      ExecutionFailure.from(new IllegalArgumentException("SCHEMA_EVOLUTION_REJECTED: DROP_COLUMN_DISABLED:c1"), "ddl").code shouldBe
-        ExecutionFailure.SchemaIncompatible
-      ExecutionFailure.from(new IllegalArgumentException("requirement failed: target already belongs to another initialization"), "claim").code shouldBe
-        ExecutionFailure.TargetConflict
+      ExecutionFailure
+        .from(new IllegalArgumentException("SCHEMA_EVOLUTION_REJECTED: DROP_COLUMN_DISABLED:c1"), "ddl")
+        .code shouldBe
+      ExecutionFailure.SchemaIncompatible
+      ExecutionFailure
+        .from(
+          new IllegalArgumentException("requirement failed: target already belongs to another initialization"),
+          "claim")
+        .code shouldBe
+      ExecutionFailure.TargetConflict
       ExecutionFailure.from(new IllegalStateException("CAPTURE_STARTING"), "subscribe").code shouldBe
-        ExecutionFailure.CaptureNotReady
+      ExecutionFailure.CaptureNotReady
     }
   }
 
@@ -75,8 +82,10 @@ final class V4ProductionHardeningSpec extends AnyWordSpec with Matchers with Sca
               "meta_json VARCHAR(255), " +
               "raw_blob VARBINARY(64), " +
               "PRIMARY KEY(tenant_id, order_no))")
-          st.executeUpdate("INSERT INTO composite_orders VALUES ('t1', 100, DATE '2026-12-04', '{\"k\":1}', X'DEADBEEF')")
-          st.executeUpdate("INSERT INTO composite_orders VALUES ('t1', 200, DATE '2026-12-05', '{\"k\":2}', X'CAFEBABE')")
+          st.executeUpdate(
+            "INSERT INTO composite_orders VALUES ('t1', 100, DATE '2026-12-04', '{\"k\":1}', X'DEADBEEF')")
+          st.executeUpdate(
+            "INSERT INTO composite_orders VALUES ('t1', 200, DATE '2026-12-05', '{\"k\":2}', X'CAFEBABE')")
           st.executeUpdate("INSERT INTO composite_orders VALUES ('t2', 50,  DATE '2026-12-05', '{\"k\":3}', X'0102')")
         } finally st.close()
       } finally c.close()
@@ -122,15 +131,19 @@ final class V4ProductionHardeningSpec extends AnyWordSpec with Matchers with Sca
         retryCount = 0)
 
       val stubService = new CdcTaskService {
-        override def status: CdcPlatformStatus                                   = CdcPlatformStatus(true, "ACTIVE", None, 1, 4)
-        override def captures(): Future[Vector[CdcCaptureView]]                  = Future.successful(Vector.empty)
-        override def submit(request: CdcTaskRequest): Future[CdcTaskAcceptance]  = Future.successful(CdcTaskAcceptance(sampleTask, created = true))
-        override def get(taskId: String): Future[Option[CdcTaskView]]            = Future.successful(Some(sampleTask))
-        override def listAfter(after: Option[String], limit: Int): Future[CdcTaskPage] = Future.successful(CdcTaskPage(Vector(sampleTask), None))
-        override def cancel(taskId: String): Future[CdcTaskView]                 = Future.successful(sampleTask.copy(phase = "CANCELED"))
-        override def resume(taskId: String): Future[CdcTaskView]                 = Future.successful(sampleTask.copy(phase = "QUEUED", retryCount = 0))
-        override def phaseCounts(): Future[Map[String, Long]]                    = Future.successful(Map("STREAMING" -> 2L))
-        override def reclaimLegacyTables(): Future[Vector[String]]               = Future.successful(Vector("pekko_cdc_worker_v1"))
+        override def status: CdcPlatformStatus                  = CdcPlatformStatus(true, "ACTIVE", None, 1, 4)
+        override def captures(): Future[Vector[CdcCaptureView]] = Future.successful(Vector.empty)
+        override def submit(request: CdcTaskRequest): Future[CdcTaskAcceptance] =
+          Future.successful(CdcTaskAcceptance(sampleTask, created = true))
+        override def get(taskId: String): Future[Option[CdcTaskView]] = Future.successful(Some(sampleTask))
+        override def listAfter(after: Option[String], limit: Int): Future[CdcTaskPage] =
+          Future.successful(CdcTaskPage(Vector(sampleTask), None))
+        override def cancel(taskId: String): Future[CdcTaskView] =
+          Future.successful(sampleTask.copy(phase = "CANCELED"))
+        override def resume(taskId: String): Future[CdcTaskView] =
+          Future.successful(sampleTask.copy(phase = "QUEUED", retryCount = 0))
+        override def phaseCounts(): Future[Map[String, Long]]      = Future.successful(Map("STREAMING" -> 2L))
+        override def reclaimLegacyTables(): Future[Vector[String]] = Future.successful(Vector("pekko_cdc_worker_v1"))
       }
 
       CdcMetricsRegistry.recordRowsApplied("sub-test-v4", 42, 15L)
@@ -212,7 +225,15 @@ final class V4ProductionHardeningSpec extends AnyWordSpec with Matchers with Sca
         JsObject("id" -> JsNumber(42)),
         None,
         Some(JsObject("id" -> JsNumber(42), "note" -> JsString("hello \"world\"\nline2"))),
-        MySQLCdcSourcePosition("cap-1", "db_1", "orders", snapshot = false, Some("mysql-bin.000003"), Some(8192L), Some(0), Some(1700000000000L)))
+        MySQLCdcSourcePosition(
+          "cap-1",
+          "db_1",
+          "orders",
+          snapshot = false,
+          Some("mysql-bin.000003"),
+          Some(8192L),
+          Some(0),
+          Some(1700000000000L)))
       val gid   = MySQLCdcGroup.id(protocol, env)
       val group = MySQLCdcGroup(gid, Vector("single.c" -> env))
 
@@ -220,21 +241,20 @@ final class V4ProductionHardeningSpec extends AnyWordSpec with Matchers with Sca
         JsObject(
           "version" -> JsNumber(1),
           "groupId" -> JsString(gid),
-          "members" -> JsArray(Vector(
-            JsObject(
-              "eventId"  -> JsString(MySQLCdcGroup.eventId(gid, "single.c")),
-              "role"     -> JsString("single.c"),
-              "envelope" -> env.canonicalJson.parseJson)))))
+          "members" -> JsArray(
+            Vector(
+              JsObject(
+                "eventId"  -> JsString(MySQLCdcGroup.eventId(gid, "single.c")),
+                "role"     -> JsString("single.c"),
+                "envelope" -> env.canonicalJson.parseJson)))))
       group.canonicalJson shouldBe legacyGroupJson
       MySQLCdcGroup.parse(group.canonicalJson, protocol) shouldBe group
 
       val rawIdentity       = """{"zKey":1,"aKey":"val","nested":{"b":2,"a":1}}"""
       val targetTable       = "target_orders_v1"
       val canonicalIdentity = MySQLCdcGroup.canonical(rawIdentity.parseJson)
-      val fastEvidence = cn.xuyinyin.magic.cdc.sink.MySQLCdcApplyEngine.groupEvidenceCanonical(
-        group.canonicalJson,
-        canonicalIdentity,
-        JsString(targetTable).compactPrint)
+      val fastEvidence = cn.xuyinyin.magic.cdc.sink.MySQLCdcApplyEngine
+        .groupEvidenceCanonical(group.canonicalJson, canonicalIdentity, JsString(targetTable).compactPrint)
       val legacyEvidence = MySQLCdcGroup.canonical(
         JsObject(
           "identity"    -> rawIdentity.parseJson,
@@ -271,20 +291,27 @@ final class V4ProductionHardeningSpec extends AnyWordSpec with Matchers with Sca
             after: Long,
             seq: Long,
             batchSize: Int,
-            consumerId: String)(implicit ec: scala.concurrent.ExecutionContext) = Source.empty[CdcCapturedBatch]
+            consumerId: String
+          )(implicit ec: scala.concurrent.ExecutionContext) = Source.empty[CdcCapturedBatch]
         override def acknowledgeTableBatch(
             subId: String,
             nodeId: String,
             consumerId: String,
             batch: CdcCapturedBatch,
-            rev: Long)(implicit ec: scala.concurrent.ExecutionContext) = Future.successful(Done)
+            rev: Long
+          )(implicit ec: scala.concurrent.ExecutionContext) = Future.successful(Done)
       }
       val dummySink = new TableGraphSink {
-        override def commit(subId: String, execId: String, batch: CdcCapturedBatch)(implicit ec: scala.concurrent.ExecutionContext) =
+        override def commit(
+            subId: String,
+            execId: String,
+            batch: CdcCapturedBatch
+          )(implicit ec: scala.concurrent.ExecutionContext) =
           Future.failed(new UnsupportedOperationException)
       }
       val dummyJournal = new TableGraphJournal {
-        override def persist(checkpoint: BatchCheckpoint)(implicit ec: scala.concurrent.ExecutionContext) = Future.successful(1L)
+        override def persist(checkpoint: BatchCheckpoint)(implicit ec: scala.concurrent.ExecutionContext) =
+          Future.successful(1L)
         override def latest = None
       }
 

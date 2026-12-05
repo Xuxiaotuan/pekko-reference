@@ -3,100 +3,66 @@ package cn.xuyinyin.magic.cdc.stream
 import cn.xuyinyin.magic.cdc.capture.{CapturePayloadCodec, CompressedPushBatch, PushedCaptureGroup}
 import cn.xuyinyin.magic.cdc.model.{CborSerializable, ExecutionFailure}
 import org.apache.pekko.Done
-import org.apache.pekko.actor.typed.{ActorRef, Behavior}
 import org.apache.pekko.actor.typed.scaladsl.{ActorContext, Behaviors, TimerScheduler}
+import org.apache.pekko.actor.typed.{ActorRef, Behavior}
 import org.apache.pekko.cluster.sharding.typed.scaladsl.ClusterSharding
 
 import scala.concurrent.Future
 import scala.concurrent.duration._
 import scala.util.{Failure, Success}
 
-/** Explicit lifecycle phase of one table entity. */
-sealed trait TablePhase extends CborSerializable
-object TablePhase {
-  case object Idle         extends TablePhase
-  case object Initializing extends TablePhase
-  case object CatchingUp   extends TablePhase
-  case object Streaming    extends TablePhase
-  case object Paused       extends TablePhase
-  case object Stopping     extends TablePhase
-}
-
 /**
- * Pure functional Typed Actor owning one table's lifecycle without locks or Await.result.
+ * Pure functional Typed Actor owning one table's lifecycle without locks or `Await.result`.
  *
- * Supports both direct graph execution (apply) and full Pekko Cluster Sharding lifecycle
- * with explicit phase transitions (Idle -> Initializing -> CatchingUp -> Streaming -> Paused -> Stopping)
- * and automatic idle Passivation (sharded).
+ * Supports both direct graph execution (`apply`) and full Pekko Cluster Sharding lifecycle (`sharded`)
+ * with explicit phase transitions (`Idle -> Initializing -> CatchingUp -> Streaming -> Paused -> Stopping`),
+ * exponential-backoff transient self-healing, and automatic idle `Passivate`.
  */
 object TableActor {
+
   sealed trait Command extends CborSerializable
 
-  final case class Start(replyTo: ActorRef[Reply])                                           extends Command
-
-  final case class StartRecovered(replyTo: ActorRef[Reply])                                  extends Command
-
-  final case class Stop(replyTo: ActorRef[Reply])                                            extends Command
-
-  final case class Status(replyTo: ActorRef[Reply])                                          extends Command
-
-  final case class GetPhase(replyTo: ActorRef[PhaseReply])                                   extends Command
-
-  final case class Pause(reason: String, replyTo: ActorRef[Reply])                           extends Command
-
-  final case class Resume(replyTo: ActorRef[Reply])                                          extends Command
+  final case class Start(replyTo: ActorRef[Reply])                                                extends Command
+  final case class StartRecovered(replyTo: ActorRef[Reply])                                       extends Command
+  final case class Stop(replyTo: ActorRef[Reply])                                                 extends Command
+  final case class Status(replyTo: ActorRef[Reply])                                               extends Command
+  final case class GetPhase(replyTo: ActorRef[PhaseReply])                                        extends Command
+  final case class Pause(reason: String, replyTo: ActorRef[Reply])                                extends Command
+  final case class Resume(replyTo: ActorRef[Reply])                                               extends Command
   final case class PushCapturedGroups(subscriptionId: String, groups: Vector[PushedCaptureGroup]) extends Command
-  final case class PushCompressedBatch(batch: CompressedPushBatch)                             extends Command
-  case object Passivate                                                                      extends Command
+  final case class PushCompressedBatch(batch: CompressedPushBatch)                                extends Command
+  case object Passivate                                                                           extends Command
 
   sealed trait Reply extends CborSerializable
-  case object Started                                                   extends Reply
-  case object Stopped                                                   extends Reply
-  final case class Running(value: Boolean)                              extends Reply
 
-  final case class PausedReply(reason: String)                          extends Reply
-
-  final case class Failed(error: String)                                extends Reply
-
+  case object Started                                                    extends Reply
+  case object Stopped                                                    extends Reply
+  final case class Running(value: Boolean)                               extends Reply
+  final case class PausedReply(reason: String)                           extends Reply
+  final case class Failed(error: String)                                 extends Reply
   final case class PhaseReply(phase: TablePhase, reason: Option[String]) extends Reply
 
   // Internal async completion messages delivered via context.pipeToSelf
-  final private case class RecoveryStarted(materialized: TableGraphMaterialized, replyTo: ActorRef[Reply]) extends Command
+  final private case class RecoveryStarted(materialized: TableGraphMaterialized, replyTo: ActorRef[Reply])
+      extends Command
+  final private case class RecoveryFailed(replyTo: ActorRef[Reply], error: String)             extends Command
+  final private case class StreamCompleted(result: Either[String, Done])                       extends Command
+  final private case class StopCompleted(replyTo: Option[ActorRef[Reply]], terminate: Boolean) extends Command
+  final private case class PhaseAdvanced(next: TablePhase, replyTo: Option[ActorRef[Reply]])   extends Command
+  final private case class PhaseFailed(reason: String, replyTo: Option[ActorRef[Reply]])       extends Command
+  final private case class AutoRetryTick(wasStreaming: Boolean)                                extends Command
+  private case object IdleTimeout                                                              extends Command
 
-  final private case class RecoveryFailed(replyTo: ActorRef[Reply], error: String)                         extends Command
-
-  final private case class StreamCompleted(result: Either[String, Done])                                   extends Command
-
-  final private case class StopCompleted(replyTo: Option[ActorRef[Reply]], terminate: Boolean)             extends Command
-
-  final private case class PhaseAdvanced(next: TablePhase, replyTo: Option[ActorRef[Reply]])               extends Command
-
-  final private case class PhaseFailed(reason: String, replyTo: Option[ActorRef[Reply]])                   extends Command
-  final private case class AutoRetryTick(wasStreaming: Boolean)                                            extends Command
-  private case object IdleTimeout                                                                          extends Command
   private case object IdleTimerKey
   private case object AutoRetryTimerKey
 
-  /** Direct table graph lifecycle actor (preserves compatibility with TableGraphRegistry). */
   def apply(graph: () => TableCdcGraph): Behavior[Command] =
     Behaviors.setup { context =>
       Behaviors.withTimers { timers =>
-        new StateMachine(
-          context = context,
-          timers = timers,
-          graph = graph,
-          runSnapshot = None,
-          runCatchUp = None,
-          shard = None,
-          idlePassivateAfter = None).idle()
+        new StateMachine(context, timers, graph, None, None, None, None).idle()
       }
     }
 
-  /**
-   * Full Pekko-native sharded table entity supporting explicit Initializing/CatchingUp/Streaming
-   * transitions, exponential-backoff transient fault self-healing, fail-closed Paused state,
-   * and automatic idle Passivation.
-   */
   def sharded(
       tableId: String,
       shard: ActorRef[ClusterSharding.ShardCommand],
@@ -120,11 +86,12 @@ object TableActor {
           idlePassivateAfter = idlePassivateAfter,
           maxTransientRetries = maxTransientRetries,
           onTransientRetry = onTransientRetry,
-          onPermanentPause = onPermanentPause).idle()
+          onPermanentPause = onPermanentPause
+        ).idle()
       }
     }
 
-  private final class StateMachine(
+  final private class StateMachine(
       context: ActorContext[Command],
       timers: TimerScheduler[Command],
       graph: () => TableCdcGraph,
@@ -137,6 +104,21 @@ object TableActor {
       onPermanentPause: (String, String) => Unit = (_, _) => ()) {
 
     private var retryAttempt: Int = 0
+
+    private def errorMessage(err: Throwable): String =
+      Option(err.getMessage).getOrElse(err.toString)
+
+    private def scheduleIdlePassivation(): Unit =
+      idlePassivateAfter.foreach(d => timers.startSingleTimer(IdleTimerKey, IdleTimeout, d))
+
+    private def cancelIdlePassivation(): Unit =
+      timers.cancel(IdleTimerKey)
+
+    private def watchCompletion(materialized: TableGraphMaterialized): Unit =
+      context.pipeToSelf(materialized.completion) {
+        case Success(done)  => StreamCompleted(Right(done))
+        case Failure(error) => StreamCompleted(Left(errorMessage(error)))
+      }
 
     private def handleFailureOrRetry(
         reason: String,
@@ -159,36 +141,43 @@ object TableActor {
         timers.startSingleTimer(AutoRetryTimerKey, AutoRetryTick(wasStreaming), backoffSec.seconds)
         retrying(reason)
       } else {
-        val finalCode = if (retryAttempt >= maxTransientRetries && ExecutionFailure.Retryable.contains(code)) ExecutionFailure.BudgetExhausted else code
+        val finalCode =
+          if (retryAttempt >= maxTransientRetries && ExecutionFailure.Retryable.contains(code))
+            ExecutionFailure.BudgetExhausted
+          else code
         try onPermanentPause(finalCode, reason)
         catch { case _: Throwable => () }
         paused(reason)
       }
     }
 
-    private def scheduleIdlePassivation(): Unit =
-      idlePassivateAfter.foreach(d => timers.startSingleTimer(IdleTimerKey, IdleTimeout, d))
-
-    private def cancelIdlePassivation(): Unit =
-      timers.cancel(IdleTimerKey)
-
-    private def watchCompletion(materialized: TableGraphMaterialized): Unit =
-      context.pipeToSelf(materialized.completion) {
-        case Success(done)  => StreamCompleted(Right(done))
-        case Failure(error) => StreamCompleted(Left(Option(error.getMessage).getOrElse(error.toString)))
-      }
+    /** Shared fallback handler for non-streaming transitional states (`initializing`, `catchingUp`, `recovering`, `stopping`). */
+    private def transitionalFallback(
+        cmd: Command,
+        phase: TablePhase,
+        reason: Option[String],
+        busyLabel: String,
+        allowPassivateStop: Boolean = true): Behavior[Command] = cmd match {
+      case Start(replyTo) => replyTo ! Failed(s"table graph is $busyLabel"); Behaviors.same
+      case StartRecovered(replyTo) =>
+        replyTo ! Failed(s"table graph is ${if (busyLabel == "recovering") "already recovering"
+          else if (busyLabel == "stopping") "stopping"
+          else busyLabel}"); Behaviors.same
+      case Stop(replyTo) =>
+        replyTo ! Failed(s"table graph is ${if (busyLabel == "stopping") "already stopping" else busyLabel}");
+        Behaviors.same
+      case Status(replyTo)                 => replyTo ! Running(false); Behaviors.same
+      case GetPhase(replyTo)               => replyTo ! PhaseReply(phase, reason); Behaviors.same
+      case Passivate if allowPassivateStop => Behaviors.stopped
+      case _                               => Behaviors.same
+    }
 
     def idle(): Behavior[Command] = {
       scheduleIdlePassivation()
       Behaviors.receiveMessage {
         case Start(replyTo) =>
           cancelIdlePassivation()
-          runSnapshot match {
-            case Some(snapshotFn) =>
-              startSnapshot(snapshotFn, Some(replyTo))
-            case None =>
-              materializeDirect(replyTo)
-          }
+          runSnapshot.fold(materializeDirect(replyTo))(fn => startSnapshot(fn, Some(replyTo)))
 
         case StartRecovered(replyTo) =>
           cancelIdlePassivation()
@@ -228,13 +217,8 @@ object TableActor {
           Behaviors.same
 
         case IdleTimeout =>
-          shard match {
-            case Some(s) =>
-              s ! ClusterSharding.Passivate(context.self)
-              Behaviors.same
-            case None =>
-              Behaviors.same
-          }
+          shard.foreach(_ ! ClusterSharding.Passivate(context.self))
+          Behaviors.same
 
         case Passivate =>
           cancelIdlePassivation()
@@ -245,20 +229,19 @@ object TableActor {
       }
     }
 
-    private def startSnapshot(snapshotFn: () => Future[Done], replyTo: Option[ActorRef[Reply]]): Behavior[Command] = {
+    private def startSnapshot(snapshotFn: () => Future[Done], replyTo: Option[ActorRef[Reply]]): Behavior[Command] =
       try {
         context.pipeToSelf(snapshotFn()) {
           case Success(_)     => PhaseAdvanced(TablePhase.CatchingUp, replyTo)
-          case Failure(error) => PhaseFailed(Option(error.getMessage).getOrElse(error.toString), replyTo)
+          case Failure(error) => PhaseFailed(errorMessage(error), replyTo)
         }
         initializing()
       } catch {
         case error: Throwable =>
-          val msg = Option(error.getMessage).getOrElse(error.toString)
+          val msg = errorMessage(error)
           replyTo.foreach(_ ! Failed(msg))
           paused(msg)
       }
-    }
 
     private def initializing(): Behavior[Command] = Behaviors.receiveMessage {
       case PhaseAdvanced(TablePhase.CatchingUp, replyTo) =>
@@ -267,87 +250,35 @@ object TableActor {
             try {
               context.pipeToSelf(catchUpFn()) {
                 case Success(_)     => PhaseAdvanced(TablePhase.Streaming, replyTo)
-                case Failure(error) => PhaseFailed(Option(error.getMessage).getOrElse(error.toString), replyTo)
+                case Failure(error) => PhaseFailed(errorMessage(error), replyTo)
               }
               catchingUp()
             } catch {
               case error: Throwable =>
-                val msg = Option(error.getMessage).getOrElse(error.toString)
+                val msg = errorMessage(error)
                 replyTo.foreach(_ ! Failed(msg))
                 paused(msg)
             }
           case None =>
-            replyTo match {
-              case Some(r) => materializeDirect(r)
-              case None    => materializeQuiet()
-            }
+            replyTo.fold(materializeQuiet())(materializeDirect)
         }
 
       case PhaseFailed(reason, replyTo) =>
         handleFailureOrRetry(reason, wasStreaming = false, replyTo)
 
-      case Start(replyTo) =>
-        replyTo ! Failed("table graph is initializing")
-        Behaviors.same
-
-      case StartRecovered(replyTo) =>
-        replyTo ! Failed("table graph is initializing")
-        Behaviors.same
-
-      case Stop(replyTo) =>
-        replyTo ! Failed("table graph is initializing")
-        Behaviors.same
-
-      case Status(replyTo) =>
-        replyTo ! Running(false)
-        Behaviors.same
-
-      case GetPhase(replyTo) =>
-        replyTo ! PhaseReply(TablePhase.Initializing, None)
-        Behaviors.same
-
-      case Passivate =>
-        Behaviors.stopped
-
-      case _ =>
-        Behaviors.same
+      case other =>
+        transitionalFallback(other, TablePhase.Initializing, None, "initializing")
     }
 
     private def catchingUp(): Behavior[Command] = Behaviors.receiveMessage {
       case PhaseAdvanced(TablePhase.Streaming, replyTo) =>
-        replyTo match {
-          case Some(r) => materializeDirect(r)
-          case None    => materializeQuiet()
-        }
+        replyTo.fold(materializeQuiet())(materializeDirect)
 
       case PhaseFailed(reason, replyTo) =>
         handleFailureOrRetry(reason, wasStreaming = false, replyTo)
 
-      case Start(replyTo) =>
-        replyTo ! Failed("table graph is catching up")
-        Behaviors.same
-
-      case StartRecovered(replyTo) =>
-        replyTo ! Failed("table graph is catching up")
-        Behaviors.same
-
-      case Stop(replyTo) =>
-        replyTo ! Failed("table graph is catching up")
-        Behaviors.same
-
-      case Status(replyTo) =>
-        replyTo ! Running(false)
-        Behaviors.same
-
-      case GetPhase(replyTo) =>
-        replyTo ! PhaseReply(TablePhase.CatchingUp, None)
-        Behaviors.same
-
-      case Passivate =>
-        Behaviors.stopped
-
-      case _ =>
-        Behaviors.same
+      case other =>
+        transitionalFallback(other, TablePhase.CatchingUp, None, "catching up")
     }
 
     private def recovering(): Behavior[Command] = Behaviors.receiveMessage {
@@ -364,28 +295,8 @@ object TableActor {
           idle()
         }
 
-      case Start(replyTo) =>
-        replyTo ! Failed("table graph is recovering")
-        Behaviors.same
-
-      case StartRecovered(replyTo) =>
-        replyTo ! Failed("table graph is already recovering")
-        Behaviors.same
-
-      case Stop(replyTo) =>
-        replyTo ! Failed("table graph is recovering")
-        Behaviors.same
-
-      case Status(replyTo) =>
-        replyTo ! Running(false)
-        Behaviors.same
-
-      case GetPhase(replyTo) =>
-        replyTo ! PhaseReply(TablePhase.Initializing, None)
-        Behaviors.same
-
-      case _ =>
-        Behaviors.same
+      case other =>
+        transitionalFallback(other, TablePhase.Initializing, None, "recovering", allowPassivateStop = false)
     }
 
     private def materializeDirect(replyTo: ActorRef[Reply]): Behavior[Command] =
@@ -407,20 +318,15 @@ object TableActor {
         streaming(materialized)
       } catch {
         case error: Throwable =>
-          paused(Option(error.getMessage).getOrElse(error.toString))
+          paused(errorMessage(error))
       }
 
     private def streaming(materialized: TableGraphMaterialized): Behavior[Command] = {
       retryAttempt = 0
       scheduleIdlePassivation()
       Behaviors.receiveMessage {
-        case Start(replyTo) =>
-          replyTo ! Started
-          Behaviors.same
-
-        case StartRecovered(replyTo) =>
-          replyTo ! Started
-          Behaviors.same
+        case Start(replyTo)          => replyTo ! Started; Behaviors.same
+        case StartRecovered(replyTo) => replyTo ! Started; Behaviors.same
 
         case PushCapturedGroups(_, groups) =>
           scheduleIdlePassivation()
@@ -448,48 +354,29 @@ object TableActor {
           stopping()
 
         case IdleTimeout =>
-          shard match {
-            case Some(s) =>
-              s ! ClusterSharding.Passivate(context.self)
-              Behaviors.same
-            case None =>
-              Behaviors.same
-          }
+          shard.foreach(_ ! ClusterSharding.Passivate(context.self))
+          Behaviors.same
 
         case StreamCompleted(Right(_)) =>
-          // Bounded stream completed cleanly; remain ready or allow idle passivation.
           Behaviors.same
 
         case StreamCompleted(Left(error)) =>
           cancelIdlePassivation()
           handleFailureOrRetry(error, wasStreaming = true, None)
 
-        case Status(replyTo) =>
-          replyTo ! Running(true)
-          Behaviors.same
-
-        case GetPhase(replyTo) =>
-          replyTo ! PhaseReply(TablePhase.Streaming, None)
-          Behaviors.same
-
-        case _ =>
-          Behaviors.same
+        case Status(replyTo)   => replyTo ! Running(true); Behaviors.same
+        case GetPhase(replyTo) => replyTo ! PhaseReply(TablePhase.Streaming, None); Behaviors.same
+        case _                 => Behaviors.same
       }
     }
 
-    private def stoppingToPaused(reason: String, replyTo: ActorRef[Reply]): Behavior[Command] = Behaviors.receiveMessage {
-      case PhaseFailed(_, _) =>
-        replyTo ! PausedReply(reason)
-        paused(reason)
-      case Status(r) =>
-        r ! Running(false)
-        Behaviors.same
-      case GetPhase(r) =>
-        r ! PhaseReply(TablePhase.Stopping, Some(reason))
-        Behaviors.same
-      case _ =>
-        Behaviors.same
-    }
+    private def stoppingToPaused(reason: String, replyTo: ActorRef[Reply]): Behavior[Command] =
+      Behaviors.receiveMessage {
+        case PhaseFailed(_, _) => replyTo ! PausedReply(reason); paused(reason)
+        case Status(r)         => r ! Running(false); Behaviors.same
+        case GetPhase(r)       => r ! PhaseReply(TablePhase.Stopping, Some(reason)); Behaviors.same
+        case _                 => Behaviors.same
+      }
 
     private def retrying(lastReason: String): Behavior[Command] = Behaviors.receiveMessage {
       case AutoRetryTick(wasStreaming) =>
@@ -498,27 +385,21 @@ object TableActor {
             val noop = context.system.ignoreRef[Reply]
             context.pipeToSelf(graph().materializeRecovered()(context.executionContext)) {
               case Success(value) => RecoveryStarted(value, noop)
-              case Failure(error) => RecoveryFailed(noop, Option(error.getMessage).getOrElse(error.toString))
+              case Failure(error) => RecoveryFailed(noop, errorMessage(error))
             }
             recovering()
           } catch {
             case error: Throwable =>
-              handleFailureOrRetry(Option(error.getMessage).getOrElse(error.toString), wasStreaming = true, None)
+              handleFailureOrRetry(errorMessage(error), wasStreaming = true, None)
           }
         } else {
-          runSnapshot match {
-            case Some(snapshotFn) => startSnapshot(snapshotFn, None)
-            case None             => materializeQuiet()
-          }
+          runSnapshot.fold(materializeQuiet())(fn => startSnapshot(fn, None))
         }
 
       case Resume(replyTo) =>
         timers.cancel(AutoRetryTimerKey)
         retryAttempt = 0
-        runSnapshot match {
-          case Some(snapshotFn) => startSnapshot(snapshotFn, Some(replyTo))
-          case None             => materializeDirect(replyTo)
-        }
+        runSnapshot.fold(materializeDirect(replyTo))(fn => startSnapshot(fn, Some(replyTo)))
 
       case Stop(replyTo) =>
         timers.cancel(AutoRetryTimerKey)
@@ -531,56 +412,25 @@ object TableActor {
         replyTo ! PausedReply(reason)
         paused(reason)
 
-      case Status(replyTo) =>
-        replyTo ! Running(false)
-        Behaviors.same
-
-      case GetPhase(replyTo) =>
-        replyTo ! PhaseReply(TablePhase.Initializing, Some(lastReason))
-        Behaviors.same
-
-      case Passivate =>
-        timers.cancel(AutoRetryTimerKey)
-        Behaviors.stopped
-
-      case _ =>
-        Behaviors.same
+      case Status(replyTo)   => replyTo ! Running(false); Behaviors.same
+      case GetPhase(replyTo) => replyTo ! PhaseReply(TablePhase.Initializing, Some(lastReason)); Behaviors.same
+      case Passivate         => timers.cancel(AutoRetryTimerKey); Behaviors.stopped
+      case _                 => Behaviors.same
     }
 
     private def paused(reason: String): Behavior[Command] = Behaviors.receiveMessage {
       case Resume(replyTo) =>
         timers.cancel(AutoRetryTimerKey)
         retryAttempt = 0
-        runSnapshot match {
-          case Some(snapshotFn) => startSnapshot(snapshotFn, Some(replyTo))
-          case None             => materializeDirect(replyTo)
-        }
+        runSnapshot.fold(materializeDirect(replyTo))(fn => startSnapshot(fn, Some(replyTo)))
 
-      case Start(replyTo) =>
-        replyTo ! Failed(s"table graph is paused: $reason")
-        Behaviors.same
-
-      case StartRecovered(replyTo) =>
-        replyTo ! Failed(s"table graph is paused: $reason")
-        Behaviors.same
-
-      case Stop(replyTo) =>
-        replyTo ! Stopped
-        idle()
-
-      case Status(replyTo) =>
-        replyTo ! Running(false)
-        Behaviors.same
-
-      case GetPhase(replyTo) =>
-        replyTo ! PhaseReply(TablePhase.Paused, Some(reason))
-        Behaviors.same
-
-      case Passivate =>
-        Behaviors.stopped
-
-      case _ =>
-        Behaviors.same
+      case Start(replyTo)          => replyTo ! Failed(s"table graph is paused: $reason"); Behaviors.same
+      case StartRecovered(replyTo) => replyTo ! Failed(s"table graph is paused: $reason"); Behaviors.same
+      case Stop(replyTo)           => replyTo ! Stopped; idle()
+      case Status(replyTo)         => replyTo ! Running(false); Behaviors.same
+      case GetPhase(replyTo)       => replyTo ! PhaseReply(TablePhase.Paused, Some(reason)); Behaviors.same
+      case Passivate               => Behaviors.stopped
+      case _                       => Behaviors.same
     }
 
     private def stopping(): Behavior[Command] = Behaviors.receiveMessage {
@@ -588,28 +438,8 @@ object TableActor {
         replyTo.foreach(_ ! Stopped)
         if (terminate) Behaviors.stopped else idle()
 
-      case Start(replyTo) =>
-        replyTo ! Failed("table graph is stopping")
-        Behaviors.same
-
-      case StartRecovered(replyTo) =>
-        replyTo ! Failed("table graph is stopping")
-        Behaviors.same
-
-      case Stop(replyTo) =>
-        replyTo ! Failed("table graph is already stopping")
-        Behaviors.same
-
-      case Status(replyTo) =>
-        replyTo ! Running(false)
-        Behaviors.same
-
-      case GetPhase(replyTo) =>
-        replyTo ! PhaseReply(TablePhase.Stopping, None)
-        Behaviors.same
-
-      case _ =>
-        Behaviors.same
+      case other =>
+        transitionalFallback(other, TablePhase.Stopping, None, "stopping", allowPassivateStop = false)
     }
   }
 }

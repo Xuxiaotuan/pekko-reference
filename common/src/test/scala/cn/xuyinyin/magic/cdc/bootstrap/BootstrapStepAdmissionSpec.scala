@@ -18,7 +18,8 @@ import spray.json._
 class BootstrapStepAdmissionSpec extends AnyWordSpec with Matchers {
   "the legacy bootstrap constructor" should {
     "retain the Workflow sink parameter for previously compiled callers" in {
-      classOf[BootstrapRunner].getConstructors.exists(_.getParameterTypes.contains(classOf[CdcReplaySink])) shouldBe true
+      classOf[BootstrapRunner].getConstructors.exists(
+        _.getParameterTypes.contains(classOf[CdcReplaySink])) shouldBe true
     }
   }
   "an activation fence" should {
@@ -41,7 +42,9 @@ class BootstrapStepAdmissionSpec extends AnyWordSpec with Matchers {
       intercept[IllegalArgumentException](check(f = fence.copy(covered = false)))
     }
   }
-  private def fixture(body: (BootstrapRunner, BootstrapJournalAccess, BootstrapAdmission, AtomicInteger, AtomicInteger) => Unit): Unit = {
+  private def fixture(
+      body: (BootstrapRunner, BootstrapJournalAccess, BootstrapAdmission, AtomicInteger, AtomicInteger) => Unit)
+      : Unit = {
     val kit = ActorTestKit(
       "bootstrap-step-" + System.nanoTime(),
       ConfigFactory
@@ -51,21 +54,31 @@ pekko.persistence.snapshot-store.local.dir="target/bootstrap-step-snapshots"""")
         .withFallback(ConfigFactory.load("application-test")))
     implicit val ec: scala.concurrent.ExecutionContext             = kit.system.executionContext
     implicit val scheduler: org.apache.pekko.actor.typed.Scheduler = kit.system.scheduler
-    val opened                                                     = new AtomicInteger(); val readiness = new AtomicInteger()
-    def forbidden(): Connection                                    = { opened.incrementAndGet(); throw new AssertionError("step gate opened JDBC") }
-    val store                                                      = new MySQLCaptureStore(() => forbidden(), "capture", "lineage", 1048576)
+    val opened                  = new AtomicInteger(); val readiness = new AtomicInteger()
+    def forbidden(): Connection = { opened.incrementAndGet(); throw new AssertionError("step gate opened JDBC") }
+    val store                   = new MySQLCaptureStore(() => forbidden(), "capture", "lineage", 1048576)
     val capture = new SharedMySQLCapture(
       MySQLCdcSourceConfig("capture", "localhost", 1, "source", "rows", "user", "unused", 1, 128, 100),
       MySQLCdcStateConfig("jdbc:mysql://localhost/state", "user", "unused", "offsets", "history", 100),
       store) {
       override def cachedStartupEvidence: CaptureStartupEvidence = {
         readiness.incrementAndGet()
-        CaptureStartupEvidence("runtime", "STARTING", Some("CAPTURE_STARTING"), "MISSING", "UNKNOWN", "MISSING", 0, 0, 0)
+        CaptureStartupEvidence(
+          "runtime",
+          "STARTING",
+          Some("CAPTURE_STARTING"),
+          "MISSING",
+          "UNKNOWN",
+          "MISSING",
+          0,
+          0,
+          0)
       }
     }
     val access = new BootstrapJournalAccess(
-      kit.spawn(BootstrapJournal("step-unit-" + System.nanoTime(), validateReceipt = (_, _, _) => Future.successful(true))))
-    val codec     = new BootstrapRowCodec("""{"primaryKeyColumnNames":["id"],"columns":[{"name":"id","jdbcType":-5}]}""")
+      kit.spawn(
+        BootstrapJournal("step-unit-" + System.nanoTime(), validateReceipt = (_, _, _) => Future.successful(true))))
+    val codec = new BootstrapRowCodec("""{"primaryKeyColumnNames":["id"],"columns":[{"name":"id","jdbcType":-5}]}""")
     val admission = new BootstrapAdmission(runners = 2)
     val runner = new BootstrapRunner(
       "step-unit",
@@ -84,7 +97,8 @@ pekko.persistence.snapshot-store.local.dir="target/bootstrap-step-snapshots"""")
             executionId: String,
             batch: CdcCapturedBatch,
             log: String => Unit
-          )(implicit ec: scala.concurrent.ExecutionContext): Future[Unit] = Future.failed(new AssertionError("step gate invoked sink"))
+          )(implicit ec: scala.concurrent.ExecutionContext): Future[Unit] =
+          Future.failed(new AssertionError("step gate invoked sink"))
       },
       "source",
       () => forbidden(),
@@ -94,47 +108,54 @@ pekko.persistence.snapshot-store.local.dir="target/bootstrap-step-snapshots"""")
   }
 
   "the actual bounded Runner admission" should {
-    "yield repeated not-ready attempts without opening JDBC or spending a recovery budget" in fixture { (runner, journal, admission, opened, _) =>
-      (1 to 20).foreach { _ =>
-        val result = runner.step()
+    "yield repeated not-ready attempts without opening JDBC or spending a recovery budget" in fixture {
+      (runner, journal, admission, opened, _) =>
+        (1 to 20).foreach { _ =>
+          val result = runner.step()
+          result.didWork shouldBe false
+          result.validationComplete shouldBe false
+          result.releaseConfirmed shouldBe true
+          result.nextDelayMillis should be > 0L
+        }
+        val state = Await.result(journal.read(), 10.seconds)
+        state.revision shouldBe 0
+        state.recoveryAttempts shouldBe 0
+        opened.get() shouldBe 0
+        admission.evidence.fields("runAvailable") shouldBe JsNumber(2)
+    }
+    "treat maintenance stop as yield without requesting capture readiness or cancellation" in fixture {
+      (runner, journal, _, opened, readiness) =>
+        val result = runner.step(stop = () => true)
+        result.phase shouldBe "QUEUED"
         result.didWork shouldBe false
-        result.validationComplete shouldBe false
-        result.releaseConfirmed shouldBe true
-        result.nextDelayMillis should be > 0L
-      }
-      val state = Await.result(journal.read(), 10.seconds)
-      state.revision shouldBe 0
-      state.recoveryAttempts shouldBe 0
-      opened.get() shouldBe 0
-      admission.evidence.fields("runAvailable") shouldBe JsNumber(2)
+        opened.get() shouldBe 0
+        readiness.get() shouldBe 0
+        Await.result(journal.read(), 10.seconds).cancelRequested shouldBe false
     }
-    "treat maintenance stop as yield without requesting capture readiness or cancellation" in fixture { (runner, journal, _, opened, readiness) =>
-      val result = runner.step(stop = () => true)
-      result.phase shouldBe "QUEUED"
-      result.didWork shouldBe false
-      opened.get() shouldBe 0
-      readiness.get() shouldBe 0
-      Await.result(journal.read(), 10.seconds).cancelRequested shouldBe false
+    "return a durable paused state without claiming it can resume" in fixture {
+      (runner, journal, _, opened, readiness) =>
+        Await.result(journal.update(_.copy(phase = "PAUSED", failure = Some("test"))), 10.seconds)
+        val result = runner.step()
+        result.terminal shouldBe true
+        result.paused shouldBe true
+        opened.get() shouldBe 0
+        readiness.get() shouldBe 0
     }
-    "return a durable paused state without claiming it can resume" in fixture { (runner, journal, _, opened, readiness) =>
-      Await.result(journal.update(_.copy(phase = "PAUSED", failure = Some("test"))), 10.seconds)
-      val result = runner.step()
-      result.terminal shouldBe true
-      result.paused shouldBe true
-      opened.get() shouldBe 0
-      readiness.get() shouldBe 0
-    }
-    "leave RECOVERY_PENDING untouched without source or sink work" in fixture { (runner, journal, admission, opened, readiness) =>
-      val initial = Await.result(journal.update(_.copy(definition = "definition", executionId = "execution")), 10.seconds)
-      Await.result(journal.resumePendingBWithReceipt(initial.revision, "execution", "definition", "permit", "a" * 64), 10.seconds) shouldBe "ACCEPTED"
-      val before = Await.result(journal.read(), 10.seconds)
-      before.phase shouldBe "RECOVERY_PENDING"
-      val result = runner.step(); result.didWork shouldBe false; result.validationComplete shouldBe false
-      runner.run()
-      Await.result(journal.read(), 10.seconds) shouldBe before
-      opened.get() shouldBe 0
-      readiness.get() shouldBe 0
-      admission.evidence.fields("runAvailable") shouldBe JsNumber(2)
+    "leave RECOVERY_PENDING untouched without source or sink work" in fixture {
+      (runner, journal, admission, opened, readiness) =>
+        val initial =
+          Await.result(journal.update(_.copy(definition = "definition", executionId = "execution")), 10.seconds)
+        Await.result(
+          journal.resumePendingBWithReceipt(initial.revision, "execution", "definition", "permit", "a" * 64),
+          10.seconds) shouldBe "ACCEPTED"
+        val before = Await.result(journal.read(), 10.seconds)
+        before.phase shouldBe "RECOVERY_PENDING"
+        val result = runner.step(); result.didWork shouldBe false; result.validationComplete shouldBe false
+        runner.run()
+        Await.result(journal.read(), 10.seconds) shouldBe before
+        opened.get() shouldBe 0
+        readiness.get() shouldBe 0
+        admission.evidence.fields("runAvailable") shouldBe JsNumber(2)
     }
   }
 }

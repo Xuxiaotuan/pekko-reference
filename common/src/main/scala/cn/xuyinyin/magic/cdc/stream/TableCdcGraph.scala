@@ -1,13 +1,20 @@
 package cn.xuyinyin.magic.cdc.stream
 
-import cn.xuyinyin.magic.cdc.bootstrap.{BootstrapJournal, BootstrapJournalAccess}
-import cn.xuyinyin.magic.cdc.model.{AlreadyCommitted, BatchCheckpoint, BatchCommitResult, Committed}
-import cn.xuyinyin.magic.cdc.bootstrap.TableGraphSchemaEvolver
+import cn.xuyinyin.magic.cdc.bootstrap.{BootstrapJournal, BootstrapJournalAccess, TableGraphSchemaEvolver}
+import cn.xuyinyin.magic.cdc.model.JsonFields._
+import cn.xuyinyin.magic.cdc.model.{
+  AlreadyCommitted,
+  BatchCheckpoint,
+  BatchCommitResult,
+  CdcMetrics,
+  Committed,
+  TableGraphCapture
+}
 import cn.xuyinyin.magic.cdc.sink.{MySQLCdcApplyConfig, MySQLCdcApplyEngine}
 import cn.xuyinyin.magic.cdc.capture.{CdcCapturedBatch, PushedCaptureGroup}
-import org.apache.pekko.{Done, NotUsed}
+import org.apache.pekko.Done
 import org.apache.pekko.stream.{KillSwitches, Materializer, UniqueKillSwitch}
-import org.apache.pekko.stream.scaladsl.{Keep, Sink, Source}
+import org.apache.pekko.stream.scaladsl.{Keep, Sink}
 import scala.concurrent.{ExecutionContext, Future}
 import scala.util.{Failure, Success}
 import java.util.concurrent.atomic.AtomicReference
@@ -23,36 +30,11 @@ import spray.json._
  *   - Exposes a single `UniqueKillSwitch` for clean cancellation and automatic idle `Passivate`.
  */
 trait TableGraphSink {
-  def commit(subscriptionId: String, executionId: String, batch: CdcCapturedBatch)(implicit ec: ExecutionContext): Future[BatchCommitResult]
-}
-
-/** Capture capability required by a table graph. Reader lifecycle stays outside the graph. */
-trait TableGraphCapture {
-  def tableSource(
+  def commit(
       subscriptionId: String,
-      sourceNodeId: String,
       executionId: String,
-      after: Long,
-      sequence: Long,
-      batchSize: Int,
-      consumerId: String)(implicit ec: ExecutionContext): Source[CdcCapturedBatch, NotUsed]
-
-  def tableSourceWithPush(
-      subscriptionId: String,
-      sourceNodeId: String,
-      executionId: String,
-      after: Long,
-      sequence: Long,
-      batchSize: Int,
-      consumerId: String)(implicit ec: ExecutionContext): (Source[CdcCapturedBatch, NotUsed], Vector[PushedCaptureGroup] => Unit) =
-    (tableSource(subscriptionId, sourceNodeId, executionId, after, sequence, batchSize, consumerId), _ => ())
-
-  def acknowledgeTableBatch(
-      subscriptionId: String,
-      sourceNodeId: String,
-      consumerId: String,
-      batch: CdcCapturedBatch,
-      journalRevision: Long)(implicit ec: ExecutionContext): Future[Done]
+      batch: CdcCapturedBatch
+    )(implicit ec: ExecutionContext): Future[BatchCommitResult]
 }
 
 trait TableGraphJournal {
@@ -61,15 +43,21 @@ trait TableGraphJournal {
   def persist(checkpoint: BatchCheckpoint)(implicit ec: ExecutionContext): Future[Long]
 
   def latest: Option[BatchCheckpoint]
+
   /** Run proof projection only after the Reader ACK has advanced observed L. */
-  def afterAck(checkpoint: BatchCheckpoint, revision: Long)(implicit @scala.annotation.unused ec: ExecutionContext): Future[Done] =
+  def afterAck(
+      checkpoint: BatchCheckpoint,
+      revision: Long
+    )(implicit @scala.annotation.unused ec: ExecutionContext): Future[Done] =
     Future.successful(Done)
 
-  def recover(settings: TableGraphSettings)(implicit @scala.annotation.unused ec: ExecutionContext): Future[TableGraphSettings] =
+  def recover(
+      settings: TableGraphSettings
+    )(implicit @scala.annotation.unused ec: ExecutionContext): Future[TableGraphSettings] =
     Future.successful(
       latest.fold(settings)(checkpoint =>
         settings.copy(
-          after = checkpoint.cursor.value.parseJson.asJsObject.fields("sequence").asInstanceOf[spray.json.JsNumber].value.toLongExact,
+          after = checkpoint.cursor.value.parseJson.asJsObject.long("sequence"),
           nextBatchSequence = checkpoint.batchSequence + 1L)))
 }
 
@@ -136,16 +124,21 @@ final class TableCdcGraph(
       activeSettings.nextBatchSequence,
       activeSettings.batchSize,
       activeSettings.consumerId)(blockingEc)
-    val coalesceEvery = math.max(1, activeSettings.coalesceAckBatches)
-    var batchesSinceAck = 0
-    var lastAckFlushMs  = 0L
+    val coalesceEvery    = math.max(1, activeSettings.coalesceAckBatches)
+    var batchesSinceAck  = 0
+    var lastAckFlushMs   = 0L
     val pendingUnflushed = new AtomicReference[Option[(CdcCapturedBatch, BatchCheckpoint)]](None)
 
     def persistAndAck(batch: CdcCapturedBatch, checkpoint: BatchCheckpoint): Future[Done] = {
       pendingUnflushed.set(None)
       journal.persist(checkpoint).flatMap { revision =>
         capture
-          .acknowledgeTableBatch(activeSettings.subscriptionId, activeSettings.sourceNodeId, activeSettings.consumerId, batch, revision)
+          .acknowledgeTableBatch(
+            activeSettings.subscriptionId,
+            activeSettings.sourceNodeId,
+            activeSettings.consumerId,
+            batch,
+            revision)
           .flatMap { _ =>
             logger.info(
               "CDC tail batch applied subscription={} batchSeq={} groups={} cursor={} journalRev={}",
@@ -168,16 +161,17 @@ final class TableCdcGraph(
               case Committed(value)        => value
               case AlreadyCommitted(value) => value
             }
-            cn.xuyinyin.magic.cdc.platform.CdcMetricsRegistry.recordRowsApplied(activeSettings.subscriptionId, batch.rows.size)
+            CdcMetrics.recordRowsApplied(activeSettings.subscriptionId, batch.rows.size)
             batchesSinceAck += 1
             val now         = System.currentTimeMillis()
             val isTailBatch = coalesceEvery > 1 && batch.rows.size < math.max(2, activeSettings.batchSize / 4)
-            val shouldFlush = coalesceEvery <= 1 || isTailBatch || batchesSinceAck >= coalesceEvery || (now - lastAckFlushMs) >= 500L
+            val shouldFlush =
+              coalesceEvery <= 1 || isTailBatch || batchesSinceAck >= coalesceEvery || (now - lastAckFlushMs) >= 500L
             if (!shouldFlush) {
               // V4-6: Target DML + `pekko_sync_cdc_group_ledger` are already atomically committed (`T`);
               // coalesce `event_journal` (`J`) + `consumers_v1` writes under heavy burst load, cutting State DB write TPS by ~85%+!
               pendingUnflushed.set(Some((batch, checkpoint)))
-              cn.xuyinyin.magic.cdc.platform.CdcMetricsRegistry.recordJournalWriteCoalesced()
+              CdcMetrics.recordJournalWriteCoalesced()
               Future.successful(Done)
             } else {
               batchesSinceAck = 0
@@ -226,8 +220,8 @@ final class BootstrapJournalTableGraph(
     journal: BootstrapJournalAccess,
     afterPersist: BootstrapJournal.PersistedProgress => Unit = (_: BootstrapJournal.PersistedProgress) => ())
     extends TableGraphJournal {
-  private val latestRef                        = new AtomicReference[Option[BatchCheckpoint]](None)
-  private val pendingReceipt                  = new AtomicReference[Option[BootstrapJournal.PersistedProgress]](None)
+  private val latestRef      = new AtomicReference[Option[BatchCheckpoint]](None)
+  private val pendingReceipt = new AtomicReference[Option[BootstrapJournal.PersistedProgress]](None)
 
   override def latest: Option[BatchCheckpoint] = latestRef.get()
 
@@ -240,7 +234,11 @@ final class BootstrapJournalTableGraph(
       .update { state =>
         state.copy(
           batchSequence = checkpoint.batchSequence,
-          deltaAfter = checkpoint.cursor.value.parseJson.asJsObject.fields("sequence").asInstanceOf[spray.json.JsNumber].value.toLongExact)
+          deltaAfter = checkpoint.cursor.value.parseJson.asJsObject
+            .fields("sequence")
+            .asInstanceOf[spray.json.JsNumber]
+            .value
+            .toLongExact)
       }
       .flatMap { _ =>
         journal.persistedProgress().map { receipt =>
@@ -251,8 +249,9 @@ final class BootstrapJournalTableGraph(
       }
   }
 
-  override def afterAck(checkpoint: BatchCheckpoint, revision: Long)(implicit ec: ExecutionContext): Future[Done] = Future {
-    pendingReceipt.getAndSet(None).foreach(afterPersist)
-    Done
-  }
+  override def afterAck(checkpoint: BatchCheckpoint, revision: Long)(implicit ec: ExecutionContext): Future[Done] =
+    Future {
+      pendingReceipt.getAndSet(None).foreach(afterPersist)
+      Done
+    }
 }

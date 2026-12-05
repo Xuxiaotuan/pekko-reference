@@ -1,7 +1,5 @@
 package cn.xuyinyin.magic.cdc.bootstrap
 
-import cn.xuyinyin.magic.cdc.model._
-
 import cn.xuyinyin.magic.cdc.model.MySQLCdcGroup
 import cn.xuyinyin.magic.tags.ExternalIntegration
 import java.sql.{Connection, DriverManager}
@@ -43,7 +41,8 @@ class BootstrapAuditTamperMySqlSpec extends AnyWordSpec with Matchers {
         val q = attacker.prepareStatement(
           "UPDATE pekko_bootstrap_pages SET payload=?,digest=? WHERE bootstrap_id=? AND window_id=? AND page_kind='FINAL' AND page_index=0")
         try {
-          q.setString(1, changed); q.setString(2, MySQLCdcGroup.hash(changed)); q.setString(3, "tamper"); q.setString(4, "w");
+          q.setString(1, changed); q.setString(2, MySQLCdcGroup.hash(changed)); q.setString(3, "tamper");
+          q.setString(4, "w");
           q.executeUpdate() shouldBe 1
         } finally q.close()
       } finally attacker.close()

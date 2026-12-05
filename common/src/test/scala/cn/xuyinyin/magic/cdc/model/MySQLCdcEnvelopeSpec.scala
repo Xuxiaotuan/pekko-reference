@@ -411,7 +411,8 @@ class MySQLCdcEnvelopeSpec extends STSpec with OptionValues {
     }
 
     "reject a non-Struct value instead of trusting an unrelated schema" in {
-      val malformed = sourceRecord("server.pekko_workflow.orders", keySchema, key(42), Schema.STRING_SCHEMA, "not-an-envelope")
+      val malformed =
+        sourceRecord("server.pekko_workflow.orders", keySchema, key(42), Schema.STRING_SCHEMA, "not-an-envelope")
 
       failure(malformed).message should include("STRUCT")
     }
@@ -424,7 +425,12 @@ class MySQLCdcEnvelopeSpec extends STSpec with OptionValues {
         .field("ignored", Schema.STRING_SCHEMA)
         .build()
       val mismatched =
-        sourceRecord(actual.topic(), actual.keySchema(), actual.key().asInstanceOf[AnyRef], declared, actual.value().asInstanceOf[AnyRef])
+        sourceRecord(
+          actual.topic(),
+          actual.keySchema(),
+          actual.key().asInstanceOf[AnyRef],
+          declared,
+          actual.value().asInstanceOf[AnyRef])
 
       failure(mismatched).message should include("value Struct schema")
     }
@@ -472,7 +478,8 @@ class MySQLCdcEnvelopeSpec extends STSpec with OptionValues {
       val actual  = record("c", None, Some(row(42, "new")))
       val nullKey = new Struct(keySchema).put("id", 42)
       putUnchecked(nullKey, "id", null)
-      val invalid = sourceRecord(actual.topic(), keySchema, nullKey, actual.valueSchema(), actual.value().asInstanceOf[AnyRef])
+      val invalid =
+        sourceRecord(actual.topic(), keySchema, nullKey, actual.valueSchema(), actual.value().asInstanceOf[AnyRef])
 
       failure(invalid).message should include("key.id is required")
     }
@@ -524,7 +531,11 @@ class MySQLCdcEnvelopeSpec extends STSpec with OptionValues {
     }
   }
 
-  private def row(id: Int, status: String, amount: JBigDecimal = new JBigDecimal("12.30"), note: Option[String] = None): Struct =
+  private def row(
+      id: Int,
+      status: String,
+      amount: JBigDecimal = new JBigDecimal("12.30"),
+      note: Option[String] = None): Struct =
     new Struct(rowSchema)
       .put("status", status)
       .put("id", id)
@@ -552,7 +563,11 @@ class MySQLCdcEnvelopeSpec extends STSpec with OptionValues {
     sourceRecord("server.pekko_workflow.orders", keySchema, key(42), envelopeSchema, value)
   }
 
-  private def recordWithImageSchema(op: String, imageSchema: Schema, before: Option[Struct], after: Option[Struct]): SourceRecord = {
+  private def recordWithImageSchema(
+      op: String,
+      imageSchema: Schema,
+      before: Option[Struct],
+      after: Option[Struct]): SourceRecord = {
     val schema = SchemaBuilder
       .struct()
       .name(s"fixture.$op.Envelope")
@@ -573,7 +588,12 @@ class MySQLCdcEnvelopeSpec extends STSpec with OptionValues {
     sourceRecord("server.pekko_workflow.orders", keySchema, key(42), null, null)
 
   private def onTopic(record: SourceRecord, topic: String): SourceRecord =
-    sourceRecord(topic, record.keySchema(), record.key().asInstanceOf[AnyRef], record.valueSchema(), record.value().asInstanceOf[AnyRef])
+    sourceRecord(
+      topic,
+      record.keySchema(),
+      record.key().asInstanceOf[AnyRef],
+      record.valueSchema(),
+      record.value().asInstanceOf[AnyRef])
 
   private def putUnchecked(struct: Struct, fieldName: String, value: AnyRef): Unit = {
     val valuesField = classOf[Struct].getDeclaredField("values")
@@ -582,7 +602,12 @@ class MySQLCdcEnvelopeSpec extends STSpec with OptionValues {
     values(struct.schema().field(fieldName).index()) = value
   }
 
-  private def sourceRecord(topic: String, actualKeySchema: Schema, actualKey: AnyRef, valueSchema: Schema, value: AnyRef): SourceRecord =
+  private def sourceRecord(
+      topic: String,
+      actualKeySchema: Schema,
+      actualKey: AnyRef,
+      valueSchema: Schema,
+      value: AnyRef): SourceRecord =
     new SourceRecord(
       Collections.singletonMap[String, String]("server", "server"),
       Collections.singletonMap[String, String]("file", "binlog.000012"),

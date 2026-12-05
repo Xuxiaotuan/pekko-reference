@@ -3,7 +3,6 @@ package cn.xuyinyin.magic.cdc.capture
 import cn.xuyinyin.magic.cdc.model._
 
 import cn.xuyinyin.magic.cdc.capture._
-import cn.xuyinyin.magic.cdc._
 import cn.xuyinyin.magic.tags.ExternalIntegration
 import org.scalatest.wordspec.AnyWordSpec
 import org.scalatest.matchers.should.Matchers
@@ -14,10 +13,16 @@ class SharedCaptureStoreSpec extends AnyWordSpec with Matchers {
   "real capture transactions" should {
     "reject a removed subscription behind an otherwise valid D proof" taggedAs ExternalIntegration in {
       if (!sys.env.get("RUN_SHARED_CAPTURE_MATRIX").contains("1")) cancel("isolated MySQL required")
-      val url   = sys.env("CAPTURE_STATE_URL"); val user = sys.env("CDC_WINDOW_MYSQL_USER"); val password = sys.env("CDC_WINDOW_MYSQL_PASSWORD")
-      val store = new MySQLCaptureStore(() => DriverManager.getConnection(url, user, password), "registry-" + System.nanoTime(), "uuid", 100000)
+      val url      = sys.env("CAPTURE_STATE_URL"); val user = sys.env("CDC_WINDOW_MYSQL_USER");
+      val password = sys.env("CDC_WINDOW_MYSQL_PASSWORD")
+      val store = new MySQLCaptureStore(
+        () => DriverManager.getConnection(url, user, password),
+        "registry-" + System.nanoTime(),
+        "uuid",
+        100000)
       store.initialize(); val schema = store.rememberSchema("orders", "{}")
-      store.register("r", "orders", "g", schema.id); store.bind("r", CapturePoint("mysql-bin.000001", 100, 0), "{}", false)
+      store.register("r", "orders", "g", schema.id);
+      store.bind("r", CapturePoint("mysql-bin.000001", 100, 0), "{}", false)
       val offset = """{"file":"mysql-bin.000001","pos":110}"""
       store.cover(offset, Vector(store.barrierSequence("r", false).get)); store.verifyOffset(offset)
       val c = DriverManager.getConnection(url, user, password)
@@ -30,13 +35,20 @@ class SharedCaptureStoreSpec extends AnyWordSpec with Matchers {
     }
     "bind one immutable B and enforce historical routing, generation and capacity" taggedAs ExternalIntegration in {
       if (!sys.env.get("RUN_SHARED_CAPTURE_MATRIX").contains("1")) cancel("isolated MySQL required")
-      val url   = sys.env("CAPTURE_STATE_URL"); val user = sys.env("CDC_WINDOW_MYSQL_USER"); val password = sys.env("CDC_WINDOW_MYSQL_PASSWORD")
-      val store = new MySQLCaptureStore(() => DriverManager.getConnection(url, user, password), "store-" + System.nanoTime(), "uuid", 100000)
+      val url      = sys.env("CAPTURE_STATE_URL"); val user = sys.env("CDC_WINDOW_MYSQL_USER");
+      val password = sys.env("CDC_WINDOW_MYSQL_PASSWORD")
+      val store = new MySQLCaptureStore(
+        () => DriverManager.getConnection(url, user, password),
+        "store-" + System.nanoTime(),
+        "uuid",
+        100000)
       store.initialize()
       val profile = store.rememberProfile("""{"database":"db","protocol":1}""")
       store.rememberProfile("""{"protocol":1,"database":"db"}""") shouldBe profile
       intercept[IllegalArgumentException](store.rememberProfile("""{"database":"other","protocol":1}"""))
-      val schema = store.rememberSchema("orders", """{"columns":[{"name":"id","jdbcType":-5,"typeName":"BIGINT"}],"primaryKeyColumnNames":["id"]}""")
+      val schema = store.rememberSchema(
+        "orders",
+        """{"columns":[{"name":"id","jdbcType":-5,"typeName":"BIGINT"}],"primaryKeyColumnNames":["id"]}""")
       store.register("req", "orders", "g1", schema.id).status shouldBe "B_PENDING"
       val b = CapturePoint("mysql-bin.000001", 100, 0)
       store.bind("req", b, "{}", stop = false).status shouldBe "CAPTURE_READY"
@@ -61,7 +73,9 @@ class SharedCaptureStoreSpec extends AnyWordSpec with Matchers {
       store.cover(offset, Vector(seq))
       store.verifyOffset(offset)
       store.read("req", 0, 10).map(_.group) shouldBe Vector(g)
-      val changed = g.copy(members = g.members.map { case (role, e) => role -> e.copy(after = Some(JsObject("id" -> JsNumber(3)))) })
+      val changed = g.copy(members = g.members.map { case (role, e) =>
+        role -> e.copy(after = Some(JsObject("id" -> JsNumber(3))))
+      })
       intercept[IllegalArgumentException](store.append(changed))
       store.bind("req", CapturePoint(b.file, 120, 0), "{}", stop = true)
       store.register("req2", "orders", "g2", schema.id)
@@ -80,7 +94,8 @@ class SharedCaptureStoreSpec extends AnyWordSpec with Matchers {
       intercept[IllegalArgumentException](store.verifyOffset(offset))
       val changedBinding = DriverManager.getConnection(url, user, password)
       try {
-        val q = changedBinding.prepareStatement("UPDATE pekko_capture_subscriptions SET b_point=? WHERE capture_id=? AND request_id='req'")
+        val q = changedBinding.prepareStatement(
+          "UPDATE pekko_capture_subscriptions SET b_point=? WHERE capture_id=? AND request_id='req'")
         try { q.setString(1, CapturePoint(b.file, 99999, 0).json); q.setString(2, store.captureId); q.executeUpdate() }
         finally q.close()
       } finally changedBinding.close()

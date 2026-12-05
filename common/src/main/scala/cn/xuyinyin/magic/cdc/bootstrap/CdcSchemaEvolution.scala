@@ -18,13 +18,17 @@ sealed trait SchemaChange {
   def columnName: String
 }
 object SchemaChange {
-  final case class AddColumn(column: CdcColumnSpec)                          extends SchemaChange { def columnName: String = column.name }
+  final case class AddColumn(column: CdcColumnSpec) extends SchemaChange { def columnName: String = column.name }
 
-  final case class WidenColumnType(from: CdcColumnSpec, to: CdcColumnSpec)   extends SchemaChange { def columnName: String = to.name }
+  final case class WidenColumnType(from: CdcColumnSpec, to: CdcColumnSpec) extends SchemaChange {
+    def columnName: String = to.name
+  }
 
-  final case class RelaxNullability(from: CdcColumnSpec, to: CdcColumnSpec)  extends SchemaChange { def columnName: String = to.name }
+  final case class RelaxNullability(from: CdcColumnSpec, to: CdcColumnSpec) extends SchemaChange {
+    def columnName: String = to.name
+  }
 
-  final case class DropColumn(column: CdcColumnSpec)                         extends SchemaChange { def columnName: String = column.name }
+  final case class DropColumn(column: CdcColumnSpec) extends SchemaChange { def columnName: String = column.name }
 }
 
 final case class SchemaEvolutionPlan(
@@ -36,11 +40,11 @@ final case class SchemaEvolutionPlan(
 
 sealed trait SchemaEvolutionResult
 object SchemaEvolutionResult {
-  final case class NoChange(schemaId: String)              extends SchemaEvolutionResult
+  final case class NoChange(schemaId: String) extends SchemaEvolutionResult
 
   final case class EvolutionPlanned(plan: SchemaEvolutionPlan) extends SchemaEvolutionResult
 
-  final case class EvolutionRejected(reasons: Vector[String])  extends SchemaEvolutionResult
+  final case class EvolutionRejected(reasons: Vector[String]) extends SchemaEvolutionResult
 }
 
 /**
@@ -52,11 +56,8 @@ object SchemaEvolutionResult {
  */
 object CdcSchemaEvolution {
 
-  private val integralRank: Map[Int, Int] = Map(
-    Types.TINYINT  -> 1,
-    Types.SMALLINT -> 2,
-    Types.INTEGER  -> 3,
-    Types.BIGINT   -> 4)
+  private val integralRank: Map[Int, Int] =
+    Map(Types.TINYINT -> 1, Types.SMALLINT -> 2, Types.INTEGER -> 3, Types.BIGINT -> 4)
 
   private val validIdentifier = "[A-Za-z_][A-Za-z0-9_]*"
 
@@ -112,7 +113,8 @@ object CdcSchemaEvolution {
             else if (oldCol.optional && !newCol.optional)
               rejections += s"NULLABILITY_TIGHTENED:${newCol.name}"
             else {
-              val typeChanged = oldCol.jdbcType != newCol.jdbcType || oldCol.length != newCol.length || oldCol.scale != newCol.scale
+              val typeChanged =
+                oldCol.jdbcType != newCol.jdbcType || oldCol.length != newCol.length || oldCol.scale != newCol.scale
               val nullRelaxed = !oldCol.optional && newCol.optional
               if (typeChanged) {
                 if (!policy.allowTypeWidening) rejections += s"TYPE_WIDENING_DISABLED:${newCol.name}"
@@ -135,7 +137,8 @@ object CdcSchemaEvolution {
       if (planned.isEmpty) SchemaEvolutionResult.NoChange(to.schemaId)
       else {
         val ddls = planned.map(toDdl(tableName, _, policy, mysqlDialect))
-        SchemaEvolutionResult.EvolutionPlanned(SchemaEvolutionPlan(tableName, from.schemaId, to.schemaId, planned, ddls))
+        SchemaEvolutionResult.EvolutionPlanned(
+          SchemaEvolutionPlan(tableName, from.schemaId, to.schemaId, planned, ddls))
       }
     }
   }
@@ -148,10 +151,8 @@ object CdcSchemaEvolution {
         case (Some(oldLen), Some(newLen)) => newLen > oldLen
         case _                            => false
       }
-    } else if (
-      (oldCol.jdbcType == Types.DECIMAL || oldCol.jdbcType == Types.NUMERIC) &&
-      (newCol.jdbcType == Types.DECIMAL || newCol.jdbcType == Types.NUMERIC)
-    ) {
+    } else if ((oldCol.jdbcType == Types.DECIMAL || oldCol.jdbcType == Types.NUMERIC) &&
+      (newCol.jdbcType == Types.DECIMAL || newCol.jdbcType == Types.NUMERIC)) {
       (oldCol.length, newCol.length, oldCol.scale, newCol.scale) match {
         case (Some(oldP), Some(newP), Some(oldS), Some(newS)) => oldS == newS && newP > oldP
         case _                                                => false
@@ -165,12 +166,17 @@ object CdcSchemaEvolution {
   private def formatDefault(col: CdcColumnSpec): String = col.defaultValue match {
     case None => ""
     case Some(v) =>
-      val numeric = integralRank.contains(col.jdbcType) || col.jdbcType == Types.DECIMAL || col.jdbcType == Types.NUMERIC || col.jdbcType == Types.BOOLEAN
+      val numeric = integralRank.contains(
+        col.jdbcType) || col.jdbcType == Types.DECIMAL || col.jdbcType == Types.NUMERIC || col.jdbcType == Types.BOOLEAN
       if (numeric) s" DEFAULT $v"
       else s" DEFAULT '${v.replace("'", "''")}'"
   }
 
-  private def toDdl(tableName: String, change: SchemaChange, policy: SchemaEvolutionPolicy, mysqlDialect: Boolean): String = {
+  private def toDdl(
+      tableName: String,
+      change: SchemaChange,
+      policy: SchemaEvolutionPolicy,
+      mysqlDialect: Boolean): String = {
     val tbl    = quoteIdent(tableName, mysqlDialect)
     val suffix = if (mysqlDialect && policy.onlineAlgorithm) ", ALGORITHM=INPLACE, LOCK=NONE" else ""
     change match {
@@ -235,7 +241,10 @@ final class CdcSchemaEvolutionExecutor(open: () => Connection) {
         "UNIQUE(capture_id,table_name,from_schema_id,to_schema_id))" + suffix)
   }
 
-  def applyPlan(captureId: String, plan: SchemaEvolutionPlan, now: Long = System.currentTimeMillis()): SchemaEvolutionAudit = connection { c =>
+  def applyPlan(
+      captureId: String,
+      plan: SchemaEvolutionPlan,
+      now: Long = System.currentTimeMillis()): SchemaEvolutionAudit = connection { c =>
     val existing = query(
       c,
       "SELECT evolution_id,status,ddl_json,applied_at FROM pekko_cdc_schema_evolutions_v1 WHERE capture_id=? AND table_name=? AND from_schema_id=? AND to_schema_id=?",
@@ -290,7 +299,15 @@ final class CdcSchemaEvolutionExecutor(open: () => Connection) {
             now,
             evolutionId)
         }
-        SchemaEvolutionAudit(evolutionId, captureId, plan.tableName, plan.fromSchemaId, plan.toSchemaId, plan.ddlStatements, "APPLIED", now)
+        SchemaEvolutionAudit(
+          evolutionId,
+          captureId,
+          plan.tableName,
+          plan.fromSchemaId,
+          plan.toSchemaId,
+          plan.ddlStatements,
+          "APPLIED",
+          now)
     }
   }
 

@@ -17,12 +17,14 @@ import scala.util.control.NonFatal
 object CdcCaptureRuntimeMain {
   def main(args: Array[String]): Unit = {
     require(args.isEmpty, "configure CaptureRuntime through the application configuration")
-    val logger   = org.slf4j.LoggerFactory.getLogger(getClass)
-    val config   = ConfigFactory.load()
-    val settings = CdcPlatformSettings.load(config).getOrElse(throw new IllegalArgumentException("CDC platform must be enabled"))
-    val state    = settings.captures.head.controlState
-    val leasePool = new CdcConnectionPool(CdcPoolSettings(maxPoolSize = 4, minIdle = 1, poolNamePrefix = "cdc-capture-lease"))
-    val leases    = new CdcRuntimeLeaseStore(leasePool.provider("control", state.jdbcUrl, state.username, state.password))
+    val logger = org.slf4j.LoggerFactory.getLogger(getClass)
+    val config = ConfigFactory.load()
+    val settings =
+      CdcPlatformSettings.load(config).getOrElse(throw new IllegalArgumentException("CDC platform must be enabled"))
+    val state = settings.captures.head.controlState
+    val leasePool = new CdcConnectionPool(
+      CdcPoolSettings(maxPoolSize = 4, minIdle = 1, poolNamePrefix = "cdc-capture-lease"))
+    val leases = new CdcRuntimeLeaseStore(leasePool.provider("control", state.jdbcUrl, state.username, state.password))
 
     val clusterPushEnabled =
       config.hasPath("pekko.cdc.cluster-push.enabled") && config.getBoolean("pekko.cdc.cluster-push.enabled") &&
@@ -34,7 +36,8 @@ object CdcCaptureRuntimeMain {
         val sysName = config.getString("pekko.pekko-sys")
         val system  = ActorSystem[Nothing](Behaviors.empty, sysName, config)
         PekkoManagement(system).start()
-        if (config.hasPath("pekko.cdc.cluster-bootstrap.enabled") && config.getBoolean("pekko.cdc.cluster-bootstrap.enabled")) {
+        if (config.hasPath("pekko.cdc.cluster-bootstrap.enabled") && config.getBoolean(
+            "pekko.cdc.cluster-bootstrap.enabled")) {
           ClusterBootstrap(system).start()
         }
         // Initialize Sharding proxy (role="worker") so Capture pushes directly to sharded TableActors over Artery TCP.

@@ -16,8 +16,12 @@ final class BootstrapJournalProgressVerifier private (uuid: String, database: St
       expectedDefinition: String): Unit = {
     require(BootstrapJournal.isActorIssuedProgress(receipt), "bootstrap Journal receipt capability missing")
     require(!c.getAutoCommit, "bootstrap Journal proof requires an open state transaction")
-    require(c.getTransactionIsolation == Connection.TRANSACTION_REPEATABLE_READ, "bootstrap Journal proof isolation changed")
-    require(receipt.persistenceId == "bootstrap-v1-" + capture + "-" + subscription, "bootstrap Journal persistence identity changed")
+    require(
+      c.getTransactionIsolation == Connection.TRANSACTION_REPEATABLE_READ,
+      "bootstrap Journal proof isolation changed")
+    require(
+      receipt.persistenceId == "bootstrap-v1-" + capture + "-" + subscription,
+      "bootstrap Journal persistence identity changed")
     require(receipt.sequenceNr > 0, "bootstrap Journal sequence missing")
     require(receipt.state.definition == expectedDefinition, "bootstrap Journal definition identity changed")
     require(receipt.state.executionId.nonEmpty, "bootstrap Journal execution identity missing")
@@ -26,7 +30,9 @@ final class BootstrapJournalProgressVerifier private (uuid: String, database: St
     try {
       val r = id.executeQuery("SELECT @@server_uuid,DATABASE()")
       try {
-        require(r.next() && r.getString(1) == uuid && r.getString(2) == database && !r.next(), "bootstrap Journal database changed")
+        require(
+          r.next() && r.getString(1) == uuid && r.getString(2) == database && !r.next(),
+          "bootstrap Journal database changed")
       } finally r.close()
     } finally id.close()
     val q = c.prepareStatement(
@@ -37,7 +43,9 @@ final class BootstrapJournalProgressVerifier private (uuid: String, database: St
     try {
       val r = q.executeQuery()
       try {
-        require(r.next() && r.getLong(1) == receipt.sequenceNr && !r.getBoolean(2), "latest bootstrap Journal event missing or deleted")
+        require(
+          r.next() && r.getLong(1) == receipt.sequenceNr && !r.getBoolean(2),
+          "latest bootstrap Journal event missing or deleted")
         val event = serialization.deserialize(r.getBytes(3), r.getInt(4), r.getString(5)).get match {
           case x: BootstrapJournal.Advanced => x
           case _                            => throw new IllegalArgumentException("unexpected bootstrap Journal event")
@@ -48,10 +56,14 @@ final class BootstrapJournalProgressVerifier private (uuid: String, database: St
   }
 }
 private[magic] object BootstrapJournalProgressVerifier {
-  def create(system: ActorSystem[_], openState: () => Connection, openJournal: () => Connection): BootstrapJournalProgressVerifier = {
+  def create(
+      system: ActorSystem[_],
+      openState: () => Connection,
+      openJournal: () => Connection): BootstrapJournalProgressVerifier = {
     val cfg = system.settings.config
     require(
-      cfg.getString("pekko.persistence.journal.plugin") == "jdbc-journal" && cfg.getString("jdbc-journal.use-shared-db") == "slick",
+      cfg.getString("pekko.persistence.journal.plugin") == "jdbc-journal" && cfg.getString(
+        "jdbc-journal.use-shared-db") == "slick",
       "unsupported Journal plugin")
     val declared = cfg.getString("jdbc-journal.tables.event_journal.schemaName")
     def identity(c: Connection): (String, String) = {
@@ -69,9 +81,11 @@ private[magic] object BootstrapJournalProgressVerifier {
       try {
         val actual = identity(state)
         require(
-          actual._1 != null && actual._2 != null && identity(journal) == actual && (declared.isEmpty || declared == actual._2),
+          actual._1 != null && actual._2 != null && identity(
+            journal) == actual && (declared.isEmpty || declared == actual._2),
           "bootstrap Journal and capture state differ")
-        val q = state.prepareStatement("SELECT engine FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name='event_journal'")
+        val q = state.prepareStatement(
+          "SELECT engine FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name='event_journal'")
         try {
           val r = q.executeQuery()
           try { require(r.next() && r.getString(1) == "InnoDB" && !r.next(), "bootstrap Journal table is not InnoDB") }

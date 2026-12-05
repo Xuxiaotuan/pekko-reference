@@ -16,17 +16,23 @@ import spray.json._
  * The no-locking production profile uses a separate factory snapshot observer.
  * Only allowlisted snapshot SQL and binary-log-status reply bytes are recorded; never auth.
  */
-final private[cdc] class CaptureStartupRecoverySqlProxy(host: String, upstream: Int, observe: (String, JsObject) => Unit, mode: String)
+final private[cdc] class CaptureStartupRecoverySqlProxy(
+    host: String,
+    upstream: Int,
+    observe: (String, JsObject) => Unit,
+    mode: String)
     extends AutoCloseable {
   require(Set("127.0.0.1", "localhost").contains(host))
   require(Set("NONE", "BEFORE_POINT").contains(mode))
-  private val server                                    = new ServerSocket(0, 16, InetAddress.getLoopbackAddress)
-  private val stopped                                   = new AtomicBoolean(false)
-  private val armed                                     = new AtomicBoolean(mode != "NONE")
-  private val latch                                     = new CountDownLatch(1)
-  private val sockets                                   = new ConcurrentLinkedQueue[Socket]()
-  val port: Int                                         = server.getLocalPort
-  private def spawn(label: String)(body: => Unit): Unit = { val t = new Thread(() => body, label); t.setDaemon(true); t.start() }
+  private val server  = new ServerSocket(0, 16, InetAddress.getLoopbackAddress)
+  private val stopped = new AtomicBoolean(false)
+  private val armed   = new AtomicBoolean(mode != "NONE")
+  private val latch   = new CountDownLatch(1)
+  private val sockets = new ConcurrentLinkedQueue[Socket]()
+  val port: Int       = server.getLocalPort
+  private def spawn(label: String)(body: => Unit): Unit = {
+    val t = new Thread(() => body, label); t.setDaemon(true); t.start()
+  }
   private def closeSocket(s: Socket): Unit = try s.close()
   catch { case NonFatal(_) => () }
   def release(): Unit = latch.countDown()
@@ -35,9 +41,11 @@ final private[cdc] class CaptureStartupRecoverySqlProxy(host: String, upstream: 
       val client = server.accept(); val upstreamSocket = new Socket(host, upstream)
       client.setTcpNoDelay(true); upstreamSocket.setTcpNoDelay(true)
       sockets.add(client); sockets.add(upstreamSocket)
-      val authenticated     = new AtomicBoolean(false)
-      val statusQuery       = new AtomicReference[String]("")
-      def closePair(): Unit = { closeSocket(client); closeSocket(upstreamSocket); sockets.remove(client); sockets.remove(upstreamSocket) }
+      val authenticated = new AtomicBoolean(false)
+      val statusQuery   = new AtomicReference[String]("")
+      def closePair(): Unit = {
+        closeSocket(client); closeSocket(upstreamSocket); sockets.remove(client); sockets.remove(upstreamSocket)
+      }
       spawn("startup-sql-client") {
         var first = true
         try
@@ -57,7 +65,9 @@ final private[cdc] class CaptureStartupRecoverySqlProxy(host: String, upstream: 
                 observe("SDK_SQL", JsObject("sql" -> JsString(sql)))
               val hit = mode == "BEFORE_POINT" && status
               if (hit && armed.compareAndSet(true, false)) {
-                observe("SDK_CUTPOINT", JsObject("window" -> JsString(mode), "sql" -> JsString(sql), "forwarded" -> JsBoolean(false)))
+                observe(
+                  "SDK_CUTPOINT",
+                  JsObject("window" -> JsString(mode), "sql" -> JsString(sql), "forwarded" -> JsBoolean(false)))
                 latch.await()
                 observe("SDK_CUTPOINT_RELEASED", JsObject("window" -> JsString(mode)))
               }
@@ -85,7 +95,10 @@ final private[cdc] class CaptureStartupRecoverySqlProxy(host: String, upstream: 
           }
         catch { case NonFatal(_) => closePair() }
       }
-    } catch { case NonFatal(e) => if (!stopped.get()) observe("SDK_PROXY_ERROR", JsObject("error" -> JsString(e.getClass.getSimpleName))) }
+    } catch {
+      case NonFatal(e) =>
+        if (!stopped.get()) observe("SDK_PROXY_ERROR", JsObject("error" -> JsString(e.getClass.getSimpleName)))
+    }
   }
   override def close(): Unit = { stopped.set(true); server.close(); release(); sockets.asScala.foreach(closeSocket) }
 }

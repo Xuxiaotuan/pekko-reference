@@ -44,7 +44,10 @@ final private[cdc] class MySQLCommitResponseProxy(
       client.setTcpNoDelay(true); server.setTcpNoDelay(true)
       sockets.add(client); sockets.add(server)
       session(client, server)
-    } catch { case NonFatal(e) => if (!stopped.get()) observe("PROXY_ERROR", JsObject("error" -> JsString(e.getClass.getSimpleName))) }
+    } catch {
+      case NonFatal(e) =>
+        if (!stopped.get()) observe("PROXY_ERROR", JsObject("error" -> JsString(e.getClass.getSimpleName)))
+    }
   }
   private def session(client: Socket, server: Socket): Unit = {
     val authenticated     = new AtomicBoolean(false)
@@ -70,12 +73,16 @@ final private[cdc] class MySQLCommitResponseProxy(
             val sql = new String(packet, 5, packet.length - 5, UTF_8).toUpperCase(java.util.Locale.ROOT)
             if (sql.contains("UPDATE PEKKO_CAPTURE_CONTROL_FENCE_V1 SET EPOCH=")) {
               fenceUpdate.set(true)
-              observe("FENCE_UPDATE_OBSERVED", JsObject("connectionId" -> connectionId.get(), "command" -> JsNumber(packet(4) & 255)))
+              observe(
+                "FENCE_UPDATE_OBSERVED",
+                JsObject("connectionId" -> connectionId.get(), "command" -> JsNumber(packet(4) & 255)))
             }
           }
           val armedNow = armed.get()
           val matches  = armedNow != null && (armedNow.mode != "FENCE_C1" || fenceUpdate.get())
-          val a        = if (authenticated.get() && isCommit(packet) && matches && armed.compareAndSet(armedNow, null)) armedNow else null
+          val a =
+            if (authenticated.get() && isCommit(packet) && matches && armed.compareAndSet(armedNow, null)) armedNow
+            else null
           if (a != null) {
             intercepted.set(a)
             if (a.mode == "C0") {
@@ -106,7 +113,8 @@ final private[cdc] class MySQLCommitResponseProxy(
         case _: ThreadFinished => ();
         case NonFatal(e) =>
           val a = intercepted.get()
-          if (a != null && a.mode.startsWith("LATE_")) observe("PROXY_LATE_FORWARD_ERROR", JsObject("error" -> JsString(e.getClass.getName)))
+          if (a != null && a.mode.startsWith("LATE_"))
+            observe("PROXY_LATE_FORWARD_ERROR", JsObject("error" -> JsString(e.getClass.getName)))
           if (!holding.get()) closePair()
       }
     }
@@ -118,7 +126,8 @@ final private[cdc] class MySQLCommitResponseProxy(
           if (greeting) {
             val end = packet.indexOf(0.toByte, 5)
             if (end >= 5 && end + 4 < packet.length)
-              connectionId.set(JsNumber((1 to 4).foldLeft(0L)((v, i) => v | ((packet(end + i) & 255L) << (8 * (i - 1))))))
+              connectionId.set(
+                JsNumber((1 to 4).foldLeft(0L)((v, i) => v | ((packet(end + i) & 255L) << (8 * (i - 1))))))
             if (advertisePlaintextOnly) {
               require(end >= 5 && end + 15 < packet.length, "short server greeting")
               packet(end + 15) = (packet(end + 15) & 0xF7).toByte // CLIENT_SSL, test-only loopback proxy
@@ -128,7 +137,9 @@ final private[cdc] class MySQLCommitResponseProxy(
           val a = intercepted.get()
           if (a != null) {
             if (a.mode.startsWith("LATE_"))
-              observe("PROXY_LATE_REPLY_FRAME", JsObject("payloadTag" -> JsNumber(packet(4) & 255), "bytes" -> JsNumber(packet.length)))
+              observe(
+                "PROXY_LATE_REPLY_FRAME",
+                JsObject("payloadTag" -> JsNumber(packet(4) & 255), "bytes" -> JsNumber(packet.length)))
             require(isOk(packet), "armed COMMIT did not receive OK; cut is invalid")
             holding.set(true)
             if (a.mode.startsWith("LATE_")) {
@@ -145,8 +156,10 @@ final private[cdc] class MySQLCommitResponseProxy(
         case _: ThreadFinished => ()
         case NonFatal(e) =>
           val a = intercepted.get()
-          if (a != null && a.mode.startsWith("LATE_")) observe("PROXY_LATE_REPLY_ERROR", JsObject("error" -> JsString(e.getClass.getName)))
-          if (intercepted.get() != null && !holding.get()) observe("PROXY_INVALID_CUT", JsObject("error" -> JsString(e.getClass.getSimpleName)))
+          if (a != null && a.mode.startsWith("LATE_"))
+            observe("PROXY_LATE_REPLY_ERROR", JsObject("error" -> JsString(e.getClass.getName)))
+          if (intercepted.get() != null && !holding.get())
+            observe("PROXY_INVALID_CUT", JsObject("error" -> JsString(e.getClass.getSimpleName)))
           if (!holding.get()) closePair()
       }
     }
@@ -165,7 +178,8 @@ private[cdc] object MySQLCommitResponseProxy {
     def exact(n: Int): Array[Byte] = {
       val data = new Array[Byte](n); var offset = 0
       while (offset < n) {
-        val read = in.read(data, offset, n - offset); if (read < 0) throw new EOFException("truncated MySQL frame"); offset += read
+        val read = in.read(data, offset, n - offset); if (read < 0) throw new EOFException("truncated MySQL frame");
+        offset += read
       }
       data
     }

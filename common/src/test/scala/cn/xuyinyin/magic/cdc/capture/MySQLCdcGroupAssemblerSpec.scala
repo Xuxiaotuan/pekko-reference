@@ -1,7 +1,6 @@
 package cn.xuyinyin.magic.cdc.capture
 
 import cn.xuyinyin.magic.cdc.capture._
-import cn.xuyinyin.magic.cdc.model._
 
 import cn.xuyinyin.magic.testkit.STSpec
 import cn.xuyinyin.magic.cdc.model.MySQLCdcGroupProtocol
@@ -27,7 +26,7 @@ class MySQLCdcGroupAssemblerSpec extends STSpec {
     100,
     Some(MySQLCdcGroupProtocol("replication", "generation-1", "server-uuid")))
   private val keySchema = SchemaBuilder.struct().name("db.rows.Key").field("id", Schema.INT64_SCHEMA).build()
-  private val image     = SchemaBuilder.struct().name("db.rows.Value").optional().field("id", Schema.INT64_SCHEMA).build()
+  private val image = SchemaBuilder.struct().name("db.rows.Value").optional().field("id", Schema.INT64_SCHEMA).build()
   private val source = SchemaBuilder
     .struct()
     .name("io.debezium.connector.mysql.Source")
@@ -64,7 +63,8 @@ class MySQLCdcGroupAssemblerSpec extends STSpec {
       .put("after", if (op == "d") null else new Struct(image).put("id", id))
     new SourceRecord(
       new java.util.HashMap[String, AnyRef](Map[String, AnyRef]("server" -> "orders").asJava),
-      new java.util.HashMap[String, AnyRef](Map[String, AnyRef]("file" -> "mysql-bin.000003", "pos" -> Long.box(pos)).asJava),
+      new java.util.HashMap[String, AnyRef](
+        Map[String, AnyRef]("file" -> "mysql-bin.000003", "pos" -> Long.box(pos)).asJava),
       "orders.db.rows",
       keySchema,
       new Struct(keySchema).put("id", id),
@@ -117,17 +117,20 @@ class MySQLCdcGroupAssemblerSpec extends STSpec {
     }
 
     "fail a retained-byte overflow before delivery or SDK acknowledgement" in {
-      val ack       = new AtomicInteger()
-      val assembler = new MySQLCdcGroupAssembler(config, (_, _, _) => fail("over-budget delivery"), _ => (), maxRetainedBytes = 1)
-      intercept[IllegalArgumentException](assembler.accept(Vector(record("u", 1, 100)), handle { ack.incrementAndGet() }))
+      val ack = new AtomicInteger()
+      val assembler =
+        new MySQLCdcGroupAssembler(config, (_, _, _) => fail("over-budget delivery"), _ => (), maxRetainedBytes = 1)
+      intercept[IllegalArgumentException](
+        assembler.accept(Vector(record("u", 1, 100)), handle { ack.incrementAndGet() }))
       ack.get() shouldBe 0; assembler.close()
     }
 
     "cancel a blocked delivery without invoking retained SDK handles" in {
-      val bridge    = new DebeziumBatchBridge
-      val ack       = new AtomicInteger()
-      val finished  = new CountDownLatch(1)
-      val assembler = new MySQLCdcGroupAssembler(config, (rows, cursor, h) => bridge.publish("delivery", rows, cursor, h), _ => ())
+      val bridge   = new DebeziumBatchBridge
+      val ack      = new AtomicInteger()
+      val finished = new CountDownLatch(1)
+      val assembler =
+        new MySQLCdcGroupAssembler(config, (rows, cursor, h) => bridge.publish("delivery", rows, cursor, h), _ => ())
       val worker = new Thread(() => {
         try assembler.accept(Vector(record("u", 1, 100)), handle { ack.incrementAndGet() })
         catch { case _: IllegalStateException => () }

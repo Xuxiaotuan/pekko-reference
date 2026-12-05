@@ -1,7 +1,5 @@
 package cn.xuyinyin.magic.cdc.bootstrap
 
-import cn.xuyinyin.magic.cdc.model._
-
 import cn.xuyinyin.magic.testkit.STSpec
 import cn.xuyinyin.magic.cdc.model.{CdcExecutionException, ExecutionFailure}
 import java.lang.reflect.{InvocationHandler, InvocationTargetException, Method, Proxy}
@@ -14,7 +12,8 @@ class BootstrapJdbcReleaseSpec extends STSpec {
     val opens = new AtomicInteger()
     val jdbc = new BootstrapJdbc(() => {
       opens.incrementAndGet()
-      val actual = DriverManager.getConnection("jdbc:h2:mem:bootstrap_close_" + java.util.UUID.randomUUID().toString.replace('-', '_'))
+      val actual = DriverManager.getConnection(
+        "jdbc:h2:mem:bootstrap_close_" + java.util.UUID.randomUUID().toString.replace('-', '_'))
       Proxy
         .newProxyInstance(
           getClass.getClassLoader,

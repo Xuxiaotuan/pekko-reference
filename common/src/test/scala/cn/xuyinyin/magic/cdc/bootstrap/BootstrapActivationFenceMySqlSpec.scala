@@ -1,7 +1,5 @@
 package cn.xuyinyin.magic.cdc.bootstrap
 
-import cn.xuyinyin.magic.cdc.model._
-
 import cn.xuyinyin.magic.cdc.model.MySQLCdcGroup
 import cn.xuyinyin.magic.cdc.capture.{CapturePoint, MySQLCaptureStore}
 import cn.xuyinyin.magic.tags.ExternalIntegration
@@ -36,9 +34,11 @@ class BootstrapActivationFenceMySqlSpec extends AnyWordSpec with Matchers {
       store.register("task", "orders", "g1", schemaId)
       val b = CapturePoint("mysql-bin.000001", 100, 0)
       store.bind("task", b, "{}", stop = false)
-      val context = MySQLCdcGroup.canonical(JsObject("bootstrap" -> JsString("task"), "window" -> JsString("F"), "schema" -> JsString(schemaId)))
+      val context = MySQLCdcGroup.canonical(
+        JsObject("bootstrap" -> JsString("task"), "window" -> JsString("F"), "schema" -> JsString(schemaId)))
       val lowContext =
-        MySQLCdcGroup.canonical(JsObject("bootstrap" -> JsString("task"), "window" -> JsString("window"), "schema" -> JsString(schemaId)))
+        MySQLCdcGroup.canonical(
+          JsObject("bootstrap" -> JsString("task"), "window" -> JsString("window"), "schema" -> JsString(schemaId)))
       store.registerFence("task_L", "task", "LOW", lowContext)
       val low = store.bindFence("task_L", CapturePoint("mysql-bin.000001", 110, 0), "{}")
       store.registerFence("task_F", "task", "F", context)
@@ -47,11 +47,20 @@ class BootstrapActivationFenceMySqlSpec extends AnyWordSpec with Matchers {
       val sub   = store.subscription("task").get
       val valid = store.fence("task_F").get
       valid.covered shouldBe true
-      noException should be thrownBy BootstrapActivationFence.verify("task", "orders", "g1", schemaId, context, sub, valid)
+      noException should be thrownBy BootstrapActivationFence.verify(
+        "task",
+        "orders",
+        "g1",
+        schemaId,
+        context,
+        sub,
+        valid)
       val wrong = store.fence("task_L").get
       wrong.covered shouldBe true
-      intercept[IllegalArgumentException](BootstrapActivationFence.verify("task", "orders", "g1", schemaId, context, sub, wrong))
-      intercept[IllegalArgumentException](BootstrapActivationFence.verify("task", "orders", "g2", schemaId, context, sub, valid))
+      intercept[IllegalArgumentException](
+        BootstrapActivationFence.verify("task", "orders", "g1", schemaId, context, sub, wrong))
+      intercept[IllegalArgumentException](
+        BootstrapActivationFence.verify("task", "orders", "g2", schemaId, context, sub, valid))
       println(
         s"FENCE_IDENTITY_STATE_ONLY schema=$schema b=${sub.bSequence.get} f=${valid.sequence.get} covered=true lowRejected=true generationRejected=true")
     }

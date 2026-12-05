@@ -21,7 +21,13 @@ object MySQLCdcApplyConfig {
   private val Identifier = "[A-Za-z_][A-Za-z0-9_]*".r
 
   /** CDC runtime entry uses the same validation as the legacy trusted Node adapter. */
-  private[magic] def trusted(host: String, port: Int, database: String, table: String, username: String, password: String): MySQLCdcApplyConfig = {
+  private[magic] def trusted(
+      host: String,
+      port: Int,
+      database: String,
+      table: String,
+      username: String,
+      password: String): MySQLCdcApplyConfig = {
     val fields = Map[String, JsValue](
       "host"     -> JsString(host),
       "port"     -> JsNumber(port),

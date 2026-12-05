@@ -49,15 +49,19 @@ private[magic] object BootstrapGcCheckpoint {
       "invalid GC checkpoint format")
     def text(k: String) = f(k).asInstanceOf[JsString].value
     require(
-      text("capture") + "-" + text("subscription") == journalId && text("lineage").nonEmpty && text("generation").nonEmpty &&
-        text("definition") == state.definition && state.definition.nonEmpty && text("execution") == state.executionId && state.executionId.nonEmpty &&
-        (if (exact) f("deltaAfter") == JsNumber(state.deltaAfter) else f("deltaAfter").asInstanceOf[JsNumber].value <= state.deltaAfter) &&
+      text("capture") + "-" + text("subscription") == journalId && text("lineage").nonEmpty && text(
+        "generation").nonEmpty &&
+        text("definition") == state.definition && state.definition.nonEmpty && text(
+          "execution") == state.executionId && state.executionId.nonEmpty &&
+        (if (exact) f("deltaAfter") == JsNumber(state.deltaAfter)
+         else f("deltaAfter").asInstanceOf[JsNumber].value <= state.deltaAfter) &&
         text("target").matches("[A-Za-z_][A-Za-z0-9_]*") && text("database").matches("[A-Za-z_][A-Za-z0-9_]*") &&
         text("completionRoot") == state.completionRoot,
       "GC checkpoint does not bind current Journal")
     val a = f("activation").asJsObject.fields
     require(
-      a("bootstrap") == f("subscription") && a("definition") == f("definition") && a("baselineRoot") == f("completionRoot"),
+      a("bootstrap") == f("subscription") && a("definition") == f("definition") && a("baselineRoot") == f(
+        "completionRoot"),
       "GC checkpoint activation identity conflict")
   }
 }

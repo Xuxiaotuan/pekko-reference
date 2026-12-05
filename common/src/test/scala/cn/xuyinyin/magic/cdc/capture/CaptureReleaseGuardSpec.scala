@@ -1,8 +1,5 @@
 package cn.xuyinyin.magic.cdc.capture
 
-import cn.xuyinyin.magic.cdc.model._
-
-import cn.xuyinyin.magic.cdc.capture._
 import cn.xuyinyin.magic.testkit.STSpec
 import java.util.concurrent.{CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
@@ -30,7 +27,10 @@ class CaptureReleaseGuardSpec extends STSpec with org.scalatest.concurrent.Event
       () => local.get(),
       includeOwner => {
         if (observerFailed.get()) throw new IllegalStateException("observer unavailable")
-        CaptureServerRelease(if (wrongAttempt.get()) "old-attempt" else "attempt", if (server.get()) "CONFIRMED" else "UNKNOWN", None)
+        CaptureServerRelease(
+          if (wrongAttempt.get()) "old-attempt" else "attempt",
+          if (server.get()) "CONFIRMED" else "UNKNOWN",
+          None)
       },
       () => { owners.incrementAndGet(); ownerClosed.set(true) },
       () => ownerClosed.get(),
@@ -115,16 +115,23 @@ class CaptureReleaseGuardSpec extends STSpec with org.scalatest.concurrent.Event
       Await.result(f.guard.refresh(), 2.seconds).reusable shouldBe true
     }
     "retry the same legacy close operation after global close-worker admission was rejected" in {
-      val held  = Vector.fill(4)(new Fixture)
-      val store = new MySQLCaptureStore(() => throw new AssertionError("no JDBC for an unstarted capture"), "retry_close", "lineage", 1024)
+      val held = Vector.fill(4)(new Fixture)
+      val store = new MySQLCaptureStore(
+        () => throw new AssertionError("no JDBC for an unstarted capture"),
+        "retry_close",
+        "lineage",
+        1024)
       val capture = new SharedMySQLCapture(
         MySQLCdcSourceConfig("retry_close", "localhost", 3306, "db", "a", "u", "p", 10001, 128, 100),
         MySQLCdcStateConfig("jdbc:h2:mem:retry_close", "sa", "", "offsets", "history", 0),
         store,
         closeBudget = CaptureCloseBudget(50, 50))
       try {
-        held.foreach { f => f.block = true; f.server.set(true); f.guard.request(); f.entered.await(1, TimeUnit.SECONDS) shouldBe true }
-        intercept[cn.xuyinyin.magic.cdc.model.CdcExecutionException](capture.close()).failure.releaseConfirmed shouldBe false
+        held.foreach { f =>
+          f.block = true; f.server.set(true); f.guard.request(); f.entered.await(1, TimeUnit.SECONDS) shouldBe true
+        }
+        intercept[cn.xuyinyin.magic.cdc.model.CdcExecutionException](
+          capture.close()).failure.releaseConfirmed shouldBe false
         val operation = capture.releaseEvidence.operationId
         held.foreach(_.leave.countDown())
         eventually { held.forall(_.guard.evidence.reusable) shouldBe true }

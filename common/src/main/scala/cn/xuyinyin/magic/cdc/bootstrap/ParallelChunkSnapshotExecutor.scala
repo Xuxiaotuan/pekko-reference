@@ -37,9 +37,9 @@ object ParallelChunkSnapshotExecutor {
       chunkRows: Int,
       nextUpper: (Option[String], String, Int) => String): Vector[ChunkRange] = {
     require(frozenUpper.nonEmpty && chunkRows > 0, "invalid parallel snapshot range parameters")
-    val out                  = Vector.newBuilder[ChunkRange]
+    val out                   = Vector.newBuilder[ChunkRange]
     var lower: Option[String] = None
-    var index                = 0L
+    var index                 = 0L
     while (!lower.contains(frozenUpper)) {
       val upper = nextUpper(lower, frozenUpper, chunkRows)
       require(upper.nonEmpty && !lower.contains(upper), "snapshot chunk planning failed to advance")
@@ -63,7 +63,8 @@ object ParallelChunkSnapshotExecutor {
       initialRoot: String,
       runChunk: ChunkRange => ChunkSealResult,
       canceled: () => Boolean = () => false,
-      timeout: FiniteDuration = 120.seconds)(implicit ec: ExecutionContext): ParallelSnapshotResult = {
+      timeout: FiniteDuration = 120.seconds
+    )(implicit ec: ExecutionContext): ParallelSnapshotResult = {
     require(parallelism >= 1 && parallelism <= 16, "parallelism must be within [1, 16]")
     val startNanos = System.nanoTime()
     if (ranges.isEmpty) {

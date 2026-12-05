@@ -8,7 +8,7 @@ import spray.json._
  * Verifies sealed LOW/HIGH snapshot windows, completed baseline chains,
  * finite B->F replay coverage, and streaming Journal proofs for BootstrapRunner.
  */
-private[cdc] final class BootstrapAuditor(
+final private[cdc] class BootstrapAuditor(
     id: String,
     boundDefinition: String,
     schemaId: String,
@@ -38,7 +38,7 @@ private[cdc] final class BootstrapAuditor(
     require(manifest("spec") == spool.spec(w).parseJson, "sealed window spec changed")
     val proof = manifest("proof").asJsObject.fields
     val lo    = logStore.fence(w + "_L").get
-    val hi = logStore.fence(w + "_H").get
+    val hi    = logStore.fence(w + "_H").get
     require(
       lo.covered && hi.covered && lo.subscriptionId == id && hi.subscriptionId == id &&
         lo.context == windowContext(w) && hi.context == windowContext(w),
@@ -50,12 +50,14 @@ private[cdc] final class BootstrapAuditor(
     val raw = proof("rawPages").asInstanceOf[JsArray].elements
     require(raw.size == spool.pageCount(w, "RAW"), "sealed input pages missing")
     raw.zipWithIndex.foreach { case (h, i) =>
-      require(h == JsString(MySQLCdcGroup.hash(canonical(JsArray(spool.page(w, "RAW", i))))), "sealed input page proof changed")
+      require(
+        h == JsString(MySQLCdcGroup.hash(canonical(JsArray(spool.page(w, "RAW", i))))),
+        "sealed input page proof changed")
     }
     var after = lo.sequence.get
-    var root = ""
+    var root  = ""
     var count = 0L
-    var more = true
+    var more  = true
     while (more) {
       val rows = logStore.readThroughForConsumer(id, after, hi.id, limits.groupBatch, retentionConsumer)
       more = rows.nonEmpty
@@ -73,11 +75,11 @@ private[cdc] final class BootstrapAuditor(
       root: String,
       bound: Option[String]): String = {
     require(i == ordinal && parent == root, "bootstrap completed index has gaps")
-    val spec     = spool.spec(w)
+    val spec = spool.spec(w)
     require(lower(spec) == bound, "bootstrap completed ranges have gaps/overlaps")
     val manifest = spool.manifest(w).get
     verifyWindow(w, manifest)
-    val digest   = MySQLCdcGroup.hash(parent + "|" + i + "|" + w + "|" + MySQLCdcGroup.hash(manifest))
+    val digest = MySQLCdcGroup.hash(parent + "|" + i + "|" + w + "|" + MySQLCdcGroup.hash(manifest))
     require(expected == digest, "bootstrap completion root corrupted")
     val pages = manifest.parseJson.asJsObject.fields("pages").asInstanceOf[JsArray].elements.size
     (0 until math.max(1, pages)).foreach { p =>
@@ -100,8 +102,8 @@ private[cdc] final class BootstrapAuditor(
         "schema"        -> JsString(schemaId)))
 
   def auditAll(s: BootstrapProgress): String = {
-    var ordinal = 0L
-    var root = ""
+    var ordinal               = 0L
+    var root                  = ""
     var bound: Option[String] = None
     if (limits.fastSnapshot) {
       ordinal = s.index
@@ -119,12 +121,14 @@ private[cdc] final class BootstrapAuditor(
           ordinal += 1
         }
       }
-      require(ordinal == s.index && root == s.completionRoot && bound == s.upper, "bootstrap baseline coverage proof incomplete")
+      require(
+        ordinal == s.index && root == s.completionRoot && bound == s.upper,
+        "bootstrap baseline coverage proof incomplete")
     }
     val sub   = logStore.subscription(id).get
     val f     = activationFence(s.fence, sub)
     var after = sub.bSequence.get
-    var more = true
+    var more  = true
     while (more) {
       val entries = logStore.readThroughForConsumer(id, after, f.id, limits.groupBatch, retentionConsumer)
       more = entries.nonEmpty
@@ -185,7 +189,9 @@ private[cdc] final class BootstrapAuditor(
           } else proof
         }
       } else if (accepted.phase == "STREAMING") {
-        val entries = logStore.readForConsumer(id, after, limits.groupBatch, retentionConsumer).takeWhile(_.sequence <= accepted.deltaAfter)
+        val entries = logStore
+          .readForConsumer(id, after, limits.groupBatch, retentionConsumer)
+          .takeWhile(_.sequence <= accepted.deltaAfter)
         if (entries.nonEmpty) {
           val b = log.readBatch(id, after, entries.size, "source", accepted.executionId, 0, Some(retentionConsumer)).get
           b.rows.foreach(g => target.verifyGroup(g, b.cursor.upperBound))

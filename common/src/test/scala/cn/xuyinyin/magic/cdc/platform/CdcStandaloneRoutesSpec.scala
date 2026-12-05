@@ -36,14 +36,16 @@ class CdcStandaloneRoutesSpec extends AnyWordSpecLike with Matchers with Scalate
     None,
     true)
   final private class Service extends CdcTaskService {
-    var submitted                                    = Vector.empty[CdcTaskRequest]
-    var canceled                                     = Vector.empty[String]
-    def status                                       = CdcPlatformStatus(true, "ACTIVE", None, 0, 2)
-    def captures()                                   = Future.successful(Vector(CdcCaptureView("capture-1", "shop", "STARTING", "UNKNOWN", None)))
-    def submit(value: CdcTaskRequest)                = { submitted :+= value; Future.successful(CdcTaskAcceptance(task, true)) }
-    def get(id: String)                              = Future.successful(Option.when(id == task.taskId)(task))
+    var submitted  = Vector.empty[CdcTaskRequest]
+    var canceled   = Vector.empty[String]
+    def status     = CdcPlatformStatus(true, "ACTIVE", None, 0, 2)
+    def captures() = Future.successful(Vector(CdcCaptureView("capture-1", "shop", "STARTING", "UNKNOWN", None)))
+    def submit(value: CdcTaskRequest) = { submitted :+= value; Future.successful(CdcTaskAcceptance(task, true)) }
+    def get(id: String)               = Future.successful(Option.when(id == task.taskId)(task))
     def listAfter(after: Option[String], limit: Int) = Future.successful(CdcTaskPage(Vector(task), None))
-    def cancel(id: String) = { canceled :+= id; Future.successful(task.copy(desiredState = "CANCELED", phase = "CANCELING")) }
+    def cancel(id: String) = {
+      canceled :+= id; Future.successful(task.copy(desiredState = "CANCELED", phase = "CANCELING"))
+    }
   }
   private def platform(extra: String = "") = ConfigFactory.parseString(s"""
     pekko.cdc.mysql-cdc.state-jdbc {
@@ -66,7 +68,8 @@ class CdcStandaloneRoutesSpec extends AnyWordSpecLike with Matchers with Scalate
     "require an explicit loopback management endpoint" in {
       CdcRuntime.httpAddress(ConfigFactory.parseString("pekko.cdc-standalone.http.port=0")) shouldBe ("127.0.0.1" -> 0)
       intercept[IllegalArgumentException](CdcRuntime.httpAddress(ConfigFactory.empty()))
-      intercept[IllegalArgumentException](CdcRuntime.httpAddress(ConfigFactory.parseString("pekko.cdc-standalone.http { host=0.0.0.0, port=8080 }")))
+      intercept[IllegalArgumentException](
+        CdcRuntime.httpAddress(ConfigFactory.parseString("pekko.cdc-standalone.http { host=0.0.0.0, port=8080 }")))
     }
 
     "expose CDC operations and no workflow, schedule, or front-end routes" in {
