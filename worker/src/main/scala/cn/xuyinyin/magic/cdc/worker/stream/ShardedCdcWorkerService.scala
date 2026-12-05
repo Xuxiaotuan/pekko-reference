@@ -1,10 +1,13 @@
 package cn.xuyinyin.magic.cdc.worker.stream
 
 import cn.xuyinyin.magic.cdc.config.{
+  CdcBatchTaskRequest,
+  CdcBatchTaskResult,
   CdcCaptureView,
   CdcPlatformException,
   CdcPlatformSettings,
   CdcPlatformStatus,
+  CdcSourceTableInfo,
   CdcTaskAcceptance,
   CdcTaskPage,
   CdcTaskRequest,
@@ -227,28 +230,73 @@ final class ShardedCdcWorkerService(
   override def captures(): Future[Vector[CdcCaptureView]] =
     Future.successful(kernel.captures)
 
+  override def discoverTables(captureId: String, pattern: Option[String]): Future[Vector[CdcSourceTableInfo]] = {
+    if (captureId == null || !captureId.matches("[A-Za-z0-9_-]{1,64}"))
+      Future.failed(new CdcPlatformException("INVALID_DEFINITION"))
+    else kernel.discoverTables(captureId, pattern)
+  }
+
+  private def dispatchWhenCaptureReady(taskId: String, attempt: Int): Unit =
+    if (!stopping) {
+      store.get(taskId) match {
+        case Some(view) if view.desiredState == "RUNNING" && view.phase != "CANCELED" && view.phase != "PAUSED" =>
+          if (view.phase != "QUEUED" || view.captureReadiness == "CAPTURE_READY") {
+            val ref = TableCdcSharding.entityRef(system, taskId)
+            ref.ask[TableActor.Reply](replyTo => TableActor.Start(replyTo)).foreach { reply =>
+              logger.info("Submitted task routed to sharded TableActor taskId={} reply={}", taskId, reply)
+            }
+          } else if (attempt < 60) {
+            system.scheduler.scheduleOnce(1.second, () => dispatchWhenCaptureReady(taskId, attempt + 1))(ec)
+          }
+        case _ => ()
+      }
+    }
+
   override def submit(request: CdcTaskRequest): Future[CdcTaskAcceptance] = Future {
     val acceptance = store.submit(request, System.currentTimeMillis())
-    val taskId     = acceptance.task.taskId
+    dispatchWhenCaptureReady(acceptance.task.taskId, 0)
+    acceptance
+  }
 
-    def dispatchWhenCaptureReady(attempt: Int): Unit =
-      if (!stopping) {
-        store.get(taskId) match {
-          case Some(view) if view.desiredState == "RUNNING" && view.phase != "CANCELED" && view.phase != "PAUSED" =>
-            if (view.phase != "QUEUED" || view.captureReadiness == "CAPTURE_READY") {
-              val ref = TableCdcSharding.entityRef(system, taskId)
-              ref.ask[TableActor.Reply](replyTo => TableActor.Start(replyTo)).foreach { reply =>
-                logger.info("Submitted task routed to sharded TableActor taskId={} reply={}", taskId, reply)
-              }
-            } else if (attempt < 60) {
-              system.scheduler.scheduleOnce(1.second, () => dispatchWhenCaptureReady(attempt + 1))(ec)
-            }
-          case _ => ()
-        }
+  override def submitBatch(request: CdcBatchTaskRequest): Future[CdcBatchTaskResult] = {
+    try request.validate()
+    catch { case e: Throwable => return Future.failed(e) }
+
+    kernel.discoverTables(request.captureId, None).map { catalogTables =>
+      val byName        = catalogTables.map(t => t.table -> t).toMap
+      val compiledRegex = request.tablePattern.map(java.util.regex.Pattern.compile)
+      val regexMatched = compiledRegex
+        .map(re => catalogTables.filter(t => re.matcher(t.table).matches()).map(_.table))
+        .getOrElse(Vector.empty)
+
+      val unknownExplicit = request.tables.filterNot(byName.contains)
+      if (unknownExplicit.nonEmpty) {
+        throw new CdcPlatformException("INVALID_DEFINITION")
       }
 
-    dispatchWhenCaptureReady(0)
-    acceptance
+      val selectedNames           = (request.tables ++ regexMatched).distinct.sorted
+      val (pkTables, nonPkTables) = selectedNames.partition(name => byName.get(name).exists(_.hasPrimaryKey))
+      val now                     = System.currentTimeMillis()
+      val acceptances = pkTables.map { srcTable =>
+        val singleReq = CdcTaskRequest(
+          requestId = request.requestIdFor(srcTable),
+          captureId = request.captureId,
+          table = srcTable,
+          generation = request.generation,
+          targetTable = request.targetTableFor(srcTable)
+        )
+        val acc = store.submit(singleReq, now)
+        dispatchWhenCaptureReady(acc.task.taskId, 0)
+        acc
+      }
+
+      CdcBatchTaskResult(
+        submitted = acceptances.size,
+        created = acceptances.count(_.created),
+        skippedNoPrimaryKey = nonPkTables,
+        tasks = acceptances
+      )
+    }
   }
 
   override def get(taskId: String): Future[Option[CdcTaskView]] =
@@ -266,6 +314,16 @@ final class ShardedCdcWorkerService(
     view
   }
 
+  override def pause(taskId: String, reason: Option[String]): Future[CdcTaskView] = Future {
+    val cleanReason = reason.map(_.trim).filter(_.nonEmpty).getOrElse("Paused by operator")
+    val view        = store.pause(taskId, cleanReason, System.currentTimeMillis())
+    val ref         = TableCdcSharding.entityRef(system, taskId)
+    ref.ask[TableActor.Reply](replyTo => TableActor.Pause(cleanReason, replyTo)).foreach { reply =>
+      logger.info("Pause routed to sharded TableActor taskId={} reply={}", taskId, reply)
+    }
+    view
+  }
+
   override def resume(taskId: String): Future[CdcTaskView] = Future {
     val view = store.resume(taskId, System.currentTimeMillis())
     val ref  = TableCdcSharding.entityRef(system, taskId)
@@ -273,6 +331,16 @@ final class ShardedCdcWorkerService(
       logger.info("Resume routed to sharded TableActor taskId={} reply={}", taskId, reply)
     }
     view
+  }
+
+  override def resync(taskId: String, nextGeneration: Option[String]): Future[CdcTaskAcceptance] = Future {
+    val (canceledView, acceptance) = store.resync(taskId, nextGeneration, System.currentTimeMillis())
+    val oldRef                     = TableCdcSharding.entityRef(system, canceledView.taskId)
+    oldRef.ask[TableActor.Reply](replyTo => TableActor.Stop(replyTo)).foreach { reply =>
+      logger.info("Resync stopped previous generation taskId={} reply={}", canceledView.taskId, reply)
+    }
+    dispatchWhenCaptureReady(acceptance.task.taskId, 0)
+    acceptance
   }
 
   override def phaseCounts(): Future[Map[String, Long]] =

@@ -1,9 +1,13 @@
 package cn.xuyinyin.magic.cdc.worker.api
 
 import cn.xuyinyin.magic.cdc.config.{
+  CdcBatchTaskRequest,
+  CdcBatchTaskResult,
   CdcCaptureView,
   CdcPlatformException,
   CdcPlatformStatus,
+  CdcSourceTableInfo,
+  CdcTaskAcceptance,
   CdcTaskRequest,
   CdcTaskService,
   CdcTaskView
@@ -59,6 +63,25 @@ final class CdcTaskRoutes(service: Option[CdcTaskService])(implicit ec: Executio
     "readiness"     -> JsString(value.readiness),
     "runtimeHealth" -> JsString(value.runtimeHealth),
     "reason"        -> optional(value.reason))
+
+  private def sourceTable(info: CdcSourceTableInfo): JsObject = JsObject(
+    "table"             -> JsString(info.table),
+    "primaryKeyColumns" -> JsArray(info.primaryKeyColumns.map(JsString(_))),
+    "hasPrimaryKey"     -> JsBoolean(info.hasPrimaryKey),
+    "estimatedRows"     -> JsNumber(info.estimatedRows)
+  )
+
+  private def acceptanceJson(accepted: CdcTaskAcceptance): JsObject = JsObject(
+    "task"    -> view(accepted.task),
+    "created" -> JsBoolean(accepted.created)
+  )
+
+  private def batchResultJson(result: CdcBatchTaskResult): JsObject = JsObject(
+    "submitted"           -> JsNumber(result.submitted),
+    "created"             -> JsNumber(result.created),
+    "skippedNoPrimaryKey" -> JsArray(result.skippedNoPrimaryKey.map(JsString(_))),
+    "tasks"               -> JsArray(result.tasks.map(acceptanceJson))
+  )
 
   private val invalid   = Set("INVALID_DEFINITION", "INVALID_PAGE", "INVALID_TASK_ID", "CAPTURE_NOT_CONFIGURED")
   private val conflicts = Set("CONFLICT", "CANCEL_NOT_PERMITTED")
@@ -123,6 +146,69 @@ final class CdcTaskRoutes(service: Option[CdcTaskService])(implicit ec: Executio
     request
   }
 
+  private def batchDefinition(value: JsValue): CdcBatchTaskRequest = {
+    val fields = value match {
+      case o: JsObject => o.fields
+      case _           => throw new CdcPlatformException("INVALID_DEFINITION")
+    }
+    val allowed =
+      Set("captureId", "generation", "tablePattern", "tables", "targetPrefix", "targetSuffix", "requestPrefix")
+    if (!fields.keySet.subsetOf(allowed))
+      throw new CdcPlatformException("INVALID_DEFINITION")
+
+    def requiredString(name: String): String =
+      fields.get(name) match {
+        case Some(JsString(v)) => v
+        case _                 => throw new CdcPlatformException("INVALID_DEFINITION")
+      }
+
+    def optionalString(name: String): Option[String] =
+      fields.get(name) match {
+        case None | Some(JsNull) => None
+        case Some(JsString(v))   => Some(v)
+        case _                   => throw new CdcPlatformException("INVALID_DEFINITION")
+      }
+
+    val tables: Vector[String] = fields.get("tables") match {
+      case None | Some(JsNull) => Vector.empty
+      case Some(JsArray(elems)) =>
+        elems.map {
+          case JsString(v) => v
+          case _           => throw new CdcPlatformException("INVALID_DEFINITION")
+        }
+      case _ => throw new CdcPlatformException("INVALID_DEFINITION")
+    }
+
+    val req = CdcBatchTaskRequest(
+      captureId = requiredString("captureId"),
+      generation = requiredString("generation"),
+      tablePattern = optionalString("tablePattern"),
+      tables = tables,
+      targetPrefix = optionalString("targetPrefix").getOrElse(""),
+      targetSuffix = optionalString("targetSuffix").getOrElse(""),
+      requestPrefix = optionalString("requestPrefix")
+    )
+    req.validate()
+    req
+  }
+
+  private def optionalFieldFromRawJson(rawBody: String, fieldName: String): Option[String] = {
+    val trimmed = Option(rawBody).map(_.trim).getOrElse("")
+    if (trimmed.isEmpty) None
+    else {
+      val fields =
+        try trimmed.parseJson.asJsObject.fields
+        catch { case _: Throwable => throw new CdcPlatformException("INVALID_DEFINITION") }
+      if (!fields.keySet.subsetOf(Set(fieldName)))
+        throw new CdcPlatformException("INVALID_DEFINITION")
+      fields.get(fieldName) match {
+        case None | Some(JsNull) => None
+        case Some(JsString(v))   => Some(v)
+        case _                   => throw new CdcPlatformException("INVALID_DEFINITION")
+      }
+    }
+  }
+
   val routes: Route = handleExceptions(ExceptionHandler { case NonFatal(error) => complete(failure(error)) }) {
     concat(
       path("metrics") {
@@ -162,16 +248,48 @@ final class CdcTaskRoutes(service: Option[CdcTaskService])(implicit ec: Executio
               }
             }
           },
-          path("cdc-captures") {
-            get {
-              withService(s =>
-                completeResult(
-                  s.captures().map(rows => StatusCodes.OK -> JsObject("items" -> JsArray(rows.map(capture))))))
+          pathPrefix("cdc-captures") {
+            withService { s =>
+              concat(
+                pathEndOrSingleSlash {
+                  get {
+                    completeResult(
+                      s.captures().map(rows => StatusCodes.OK -> JsObject("items" -> JsArray(rows.map(capture)))))
+                  }
+                },
+                path(Segment / "tables") { captureId =>
+                  get {
+                    parameters("pattern".?) { pattern =>
+                      completeResult {
+                        identifier(captureId)
+                        s.discoverTables(captureId, pattern).map { tables =>
+                          StatusCodes.OK -> JsObject(
+                            "captureId" -> JsString(captureId),
+                            "count"     -> JsNumber(tables.size),
+                            "items"     -> JsArray(tables.map(sourceTable))
+                          )
+                        }
+                      }
+                    }
+                  }
+                }
+              )
             }
           },
           pathPrefix("cdc-tasks") {
             withService { runtime =>
               concat(
+                path("batch") {
+                  post {
+                    entity(as[JsValue]) { body =>
+                      completeResult {
+                        runtime
+                          .submitBatch(batchDefinition(body))
+                          .map(res => StatusCodes.Accepted -> batchResultJson(res))
+                      }
+                    }
+                  }
+                },
                 pathEndOrSingleSlash {
                   concat(
                     post {
@@ -179,25 +297,28 @@ final class CdcTaskRoutes(service: Option[CdcTaskService])(implicit ec: Executio
                         completeResult {
                           runtime
                             .submit(definition(body))
-                            .map(accepted =>
-                              StatusCodes.Accepted -> JsObject(
-                                "task"    -> view(accepted.task),
-                                "created" -> JsBoolean(accepted.created)))
+                            .map(accepted => StatusCodes.Accepted -> acceptanceJson(accepted))
                         }
                       }
                     },
                     get {
-                      parameters("after".?, "pageSize".as[Int].withDefault(50)) { (after, limit) =>
-                        completeResult {
-                          if (limit < 1 || limit > 100) throw new CdcPlatformException("INVALID_PAGE")
-                          after.foreach(identifier)
-                          runtime
-                            .listAfter(after, limit)
-                            .map(page =>
-                              StatusCodes.OK -> JsObject(
-                                "items"     -> JsArray(page.items.map(view)),
-                                "nextAfter" -> optional(page.nextAfter)))
-                        }
+                      parameters("after".?, "pageSize".as[Int].withDefault(50), "phase".?) {
+                        (after, limit, phaseFilter) =>
+                          completeResult {
+                            if (limit < 1 || limit > 100) throw new CdcPlatformException("INVALID_PAGE")
+                            after.foreach(identifier)
+                            runtime
+                              .listAfter(after, limit)
+                              .map { page =>
+                                val filtered = phaseFilter
+                                  .map(_.trim)
+                                  .filter(_.nonEmpty)
+                                  .fold(page.items)(p => page.items.filter(_.phase.equalsIgnoreCase(p)))
+                                StatusCodes.OK -> JsObject(
+                                  "items"     -> JsArray(filtered.map(view)),
+                                  "nextAfter" -> optional(page.nextAfter))
+                              }
+                          }
                       }
                     }
                   )
@@ -210,11 +331,35 @@ final class CdcTaskRoutes(service: Option[CdcTaskService])(implicit ec: Executio
                     }
                   }
                 },
+                path(Segment / "pause") { id =>
+                  post {
+                    entity(as[String]) { rawBody =>
+                      completeResult {
+                        identifier(id)
+                        val reason = optionalFieldFromRawJson(rawBody, "reason")
+                        runtime.pause(id, reason).map(task => StatusCodes.Accepted -> view(task))
+                      }
+                    }
+                  }
+                },
                 path(Segment / "resume") { id =>
                   post {
                     completeResult {
                       identifier(id)
                       runtime.resume(id).map(task => StatusCodes.Accepted -> view(task))
+                    }
+                  }
+                },
+                path(Segment / "resync") { id =>
+                  post {
+                    entity(as[String]) { rawBody =>
+                      completeResult {
+                        identifier(id)
+                        val nextGen = optionalFieldFromRawJson(rawBody, "generation")
+                        runtime
+                          .resync(id, nextGen)
+                          .map(accepted => StatusCodes.Accepted -> acceptanceJson(accepted))
+                      }
                     }
                   }
                 },

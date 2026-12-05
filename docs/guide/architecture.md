@@ -98,9 +98,16 @@ To add a new upstream source or downstream target dialect without modifying the 
 
 | Endpoint | Description |
 | :--- | :--- |
-| `GET /api/v1/cdc-status` | Overall platform health, active sharded entity count, and `CdcMetrics` telemetry snapshot |
+| `GET /metrics` | Prometheus text exposition endpoint (task phase gauges, fast-path vs fallback counters, snapshot/sink metrics) |
+| `GET /api/v1/cdc-status` | Overall platform health, active sharded entity count, and concurrency capacity |
+| `GET /api/v1/cdc-metrics` | JSON telemetry summary and per-phase task distribution |
 | `GET /api/v1/cdc-captures` | Readiness (`ADMISSION_READY`, etc.) and runtime health for every configured `captureId` |
-| `POST /api/v1/cdc-tasks` | Submit a new resident table sync task (`captureId`, `table`, `targetTable`, `generation`) |
-| `GET /api/v1/cdc-tasks?after=&limit=` | Cursor-paginated list of tasks with phase (`SCANNING / REPLAYING / STREAMING / PAUSED`) and retry count |
+| `GET /api/v1/cdc-captures/{captureId}/tables?pattern=` | Discover upstream base tables, ordered PK columns, and estimated row counts |
+| `POST /api/v1/cdc-tasks` | Submit a single resident table sync task (`captureId`, `table`, `targetTable`, `generation`) |
+| `POST /api/v1/cdc-tasks/batch` | Batch-onboard multiple PK tables by regex `tablePattern` or explicit `tables` list |
+| `GET /api/v1/cdc-tasks?after=&pageSize=&phase=` | Cursor-paginated list of tasks (up to `100` per page, optional `phase` filter) |
 | `GET /api/v1/cdc-tasks/{taskId}` | Detailed status, recovery evidence, and credential-redacted failure diagnostics for one task |
+| `POST /api/v1/cdc-tasks/{taskId}/pause` | Gracefully drain current batch and pause a `TableActor` while retaining its `L` subscription |
+| `POST /api/v1/cdc-tasks/{taskId}/resume` | Resume a `PAUSED` table directly from its last durable checkpoint without re-snapshotting |
+| `POST /api/v1/cdc-tasks/{taskId}/resync` | Cancel current generation and trigger a clean lockless resync under the next `generation` |
 | `POST /api/v1/cdc-tasks/{taskId}/cancel` | Idempotently cancel a table task, stopping its `TableActor` stream and sealing `STOP` (`K`) in `L` |

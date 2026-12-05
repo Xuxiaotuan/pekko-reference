@@ -158,7 +158,7 @@ object TableActor {
           else code
         try onPermanentPause(finalCode, reason)
         catch { case _: Throwable => () }
-        paused(reason)
+        paused(reason, wasStreaming = wasStreaming)
       }
     }
 
@@ -352,7 +352,7 @@ object TableActor {
         case Pause(reason, replyTo) =>
           cancelIdlePassivation()
           context.pipeToSelf(materialized.stop())(_ => PhaseFailed(reason, Some(replyTo)))
-          stoppingToPaused(reason, replyTo)
+          stoppingToPaused(reason, replyTo, wasStreaming = true)
 
         case Stop(replyTo) =>
           cancelIdlePassivation()
@@ -381,9 +381,12 @@ object TableActor {
       }
     }
 
-    private def stoppingToPaused(reason: String, replyTo: ActorRef[Reply]): Behavior[Command] =
+    private def stoppingToPaused(
+        reason: String,
+        replyTo: ActorRef[Reply],
+        wasStreaming: Boolean): Behavior[Command] =
       Behaviors.receiveMessage {
-        case PhaseFailed(_, _) => replyTo ! PausedReply(reason); paused(reason)
+        case PhaseFailed(_, _) => replyTo ! PausedReply(reason); paused(reason, wasStreaming = wasStreaming)
         case Status(r)         => r ! Running(false); Behaviors.same
         case GetPhase(r)       => r ! PhaseReply(TablePhase.Stopping, Some(reason)); Behaviors.same
         case _                 => Behaviors.same
@@ -429,11 +432,29 @@ object TableActor {
       case _                 => Behaviors.same
     }
 
-    private def paused(reason: String): Behavior[Command] = Behaviors.receiveMessage {
+    private def paused(reason: String, wasStreaming: Boolean = false): Behavior[Command] = Behaviors.receiveMessage {
       case Resume(replyTo) =>
         timers.cancel(AutoRetryTimerKey)
         retryAttempt = 0
-        runSnapshot.fold(materializeDirect(replyTo))(fn => startSnapshot(fn, Some(replyTo)))
+        if (wasStreaming) {
+          try {
+            context.pipeToSelf(graph().materializeRecovered()(context.executionContext)) {
+              case Success(value) => RecoveryStarted(value, replyTo)
+              case Failure(error) => RecoveryFailed(replyTo, errorMessage(error))
+            }
+            recovering()
+          } catch {
+            case error: Throwable =>
+              replyTo ! Failed(errorMessage(error))
+              Behaviors.same
+          }
+        } else {
+          runSnapshot.fold(materializeDirect(replyTo))(fn => startSnapshot(fn, Some(replyTo)))
+        }
+
+      case Pause(newReason, replyTo) =>
+        replyTo ! PausedReply(newReason)
+        paused(newReason, wasStreaming = wasStreaming)
 
       case Start(replyTo)          => replyTo ! Failed(s"table graph is paused: $reason"); Behaviors.same
       case StartRecovered(replyTo) => replyTo ! Failed(s"table graph is paused: $reason"); Behaviors.same

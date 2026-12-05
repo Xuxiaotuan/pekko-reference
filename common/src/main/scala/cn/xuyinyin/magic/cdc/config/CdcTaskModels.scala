@@ -71,12 +71,78 @@ final case class CdcCaptureView(
     readiness: String,
     runtimeHealth: String,
     reason: Option[String])
+
+/** Metadata for a candidate upstream table discovered from source catalog metadata. */
+final case class CdcSourceTableInfo(
+    table: String,
+    primaryKeyColumns: Vector[String],
+    estimatedRows: Long) {
+  def hasPrimaryKey: Boolean = primaryKeyColumns.nonEmpty
+}
+
+/** Batch onboarding request supporting explicit table lists or regex pattern discovery. */
+final case class CdcBatchTaskRequest(
+    captureId: String,
+    generation: String,
+    tablePattern: Option[String] = None,
+    tables: Vector[String] = Vector.empty,
+    targetPrefix: String = "",
+    targetSuffix: String = "",
+    requestPrefix: Option[String] = None) {
+
+  def validate(): Unit = {
+    def valid(value: String, pattern: String) = value != null && value.matches(pattern)
+    if (!valid(captureId, "[A-Za-z0-9_-]{1,64}") || !valid(generation, "[A-Za-z0-9_-]{1,96}"))
+      throw new CdcPlatformException("INVALID_DEFINITION")
+    if (!targetPrefix.matches("[A-Za-z0-9_]{0,32}") || !targetSuffix.matches("[A-Za-z0-9_]{0,32}"))
+      throw new CdcPlatformException("INVALID_DEFINITION")
+    if (requestPrefix.exists(p => !valid(p, "[A-Za-z0-9_-]{1,48}")))
+      throw new CdcPlatformException("INVALID_DEFINITION")
+    if (tablePattern.isEmpty && tables.isEmpty)
+      throw new CdcPlatformException("INVALID_DEFINITION")
+    if (tables.exists(t => !valid(t, "[A-Za-z_][A-Za-z0-9_]{0,127}")))
+      throw new CdcPlatformException("INVALID_DEFINITION")
+    tablePattern.foreach { pat =>
+      if (pat.trim.isEmpty || pat.length > 256) throw new CdcPlatformException("INVALID_DEFINITION")
+      try java.util.regex.Pattern.compile(pat)
+      catch { case _: java.util.regex.PatternSyntaxException => throw new CdcPlatformException("INVALID_DEFINITION") }
+    }
+  }
+
+  def targetTableFor(sourceTable: String): String = {
+    val candidate = s"$targetPrefix$sourceTable$targetSuffix"
+    if (!candidate.matches("[A-Za-z_][A-Za-z0-9_]{0,127}"))
+      throw new CdcPlatformException("INVALID_DEFINITION")
+    candidate
+  }
+
+  def requestIdFor(sourceTable: String): String = {
+    val prefix  = requestPrefix.getOrElse("batch")
+    val rawName = s"$prefix-$sourceTable-$generation"
+    if (rawName.length <= 128 && rawName.matches("[A-Za-z0-9_-]{1,128}")) rawName
+    else s"$prefix-${MySQLCdcGroup.hash(s"$captureId|$sourceTable|$generation").take(24)}"
+  }
+}
+
+/** Summary of a batch table onboarding operation. */
+final case class CdcBatchTaskResult(
+    submitted: Int,
+    created: Int,
+    skippedNoPrimaryKey: Vector[String],
+    tasks: Vector[CdcTaskAcceptance])
+
 trait CdcTaskService {
   def status: CdcPlatformStatus
 
   def captures(): Future[Vector[CdcCaptureView]]
 
+  def discoverTables(captureId: String, pattern: Option[String] = None): Future[Vector[CdcSourceTableInfo]] =
+    Future.failed(new CdcPlatformException("CDC_PLATFORM_DISABLED"))
+
   def submit(request: CdcTaskRequest): Future[CdcTaskAcceptance]
+
+  def submitBatch(request: CdcBatchTaskRequest): Future[CdcBatchTaskResult] =
+    Future.failed(new CdcPlatformException("CDC_PLATFORM_DISABLED"))
 
   def get(taskId: String): Future[Option[CdcTaskView]]
 
@@ -84,7 +150,13 @@ trait CdcTaskService {
 
   def cancel(taskId: String): Future[CdcTaskView]
 
+  def pause(taskId: String, reason: Option[String] = None): Future[CdcTaskView] =
+    Future.failed(new CdcPlatformException("CDC_PLATFORM_DISABLED"))
+
   def resume(taskId: String): Future[CdcTaskView] =
+    Future.failed(new CdcPlatformException("CDC_PLATFORM_DISABLED"))
+
+  def resync(taskId: String, nextGeneration: Option[String] = None): Future[CdcTaskAcceptance] =
     Future.failed(new CdcPlatformException("CDC_PLATFORM_DISABLED"))
 
   def phaseCounts(): Future[Map[String, Long]] =

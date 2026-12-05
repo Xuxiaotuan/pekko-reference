@@ -53,8 +53,8 @@ docker compose -f support/deploy/local/docker-compose.yml down -v
 ## 3. Kubernetes Production Deployment (Kustomize)
 
 Kubernetes manifests live under [`support/deploy/kubernetes/cdc-runtime/`](../../support/deploy/kubernetes/cdc-runtime):
-- `capture-deployment.yaml`: 2-replica `RollingUpdate` (`maxUnavailable: 0`) guarded by `CaptureDomainSharding` + session-scoped MySQL `GET_LOCK` for zero-split-brain rolling upgrades.
-- `worker-deployment.yaml`, `worker-service.yaml`, `worker-hpa.yaml`: multi-replica Worker cluster, headless DNS discovery service for Pekko Cluster Bootstrap, and CPU-driven `2..8` replica HorizontalPodAutoscaler.
+- `capture-deployment.yaml`: 2-replica `RollingUpdate` (`maxUnavailable: 0`) guarded by `CaptureDomainSharding` + session-scoped MySQL `GET_LOCK` and Pekko Management `/ready` + `/alive` HTTP probes (`8558`).
+- `worker-deployment.yaml`, `worker-service.yaml`, `worker-hpa.yaml`: zero-downtime `RollingUpdate` (`maxUnavailable: 0, maxSurge: 1`) Worker cluster with `:8558/ready` cluster-membership readiness probes, headless DNS discovery service for Pekko Cluster Bootstrap, and CPU-driven `2..8` replica HorizontalPodAutoscaler.
 
 ### 3.1 Provision Secret & Apply Kustomization
 
@@ -91,20 +91,25 @@ Even when the upstream MySQL database receives zero user writes at boot, `CdcCap
 curl -s http://127.0.0.1:8080/api/v1/cdc-captures | jq .
 ```
 
-### 4.2 Dynamic Table Onboarding (Zero Disruption to Sibling Tables)
+### 4.2 Dynamic Single & Batch Table Onboarding (`cdc-ctl.sh`)
+
+Use [`support/scripts/cdc-ctl.sh`](../../support/scripts/cdc-ctl.sh) (set `CDC_API_URL=http://<worker-host>:8080` for remote clusters) or `curl` directly:
 
 ```bash
-curl -s -X POST http://127.0.0.1:8080/api/v1/cdc-tasks \
-  -H 'Content-Type: application/json' \
-  -d '{
-    "captureId": "primary",
-    "table": "orders",
-    "targetTable": "orders_mirror",
-    "generation": "gen-1"
-  }' | jq .
+# Discover upstream primary-key tables matching a regex pattern
+./support/scripts/cdc-ctl.sh discover primary '^order.*'
+
+# Batch-onboard all matching PK tables in a single request (zero disruption to running tables)
+./support/scripts/cdc-ctl.sh batch primary '^order.*' --gen gen-1 --suffix _mirror
+
+# Lifecycle operations on an individual table task
+./support/scripts/cdc-ctl.sh list PAUSED
+./support/scripts/cdc-ctl.sh pause <taskId> "target index maintenance"
+./support/scripts/cdc-ctl.sh resume <taskId>
+./support/scripts/cdc-ctl.sh resync <taskId>
 ```
 
-`202 Accepted` confirms durable registration; the sharded `TableActor` then drives `B_PENDING -> SCANNING -> REPLAYING -> ACTIVATING -> STREAMING` autonomously.
+`202 Accepted` confirms durable registration; each sharded `TableActor` then drives `B_PENDING -> SCANNING -> REPLAYING -> ACTIVATING -> STREAMING` autonomously.
 
 ### 4.3 Common Operational States
 - **`phase = PAUSED, failureCode = subscription_log_quota_exceeded`**: A stalled downstream table exceeded `per-table-max-log-bytes` in `pekko_capture_log`. `CdcCaptureRuntime` automatically sealed `STOP` (`K`) on that single subscription to protect the shared capture pool. Resolve the target bottleneck and re-onboard the table under a new `generation`.

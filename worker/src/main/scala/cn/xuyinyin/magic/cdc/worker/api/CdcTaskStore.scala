@@ -270,6 +270,38 @@ final class CdcTaskStore(
     }
   }
 
+  /**
+   * Transitions an active or queued task into an operator-initiated `PAUSED` state while keeping
+   * its upstream capture subscription open in `L` so subsequent `resume` continues without data loss.
+   */
+  def pause(id: String, reason: String, now: Long): CdcTaskView = {
+    validateId(id)
+    val cleanReason = Option(reason).map(_.trim).filter(_.nonEmpty).getOrElse("Paused by operator").take(512)
+    transaction { c =>
+      val task = row(c, id, lock = true).getOrElse(throw new CdcPlatformException("NOT_FOUND"))
+      val v    = task.view
+      if (v.desiredState == "CANCELED" || v.phase == "CANCELED" || v.phase == "CANCELING")
+        throw new CdcPlatformException("CONFLICT")
+      if (v.releaseStatus == "UNKNOWN")
+        throw new CdcPlatformException("OWNER_RELEASE_UNPROVEN")
+      if (v.phase != "PAUSED") {
+        val pauseSql =
+          """UPDATE pekko_cdc_tasks_v1
+            |SET control_revision = control_revision + 1,
+            |    phase = 'PAUSED',
+            |    runtime_health = 'PAUSED',
+            |    failure_code = 'OPERATOR_PAUSED',
+            |    failure_detail = ?,
+            |    observed_at = ?,
+            |    schedulable = FALSE
+            |WHERE task_id = ?""".stripMargin
+        update(c, pauseSql, cleanReason, now, id)
+        syncCaptureSubscription(c, id, now)
+      }
+      row(c, id).get.view
+    }
+  }
+
   def resume(id: String, now: Long): CdcTaskView = {
     validateId(id)
     transaction { c =>
@@ -303,6 +335,49 @@ final class CdcTaskStore(
       update(c, resumeSubSql, now, id)
       row(c, id).get.view
     }
+  }
+
+  /**
+   * Computes the next monotonic generation identifier when `resync` is invoked without an explicit generation.
+   */
+  def nextGenerationId(current: String): String = {
+    val trailingNumber = "^(.*?)(\\d+)$".r
+    val candidate = current match {
+      case trailingNumber(prefix, digits) =>
+        val nextNum = BigInt(digits) + 1
+        s"$prefix$nextNum"
+      case other =>
+        s"$other-r2"
+    }
+    if (candidate.length <= 128) candidate else s"resync-${System.currentTimeMillis()}"
+  }
+
+  /**
+   * Atomically cancels the current task generation and registers a fresh replacement task under `nextGeneration`
+   * so the table executes a clean lockless snapshot + `(B, F]` catch-up from scratch.
+   */
+  def resync(id: String, nextGeneration: Option[String], now: Long): (CdcTaskView, CdcTaskAcceptance) = {
+    validateId(id)
+    val canceledView = cancel(id, now)
+    val newGen = nextGeneration
+      .map(_.trim)
+      .filter(_.nonEmpty)
+      .getOrElse(nextGenerationId(canceledView.generation))
+    if (newGen == canceledView.generation) throw new CdcPlatformException("CONFLICT")
+    val baseReq = canceledView.requestId.replaceAll(s"-${java.util.regex.Pattern.quote(canceledView.generation)}$$", "")
+    val rawReqId = s"$baseReq-$newGen"
+    val newReqId =
+      if (rawReqId.length <= 128 && rawReqId.matches("[A-Za-z0-9_-]{1,128}")) rawReqId
+      else s"resync-${canceledView.table}-${now % 1000000L}"
+    val nextRequest = CdcTaskRequest(
+      requestId = newReqId,
+      captureId = canceledView.captureId,
+      table = canceledView.table,
+      generation = newGen,
+      targetTable = canceledView.targetTable
+    )
+    val acceptance = submit(nextRequest, now)
+    (canceledView, acceptance)
   }
 
   def counts: Map[String, Long] = connection { c =>

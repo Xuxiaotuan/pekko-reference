@@ -37,7 +37,15 @@ spec:
           resources:
             requests: {cpu: 250m, memory: 512Mi}
             limits: {cpu: "1", memory: 1Gi}
-          livenessProbe: {exec: {command: ["/bin/sh", "-c", "test -r /proc/1/cmdline"]}, initialDelaySeconds: 30, periodSeconds: 10}
-          readinessProbe: {exec: {command: ["/bin/sh", "-c", "test -r /proc/1/cmdline"]}, initialDelaySeconds: 15, periodSeconds: 5}
+          livenessProbe:
+            httpGet: {path: /alive, port: management}
+            initialDelaySeconds: 20
+            periodSeconds: 10
+            failureThreshold: 3
+          readinessProbe:
+            httpGet: {path: /ready, port: management}
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            failureThreshold: 6
       volumes:
         - {name: config, configMap: {name: pekko-cdc-capture-config}}
