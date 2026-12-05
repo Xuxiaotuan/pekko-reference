@@ -38,10 +38,14 @@ object ExecutionFailure {
     "SocketTimeoutException",
     "AskTimeoutException",
     "Ask timed out",
+    "Future timed out",
+    "TimeoutException",
     "Failed to persist event type",
     "TransientConnectionException",
     "Lock wait timeout exceeded",
-    "Deadlock found when trying to get lock"
+    "Deadlock found when trying to get lock",
+    "Table definition has changed",
+    "please retry transaction"
   )
 
   def sanitizeDetail(error: Throwable): String = {
@@ -94,7 +98,7 @@ object ExecutionFailure {
       .getOrElse {
         val sqlTransient = chain.collect { case s: SQLException => s }.exists { s =>
           Option(s.getSQLState).exists(v => v.startsWith("08") || v.startsWith("40")) ||
-          Set(1040, 1158, 1159, 1160, 1161, 1205, 1213).contains(s.getErrorCode)
+          Set(1040, 1158, 1159, 1160, 1161, 1205, 1213, 1412).contains(s.getErrorCode)
         }
         val msgCombined = chain.flatMap(e => Option(e.getMessage)).mkString(" | ")
         val code =

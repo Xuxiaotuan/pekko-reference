@@ -182,30 +182,43 @@ final class CdcTaskStore(
       now: Long,
       failureDetail: Option[String] = None,
       retryCount: Option[Int] = None): Unit = transaction { c =>
-    retryCount match {
-      case Some(rc) =>
+    val existing = row(c, id, lock = true)
+    if (existing.exists(_.view.desiredState == "CANCELED")) {
+      if (existing.exists(_.view.phase != "CANCELED")) {
         update(
           c,
-          "UPDATE pekko_cdc_tasks_v1 SET phase=?,runtime_health=?,failure_code=?,failure_detail=?,retry_count=?,observed_at=?,last_verified_at=? WHERE task_id=?",
-          phase,
-          runtimeHealth,
-          failureCode.orNull,
-          failureDetail.map(_.take(1024)).orNull,
-          rc,
+          "UPDATE pekko_cdc_tasks_v1 SET phase='CANCELED',schedulable=FALSE,cancel_evidence=COALESCE(cancel_evidence,'STOPPED_AFTER_CANCEL'),observed_at=?,last_verified_at=? WHERE task_id=?",
           now,
           now,
           id)
-      case None =>
-        update(
-          c,
-          "UPDATE pekko_cdc_tasks_v1 SET phase=?,runtime_health=?,failure_code=?,failure_detail=?,observed_at=?,last_verified_at=? WHERE task_id=?",
-          phase,
-          runtimeHealth,
-          failureCode.orNull,
-          failureDetail.map(_.take(1024)).orNull,
-          now,
-          now,
-          id)
+        syncCaptureSubscription(c, id, now)
+      }
+    } else if (existing.isDefined) {
+      retryCount match {
+        case Some(rc) =>
+          update(
+            c,
+            "UPDATE pekko_cdc_tasks_v1 SET phase=?,runtime_health=?,failure_code=?,failure_detail=?,retry_count=?,observed_at=?,last_verified_at=? WHERE task_id=? AND desired_state<>'CANCELED'",
+            phase,
+            runtimeHealth,
+            failureCode.orNull,
+            failureDetail.map(_.take(1024)).orNull,
+            rc,
+            now,
+            now,
+            id)
+        case None =>
+          update(
+            c,
+            "UPDATE pekko_cdc_tasks_v1 SET phase=?,runtime_health=?,failure_code=?,failure_detail=?,observed_at=?,last_verified_at=? WHERE task_id=? AND desired_state<>'CANCELED'",
+            phase,
+            runtimeHealth,
+            failureCode.orNull,
+            failureDetail.map(_.take(1024)).orNull,
+            now,
+            now,
+            id)
+      }
     }
     ()
   }
@@ -213,7 +226,7 @@ final class CdcTaskStore(
   def incrementRetry(id: String, failureCode: String, failureDetail: String, now: Long): Int = transaction { c =>
     update(
       c,
-      "UPDATE pekko_cdc_tasks_v1 SET retry_count=retry_count+1,runtime_health='RETRYING',failure_code=?,failure_detail=?,observed_at=? WHERE task_id=?",
+      "UPDATE pekko_cdc_tasks_v1 SET retry_count=retry_count+1,runtime_health='RETRYING',failure_code=?,failure_detail=?,observed_at=? WHERE task_id=? AND desired_state<>'CANCELED'",
       failureCode,
       Option(failureDetail).map(_.take(1024)).orNull,
       now,

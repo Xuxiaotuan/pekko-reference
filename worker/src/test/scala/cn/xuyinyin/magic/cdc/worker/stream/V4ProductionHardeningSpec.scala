@@ -68,6 +68,12 @@ final class V4ProductionHardeningSpec extends AnyWordSpec with Matchers with Sca
       ExecutionFailure.TargetConflict
       ExecutionFailure.from(new IllegalStateException("CAPTURE_STARTING"), "subscribe").code shouldBe
       ExecutionFailure.CaptureNotReady
+      ExecutionFailure
+        .from(new java.sql.SQLException("Table definition has changed, please retry transaction", "HY000", 1412), "snapshot")
+        .code shouldBe ExecutionFailure.Transient
+      ExecutionFailure
+        .from(new java.util.concurrent.TimeoutException("Future timed out after [40 seconds]"), "snapshot")
+        .code shouldBe ExecutionFailure.Transient
     }
   }
 

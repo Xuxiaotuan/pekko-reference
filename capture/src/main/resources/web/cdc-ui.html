@@ -438,14 +438,14 @@
     @media (max-width: 1100px) { .two-col { grid-template-columns: 1fr; } }
 
     /* =========================================================================
-       Interactive Pekko Actor Topology Canvas (SVG + Inspector Split Pane)
+       Option 3 Two-Layer Pekko Topology (Layer 1 Cluster Pods + Layer 2 Closed-Loop)
        ========================================================================= */
     .topo-split {
       display: grid;
-      grid-template-columns: minmax(0, 1.6fr) minmax(300px, 1fr);
+      grid-template-columns: minmax(0, 1.72fr) minmax(300px, 0.95fr);
       border-top: 1px solid var(--border);
     }
-    @media (max-width: 1150px) { .topo-split { grid-template-columns: 1fr; } }
+    @media (max-width: 1180px) { .topo-split { grid-template-columns: 1fr; } }
 
     .topo-canvas-wrap {
       background: radial-gradient(circle at 1px 1px, var(--border) 1px, transparent 0);
@@ -454,8 +454,8 @@
       padding: 16px;
       display: flex;
       flex-direction: column;
-      justify-content: center;
-      min-height: 390px;
+      gap: 14px;
+      min-height: 430px;
       border-right: 1px solid var(--border);
     }
     .topo-inspector {
@@ -465,9 +465,160 @@
       flex-direction: column;
       gap: 12px;
     }
+
+    /* Layer 1: 3-Column Physical Pekko Cluster Pod Grid */
+    .l1-cluster-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1.05fr) 186px minmax(0, 1.2fr);
+      gap: 12px;
+      align-items: stretch;
+    }
+    @media (max-width: 960px) { .l1-cluster-grid { grid-template-columns: 1fr; } }
+
+    .pod-col { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+    .pod-col-hdr {
+      font-size: 10.5px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.6px;
+      color: var(--text-muted);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 2px;
+    }
+    .pod-box {
+      background: var(--bg-surface);
+      border: 1.5px solid var(--border-strong);
+      border-radius: 10px;
+      padding: 11px 12px;
+      box-shadow: var(--shadow-sm);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      min-width: 0;
+    }
+    .pod-box.capture-active { border-color: #8b5cf6; }
+    .pod-box.worker-active  { border-color: #0ea5e9; }
+
+    .pod-hdr {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding-bottom: 7px;
+      border-bottom: 1px dashed var(--border);
+      min-width: 0;
+    }
+    .pod-name {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      font-weight: 700;
+      color: var(--text-main);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .pod-meta {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--text-muted);
+      display: flex;
+      justify-content: space-between;
+      gap: 6px;
+    }
+
+    .actor-slot {
+      padding: 7px 9px;
+      border-radius: 7px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-subtle);
+      cursor: pointer;
+      transition: all 0.14s ease;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+    }
+    .actor-slot:hover { border-color: var(--brand); background: var(--bg-hover); }
+    .actor-slot.selected { border-color: var(--brand); box-shadow: 0 0 0 2px var(--brand-soft); background: var(--bg-surface); }
+    .actor-slot.standby { border-style: dashed; opacity: 0.78; }
+    .actor-slot-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 10px; font-family: var(--font-mono); font-weight: 700; }
+    .actor-slot-title { font-size: 11.5px; font-weight: 700; color: var(--text-main); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .actor-slot-sub { font-size: 10.5px; font-family: var(--font-mono); color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+    /* Center Artery Wire & Shared Log Bus */
+    .artery-bus {
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      gap: 9px;
+      padding: 4px 0;
+    }
+    .wire-card {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-strong);
+      border-radius: 8px;
+      padding: 8px 9px;
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      text-align: center;
+      box-shadow: var(--shadow-sm);
+    }
+    .wire-card.storage-cyl {
+      border: 1.5px solid #0284c7;
+      border-radius: 12px / 8px;
+      cursor: pointer;
+      background: linear-gradient(180deg, var(--sky-bg) 0%, var(--bg-surface) 100%);
+    }
+    .wire-card.storage-cyl.selected { box-shadow: 0 0 0 2px var(--brand-soft); }
+    .wire-arrow { font-size: 11px; color: var(--brand-text); font-weight: 700; letter-spacing: -0.3px; }
+
+    /* Bottom Cold Passivated Pool */
+    .cold-pool-box {
+      background: var(--bg-surface);
+      border: 1.5px dashed var(--border-strong);
+      border-radius: 9px;
+      padding: 10px 13px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .cold-chip-wrap { display: flex; flex-wrap: wrap; gap: 6px; }
+    .cold-chip {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      padding: 3px 9px;
+      border-radius: 6px;
+      border: 1px dashed var(--border-strong);
+      background: var(--bg-subtle);
+      color: var(--text-secondary);
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      transition: all 0.13s;
+    }
+    .cold-chip:hover { border-style: solid; border-color: var(--brand); color: var(--brand-text); background: var(--brand-soft); }
+
+    /* Layer 2: Single-Table Closed-Loop Pipeline Header & SVG */
+    .l2-banner {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-strong);
+      border-radius: 9px;
+      padding: 10px 13px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
     .actor-svg-node { cursor: pointer; transition: filter 0.15s; }
-    .actor-svg-node:hover rect.node-card { stroke-width: 2px; filter: brightness(0.98); }
-    .actor-svg-node.selected rect.node-card { stroke: #0284c7 !important; stroke-width: 2.5px !important; }
+    .actor-svg-node:hover .node-card { stroke-width: 2.2px; }
+    .actor-svg-node.selected .node-card { stroke: #0284c7 !important; stroke-width: 2.6px !important; }
 
     .path-box {
       padding: 8px 10px;
@@ -1075,29 +1226,31 @@
       </div>
 
       <!-- ===================================================================
-           VIEW 2: INTERACTIVE PEKKO ACTOR TOPOLOGY
+           VIEW 2: OPTION 3 TWO-LAYER INTERACTIVE PEKKO ACTOR TOPOLOGY
            =================================================================== -->
       <div id="view-topology" class="view-pane">
         <section class="card">
           <div class="card-header">
             <div class="card-title-wrap">
-              <span class="card-title">Interactive Pekko Actor Hierarchy &amp; Message Flow Topology</span>
-              <span class="card-desc">Click any Actor node to inspect its live ActorPath, hosting Pod, shard allocation, and wire protocols</span>
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                <span class="card-title" id="topoHeaderTitle">Layer 1 &middot; Pekko Cluster Pods &amp; Live Actor Residency</span>
+                <span class="badge badge-sky" id="topoLayerBadge">Cluster Physical View</span>
+              </div>
+              <span class="card-desc" id="topoHeaderDesc">Capture &amp; Worker JVM containers, ShardRegions, Singleton, Receptionist &amp; Passivated Cold Pool &mdash; click any TableActor to drill into Layer 2</span>
             </div>
-            <div style="display:flex;align-items:center;gap:8px;">
-              <span style="font-size:12px;color:var(--text-muted);">Trace Subscription:</span>
-              <select id="topoTableSelect" onchange="onTopoTableChange()" style="min-width:240px;">
-                <option value="">Cluster-Wide Actor System (All Tables)</option>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <button class="btn btn-sm" id="topoBackBtn" style="display:none;" onclick="exitTableDrillDown()">&larr; Cluster Pods (Layer 1)</button>
+              <span style="font-size:12px;color:var(--text-muted);">Drill Down Table:</span>
+              <select id="topoTableSelect" onchange="onTopoTableChange()" style="min-width:255px;">
+                <option value="">Layer 1: Cluster Pods &amp; Sharding (All)</option>
               </select>
             </div>
           </div>
 
           <div class="topo-split">
-            <div class="topo-canvas-wrap">
-              <svg id="actorDagSvg" width="100%" height="380" viewBox="0 0 820 380" style="display:block;max-width:100%;height:auto;"></svg>
-            </div>
+            <div class="topo-canvas-wrap" id="topoCanvasContainer"></div>
             <div class="topo-inspector" id="actorInspector">
-              <div style="color:var(--text-muted);font-size:12.5px;">Select an Actor node on the graph to inspect its Pekko path, hosting pod, and protocol traffic.</div>
+              <div style="color:var(--text-muted);font-size:12.5px;">Select an Actor or Storage domain on the canvas to inspect its Pekko ActorPath, hosting Pod, and wire protocols.</div>
             </div>
           </div>
         </section>
@@ -1107,7 +1260,7 @@
           <div class="card-header">
             <div class="card-title-wrap">
               <span class="card-title">Per-Table Actor Shard Placement &amp; Shared-Log Lag</span>
-              <span class="card-desc">Deterministic ClusterSharding routing (pekko-cdc-table), heap residency (Hot vs Passivated), and L sequence lag</span>
+              <span class="card-desc">Click any subscription row to drill into its Layer 2 Four-Domain Closed-Loop Pipeline (D &rarr; L &rarr; T &rarr; J &rarr; ACK &rarr; D)</span>
             </div>
           </div>
           <div class="table-scroll">
@@ -1136,10 +1289,12 @@
           <div class="card-header">
             <div class="card-title-wrap">
               <span class="card-title">Table Subscriptions</span>
-              <span class="card-desc">Click any subscription to open full watermark, diagnostic &amp; JSON inspector</span>
+              <span class="card-desc">Click any subscription to inspect full watermarks &amp; diagnostics, or use batch actions for paused tasks</span>
             </div>
-            <div style="display:flex;gap:8px;align-items:center;">
-              <input type="text" id="searchBox" placeholder="Filter table, target, taskId, generation..." style="width:280px;" oninput="resetPageAndRenderTasks()" />
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+              <button class="btn btn-sm btn-ok" id="batchResumeBtn" style="display:none;" onclick="runBatchAction('resume')">Resume Paused</button>
+              <button class="btn btn-sm btn-danger" id="batchCancelBtn" style="display:none;" onclick="runBatchAction('cancel')">Cancel Selected / Paused</button>
+              <input type="text" id="searchBox" placeholder="Filter table, target, taskId, generation..." style="width:260px;" oninput="resetPageAndRenderTasks()" />
               <button class="btn btn-primary" onclick="openOnboardModal()">+ Onboard Tables</button>
             </div>
           </div>
@@ -1168,6 +1323,7 @@
             <table>
               <thead>
                 <tr>
+                  <th style="width:34px;text-align:center;"><input type="checkbox" id="selectAllTasksCb" onclick="toggleSelectAllPage(this.checked)" title="Select current page" /></th>
                   <th>Table Subscription (Source &rarr; Target)</th>
                   <th>Phase &amp; Sink</th>
                   <th>Checkpoint</th>
@@ -1346,8 +1502,11 @@
     let allTasks = [];
     let latestTopology = null;
     let cachedConfig = null;
-    let selectedActorId = 'table-cdc-sharding';
+    let selectedActorId = 'capture-domain-primary';
     let tracedTaskId = '';
+    let selectedTaskIds = new Set();
+    let currentFilteredTasks = [];
+    let currentPageTaskIds = [];
     let currentView = 'overview';
     let currentPhase = 'ACTIVE';
     let currentPage = 1;
@@ -1405,7 +1564,10 @@
     }
 
     function openActorInTopology(actorId) {
+      tracedTaskId = '';
       selectedActorId = actorId;
+      const sel = document.getElementById('topoTableSelect');
+      if (sel) sel.value = '';
       switchView('topology');
     }
 
@@ -1819,134 +1981,528 @@
     }
 
     /* =========================================================================
-       Interactive Pekko Actor Topology Renderer & Inspector
+       Option 3 Two-Layer Pekko Topology Renderer & Inspector
+       - Layer 1 (tracedTaskId === ''): Physical Capture/Worker Pods + Artery Bus + Cold Pool
+       - Layer 2 (tracedTaskId !== ''): Single-Table D -> L -> T -> J -> ACK -> D Closed-Loop SVG
        ========================================================================= */
     function populateTopoTableSelect(topo) {
       const sel = document.getElementById('topoTableSelect');
       const placements = topo.tablePlacements || [];
-      const currentVal = sel.value;
-      const opts = ['<option value="">Cluster-Wide Actor System (All Tables)</option>']
+      const opts = ['<option value="">Layer 1: Cluster Pods &amp; Sharding (All)</option>']
         .concat(placements.map(p =>
-          `<option value="${escapeHtml(p.taskId)}">${escapeHtml(p.table)} → ${escapeHtml(p.targetTable)} (Shard #${p.shardId} · ${p.phase})</option>`
+          `<option value="${escapeHtml(p.taskId)}">Layer 2: ${escapeHtml(p.table)} → ${escapeHtml(p.targetTable)} (Shard #${p.shardId} · ${p.phase})</option>`
         ));
       sel.innerHTML = opts.join('');
-      if (placements.some(p => p.taskId === currentVal)) sel.value = currentVal;
+      if (tracedTaskId && placements.some(p => p.taskId === tracedTaskId)) {
+        sel.value = tracedTaskId;
+      } else {
+        tracedTaskId = '';
+        sel.value = '';
+      }
     }
 
     function onTopoTableChange() {
       tracedTaskId = document.getElementById('topoTableSelect').value || '';
+      if (tracedTaskId) {
+        selectedActorId = 'l2-table-actor';
+      } else if (selectedActorId.startsWith('l2-')) {
+        selectedActorId = 'capture-domain-primary';
+      }
+      if (latestTopology) renderTopologyGraph(latestTopology);
+    }
+
+    function drillIntoTable(taskId) {
+      tracedTaskId = taskId || '';
+      selectedActorId = 'l2-table-actor';
+      const sel = document.getElementById('topoTableSelect');
+      if (sel) sel.value = tracedTaskId;
+      switchView('topology');
+      if (latestTopology) renderTopologyGraph(latestTopology);
+    }
+
+    function exitTableDrillDown() {
+      tracedTaskId = '';
+      selectedActorId = 'capture-domain-primary';
+      const sel = document.getElementById('topoTableSelect');
+      if (sel) sel.value = '';
       if (latestTopology) renderTopologyGraph(latestTopology);
     }
 
     function renderTopologyGraph(topo) {
-      const svg = document.getElementById('actorDagSvg');
-      if (!svg || !topo || !Array.isArray(topo.actors)) return;
-      const isDark = document.documentElement.getAttribute('data-theme') === 'dark';
+      const container = document.getElementById('topoCanvasContainer');
+      if (!container || !topo) return;
 
+      const traced = tracedTaskId
+        ? (topo.tablePlacements || []).find(p => p.taskId === tracedTaskId)
+        : null;
+
+      const backBtn = document.getElementById('topoBackBtn');
+      const titleEl = document.getElementById('topoHeaderTitle');
+      const badgeEl = document.getElementById('topoLayerBadge');
+      const descEl  = document.getElementById('topoHeaderDesc');
+
+      if (traced) {
+        if (backBtn) backBtn.style.display = 'inline-flex';
+        if (titleEl) titleEl.textContent = `Layer 2 · Closed-Loop Pipeline: ${traced.table} → ${traced.targetTable}`;
+        if (badgeEl) {
+          badgeEl.className = 'badge badge-emerald';
+          badgeEl.textContent = `Shard #${traced.shardId} · ${traced.phase}`;
+        }
+        if (descEl) {
+          descEl.textContent = 'Cylinders = Durable Storage Domains (Source, D, L, T, J) · Cards = Pekko Actors · Bottom Arc = T → J → ACK(L) → Release(D) Watermark Loop';
+        }
+        renderLayer2TableClosedLoop(container, topo, traced);
+      } else {
+        if (backBtn) backBtn.style.display = 'none';
+        if (titleEl) titleEl.textContent = 'Layer 1 · Pekko Cluster Pods & Live Actor Residency';
+        if (badgeEl) {
+          badgeEl.className = 'badge badge-sky';
+          badgeEl.textContent = 'Cluster Physical View';
+        }
+        if (descEl) {
+          descEl.textContent = 'Capture & Worker JVM containers, ShardRegions, ClusterSingleton, Receptionist & Cold Passivated Pool — click any TableActor to drill into Layer 2';
+        }
+        renderLayer1ClusterPods(container, topo);
+      }
+    }
+
+    function renderLayer1ClusterPods(container, topo) {
+      const pods = topo.clusterPods || { captures: [], workers: [] };
+      const capPods = Array.isArray(pods.captures) ? pods.captures : [];
+      const wrkPods = Array.isArray(pods.workers) ? pods.workers : [];
+      const cold = topo.coldCatalog || { totalColdCount: 0, streamingPassivatedCount: 0, pausedColdCount: 0, queuedColdCount: 0, passivateIdleAfter: '30m' };
+      const actorsById = {};
+      (topo.actors || []).forEach(a => { actorsById[a.id] = a; });
+
+      const pushEdge = (topo.edges || []).find(e => e.protocol.includes('PushCompressedBatch')) || { volume: 0 };
+      const pollEdge = (topo.edges || []).find(e => e.protocol.includes('poll')) || { volume: 0 };
+      const sharedLog = (topo.actors || []).find(a => a.id.startsWith('shared-log-')) || {
+        id: 'shared-log-primary', name: 'SharedLog L (primary)', metrics: { usedBytes: 0, maxBytes: 134217728 }
+      };
+
+      const capPodsHtml = capPods.length === 0
+        ? '<div class="pod-box"><span style="color:var(--text-muted);font-size:12px;">No Capture pods reporting</span></div>'
+        : capPods.map(pod => {
+            const heapPct = pod.heapMaxBytes > 0 ? Math.min(100, Math.round((pod.heapUsedBytes * 100) / pod.heapMaxBytes)) : 0;
+            const domHtml = (pod.captureDomains || []).map(d => {
+              const isOwner = d.mode === 'ACTIVE_OWNER';
+              const actorId = `capture-domain-${d.captureId}`;
+              const selCls = selectedActorId === actorId && isOwner ? 'selected' : '';
+              return `<div class="actor-slot ${isOwner ? '' : 'standby'} ${selCls}" onclick="selectTopoActor('${escapeHtml(actorId)}')">
+                <div class="actor-slot-top">
+                  <span style="color:${isOwner ? '#8b5cf6' : 'var(--text-muted)'};">Shard #${d.shardId} &middot; ${isOwner ? 'ACTIVE OWNER' : 'WARM STANDBY'}</span>
+                  <span>${isOwner ? `epoch ${d.ownerEpoch}` : 'lease-ready'}</span>
+                </div>
+                <div class="actor-slot-title">CaptureDomainActor[${escapeHtml(d.captureId)}]</div>
+                <div class="actor-slot-sub">${isOwner ? `seq ${Number(d.nextSeq || 0).toLocaleString()} · ack ${Number(d.ackCheckpointSeq || 0).toLocaleString()}` : 'Takes over automatically on failover'}</div>
+              </div>`;
+            }).join('');
+
+            return `<div class="pod-box ${pod.isActiveCapture ? 'capture-active' : ''}">
+              <div class="pod-hdr">
+                <span class="pod-name" title="${escapeHtml(pod.address)}">${escapeHtml(shortNodeName(pod.nodeId))}</span>
+                <span class="badge ${pod.isActiveCapture ? 'badge-violet' : 'badge-slate'}">${pod.isActiveCapture ? 'Active' : 'Standby'}</span>
+              </div>
+              <div class="pod-meta">
+                <span>Heap ${formatBytes(pod.heapUsedBytes)} (${heapPct}%)</span>
+                <span>${pod.cpuCores} vCPU &middot; ${pod.liveThreads} thr</span>
+              </div>
+              ${domHtml}
+              <div style="font-size:10.5px;font-family:var(--font-mono);color:var(--text-muted);padding-top:2px;">
+                HTTP Control &amp; UI (:8080) &middot; Artery (:2551)
+              </div>
+            </div>`;
+          }).join('');
+
+      const wrkPodsHtml = wrkPods.length === 0
+        ? '<div class="pod-box"><span style="color:var(--text-muted);font-size:12px;">No Worker pods reporting</span></div>'
+        : wrkPods.map(pod => {
+            const heapPct = pod.heapMaxBytes > 0 ? Math.min(100, Math.round((pod.heapUsedBytes * 100) / pod.heapMaxBytes)) : 0;
+            const singletonHtml = pod.isSingletonHost
+              ? `<div class="actor-slot ${selectedActorId === 'sharded-task-activator' ? 'selected' : ''}" onclick="selectTopoActor('sharded-task-activator')">
+                  <div class="actor-slot-top">
+                    <span style="color:#0284c7;">ClusterSingleton (Oldest Worker)</span>
+                    <span>30s sweep</span>
+                  </div>
+                  <div class="actor-slot-title">ShardedTaskActivator</div>
+                  <div class="actor-slot-sub">Routes active catalog tasks to TableCdcSharding</div>
+                </div>`
+              : '';
+
+            const chunkHtml = `<div class="actor-slot ${selectedActorId === 'snapshot-chunk-worker' ? 'selected' : ''}" onclick="selectTopoActor('snapshot-chunk-worker')">
+              <div class="actor-slot-top">
+                <span style="color:#0ea5e9;">Receptionist ServiceKey</span>
+                <span>REGISTERED</span>
+              </div>
+              <div class="actor-slot-title">SnapshotChunkWorker</div>
+              <div class="actor-slot-sub">${Number(pod.snapshotRowsTotal || 0).toLocaleString()} snapshot rows scanned</div>
+            </div>`;
+
+            const hotActors = Array.isArray(pod.hotTableActors) ? pod.hotTableActors : [];
+            const hotListHtml = hotActors.length === 0
+              ? `<div class="actor-slot standby" onclick="selectTopoActor('table-cdc-sharding')">
+                  <div class="actor-slot-top">
+                    <span>ShardRegion: pekko-cdc-table</span>
+                    <span>${pod.hostedShards || 0} shards</span>
+                  </div>
+                  <div class="actor-slot-sub">0 materialized TableActors in heap (idle passivated)</div>
+                </div>`
+              : hotActors.slice(0, 8).map(ha => `
+                  <div class="actor-slot" style="border-color:var(--emerald-bd);background:var(--emerald-bg);" onclick="drillIntoTable('${escapeHtml(ha.taskId)}')">
+                    <div class="actor-slot-top">
+                      <span style="color:var(--emerald-fg);">Shard #${ha.shardId} &middot; HOT IN HEAP</span>
+                      <span style="color:var(--brand-text);">Drill Down &rarr;</span>
+                    </div>
+                    <div class="actor-slot-title">TableActor[${escapeHtml(ha.table)}] &rarr; Journal</div>
+                    <div class="actor-slot-sub">${escapeHtml(ha.phase)} &middot; lag ${Number(ha.seqLag || 0).toLocaleString()} seq</div>
+                  </div>
+                `).join('') + (hotActors.length > 8 ? `<div style="font-size:11px;color:var(--text-muted);text-align:center;">+${hotActors.length - 8} more hot actors on pod</div>` : '');
+
+            return `<div class="pod-box worker-active">
+              <div class="pod-hdr">
+                <span class="pod-name" title="${escapeHtml(pod.address)}">${escapeHtml(shortNodeName(pod.nodeId))}</span>
+                <span class="badge badge-sky">${pod.hostedShards || 0} Shards &middot; ${pod.activeEntities} Hot</span>
+              </div>
+              <div class="pod-meta">
+                <span>Heap ${formatBytes(pod.heapUsedBytes)} (${heapPct}%)</span>
+                <span>${Number(pod.rowsAppliedTotal || 0).toLocaleString()} applied</span>
+              </div>
+              ${singletonHtml}
+              ${chunkHtml}
+              ${hotListHtml}
+            </div>`;
+          }).join('');
+
+      const coldPlacements = (topo.tablePlacements || []).filter(p => p.residency === 'COLD_PASSIVATED');
+      const coldChipsHtml = coldPlacements.slice(0, 10).map(p => {
+        const dotColor = p.phase === 'STREAMING' ? '#10b981' : p.phase === 'PAUSED' ? '#f43f5e' : '#f59e0b';
+        return `<span class="cold-chip" onclick="drillIntoTable('${escapeHtml(p.taskId)}')" title="Click to drill into Layer 2 closed-loop graph">
+          <span style="width:6px;height:6px;border-radius:50%;background:${dotColor};"></span>
+          <span>#${p.shardId} ${escapeHtml(p.table)}</span>
+          <span style="opacity:0.65;">(${escapeHtml(p.phase)})</span>
+        </span>`;
+      }).join('') + (coldPlacements.length > 10 ? `<span style="font-size:11px;color:var(--text-muted);align-self:center;">+${coldPlacements.length - 10} more below</span>` : '');
+
+      const logUsed = (sharedLog.metrics && sharedLog.metrics.usedBytes) || 0;
+      const logMax  = (sharedLog.metrics && sharedLog.metrics.maxBytes) || 134217728;
+
+      container.innerHTML = `
+        <div class="l1-cluster-grid">
+          <div class="pod-col">
+            <div class="pod-col-hdr">
+              <span>role=capture (${capPods.length} Pods)</span>
+              <span>Binlog &amp; Control</span>
+            </div>
+            ${capPodsHtml}
+          </div>
+
+          <div class="artery-bus">
+            <div class="pod-col-hdr" style="justify-content:center;"><span>Artery &amp; Log Bus</span></div>
+            <div class="wire-card" onclick="selectTopoActor('table-cdc-sharding')" style="cursor:pointer;">
+              <span style="font-weight:700;color:var(--emerald-fg);">Artery Fast-Path</span>
+              <span class="wire-arrow">&mdash;&mdash; PushCompressedBatch &rarr;</span>
+              <span style="color:var(--text-muted);">${Number(pushEdge.volume || 0).toLocaleString()} batches</span>
+            </div>
+
+            <div class="wire-card" onclick="selectTopoActor('sharded-task-activator')" style="cursor:pointer;">
+              <span style="font-weight:700;color:var(--violet-fg);">Sharding Control</span>
+              <span class="wire-arrow">&mdash; Wake / Pause / Stop &rarr;</span>
+              <span style="color:var(--text-muted);">EntityRef (:2551)</span>
+            </div>
+
+            <div class="wire-card storage-cyl ${selectedActorId === sharedLog.id ? 'selected' : ''}" onclick="selectTopoActor('${escapeHtml(sharedLog.id)}')">
+              <span style="font-size:9.5px;font-weight:700;color:#0284c7;text-transform:uppercase;">Range-Partitioned DB</span>
+              <strong style="font-size:11.5px;color:var(--text-main);">SharedLog L</strong>
+              <span style="color:var(--text-secondary);">${formatBytes(logUsed)} / ${formatBytes(logMax)}</span>
+              <span style="color:var(--text-muted);font-size:10px;">append &rarr; poll (${Number(pollEdge.volume || 0)}) &larr; ACK</span>
+            </div>
+          </div>
+
+          <div class="pod-col">
+            <div class="pod-col-hdr">
+              <span>role=worker (${wrkPods.length} Pods)</span>
+              <span>Sharded TableActors</span>
+            </div>
+            ${wrkPodsHtml}
+          </div>
+        </div>
+
+        <div class="cold-pool-box">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+            <div style="display:flex;align-items:center;gap:8px;">
+              <span class="badge badge-slate">0 B JVM Heap</span>
+              <strong style="font-size:12px;">Passivated &amp; Unmaterialized Subscriptions (${cold.totalColdCount})</strong>
+            </div>
+            <span class="mono" style="font-size:11px;color:var(--text-muted);">
+              ${cold.streamingPassivatedCount} passivated streaming &middot; ${cold.pausedColdCount} paused &middot; ${cold.queuedColdCount} queued &middot; idle-ttl=${escapeHtml(cold.passivateIdleAfter || '30m')}
+            </span>
+          </div>
+          ${coldChipsHtml ? `<div class="cold-chip-wrap">${coldChipsHtml}</div>` : '<span style="font-size:11.5px;color:var(--text-muted);">All active subscriptions are currently hot in Worker JVM heap.</span>'}
+        </div>
+      `;
+
+      const selectedActor = actorsById[selectedActorId] || actorsById['capture-domain-primary'] || (topo.actors || [])[0];
+      if (selectedActor) renderActorInspector(selectedActor, topo.edges || []);
+    }
+
+    function renderLayer2TableClosedLoop(container, topo, p) {
+      const isDark = document.documentElement.getAttribute('data-theme') === 'dark';
       const cardFill = isDark ? '#111827' : '#ffffff';
+      const cylBody  = isDark ? '#1e293b' : '#f8fafc';
+      const cylCap   = isDark ? '#0f172a' : '#e2e8f0';
       const cardStroke = isDark ? '#334155' : '#cbd5e1';
       const textPrimary = isDark ? '#f1f5f9' : '#0f172a';
       const textMuted = isDark ? '#94a3b8' : '#64748b';
       const edgeIdle = isDark ? '#475569' : '#94a3b8';
 
-      const traced = (topo.tablePlacements || []).find(p => p.taskId === tracedTaskId);
-      const actorsById = {};
-      topo.actors.forEach(a => { actorsById[a.id] = a; });
+      const isHot = p.residency === 'HOT_IN_HEAP';
+      const phase = (p.phase || 'UNKNOWN').toUpperCase();
+      const isScan = phase === 'SCANNING' || phase === 'ACTIVATING';
+      const isReplay = phase === 'REPLAYING';
+      const isStream = phase === 'STREAMING';
+      const isPaused = phase === 'PAUSED';
+      const isQueued = phase === 'QUEUED';
 
-      const capActor = topo.actors.find(a => a.id.startsWith('capture-domain-')) || topo.actors[0];
-      const logActor = topo.actors.find(a => a.id.startsWith('shared-log-')) || topo.actors[1];
+      const shortText = (s, max) => {
+        const str = String(s == null ? '' : s);
+        return str.length > max ? str.slice(0, max - 1) + '…' : str;
+      };
 
-      // Coordinates in 820x380 viewBox (3 logical columns: Left Sources, Center TableActor/ShardRegion, Right Child/Sink Actors)
-      const layout = [
-        { actor: capActor, x: 24,  y: 36,  w: 215, h: 82, accent: '#8b5cf6' },
-        { actor: logActor, x: 24,  y: 152, w: 215, h: 82, accent: '#0284c7' },
-        { actor: actorsById['sharded-task-activator'], x: 24, y: 268, w: 215, h: 78, accent: '#64748b' },
-        {
-          actor: traced ? {
-            id: 'table-cdc-sharding',
-            name: `TableActor[${traced.table}]`,
-            actorType: `Shard #${traced.shardId} (${traced.residency})`,
-            role: 'worker',
-            state: traced.phase,
-            hostNode: traced.workerNode || 'Passivated in DB (0 Heap)',
-            standbyNodes: [],
-            actorPath: traced.actorPath,
-            shardId: traced.shardId,
-            metrics: {
-              table: `${traced.table} -> ${traced.targetTable}`,
-              shardId: traced.shardId,
-              residency: traced.residency,
-              consumerAckSeq: traced.consumerAckSeq,
-              captureHeadSeq: traced.captureHeadSeq,
-              seqLag: traced.seqLag,
-              journalRevision: traced.journalRevision
-            }
-          } : actorsById['table-cdc-sharding'],
-          x: 304, y: 138, w: 222, h: 104, accent: '#10b981'
+      // Build Layer 2 domain/actor node models for the right-hand inspector
+      const l2Nodes = {
+        'l2-source-db': {
+          id: 'l2-source-db',
+          name: `Source MySQL (${p.table})`,
+          actorType: 'Upstream Database (Cylinder)',
+          state: 'ONLINE',
+          hostNode: p.sourceEndpoint || p.captureId,
+          standbyNodes: [],
+          actorPath: `jdbc:mysql://${p.sourceEndpoint || 'source'}/${p.table}`,
+          metrics: { table: p.table, mode: 'GTID + ROW/FULL Binlog', locklessSnapshot: 'PK Range Chunks' }
         },
-        { actor: actorsById['snapshot-chunk-worker'], x: 588, y: 36,  w: 208, h: 82, accent: '#0ea5e9' },
-        { actor: actorsById['bootstrap-journal'],     x: 588, y: 152, w: 208, h: 82, accent: '#6366f1' },
-        { actor: actorsById['sink-apply-engine'],     x: 588, y: 268, w: 208, h: 82, accent: '#f59e0b' }
-      ].filter(n => n.actor);
-
-      const posMap = {};
-      layout.forEach(item => { posMap[item.actor.id] = item; });
-
-      const edgesHtml = (topo.edges || []).map(e => {
-        const s = posMap[e.from];
-        const t = posMap[e.to];
-        if (!s || !t) return '';
-        let x1 = s.x + s.w, y1 = s.y + s.h / 2;
-        let x2 = t.x,       y2 = t.y + t.h / 2;
-        // Vertical edge from CaptureDomainActor -> SharedLog L
-        if (s.x === t.x) {
-          x1 = s.x + s.w / 2; y1 = s.y + s.h;
-          x2 = t.x + t.w / 2; y2 = t.y;
+        'l2-offset-d': {
+          id: 'l2-offset-d',
+          name: `Offset Store D (${p.captureId})`,
+          actorType: 'Durable Domain D (Cylinder)',
+          state: 'GUARDED',
+          hostNode: p.sharedLogUri || 'control-db',
+          standbyNodes: [],
+          actorPath: `domain://D/${p.captureId}/debezium_offset_backing_store`,
+          metrics: { invariant: 'Never advances past Link_buf', ackSafeSeq: p.consumerAckSeq, captureHeadSeq: p.captureHeadSeq }
+        },
+        'l2-capture-actor': {
+          id: 'l2-capture-actor',
+          name: `CaptureDomainActor[${p.captureId}]`,
+          actorType: `Pekko Sharded Actor (Shard #${p.captureShardId ?? 22})`,
+          state: p.captureReadiness || 'CAPTURE_READY',
+          hostNode: p.captureNode || 'capture-pod',
+          standbyNodes: [],
+          actorPath: `pekko://pekko-cluster-system-prod@${p.captureAddress || 'capture'}/system/sharding/pekko-cdc-capture-domain/${p.captureShardId ?? 22}/${p.captureId}`,
+          metrics: { captureId: p.captureId, captureReadiness: p.captureReadiness, headSeq: p.captureHeadSeq }
+        },
+        'l2-shared-log': {
+          id: 'l2-shared-log',
+          name: `SharedLog L (${p.captureId})`,
+          actorType: 'Durable Domain L (Cylinder)',
+          state: 'READY',
+          hostNode: p.sharedLogUri || 'pekko_capture_log',
+          standbyNodes: [],
+          actorPath: `jdbc:mysql://${p.sharedLogUri || 'pekko_capture_log'}`,
+          metrics: { captureHeadSeq: p.captureHeadSeq, consumerAckSeq: p.consumerAckSeq, seqLag: p.seqLag }
+        },
+        'l2-chunk-worker': {
+          id: 'l2-chunk-worker',
+          name: 'SnapshotChunkWorker Pool',
+          actorType: 'Pekko Receptionist Pool',
+          state: isScan ? 'SCANNING_CHUNKS' : 'STANDBY',
+          hostNode: 'All Worker Pods',
+          standbyNodes: [],
+          actorPath: 'pekko://pekko-cluster-system-prod/system/pekko-cdc-snapshot-chunk-worker',
+          metrics: { role: 'Lockless PK Chunk SELECT', activeInPhase: isScan ? 'YES (SCANNING)' : 'Completed / Idle' }
+        },
+        'l2-table-actor': {
+          id: 'l2-table-actor',
+          name: `TableActor[${p.table}]`,
+          actorType: `Pekko Sharded Actor (Shard #${p.shardId})`,
+          state: `${phase} · ${isHot ? 'HOT_IN_HEAP' : 'COLD_0_HEAP'}`,
+          hostNode: p.workerNode || 'Passivated in DB (0 B Heap)',
+          standbyNodes: [],
+          actorPath: p.actorPath,
+          metrics: {
+            generation: p.generation,
+            residency: p.residency,
+            journalRevision: p.journalRevision,
+            retryCount: p.retryCount || 0,
+            seqLag: p.seqLag,
+            diagnostic: p.failureDetail || p.failureCode || 'Healthy'
+          }
+        },
+        'l2-journal-j': {
+          id: 'l2-journal-j',
+          name: `BootstrapJournal J`,
+          actorType: 'Durable Domain J (Cylinder)',
+          state: `Rev ${p.journalRevision}`,
+          hostNode: p.journalPersistenceId,
+          standbyNodes: [],
+          actorPath: `persistence://${p.journalPersistenceId}`,
+          metrics: { persistenceId: p.journalPersistenceId, journalRevision: p.journalRevision, initCompleted: String(!!p.hasInitEvidence) }
+        },
+        'l2-target-t': {
+          id: 'l2-target-t',
+          name: `Target Sink T (${p.targetTable})`,
+          actorType: 'Durable Domain T (Cylinder)',
+          state: 'IDEMPOTENT',
+          hostNode: p.targetEndpoint || 'default (mysql)',
+          standbyNodes: [],
+          actorPath: `sink://${p.targetEndpoint || 'default'}/${p.targetTable}#pekko_sync_cdc_group_ledger`,
+          metrics: { targetTable: p.targetTable, sinkEndpoint: p.targetEndpoint || 'default', dedupLedger: 'pekko_sync_cdc_group_ledger' }
         }
-        const activeEdge = e.from === selectedActorId || e.to === selectedActorId;
-        const stroke = activeEdge ? '#0284c7' : edgeIdle;
-        const width = activeEdge ? '2.2' : '1.5';
-        const dash = e.transport.includes('Artery') ? '' : (e.transport.includes('Fallback') ? 'stroke-dasharray="4 3"' : '');
-        const d = s.x === t.x
-          ? `M ${x1} ${y1} L ${x2} ${y2 - 5}`
-          : `M ${x1} ${y1} C ${(x1 + x2) / 2} ${y1}, ${(x1 + x2) / 2} ${y2}, ${x2 - 5} ${y2}`;
-        const mx = (x1 + x2) / 2;
-        const my = (y1 + y2) / 2 - 5;
-        const shortProto = e.protocol.split('.').pop();
-        return `<g>
-          <path d="${d}" fill="none" stroke="${stroke}" stroke-width="${width}" ${dash} marker-end="url(#arrowHead)" />
-          <text x="${mx}" y="${my}" text-anchor="middle" fill="${activeEdge ? '#0284c7' : textMuted}" font-size="9.5" font-family="ui-monospace, monospace" font-weight="600">${escapeHtml(shortProto)}</text>
-        </g>`;
-      }).join('');
+      };
 
-      const nodesHtml = layout.map(item => {
-        const a = item.actor;
-        const isSel = a.id === selectedActorId;
-        const hostShort = shortNodeName(a.hostNode || '');
-        const dispName = a.name.length > 26 ? a.name.slice(0, 25) + '…' : a.name;
-        const stateHost = `${hostShort} · ${a.state}`;
-        const dispSub = stateHost.length > 31 ? stateHost.slice(0, 30) + '…' : stateHost;
-        return `<g class="actor-svg-node ${isSel ? 'selected' : ''}" onclick="selectTopoActor('${escapeHtml(a.id)}')">
-          <rect class="node-card" x="${item.x}" y="${item.y}" width="${item.w}" height="${item.h}" rx="9" fill="${cardFill}" stroke="${cardStroke}" stroke-width="1.4" />
-          <rect x="${item.x}" y="${item.y}" width="5" height="${item.h}" rx="2.5" fill="${item.accent}" />
-          <text x="${item.x + 14}" y="${item.y + 21}" fill="${item.accent}" font-size="9.5" font-family="ui-monospace, monospace" font-weight="700">${escapeHtml(a.actorType)}</text>
-          <text x="${item.x + 14}" y="${item.y + 41}" fill="${textPrimary}" font-size="12" font-weight="700">${escapeHtml(dispName)}</text>
-          <text x="${item.x + 14}" y="${item.y + 60}" fill="${textMuted}" font-size="10.5" font-family="ui-monospace, monospace">${escapeHtml(dispSub)}</text>
-        </g>`;
-      }).join('');
+      const l2Edges = [
+        { from: 'l2-source-db',     to: 'l2-capture-actor', protocol: 'Debezium Binlog Stream',       transport: 'GTID + ROW/FULL',            volume: p.captureHeadSeq || 0, unit: 'seq' },
+        { from: 'l2-capture-actor', to: 'l2-shared-log',    protocol: 'append (Z1 + Link_buf)',       transport: 'Fenced JDBC',                volume: p.captureHeadSeq || 0, unit: 'seq' },
+        { from: 'l2-capture-actor', to: 'l2-table-actor',   protocol: 'PushCompressedBatch',          transport: 'Artery TCP Fast-Path',       volume: p.seqLag || 0,         unit: 'lag' },
+        { from: 'l2-shared-log',    to: 'l2-table-actor',   protocol: 'CapturedLogReader.poll',       transport: '(B, F] Replay & Gap Pull',   volume: p.seqLag || 0,         unit: 'lag' },
+        { from: 'l2-table-actor',   to: 'l2-chunk-worker',  protocol: 'ExecuteChunk (PK Window)',     transport: 'Pekko Receptionist',         volume: p.journalRevision || 0,unit: 'rev' },
+        { from: 'l2-table-actor',   to: 'l2-target-t',      protocol: '① Commit DML + Group Ledger',  transport: 'Atomic Target Tx (T)',       volume: p.consumerAckSeq || 0, unit: 'ack' },
+        { from: 'l2-table-actor',   to: 'l2-journal-j',     protocol: '② Persist Progress Watermark', transport: 'Coalesced EventSourced (J)', volume: p.journalRevision || 0,unit: 'rev' },
+        { from: 'l2-journal-j',     to: 'l2-shared-log',    protocol: '③ Advance Consumer ACK',       transport: 'Watermark Floor (L)',        volume: p.consumerAckSeq || 0, unit: 'ack' },
+        { from: 'l2-shared-log',    to: 'l2-offset-d',      protocol: '④ Drop Partition & Release D', transport: 'O(1) GC + Prefix Barrier',   volume: p.consumerAckSeq || 0, unit: 'ack' }
+      ];
 
-      svg.innerHTML = `
-        <defs>
-          <marker id="arrowHead" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-            <path d="M 0 1 L 10 5 L 0 9 z" fill="${edgeIdle}" />
-          </marker>
-        </defs>
-        ${edgesHtml}
-        ${nodesHtml}
+      function drawCylinder(id, x, y, w, h, accent, badge, title, sub) {
+        const sel = selectedActorId === id ? 'selected' : '';
+        const rx = w / 2;
+        const ry = 10;
+        const bodyTop = y + ry;
+        const bodyBot = y + h - ry;
+        return `<g class="actor-svg-node ${sel}" onclick="selectTopoActor('${id}')">
+          <path class="node-card" d="M ${x} ${bodyTop} L ${x} ${bodyBot} A ${rx} ${ry} 0 0 0 ${x + w} ${bodyBot} L ${x + w} ${bodyTop} Z" fill="${cylBody}" stroke="${accent}" stroke-width="1.6" />
+          <ellipse cx="${x + rx}" cy="${bodyTop}" rx="${rx}" ry="${ry}" fill="${cylCap}" stroke="${accent}" stroke-width="1.6" />
+          <text x="${x + 12}" y="${y + 34}" fill="${accent}" font-size="9.5" font-family="ui-monospace, monospace" font-weight="700">${escapeHtml(shortText(badge, 24))}</text>
+          <text x="${x + 12}" y="${y + 53}" fill="${textPrimary}" font-size="11.5" font-weight="700">${escapeHtml(shortText(title, 23))}</text>
+          <text x="${x + 12}" y="${y + 70}" fill="${textMuted}" font-size="10" font-family="ui-monospace, monospace">${escapeHtml(shortText(sub, 25))}</text>
+        </g>`;
+      }
+
+      function drawActor(id, x, y, w, h, accent, badge, title, sub, dashed) {
+        const sel = selectedActorId === id ? 'selected' : '';
+        const dashAttr = dashed ? 'stroke-dasharray="5 3"' : '';
+        return `<g class="actor-svg-node ${sel}" onclick="selectTopoActor('${id}')">
+          <rect class="node-card" x="${x}" y="${y}" width="${w}" height="${h}" rx="9" fill="${cardFill}" stroke="${dashed ? accent : cardStroke}" stroke-width="1.6" ${dashAttr} />
+          <rect x="${x}" y="${y}" width="5" height="${h}" rx="2.5" fill="${accent}" />
+          <text x="${x + 13}" y="${y + 21}" fill="${accent}" font-size="9.5" font-family="ui-monospace, monospace" font-weight="700">${escapeHtml(shortText(badge, 27))}</text>
+          <text x="${x + 13}" y="${y + 41}" fill="${textPrimary}" font-size="12" font-weight="700">${escapeHtml(shortText(title, 25))}</text>
+          <text x="${x + 13}" y="${y + 60}" fill="${textMuted}" font-size="10" font-family="ui-monospace, monospace">${escapeHtml(shortText(sub, 28))}</text>
+        </g>`;
+      }
+
+      const tableAccent = isPaused ? '#f43f5e' : isStream ? '#10b981' : isScan || isReplay ? '#0284c7' : '#f59e0b';
+      const streamColor = isStream ? '#10b981' : edgeIdle;
+      const scanColor   = isScan   ? '#0284c7' : edgeIdle;
+      const pollColor   = (isReplay || isStream) ? '#0ea5e9' : edgeIdle;
+      const ackColor    = isStream ? '#8b5cf6' : edgeIdle;
+
+      const canResume = phase === 'PAUSED';
+      const canPause  = phase !== 'PAUSED' && phase !== 'CANCELED';
+
+      container.innerHTML = `
+        <div class="l2-banner">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            ${phaseBadgeHtml(phase)}
+            <span class="badge ${isHot ? 'badge-emerald' : 'badge-slate'}">${isHot ? `Hot @ ${shortNodeName(p.workerNode)}` : 'Cold Passivated (0 B Heap)'}</span>
+            <span class="mono" style="font-size:11.5px;color:var(--text-secondary);">
+              gen <strong>${escapeHtml(p.generation)}</strong> &middot; ackSeq <strong>${Number(p.consumerAckSeq || 0).toLocaleString()}</strong> / headSeq <strong>${Number(p.captureHeadSeq || 0).toLocaleString()}</strong> (lag ${Number(p.seqLag || 0).toLocaleString()})
+            </span>
+          </div>
+          <div style="display:flex;gap:6px;">
+            ${canResume ? `<button class="btn btn-sm btn-ok" onclick="taskAction('${escapeHtml(p.taskId)}','resume')">Resume</button>` : ''}
+            ${canPause ? `<button class="btn btn-sm btn-warn" onclick="taskAction('${escapeHtml(p.taskId)}','pause')">Pause</button>` : ''}
+            <button class="btn btn-sm" onclick="taskAction('${escapeHtml(p.taskId)}','resync')">Resync</button>
+            <button class="btn btn-sm" onclick="inspectTask('${escapeHtml(p.taskId)}')">Full JSON</button>
+          </div>
+        </div>
+
+        ${(p.failureDetail || p.failureCode) ? `
+          <div style="padding:8px 12px;border-radius:7px;background:var(--rose-bg);border:1px solid var(--rose-bd);color:var(--rose-fg);font-family:var(--font-mono);font-size:11.5px;">
+            <strong>Paused Diagnostic [${escapeHtml(p.failureCode || 'ERROR')}]:</strong> ${escapeHtml(p.failureDetail || p.failureCode)}
+          </div>
+        ` : ''}
+
+        <svg width="100%" height="410" viewBox="0 0 920 410" style="display:block;max-width:100%;height:auto;">
+          <defs>
+            <marker id="arrIdle" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="${edgeIdle}" />
+            </marker>
+            <marker id="arrGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#10b981" />
+            </marker>
+            <marker id="arrSky" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#0284c7" />
+            </marker>
+            <marker id="arrViolet" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#8b5cf6" />
+            </marker>
+          </defs>
+
+          <!-- 1. Forward Incremental & Snapshot Edges -->
+          <!-- Source -> CaptureDomainActor -->
+          <path d="M 196 66 L 236 66" fill="none" stroke="${streamColor}" stroke-width="${isStream ? 2.2 : 1.5}" marker-end="url(#${isStream ? 'arrGreen' : 'arrIdle'})" />
+          <text x="216" y="58" text-anchor="middle" fill="${textMuted}" font-size="9" font-family="ui-monospace, monospace">Binlog</text>
+
+          <!-- CaptureDomainActor -> SharedLog L -->
+          <path d="M 337 110 L 337 154" fill="none" stroke="#0284c7" stroke-width="1.8" marker-end="url(#arrSky)" />
+          <text x="386" y="136" text-anchor="middle" fill="${textMuted}" font-size="9" font-family="ui-monospace, monospace">append Z1+Link</text>
+
+          <!-- CaptureDomainActor -> TableActor (Artery Fast-Path) -->
+          <path d="M 434 72 C 458 72, 456 172, 478 172" fill="none" stroke="${streamColor}" stroke-width="${isStream ? 2.4 : 1.5}" marker-end="url(#${isStream ? 'arrGreen' : 'arrIdle'})" />
+          <text x="456" y="114" text-anchor="middle" fill="${isStream ? '#10b981' : textMuted}" font-size="9" font-family="ui-monospace, monospace" font-weight="700">Artery Push</text>
+
+          <!-- SharedLog L -> TableActor (Poll (B,F] & Gap Fallback) -->
+          <path d="M 434 200 L 478 200" fill="none" stroke="${pollColor}" stroke-width="${isReplay ? 2.4 : 1.5}" stroke-dasharray="4 3" marker-end="url(#${isReplay ? 'arrSky' : 'arrIdle'})" />
+          <text x="456" y="193" text-anchor="middle" fill="${isReplay ? '#0284c7' : textMuted}" font-size="9" font-family="ui-monospace, monospace">poll (B,F]</text>
+
+          <!-- TableActor <-> SnapshotChunkWorker -> Source MySQL -->
+          <path d="M 583 144 L 583 106" fill="none" stroke="${scanColor}" stroke-width="${isScan ? 2.3 : 1.4}" stroke-dasharray="${isScan ? '' : '3 3'}" marker-end="url(#${isScan ? 'arrSky' : 'arrIdle'})" />
+          <text x="632" y="129" text-anchor="middle" fill="${isScan ? '#0284c7' : textMuted}" font-size="9" font-family="ui-monospace, monospace">ExecuteChunk</text>
+          <path d="M 482 48 C 360 4, 210 4, 118 22" fill="none" stroke="${scanColor}" stroke-width="${isScan ? 2.1 : 1.3}" stroke-dasharray="4 3" marker-end="url(#${isScan ? 'arrSky' : 'arrIdle'})" />
+          <text x="315" y="14" text-anchor="middle" fill="${isScan ? '#0284c7' : textMuted}" font-size="9" font-family="ui-monospace, monospace">Lockless PK Range SELECT</text>
+
+          <!-- 2. Four-Step Atomic Commit & Reverse Watermark Closed Loop -->
+          <!-- Step 1: TableActor -> Target Sink T -->
+          <path d="M 684 196 L 726 196" fill="none" stroke="${streamColor}" stroke-width="${isStream ? 2.4 : 1.6}" marker-end="url(#${isStream ? 'arrGreen' : 'arrIdle'})" />
+          <text x="705" y="187" text-anchor="middle" fill="${isStream ? '#10b981' : textMuted}" font-size="9.5" font-family="ui-monospace, monospace" font-weight="700">① Commit</text>
+
+          <!-- Step 2: TableActor -> Journal DB J -->
+          <path d="M 583 246 L 583 292" fill="none" stroke="${ackColor}" stroke-width="${isStream ? 2.1 : 1.5}" marker-end="url(#${isStream ? 'arrViolet' : 'arrIdle'})" />
+          <text x="628" y="273" text-anchor="middle" fill="${isStream ? '#8b5cf6' : textMuted}" font-size="9.5" font-family="ui-monospace, monospace" font-weight="700">② Persist J</text>
+
+          <!-- Step 3: Journal DB J -> SharedLog L (Consumer ACK) -->
+          <path d="M 482 340 C 405 340, 355 292, 342 252" fill="none" stroke="${ackColor}" stroke-width="${isStream ? 2.0 : 1.5}" stroke-dasharray="5 3" marker-end="url(#${isStream ? 'arrViolet' : 'arrIdle'})" />
+          <text x="406" y="328" text-anchor="middle" fill="${isStream ? '#8b5cf6' : textMuted}" font-size="9.5" font-family="ui-monospace, monospace" font-weight="700">③ Consumer ACK</text>
+
+          <!-- Step 4: SharedLog L -> Offset Store D (Prefix Release) -->
+          <path d="M 240 218 C 212 240, 212 315, 198 334" fill="none" stroke="${ackColor}" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#${isStream ? 'arrViolet' : 'arrIdle'})" />
+          <text x="255" y="368" text-anchor="middle" fill="${textMuted}" font-size="9.5" font-family="ui-monospace, monospace" font-weight="700">④ GC L &amp; Release D</text>
+
+          <!-- 3. Storage Cylinders (Source, D, L, J, T) & Pekko Actor Cards -->
+          ${drawCylinder('l2-source-db', 18, 24, 178, 86, '#0284c7', 'SOURCE DB', p.table, p.sourceEndpoint || 'MySQL GTID')}
+          ${drawCylinder('l2-offset-d',  18, 296, 178, 86, '#8b5cf6', 'DOMAIN D (OFFSET)', 'Debezium Offset', 'Link_buf Guarded')}
+
+          ${drawActor('l2-capture-actor', 240, 24, 194, 84, '#8b5cf6', `Shard #${p.captureShardId ?? 22} · Capture`, `CaptureDomain[${p.captureId}]`, `${shortNodeName(p.captureNode || 'capture')} · ${p.captureReadiness}`, false)}
+          ${drawCylinder('l2-shared-log', 240, 158, 194, 88, '#0284c7', 'DOMAIN L (LOG)', `SharedLog (${p.captureId})`, `head ${Number(p.captureHeadSeq || 0).toLocaleString()} · lag ${Number(p.seqLag || 0)}`)}
+
+          ${drawActor('l2-chunk-worker', 482, 20, 202, 82, '#0ea5e9', 'Receptionist Pool', 'SnapshotChunkWorker', isScan ? 'ACTIVE: Scanning PK Chunks' : 'Idle (Snapshot Complete)', !isScan)}
+          ${drawActor('l2-table-actor',  482, 146, 202, 98, tableAccent, `Shard #${p.shardId} · ${isHot ? 'HOT HEAP' : 'COLD 0-HEAP'}`, `TableActor[${p.table}]`, `${phase} · ${isHot ? shortNodeName(p.workerNode) : 'Passivated in DB'}`, !isHot)}
+          ${drawCylinder('l2-journal-j', 482, 296, 202, 86, '#6366f1', 'DOMAIN J (JOURNAL)', 'BootstrapJournal', `Rev ${p.journalRevision} · ack ${Number(p.consumerAckSeq || 0).toLocaleString()}`)}
+
+          ${drawCylinder('l2-target-t',  730, 152, 174, 92, '#f59e0b', 'DOMAIN T (TARGET)', p.targetTable, '+ sync_cdc_group_ledger')}
+        </svg>
       `;
 
-      const selectedEntry = layout.find(l => l.actor.id === selectedActorId) || layout[3] || layout[0];
-      if (selectedEntry) renderActorInspector(selectedEntry.actor, topo.edges || []);
+      const selNode = l2Nodes[selectedActorId] || l2Nodes['l2-table-actor'];
+      renderActorInspector(selNode, l2Edges);
     }
 
     function selectTopoActor(actorId) {
@@ -1964,17 +2520,17 @@
 
       box.innerHTML = `
         <div>
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
             <span class="badge badge-sky">${escapeHtml(actor.actorType)}</span>
             <span class="badge badge-emerald"><span class="badge-dot"></span>${escapeHtml(actor.state)}</span>
           </div>
-          <div style="font-size:15px;font-weight:700;margin-top:8px;">${escapeHtml(actor.name)}</div>
-          <div class="mono" style="font-size:11.5px;color:var(--text-muted);margin-top:2px;">Host: <strong style="color:var(--text-secondary);">${escapeHtml(shortNodeName(actor.hostNode))}</strong> &middot; Standby: ${escapeHtml(standbys)}</div>
+          <div style="font-size:15px;font-weight:700;margin-top:8px;word-break:break-word;">${escapeHtml(actor.name)}</div>
+          <div class="mono" style="font-size:11.5px;color:var(--text-muted);margin-top:2px;">Host: <strong style="color:var(--text-secondary);">${escapeHtml(shortNodeName(actor.hostNode))}</strong>${standbys !== 'None' ? ` &middot; Standby: ${escapeHtml(standbys)}` : ''}</div>
         </div>
 
         <div>
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
-            <span style="font-size:10.5px;font-weight:700;color:var(--text-muted);text-transform:uppercase;">Pekko ActorPath / URI</span>
+            <span style="font-size:10.5px;font-weight:700;color:var(--text-muted);text-transform:uppercase;">Pekko ActorPath / Domain URI</span>
           </div>
           <div class="path-box">${escapeHtml(actor.actorPath)}</div>
         </div>
@@ -1989,7 +2545,7 @@
         </div>
 
         <div>
-          <div style="font-size:10.5px;font-weight:700;color:var(--text-muted);text-transform:uppercase;margin-bottom:6px;">Wire Protocols &amp; Traffic (${relatedEdges.length})</div>
+          <div style="font-size:10.5px;font-weight:700;color:var(--text-muted);text-transform:uppercase;margin-bottom:6px;">Wire Protocols &amp; Closed-Loop Links (${relatedEdges.length})</div>
           <div style="display:flex;flex-direction:column;gap:6px;">
             ${relatedEdges.map(e => {
               const dir = e.from === actor.id ? 'OUT → ' + e.to : 'IN ← ' + e.from;
@@ -2017,7 +2573,7 @@
         const resBadge = isHot
           ? `<span class="badge badge-emerald"><span class="badge-dot"></span>Hot (${escapeHtml(shortNodeName(p.workerNode))})</span>`
           : `<span class="badge badge-slate">Cold Passivated (0 Heap)</span>`;
-        return `<tr onclick="document.getElementById('topoTableSelect').value='${escapeHtml(p.taskId)}';onTopoTableChange();" style="cursor:pointer;">
+        return `<tr onclick="drillIntoTable('${escapeHtml(p.taskId)}')" style="cursor:pointer;">
           <td>
             <div class="cell-primary"><span>${escapeHtml(p.table)}</span><span class="arrow-muted">&rarr;</span><span>${escapeHtml(p.targetTable)}</span></div>
             <div class="cell-sub">gen: ${escapeHtml(p.generation)} &middot; journal: ${escapeHtml(p.journalPersistenceId.slice(0, 26))}…</div>
@@ -2035,7 +2591,7 @@
     }
 
     /* =========================================================================
-       Subscriptions Table & Actions
+       Subscriptions Table, Multi-Select & Batch Lifecycle Actions
        ========================================================================= */
     function renderFilterPills(all, active, streaming, scanning, queued, paused, canceled) {
       const map = {
@@ -2058,6 +2614,77 @@
     function resetPageAndRenderTasks() { currentPage = 1; renderTasks(); }
     function changePage(delta) { currentPage = Math.max(1, currentPage + delta); renderTasks(); }
 
+    function toggleTaskCheckbox(taskId, checked) {
+      if (checked) selectedTaskIds.add(taskId);
+      else selectedTaskIds.delete(taskId);
+      updateBatchButtons();
+    }
+
+    function toggleSelectAllPage(checked) {
+      currentPageTaskIds.forEach(tid => {
+        if (checked) selectedTaskIds.add(tid);
+        else selectedTaskIds.delete(tid);
+      });
+      renderTasks();
+    }
+
+    function updateBatchButtons() {
+      const validSet = new Set(allTasks.map(t => t.taskId));
+      Array.from(selectedTaskIds).forEach(id => { if (!validSet.has(id)) selectedTaskIds.delete(id); });
+
+      const selArr = allTasks.filter(t => selectedTaskIds.has(t.taskId));
+      const filteredPaused = currentFilteredTasks.filter(t => t.phase === 'PAUSED');
+
+      const resumeBtn = document.getElementById('batchResumeBtn');
+      const cancelBtn = document.getElementById('batchCancelBtn');
+      if (!resumeBtn || !cancelBtn) return;
+
+      if (selArr.length > 0) {
+        const selPaused = selArr.filter(t => t.phase === 'PAUSED');
+        const selCancelable = selArr.filter(t => t.cancelAllowed);
+        resumeBtn.style.display = selPaused.length > 0 ? 'inline-flex' : 'none';
+        resumeBtn.textContent = `Resume Selected (${selPaused.length})`;
+        cancelBtn.style.display = selCancelable.length > 0 ? 'inline-flex' : 'none';
+        cancelBtn.textContent = `Cancel Selected (${selCancelable.length})`;
+      } else if (filteredPaused.length > 0) {
+        resumeBtn.style.display = 'inline-flex';
+        resumeBtn.textContent = `Resume All Paused (${filteredPaused.length})`;
+        cancelBtn.style.display = 'inline-flex';
+        cancelBtn.textContent = `Cancel All Paused (${filteredPaused.length})`;
+      } else {
+        resumeBtn.style.display = 'none';
+        cancelBtn.style.display = 'none';
+      }
+    }
+
+    async function runBatchAction(action) {
+      const selArr = allTasks.filter(t => selectedTaskIds.has(t.taskId));
+      let targets = [];
+      if (selArr.length > 0) {
+        targets = action === 'resume'
+          ? selArr.filter(t => t.phase === 'PAUSED').map(t => t.taskId)
+          : selArr.filter(t => t.cancelAllowed).map(t => t.taskId);
+      } else {
+        targets = currentFilteredTasks.filter(t => t.phase === 'PAUSED').map(t => t.taskId);
+      }
+      if (targets.length === 0) return;
+      if (!confirm(`${action.toUpperCase()} ${targets.length} subscription(s)?`)) return;
+
+      const resp = await fetch('/api/v1/cdc-tasks/batch-action', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action, taskIds: targets })
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (resp.ok) {
+        selectedTaskIds.clear();
+        showToast(`Batch ${action}: ${data.succeeded}/${data.requested} succeeded`);
+        refreshAll();
+      } else {
+        showToast(`Batch error: ${(data.error && data.error.code) || resp.status}`);
+      }
+    }
+
     function renderTasks() {
       const q = (document.getElementById('searchBox').value || '').trim().toLowerCase();
       const filtered = allTasks.filter(t => {
@@ -2073,12 +2700,20 @@
           (t.targetId || '').toLowerCase().includes(q)
         );
       });
+      currentFilteredTasks = filtered;
 
       const pageSize = parseInt(document.getElementById('pageSizeSelect').value || '12', 10);
       const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
       if (currentPage > totalPages) currentPage = totalPages;
       const start = (currentPage - 1) * pageSize;
       const pageItems = filtered.slice(start, start + pageSize);
+      currentPageTaskIds = pageItems.map(t => t.taskId);
+
+      const allCb = document.getElementById('selectAllTasksCb');
+      if (allCb) {
+        allCb.checked = pageItems.length > 0 && pageItems.every(t => selectedTaskIds.has(t.taskId));
+      }
+      updateBatchButtons();
 
       document.getElementById('pageSummaryText').textContent =
         filtered.length === 0
@@ -2089,7 +2724,7 @@
 
       const tbody = document.getElementById('tasksBody');
       if (pageItems.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="5" style="text-align:center;padding:32px;color:var(--text-muted);">No subscriptions match the current filter</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;padding:32px;color:var(--text-muted);">No subscriptions match the current filter</td></tr>';
         return;
       }
 
@@ -2101,8 +2736,12 @@
         const canResume = t.phase === 'PAUSED';
         const canResync = t.phase !== 'CANCELED';
         const canCancel = t.cancelAllowed;
+        const checked = selectedTaskIds.has(t.taskId) ? 'checked' : '';
 
         return `<tr onclick="inspectTask('${t.taskId}')" style="cursor:pointer;">
+          <td style="text-align:center;" onclick="event.stopPropagation()">
+            <input type="checkbox" ${checked} onchange="toggleTaskCheckbox('${t.taskId}', this.checked)" />
+          </td>
           <td>
             <div class="cell-primary"><span>${escapeHtml(t.table)}</span><span class="arrow-muted">&rarr;</span><span>${escapeHtml(t.targetTable)}</span></div>
             <div class="cell-sub">${escapeHtml(shortId)}&hellip; &middot; ${escapeHtml(t.captureId)} &middot; gen: ${escapeHtml(t.generation)}</div>
@@ -2122,6 +2761,7 @@
           </td>
           <td class="sticky-actions" onclick="event.stopPropagation()">
             <div style="display:inline-flex;gap:5px;justify-content:flex-end;">
+              <button class="btn btn-sm" onclick="drillIntoTable('${t.taskId}')" title="View closed-loop pipeline in Actor Topology">Graph</button>
               ${canPause ? `<button class="btn btn-sm btn-warn" onclick="taskAction('${t.taskId}','pause')">Pause</button>` : ''}
               ${canResume ? `<button class="btn btn-sm btn-ok" onclick="taskAction('${t.taskId}','resume')">Resume</button>` : ''}
               ${canResync ? `<button class="btn btn-sm" onclick="taskAction('${t.taskId}','resync')">Resync</button>` : ''}
@@ -2197,7 +2837,7 @@
       const canResync = t.phase !== 'CANCELED';
       const canCancel = t.cancelAllowed;
       document.getElementById('drawerActions').innerHTML = `
-        <button class="btn" onclick="closeDrawer();document.getElementById('topoTableSelect').value='${escapeHtml(t.taskId)}';switchView('topology');onTopoTableChange();">Trace in Actor Topology</button>
+        <button class="btn" onclick="closeDrawer();drillIntoTable('${escapeHtml(t.taskId)}');">Trace in Actor Topology</button>
         ${canPause ? `<button class="btn btn-warn" onclick="taskAction('${t.taskId}','pause')">Pause</button>` : ''}
         ${canResume ? `<button class="btn btn-ok" onclick="taskAction('${t.taskId}','resume')">Resume</button>` : ''}
         ${canResync ? `<button class="btn" onclick="taskAction('${t.taskId}','resync')">Resync</button>` : ''}

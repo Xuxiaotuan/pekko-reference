@@ -257,6 +257,9 @@ trait CdcTaskService {
   def resync(taskId: String, nextGeneration: Option[String] = None): Future[CdcTaskAcceptance] =
     Future.failed(new CdcPlatformException("CDC_PLATFORM_DISABLED"))
 
+  def batchLifecycle(action: String, taskIds: Vector[String], reason: Option[String] = None): Future[JsObject] =
+    Future.failed(new CdcPlatformException("CDC_PLATFORM_DISABLED"))
+
   def phaseCounts(): Future[Map[String, Long]] =
     Future.successful(Map.empty)
 

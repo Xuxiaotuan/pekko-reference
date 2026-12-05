@@ -54,6 +54,7 @@ final class CdcCaptureRuntime(
   private val schedulersStarted       = new AtomicBoolean(false)
   private val lastPhysicalReclaimAt   = mutable.Map.empty[String, Long]
   private val lastReconciledUpdatedAt = mutable.Map.empty[String, Long]
+  private val lastStopEmittedAt       = mutable.Map.empty[String, Long]
   private val startupWakeState =
     mutable.Map.empty[String, (Long, Int, Long)] // captureId -> (startedAt, slot, lastPulseAt)
   private val entries       = mutable.Map.empty[String, Entry]
@@ -212,17 +213,37 @@ final class CdcCaptureRuntime(
     }
   }
 
+  private def isSubscriptionCanceledInControl(
+      connection: Connection,
+      captureId: String,
+      requestId: String): Boolean = {
+    val st = connection.prepareStatement(
+      "SELECT desired_state, state FROM pekko_cdc_capture_subscription_v1 WHERE capture_id=? AND task_id=?")
+    try {
+      st.setString(1, captureId)
+      st.setString(2, requestId)
+      val rs = st.executeQuery()
+      try
+        rs.next() &&
+        (rs.getString("desired_state") == "CANCELED" || rs.getString("state") == "CANCELED")
+      finally rs.close()
+    } finally st.close()
+  }
+
   private def reconcileSubscriptions(entry: Entry): Unit = {
     pulseIdleStartupWake(entry)
 
-    // Incremental subscription reconciliation (scans only rows updated since last sweep or still pending B/K).
+    // Incremental subscription reconciliation: process CANCELED rows before RUNNING rows so resync replacements
+    // never observe an un-detached predecessor before its STOP marker has been emitted.
     val sinceUpdatedAt = math.max(0L, lastReconciledUpdatedAt.getOrElse(entry.config.id, 0L) - 5000L)
     var maxSeenUpdated = sinceUpdatedAt
     val connection     = openControl(entry.config)
     try {
       val query = connection.prepareStatement(
         "SELECT task_id,table_name,generation,desired_state,state AS phase,updated_at FROM pekko_cdc_capture_subscription_v1 " +
-          "WHERE capture_id=? AND (updated_at>=? OR state IN ('QUEUED','B_PENDING','CANCELING'))")
+          "WHERE capture_id=? AND (updated_at>=? OR state IN ('QUEUED','B_PENDING','CANCELING') " +
+          "OR (desired_state='CANCELED' AND capture_readiness IN ('CAPTURE_READY','B_PENDING'))) " +
+          "ORDER BY CASE WHEN desired_state='CANCELED' OR state='CANCELED' THEN 0 ELSE 1 END, updated_at ASC")
       try {
         query.setString(1, entry.config.id)
         query.setLong(2, sinceUpdatedAt)
@@ -239,6 +260,14 @@ final class CdcCaptureRuntime(
             val current    = entry.store.subscription(requestId)
             if (desired == "RUNNING" && !Set("PAUSED", "CANCELED").contains(phase) && current.isEmpty) {
               entry.store.activeSubscription(table) match {
+                case Some(active) if isSubscriptionCanceledInControl(connection, entry.config.id, active.requestId) =>
+                  // Outgoing generation (e.g. from resync) is waiting for its STOP marker to seal K in Debezium;
+                  // defer admission to next 1s sweep instead of permanently pausing the replacement generation.
+                  logger.debug(
+                    "Deferring replacement subscription {} ({}) while predecessor {} seals K",
+                    requestId,
+                    generation,
+                    active.requestId)
                 case Some(active) =>
                   pauseConflictingProjection(entry, requestId, table, generation, active)
                 case None =>
@@ -256,10 +285,19 @@ final class CdcCaptureRuntime(
               }
             } else if (desired == "CANCELED" || phase == "CANCELED") current.foreach { subscription =>
               try {
+                val nowMs = System.currentTimeMillis()
                 subscription.status match {
-                  case "B_PENDING"     => entry.reader.cancelPending(requestId)
-                  case "CAPTURE_READY" => entry.reader.unsubscribe(requestId)
-                  case _               => ()
+                  case "B_PENDING" =>
+                    entry.reader.cancelPending(requestId)
+                    lastStopEmittedAt.remove(requestId)
+                  case "CAPTURE_READY" =>
+                    val prevStop = lastStopEmittedAt.getOrElse(requestId, 0L)
+                    if (nowMs - prevStop >= 5000L) {
+                      entry.reader.unsubscribe(requestId)
+                      lastStopEmittedAt.update(requestId, nowMs)
+                    }
+                  case _ =>
+                    lastStopEmittedAt.remove(requestId)
                 }
                 entry.store.subscription(requestId).foreach(publishSubscription(entry, _))
               } catch {
@@ -304,6 +342,9 @@ final class CdcCaptureRuntime(
       generation: String,
       active: CaptureSubscription): Unit = {
     val connection = openControl(entry.config)
+    val nowMs      = System.currentTimeMillis()
+    val evidence =
+      s"TABLE_ALREADY_SUBSCRIBED activeRequestId=${active.requestId} activeGeneration=${active.generation} requestedRequestId=$requestId requestedGeneration=$generation"
     try {
       val pauseSql =
         """UPDATE pekko_cdc_capture_subscription_v1
@@ -315,14 +356,30 @@ final class CdcCaptureRuntime(
           |WHERE capture_id = ? AND task_id = ? AND state NOT IN ('PAUSED', 'CANCELED')""".stripMargin
       val update = connection.prepareStatement(pauseSql)
       try {
-        update.setString(
-          1,
-          s"TABLE_ALREADY_SUBSCRIBED activeRequestId=${active.requestId} activeGeneration=${active.generation} requestedRequestId=$requestId requestedGeneration=$generation")
-        update.setLong(2, System.currentTimeMillis())
+        update.setString(1, evidence)
+        update.setLong(2, nowMs)
         update.setString(3, entry.config.id)
         update.setString(4, requestId)
         update.executeUpdate()
       } finally update.close()
+      val syncTaskSql =
+        """UPDATE pekko_cdc_tasks_v1
+          |SET phase = 'PAUSED',
+          |    runtime_health = 'PAUSED',
+          |    capture_readiness = 'PAUSED',
+          |    failure_code = 'TABLE_ALREADY_SUBSCRIBED',
+          |    failure_detail = ?,
+          |    schedulable = FALSE,
+          |    observed_at = ?
+          |WHERE task_id = ? AND desired_state <> 'CANCELED' AND phase NOT IN ('PAUSED', 'CANCELED')""".stripMargin
+      val syncTask = connection.prepareStatement(syncTaskSql)
+      try {
+        syncTask.setString(1, evidence)
+        syncTask.setLong(2, nowMs)
+        syncTask.setString(3, requestId)
+        syncTask.executeUpdate()
+      } catch { case _: Throwable => () }
+      finally syncTask.close()
       logger.warn(
         "CDC capture subscription paused due to active table capture={} request={} table={} generation={} activeRequest={} activeGeneration={}",
         entry.config.id,

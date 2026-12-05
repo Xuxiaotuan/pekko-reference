@@ -520,6 +520,40 @@ final class CdcTaskRoutes(service: Option[CdcTaskService])(implicit ec: Executio
                     }
                   }
                 },
+                path("batch-action") {
+                  post {
+                    entity(as[JsValue]) { body =>
+                      completeResult {
+                        val fields = body match {
+                          case o: JsObject => o.fields
+                          case _           => throw new CdcPlatformException("INVALID_DEFINITION")
+                        }
+                        val action = fields.get("action") match {
+                          case Some(JsString(v)) => v
+                          case _                 => throw new CdcPlatformException("INVALID_DEFINITION")
+                        }
+                        val taskIds = fields.get("taskIds") match {
+                          case Some(JsArray(arr)) =>
+                            arr.map {
+                              case JsString(id) =>
+                                identifier(id)
+                                id
+                              case _ => throw new CdcPlatformException("INVALID_DEFINITION")
+                            }
+                          case _ => throw new CdcPlatformException("INVALID_DEFINITION")
+                        }
+                        val reason = fields.get("reason") match {
+                          case None | Some(JsNull) => None
+                          case Some(JsString(r))   => Some(r)
+                          case _                   => throw new CdcPlatformException("INVALID_DEFINITION")
+                        }
+                        runtime
+                          .batchLifecycle(action, taskIds, reason)
+                          .map(res => StatusCodes.Accepted -> res)
+                      }
+                    }
+                  }
+                },
                 pathEndOrSingleSlash {
                   concat(
                     post {

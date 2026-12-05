@@ -446,27 +446,63 @@ final class CdcCaptureControlService(
       )
     )
 
-    // 4. Per-Table Actor Placement & Shared-Log Lag
+    // 4. Per-Table Actor Placement & Four-Domain Closed-Loop Metadata (Layer 2 Drill-Down)
+    val capById = settings.captures.map(c => c.id -> c).toMap
+    val activeCapNodeById: Map[String, (String, String)] = settings.captures.flatMap { cap =>
+      val ledgerOpt = ledgerByCap.get(cap.id)
+      val activeNodeOpt = ledgerOpt
+        .flatMap(_.incarnation)
+        .flatMap(inc => captureNodes.find(_.incarnation == inc))
+        .orElse(captureNodes.find(_.activeEntities > 0))
+        .orElse(captureNodes.headOption)
+      activeNodeOpt.map(n => cap.id -> (n.nodeId -> n.address))
+    }.toMap
+
     val tablePlacements = tasks.filter(_.phase != "CANCELED").map { t =>
       val shardId          = math.abs(t.taskId.hashCode % shards)
+      val capShardId       = math.abs(t.captureId.hashCode % shards)
       val ownerOpt         = entityOwnerMap.get(t.taskId)
+      val capOwnerOpt      = activeCapNodeById.get(t.captureId)
+      val capCfgOpt        = capById.get(t.captureId)
       val headSeq          = ledgerByCap.get(t.captureId).map(_.nextSeq).getOrElse(0L)
       val ackFloor         = summary.consumerFloors.getOrElse(t.taskId, 0L)
       val seqLag           = if (ackFloor > 0L && headSeq > ackFloor) headSeq - ackFloor else 0L
       val residency        = if (ownerOpt.isDefined) "HOT_IN_HEAP" else "COLD_PASSIVATED"
       val resolvedHostAddr = ownerOpt.map(_._2).getOrElse("sharded")
+      val srcEndpoint = capCfgOpt
+        .map(c => s"${c.source.host}:${c.source.port}/${c.source.database}")
+        .getOrElse(t.captureId)
+      val sharedLogUri = capCfgOpt
+        .map(c => s"${c.targetHost}:${c.targetPort}/${c.targetDatabase}#pekko_capture_log")
+        .getOrElse("pekko_capture_log")
+      val targetLabel = t.targetId
+        .flatMap(tid => settings.targets.find(_.id == tid).map(ep => s"${ep.id} (${ep.dialect})"))
+        .getOrElse("default (mysql)")
+
       JsObject(
-        "taskId"      -> JsString(t.taskId),
-        "captureId"   -> JsString(t.captureId),
-        "table"       -> JsString(t.table),
-        "targetTable" -> JsString(t.targetTable),
-        "generation"  -> JsString(t.generation),
-        "phase"       -> JsString(t.phase),
-        "shardId"     -> JsNumber(shardId),
-        "residency"   -> JsString(residency),
-        "workerNode"  -> ownerOpt.map(o => JsString(o._1)).getOrElse(JsNull),
-        "actorPath" -> JsString(
-          s"pekko://$sysName@$resolvedHostAddr/system/sharding/pekko-cdc-table/$shardId/${t.taskId}"),
+        "taskId"               -> JsString(t.taskId),
+        "captureId"            -> JsString(t.captureId),
+        "captureShardId"       -> JsNumber(capShardId),
+        "captureNode"          -> capOwnerOpt.map(o => JsString(o._1)).getOrElse(JsNull),
+        "captureAddress"       -> capOwnerOpt.map(o => JsString(o._2)).getOrElse(JsNull),
+        "sourceEndpoint"       -> JsString(srcEndpoint),
+        "sharedLogUri"         -> JsString(sharedLogUri),
+        "targetEndpoint"       -> JsString(targetLabel),
+        "table"                -> JsString(t.table),
+        "targetTable"          -> JsString(t.targetTable),
+        "generation"           -> JsString(t.generation),
+        "phase"                -> JsString(t.phase),
+        "captureReadiness"     -> JsString(t.captureReadiness),
+        "runtimeHealth"        -> JsString(t.runtimeHealth),
+        "retryCount"           -> JsNumber(t.retryCount),
+        "failureCode"          -> t.failureCode.map(JsString(_)).getOrElse(JsNull),
+        "failureDetail"        -> t.failureDetail.map(JsString(_)).getOrElse(JsNull),
+        "hasInitEvidence"      -> JsBoolean(t.initializationEvidence.nonEmpty),
+        "shardId"              -> JsNumber(shardId),
+        "residency"            -> JsString(residency),
+        "workerNode"           -> ownerOpt.map(o => JsString(o._1)).getOrElse(JsNull),
+        "workerAddress"        -> ownerOpt.map(o => JsString(o._2)).getOrElse(JsNull),
+        "actorPath"            -> JsString(s"pekko://$sysName@$resolvedHostAddr/system/sharding/pekko-cdc-table/$shardId/${t.taskId}"),
         "journalPersistenceId" -> JsString(s"cdc-bootstrap-${t.taskId}"),
         "consumerAckSeq"       -> JsNumber(ackFloor),
         "captureHeadSeq"       -> JsNumber(headSeq),
@@ -475,12 +511,109 @@ final class CdcCaptureControlService(
       )
     }
 
+    // 5. Layer 1 Physical Cluster Pod Containers (Capture Pods + Worker Pods + Cold Passivated Catalog)
+    val placementByTaskId = tablePlacements.flatMap { obj =>
+      obj.fields.get("taskId").collect { case JsString(tid) => tid -> obj }
+    }.toMap
+
+    val capturePodContainers: Vector[JsObject] = captureNodes.map { node =>
+      val domainSlots = settings.captures.map { cap =>
+        val ledgerOpt   = ledgerByCap.get(cap.id)
+        val shardId     = math.abs(cap.id.hashCode % shards)
+        val isOwnerHere = activeCapNodeById.get(cap.id).exists(_._1 == node.nodeId)
+        JsObject(
+          "captureId"         -> JsString(cap.id),
+          "shardId"           -> JsNumber(shardId),
+          "mode"              -> JsString(if (isOwnerHere) "ACTIVE_OWNER" else "WARM_STANDBY"),
+          "ownerState"        -> JsString(if (isOwnerHere) ledgerOpt.flatMap(_.ownerState).getOrElse("ACTIVE") else "STANDBY"),
+          "ownerEpoch"        -> JsNumber(ledgerOpt.flatMap(_.ownerEpoch).getOrElse(0L)),
+          "nextSeq"           -> JsNumber(ledgerOpt.map(_.nextSeq).getOrElse(0L)),
+          "ackCheckpointSeq"  -> JsNumber(ledgerOpt.map(_.ackCheckpointSeq).getOrElse(0L)),
+          "openSubscriptions" -> JsNumber(ledgerOpt.map(_.activeSubscriptions).getOrElse(0)),
+          "sourceDatabase"    -> JsString(s"${cap.source.host}:${cap.source.port}/${cap.source.database}"),
+          "actorPath"         -> JsString(s"pekko://$sysName@${node.address}/system/sharding/pekko-cdc-capture-domain/$shardId/${cap.id}")
+        )
+      }
+      val isAnyActive = domainSlots.exists(_.fields.get("mode").contains(JsString("ACTIVE_OWNER")))
+      JsObject(
+        "nodeId"          -> JsString(node.nodeId),
+        "role"            -> JsString("capture"),
+        "address"         -> JsString(node.address),
+        "isActiveCapture" -> JsBoolean(isAnyActive),
+        "heapUsedBytes"   -> JsNumber(node.heapUsedBytes),
+        "heapMaxBytes"    -> JsNumber(node.heapMaxBytes),
+        "liveThreads"     -> JsNumber(node.liveThreads),
+        "cpuCores"        -> JsNumber(node.cpuCores),
+        "hostedShards"    -> JsNumber(node.hostedShards),
+        "gcCount"         -> JsNumber(node.gcCount),
+        "gcTimeMs"        -> JsNumber(node.gcTimeMs),
+        "captureDomains"  -> JsArray(domainSlots)
+      )
+    }
+
+    val workerPodContainers: Vector[JsObject] = workerNodes.map { node =>
+      val isSingleton = oldestWorkerOpt.exists(_.nodeId == node.nodeId)
+      val hotActorsOnPod: Vector[JsObject] = node.activeEntityIds.map { eid =>
+        placementByTaskId.getOrElse(
+          eid, {
+            val shardId = math.abs(eid.hashCode % shards)
+            JsObject(
+              "taskId"               -> JsString(eid),
+              "table"                -> JsString(eid.take(12)),
+              "targetTable"          -> JsString("unknown"),
+              "generation"           -> JsString("g1"),
+              "phase"                -> JsString("STREAMING"),
+              "shardId"              -> JsNumber(shardId),
+              "residency"            -> JsString("HOT_IN_HEAP"),
+              "workerNode"           -> JsString(node.nodeId),
+              "actorPath"            -> JsString(s"pekko://$sysName@${node.address}/system/sharding/pekko-cdc-table/$shardId/$eid"),
+              "journalPersistenceId" -> JsString(s"cdc-bootstrap-$eid"),
+              "consumerAckSeq"       -> JsNumber(summary.consumerFloors.getOrElse(eid, 0L)),
+              "seqLag"               -> JsNumber(0L)
+            )
+          }
+        )
+      }
+      JsObject(
+        "nodeId"                 -> JsString(node.nodeId),
+        "role"                   -> JsString("worker"),
+        "address"                -> JsString(node.address),
+        "isSingletonHost"        -> JsBoolean(isSingleton),
+        "singletonActorPath"     -> (if (isSingleton) JsString(s"pekko://$sysName@${node.address}/user/pekko-cdc-sharded-activator") else JsNull),
+        "receptionistKey"        -> JsString("pekko-cdc-snapshot-chunk-worker"),
+        "heapUsedBytes"          -> JsNumber(node.heapUsedBytes),
+        "heapMaxBytes"           -> JsNumber(node.heapMaxBytes),
+        "liveThreads"            -> JsNumber(node.liveThreads),
+        "cpuCores"               -> JsNumber(node.cpuCores),
+        "hostedShards"           -> JsNumber(node.hostedShards),
+        "activeEntities"         -> JsNumber(node.activeEntities),
+        "rowsAppliedTotal"       -> JsNumber(node.rowsAppliedTotal),
+        "snapshotRowsTotal"      -> JsNumber(node.snapshotRowsTotal),
+        "directPushBatchesTotal" -> JsNumber(node.directPushBatchesTotal),
+        "logPollBatchesTotal"    -> JsNumber(node.logPollBatchesTotal),
+        "sinkP95Ms"              -> JsNumber(node.sinkP95Ms),
+        "hotTableActors"         -> JsArray(hotActorsOnPod)
+      )
+    }
+
+    val coldPlacements = tablePlacements.filter(_.fields.get("residency").contains(JsString("COLD_PASSIVATED")))
+    val coldCatalog = JsObject(
+      "totalColdCount"           -> JsNumber(coldPlacements.size),
+      "streamingPassivatedCount" -> JsNumber(coldPlacements.count(_.fields.get("phase").contains(JsString("STREAMING")))),
+      "pausedColdCount"          -> JsNumber(coldPlacements.count(_.fields.get("phase").contains(JsString("PAUSED")))),
+      "queuedColdCount"          -> JsNumber(coldPlacements.count(_.fields.get("phase").contains(JsString("QUEUED")))),
+      "passivateIdleAfter"       -> JsString("30m")
+    )
+
     JsObject(
-      "observedAt"      -> JsNumber(now),
-      "pekkoCluster"    -> pekkoClusterJson,
-      "actors"          -> JsArray(allActors),
-      "edges"           -> JsArray(edges),
-      "tablePlacements" -> JsArray(tablePlacements)
+      "observedAt"       -> JsNumber(now),
+      "numberOfShards"   -> JsNumber(shards),
+      "pekkoCluster"     -> pekkoClusterJson,
+      "clusterPods"      -> JsObject("captures" -> JsArray(capturePodContainers), "workers" -> JsArray(workerPodContainers)),
+      "coldCatalog"      -> coldCatalog,
+      "actors"           -> JsArray(allActors),
+      "edges"            -> JsArray(edges),
+      "tablePlacements"  -> JsArray(tablePlacements)
     )
   }
 
@@ -706,6 +839,56 @@ final class CdcCaptureControlService(
     dispatchWakeWhenReady(acceptance.task.taskId, 0)
     acceptance
   }
+
+  override def batchLifecycle(action: String, taskIds: Vector[String], reason: Option[String]): Future[JsObject] =
+    Future {
+      val cleanAction = Option(action).map(_.trim.toLowerCase).getOrElse("")
+      if (!Set("resume", "pause", "cancel").contains(cleanAction))
+        throw new CdcPlatformException("INVALID_DEFINITION")
+      val uniqueIds = taskIds.map(_.trim).filter(_.nonEmpty).distinct.take(200)
+      if (uniqueIds.isEmpty)
+        throw new CdcPlatformException("INVALID_DEFINITION")
+
+      val now       = System.currentTimeMillis()
+      var succeeded = 0
+      val errors    = Vector.newBuilder[JsObject]
+
+      uniqueIds.foreach { tid =>
+        try {
+          cleanAction match {
+            case "resume" =>
+              store.resume(tid, now)
+              sendToWorkerEntity(tid, TablePushProtocol.RemoteResume())
+              dispatchWakeWhenReady(tid, 0)
+              succeeded += 1
+            case "pause" =>
+              val r = reason.map(_.trim).filter(_.nonEmpty).getOrElse("Batch paused by operator")
+              store.pause(tid, r, now)
+              sendToWorkerEntity(tid, TablePushProtocol.RemotePause(r))
+              succeeded += 1
+            case "cancel" =>
+              store.cancel(tid, now)
+              sendToWorkerEntity(tid, TablePushProtocol.RemoteStop())
+              succeeded += 1
+          }
+        } catch {
+          case NonFatal(e) =>
+            errors += JsObject(
+              "taskId" -> JsString(tid),
+              "error"  -> JsString(Option(e.getMessage).getOrElse(e.getClass.getSimpleName))
+            )
+        }
+      }
+
+      val errVec = errors.result()
+      JsObject(
+        "action"    -> JsString(cleanAction),
+        "requested" -> JsNumber(uniqueIds.size),
+        "succeeded" -> JsNumber(succeeded),
+        "failed"    -> JsNumber(errVec.size),
+        "errors"    -> JsArray(errVec)
+      )
+    }
 
   override def phaseCounts(): Future[Map[String, Long]] =
     Future(store.counts)

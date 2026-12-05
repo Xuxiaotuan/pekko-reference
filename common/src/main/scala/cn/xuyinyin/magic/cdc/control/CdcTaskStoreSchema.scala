@@ -152,6 +152,10 @@ private[cdc] object CdcTaskStoreSchema {
       index("pekko_cdc_capture_subscription_v1", "idx_sub_capture_updated", "capture_id,updated_at")
 
       val projectionNow = System.currentTimeMillis()
+      // Finalize any tasks whose desired_state was already CANCELED before an in-flight worker paused/restarted.
+      update(
+        c,
+        "UPDATE pekko_cdc_tasks_v1 SET phase='CANCELED',schedulable=FALSE,cancel_evidence=COALESCE(cancel_evidence,'CANCELED_RECONCILED') WHERE desired_state='CANCELED' AND phase<>'CANCELED'")
       query(c, "SELECT task_id FROM pekko_cdc_tasks_v1 ORDER BY task_id").foreach(r =>
         syncCaptureSubscription(c, r("task_id"), projectionNow))
       CdcRuntimeSchemaVersion.record(c, CdcRuntimeSchemaVersion.taskVersion, CdcRuntimeSchemaVersion.taskChecksum)
