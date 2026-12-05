@@ -330,7 +330,27 @@
     .btn-danger { color: var(--rose-fg); border-color: var(--rose-bd); background: var(--rose-bg); }
     .btn-danger:hover { filter: brightness(0.96); }
 
-    select, input[type="text"] {
+    select {
+      -webkit-appearance: none;
+      appearance: none;
+      height: 34px;
+      line-height: 32px;
+      padding: 0 28px 0 11px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-strong);
+      background-color: var(--bg-surface);
+      background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%2364748b' stroke-width='2.5'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E");
+      background-repeat: no-repeat;
+      background-position: right 9px center;
+      color: var(--text-main);
+      font-size: 12.5px;
+      font-weight: 500;
+      white-space: nowrap;
+      outline: none;
+      cursor: pointer;
+      transition: border-color 0.15s;
+    }
+    input[type="text"] {
       height: 34px;
       padding: 0 11px;
       border-radius: var(--radius-sm);
@@ -395,25 +415,29 @@
       height: 3px;
       background: var(--kpi-accent, #0284c7);
     }
-    .kpi-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-    .kpi-title { font-size: 12px; font-weight: 600; color: var(--text-secondary); }
+    .kpi-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-width: 0; }
+    .kpi-title { font-size: 11.5px; font-weight: 700; color: var(--text-secondary); white-space: nowrap; letter-spacing: 0.3px; }
     .kpi-value {
-      font-size: 26px;
+      font-size: 25px;
       font-weight: 700;
       letter-spacing: -0.6px;
       font-variant-numeric: tabular-nums;
       line-height: 1.15;
+      white-space: nowrap;
     }
     .kpi-foot {
-      font-size: 12px;
+      font-size: 11.5px;
       color: var(--text-muted);
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 8px;
+      gap: 6px;
       padding-top: 6px;
       border-top: 1px dashed var(--border);
+      white-space: nowrap;
+      overflow: hidden;
     }
+    .kpi-foot > span { overflow: hidden; text-overflow: ellipsis; }
 
     /* =========================================================================
        6. Cards, Visual Pipeline DAG & Area Chart
@@ -441,15 +465,15 @@
 
     .overview-row {
       display: grid;
-      grid-template-columns: 1.45fr 1fr;
+      grid-template-columns: 1.2fr 1fr;
       gap: 16px;
     }
-    @media (max-width: 1240px) { .overview-row { grid-template-columns: 1fr; } }
+    @media (max-width: 1100px) { .overview-row { grid-template-columns: 1fr; } }
 
-    /* Flink JobGraph-style 4-Domain Visual Pipeline */
+    /* Flink JobGraph-style 4-Domain Visual Pipeline (Full-width, never clips!) */
     .dag-grid {
       display: grid;
-      grid-template-columns: 1fr 28px 1fr 28px 1fr 28px 1fr;
+      grid-template-columns: minmax(0, 1fr) 26px minmax(0, 1fr) 26px minmax(0, 1fr) 26px minmax(0, 1fr);
       align-items: stretch;
     }
     @media (max-width: 960px) {
@@ -457,6 +481,7 @@
       .dag-connector { display: none !important; }
     }
     .dag-node {
+      min-width: 0;
       background: var(--bg-subtle);
       border: 1px solid var(--border-strong);
       border-radius: 9px;
@@ -473,11 +498,12 @@
       font-family: var(--font-mono);
       font-size: 10.5px;
       font-weight: 700;
-      padding: 2px 6px;
+      padding: 2px 7px;
       border-radius: 4px;
+      white-space: nowrap;
     }
-    .dag-role { font-size: 10.5px; font-weight: 600; color: var(--text-muted); }
-    .dag-name { font-size: 13.5px; font-weight: 700; color: var(--text-main); margin-top: 2px; }
+    .dag-role { font-size: 10.5px; font-weight: 600; color: var(--text-muted); white-space: nowrap; }
+    .dag-name { font-size: 13.5px; font-weight: 700; color: var(--text-main); margin-top: 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .dag-stats {
       display: flex;
       flex-direction: column;
@@ -487,7 +513,9 @@
       font-size: 11.5px;
       color: var(--text-secondary);
       font-family: var(--font-mono);
+      min-width: 0;
     }
+    .dag-stats > span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .dag-connector {
       display: flex;
       align-items: center;
@@ -898,37 +926,37 @@
         <section class="kpi-grid">
           <div class="kpi-card" style="--kpi-accent:#0284c7;">
             <div class="kpi-top">
-              <span class="kpi-title">CLUSTER TOPOLOGY</span>
+              <span class="kpi-title">CLUSTER NODES</span>
               <span class="badge badge-sky" id="kpiClusterBadge">0M / 0W</span>
             </div>
             <div class="kpi-value" id="kpiActiveNodes">0 Nodes</div>
             <div class="kpi-foot">
-              <span id="kpiHotEntities">0 hot TableActors</span>
+              <span id="kpiHotEntities">0 hot actors</span>
               <span id="kpiHeapSummary" class="mono">Heap 0 / 0</span>
             </div>
           </div>
 
           <div class="kpi-card" style="--kpi-accent:#10b981;">
             <div class="kpi-top">
-              <span class="kpi-title">CLUSTER APPLY THROUGHPUT</span>
-              <span class="badge badge-emerald" id="kpiPushBadge">Artery Push 0%</span>
+              <span class="kpi-title">THROUGHPUT</span>
+              <span class="badge badge-emerald" id="kpiPushBadge">Push 0%</span>
             </div>
             <div class="kpi-value" id="kpiApplyRate">0 <span style="font-size:14px;font-weight:500;color:var(--text-muted);">groups/s</span></div>
             <div class="kpi-foot">
-              <span id="kpiTotalApplied">0 groups applied</span>
-              <span id="kpiSnapshotRows" class="mono">0 snap rows</span>
+              <span id="kpiTotalApplied">0 applied</span>
+              <span id="kpiSnapshotRows" class="mono">0 snap</span>
             </div>
           </div>
 
           <div class="kpi-card" style="--kpi-accent:#8b5cf6;">
             <div class="kpi-top">
-              <span class="kpi-title">SHARED LOG (L) &amp; PARTITION GC</span>
-              <span class="badge badge-violet" id="kpiCaptureState">STARTING</span>
+              <span class="kpi-title">SHARED LOG (L)</span>
+              <span class="badge badge-violet" id="kpiCaptureState">READY</span>
             </div>
             <div class="kpi-value" id="kpiLogUsed">0 B</div>
             <div class="kpi-foot">
-              <span id="kpiPartitionDrops">0 O(1) partition drops</span>
-              <span id="kpiJournalSaved" class="mono">0 J coalesced</span>
+              <span id="kpiPartitionDrops">0 drops</span>
+              <span id="kpiJournalSaved" class="mono">0 J saved</span>
             </div>
           </div>
 
@@ -937,7 +965,7 @@
               <span class="kpi-title">REPLICATION JOBS</span>
               <span class="badge badge-slate" id="kpiStreamingPill">0 STREAMING</span>
             </div>
-            <div class="kpi-value" id="kpiTotalJobs">0 Tables</div>
+            <div class="kpi-value" id="kpiTotalJobs">0 Active</div>
             <div class="kpi-foot">
               <span id="kpiPausedCount">0 paused</span>
               <span id="kpiRetryCount" class="mono">0 retries</span>
@@ -945,104 +973,101 @@
           </div>
         </section>
 
-        <!-- Pipeline Topology + Throughput & Job Distribution -->
+        <!-- Full-Width Four-Domain Pipeline DAG -->
+        <section class="card">
+          <div class="card-header">
+            <div class="card-title-wrap">
+              <span class="card-title">Four-Domain Execution Pipeline (D &rarr; L &rarr; J &rarr; T)</span>
+              <span class="card-desc">Single upstream binlog connection fanned out over Artery TCP &amp; range-partitioned shared log</span>
+            </div>
+            <span class="badge badge-emerald" id="dagHealthBadge"><span class="badge-dot"></span>Pipeline Healthy</span>
+          </div>
+          <div class="card-body">
+            <div class="dag-grid">
+              <div class="dag-node">
+                <div>
+                  <div class="dag-head">
+                    <span class="dag-domain badge-violet">DOMAIN D</span>
+                    <span class="dag-role">Master</span>
+                  </div>
+                  <div class="dag-name">Binlog Capture</div>
+                </div>
+                <div class="dag-stats">
+                  <span id="dagD1">1 upstream reader</span>
+                  <span id="dagD2">Link_buf prefix barrier</span>
+                </div>
+              </div>
+
+              <div class="dag-connector">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
+              </div>
+
+              <div class="dag-node">
+                <div>
+                  <div class="dag-head">
+                    <span class="dag-domain badge-sky">DOMAIN L</span>
+                    <span class="dag-role">Master</span>
+                  </div>
+                  <div class="dag-name">Range Shared Log</div>
+                </div>
+                <div class="dag-stats">
+                  <span id="dagL1">0 B retained</span>
+                  <span id="dagL2">0 push / 0 poll</span>
+                </div>
+              </div>
+
+              <div class="dag-connector">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
+              </div>
+
+              <div class="dag-node">
+                <div>
+                  <div class="dag-head">
+                    <span class="dag-domain badge-emerald">DOMAIN J</span>
+                    <span class="dag-role">Worker</span>
+                  </div>
+                  <div class="dag-name">Sharded TableActor</div>
+                </div>
+                <div class="dag-stats">
+                  <span id="dagJ1">0 hot / 0 passivated</span>
+                  <span id="dagJ2">30m idle passivation</span>
+                </div>
+              </div>
+
+              <div class="dag-connector">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
+              </div>
+
+              <div class="dag-node">
+                <div>
+                  <div class="dag-head">
+                    <span class="dag-domain badge-amber">DOMAIN T</span>
+                    <span class="dag-role">Worker</span>
+                  </div>
+                  <div class="dag-name">Atomic Sink + Ledger</div>
+                </div>
+                <div class="dag-stats">
+                  <span id="dagT1">0 commits</span>
+                  <span id="dagT2">0 online DDL</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Two-Column Row: Throughput Sparkline + Capture Ledger & Phase Distribution -->
         <section class="overview-row">
           <div class="card">
             <div class="card-header">
               <div class="card-title-wrap">
-                <span class="card-title">Four-Domain Execution Pipeline (D &rarr; L &rarr; J &rarr; T)</span>
-                <span class="card-desc">Single upstream binlog connection fanned out over Artery TCP &amp; range-partitioned shared log</span>
-              </div>
-              <span class="badge badge-emerald" id="dagHealthBadge"><span class="badge-dot"></span>Pipeline Healthy</span>
-            </div>
-            <div class="card-body">
-              <div class="dag-grid">
-                <div class="dag-node">
-                  <div>
-                    <div class="dag-head">
-                      <span class="dag-domain badge-violet">DOMAIN D</span>
-                      <span class="dag-role">Master</span>
-                    </div>
-                    <div class="dag-name">Binlog Capture</div>
-                  </div>
-                  <div class="dag-stats">
-                    <span id="dagD1">1 upstream reader</span>
-                    <span id="dagD2">Link_buf prefix barrier</span>
-                  </div>
-                </div>
-
-                <div class="dag-connector">
-                  <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
-                </div>
-
-                <div class="dag-node">
-                  <div>
-                    <div class="dag-head">
-                      <span class="dag-domain badge-sky">DOMAIN L</span>
-                      <span class="dag-role">Master</span>
-                    </div>
-                    <div class="dag-name">Range Shared Log</div>
-                  </div>
-                  <div class="dag-stats">
-                    <span id="dagL1">0 B retained</span>
-                    <span id="dagL2">0 push / 0 poll</span>
-                  </div>
-                </div>
-
-                <div class="dag-connector">
-                  <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
-                </div>
-
-                <div class="dag-node">
-                  <div>
-                    <div class="dag-head">
-                      <span class="dag-domain badge-emerald">DOMAIN J</span>
-                      <span class="dag-role">Worker</span>
-                    </div>
-                    <div class="dag-name">Sharded TableActor</div>
-                  </div>
-                  <div class="dag-stats">
-                    <span id="dagJ1">0 hot / 0 passivated</span>
-                    <span id="dagJ2">30m idle passivation</span>
-                  </div>
-                </div>
-
-                <div class="dag-connector">
-                  <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
-                </div>
-
-                <div class="dag-node">
-                  <div>
-                    <div class="dag-head">
-                      <span class="dag-domain badge-amber">DOMAIN T</span>
-                      <span class="dag-role">Worker</span>
-                    </div>
-                    <div class="dag-name">Atomic Sink + Ledger</div>
-                  </div>
-                  <div class="dag-stats">
-                    <span id="dagT1">0 commits</span>
-                    <span id="dagT2">0 online DDL</span>
-                  </div>
-                </div>
-              </div>
-
-              <div class="ledger-strip" id="overviewLedgers">
-                <span style="color:var(--text-muted);font-size:12px;">Loading capture domain watermarks...</span>
-              </div>
-            </div>
-          </div>
-
-          <div class="card">
-            <div class="card-header">
-              <div class="card-title-wrap">
-                <span class="card-title">Live Throughput &amp; Job Phase Breakdown</span>
-                <span class="card-desc">Cluster-wide transaction groups/sec &amp; catalog lifecycle state</span>
+                <span class="card-title">Cluster Apply Throughput (Groups / sec)</span>
+                <span class="card-desc">Real-time aggregated write rate across all Worker TaskManagers</span>
               </div>
               <span class="mono" style="font-size:12px;color:var(--text-muted);" id="sparkPeak">Peak: 0 /s</span>
             </div>
-            <div class="card-body" style="display:flex;flex-direction:column;justify-content:space-between;gap:14px;">
+            <div class="card-body">
               <div style="position:relative;">
-                <svg id="sparkSvg" width="100%" height="118" viewBox="0 0 440 118" preserveAspectRatio="none" style="display:block;border-radius:8px;background:var(--bg-subtle);border:1px solid var(--border);">
+                <svg id="sparkSvg" width="100%" height="124" viewBox="0 0 440 118" preserveAspectRatio="none" style="display:block;border-radius:8px;background:var(--bg-subtle);border:1px solid var(--border);">
                   <defs>
                     <linearGradient id="sparkAreaGrad" x1="0" y1="0" x2="0" y2="1">
                       <stop offset="0%" stop-color="#0284c7" stop-opacity="0.28"/>
@@ -1059,12 +1084,22 @@
                   Cluster standing by (0 writes/sec)
                 </div>
               </div>
+            </div>
+          </div>
 
+          <div class="card">
+            <div class="card-header">
+              <div class="card-title-wrap">
+                <span class="card-title">Capture Watermark &amp; Job Distribution</span>
+                <span class="card-desc">Shared log capacity &amp; lifecycle state across registered tables</span>
+              </div>
+              <button class="btn btn-sm" onclick="switchView('tasks')">View Jobs &rarr;</button>
+            </div>
+            <div class="card-body" style="display:flex;flex-direction:column;justify-content:space-between;gap:14px;">
+              <div class="ledger-strip" id="overviewLedgers" style="margin-top:0;">
+                <span style="color:var(--text-muted);font-size:12px;">Loading capture domain watermarks...</span>
+              </div>
               <div>
-                <div style="display:flex;justify-content:space-between;font-size:12px;font-weight:600;color:var(--text-secondary);">
-                  <span>Task Lifecycle Distribution</span>
-                  <button class="btn btn-sm" onclick="switchView('tasks')">View All Jobs &rarr;</button>
-                </div>
                 <div class="dist-bar" id="phaseDistBar"></div>
                 <div class="dist-legend" id="phaseDistLegend"></div>
               </div>
@@ -1072,7 +1107,7 @@
           </div>
         </section>
 
-        <!-- Quick Cluster Nodes Table on Overview -->
+        <!-- Quick Cluster Nodes Table on Overview (6 compact columns — zero horizontal scroll!) -->
         <section class="card">
           <div class="card-header">
             <div class="card-title-wrap">
@@ -1085,13 +1120,12 @@
             <table>
               <thead>
                 <tr>
-                  <th>Pod / Node</th>
-                  <th>Cluster Role</th>
-                  <th>Artery Endpoint</th>
+                  <th>Pod &amp; Endpoint</th>
+                  <th>Role</th>
                   <th>CPU</th>
-                  <th>JVM Heap Utilization</th>
+                  <th>JVM Heap</th>
                   <th>Hot Entities</th>
-                  <th>Applied / Batches</th>
+                  <th>Applied / Transport</th>
                   <th>Heartbeat</th>
                 </tr>
               </thead>
@@ -1142,16 +1176,14 @@
               <thead>
                 <tr>
                   <th>Replication Pipeline (Source &rarr; Target)</th>
-                  <th>Sink Dialect</th>
-                  <th>Lifecycle Phase</th>
-                  <th>Journal &amp; Retries</th>
+                  <th>Phase &amp; Sink</th>
+                  <th>Checkpoint</th>
                   <th>Diagnostic</th>
-                  <th>Updated</th>
                   <th class="sticky-actions">Actions</th>
                 </tr>
               </thead>
               <tbody id="tasksBody">
-                <tr><td colspan="7" style="text-align:center;padding:32px;color:var(--text-muted);">Loading replication jobs...</td></tr>
+                <tr><td colspan="5" style="text-align:center;padding:32px;color:var(--text-muted);">Loading replication jobs...</td></tr>
               </tbody>
             </table>
           </div>
@@ -1181,13 +1213,12 @@
             <table>
               <thead>
                 <tr>
-                  <th>Pod / Node</th>
-                  <th>Cluster Role</th>
-                  <th>Artery Endpoint</th>
+                  <th>Pod &amp; Endpoint</th>
+                  <th>Role</th>
                   <th>CPU</th>
-                  <th>JVM Heap Utilization</th>
+                  <th>JVM Heap</th>
                   <th>Hot Entities</th>
-                  <th>Applied / Batches</th>
+                  <th>Applied / Transport</th>
                   <th>Heartbeat</th>
                 </tr>
               </thead>
@@ -1476,11 +1507,11 @@
         const coldPassivated = Math.max(0, streamingCount - activeActors);
 
         // KPI 1: Cluster Topology
-        document.getElementById('kpiClusterBadge').textContent = `${masterCount} Master · ${workerCount} Worker`;
+        document.getElementById('kpiClusterBadge').textContent = `${masterCount}M · ${workerCount}W`;
         document.getElementById('kpiActiveNodes').textContent = `${totalNodes} Online`;
-        document.getElementById('kpiHotEntities').textContent = `${activeActors} hot TableActors`;
+        document.getElementById('kpiHotEntities').textContent = `${activeActors} hot actors`;
         document.getElementById('kpiHeapSummary').textContent =
-          `Heap ${formatBytes(cl.totalHeapUsedBytes)} / ${formatBytes(cl.totalHeapMaxBytes)}`;
+          `${formatBytes(cl.totalHeapUsedBytes)} / ${formatBytes(cl.totalHeapMaxBytes)}`;
 
         // KPI 2: Throughput
         const now = Date.now();
@@ -1499,19 +1530,20 @@
         const pollBatches = src.logPollBatchesTotal || 0;
         const ratioPct = ((src.directPushHitRatio || 0) * 100).toFixed(1);
 
-        document.getElementById('kpiPushBadge').textContent = `Artery Push ${ratioPct}%`;
+        document.getElementById('kpiPushBadge').textContent = `Push ${ratioPct}%`;
         document.getElementById('kpiApplyRate').innerHTML =
           `${rate.toLocaleString()} <span style="font-size:14px;font-weight:500;color:var(--text-muted);">groups/s</span>`;
-        document.getElementById('kpiTotalApplied').textContent = `${rowsTotal.toLocaleString()} groups applied`;
-        document.getElementById('kpiSnapshotRows').textContent = `${(src.snapshotRowsTotal || 0).toLocaleString()} snap rows`;
+        document.getElementById('kpiTotalApplied').textContent = `${rowsTotal.toLocaleString()} applied`;
+        document.getElementById('kpiSnapshotRows').textContent = `${(src.snapshotRowsTotal || 0).toLocaleString()} snap`;
 
         // KPI 3: Shared Log L
         const ledgers = Array.isArray(cl.captureLedgers) ? cl.captureLedgers : [];
         const totalLogUsed = ledgers.reduce((acc, l) => acc + (l.usedBytes || 0), 0);
         const primaryCap = (cp.items || [])[0];
-        document.getElementById('kpiCaptureState').textContent = primaryCap ? primaryCap.readiness : 'READY';
+        document.getElementById('kpiCaptureState').textContent =
+          primaryCap && primaryCap.readiness === 'ADMISSION_READY' ? 'READY' : (primaryCap ? primaryCap.readiness : 'READY');
         document.getElementById('kpiLogUsed').textContent = formatBytes(totalLogUsed);
-        document.getElementById('kpiPartitionDrops').textContent = `${src.partitionsDroppedTotal || 0} O(1) partition drops`;
+        document.getElementById('kpiPartitionDrops').textContent = `${src.partitionsDroppedTotal || 0} drops`;
         document.getElementById('kpiJournalSaved').textContent = `${(src.journalWritesCoalesced || 0).toLocaleString()} J saved`;
 
         // KPI 4: Jobs
@@ -1636,22 +1668,21 @@
       document.getElementById('fullNodesMeta').textContent = metaText;
 
       const html = nodes.length === 0
-        ? '<tr><td colspan="8" style="text-align:center;padding:24px;color:var(--text-muted);">Single-JVM standalone mode (no cluster node heartbeats yet)</td></tr>'
+        ? '<tr><td colspan="7" style="text-align:center;padding:24px;color:var(--text-muted);">Single-JVM standalone mode (no cluster node heartbeats yet)</td></tr>'
         : nodes.map(n => {
             const isMaster = n.role === 'capture';
             const roleBadge = isMaster
-              ? '<span class="badge badge-violet"><span class="badge-dot"></span>Capture Master</span>'
+              ? '<span class="badge badge-violet"><span class="badge-dot"></span>Master</span>'
               : '<span class="badge badge-sky"><span class="badge-dot"></span>TaskManager</span>';
             const pct = n.heapMaxBytes > 0 ? Math.min(100, Math.round((n.heapUsedBytes * 100) / n.heapMaxBytes)) : 0;
             const barColor = pct > 85 ? '#ef4444' : pct > 65 ? '#f59e0b' : '#0284c7';
             return `<tr>
               <td>
                 <div class="cell-primary mono" title="${escapeHtml(n.nodeId)}">${escapeHtml(shortNodeName(n.nodeId))}</div>
-                <div class="cell-sub">${escapeHtml(n.nodeId)}</div>
+                <div class="cell-sub">${escapeHtml(n.address)}</div>
               </td>
               <td>${roleBadge}</td>
-              <td class="mono" style="color:var(--text-secondary);white-space:nowrap;">${escapeHtml(n.address)}</td>
-              <td class="mono"><strong>${n.cpuCores}</strong> vCPU</td>
+              <td class="mono" style="white-space:nowrap;"><strong>${n.cpuCores}</strong> vCPU</td>
               <td class="meter-cell">
                 <div class="meter-labels">
                   <span>${formatBytes(n.heapUsedBytes)} / ${formatBytes(n.heapMaxBytes)}</span>
@@ -1660,7 +1691,7 @@
                 <div class="progress-track"><div class="progress-fill" style="width:${Math.max(2, pct)}%;background:${barColor};"></div></div>
               </td>
               <td class="mono"><strong>${n.activeEntities}</strong></td>
-              <td class="mono">
+              <td class="mono" style="white-space:nowrap;">
                 <div><strong>${(n.rowsAppliedTotal || 0).toLocaleString()}</strong> groups</div>
                 <div class="cell-sub">${n.directPushBatchesTotal || 0} push / ${n.logPollBatchesTotal || 0} poll</div>
               </td>
@@ -1736,16 +1767,14 @@
 
       const tbody = document.getElementById('tasksBody');
       if (pageItems.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="7" style="text-align:center;padding:36px;color:var(--text-muted);">No replication jobs match the current filter</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="5" style="text-align:center;padding:36px;color:var(--text-muted);">No replication jobs match the current filter</td></tr>';
         return;
       }
 
       tbody.innerHTML = pageItems.map(t => {
         const shortId = t.taskId.slice(0, 10);
         const diag = t.failureDetail || t.failureCode || '';
-        const sinkBadge = t.targetId
-          ? `<span class="badge badge-sky">${escapeHtml(t.targetId)}</span>`
-          : `<span class="badge badge-slate">MySQL (default)</span>`;
+        const sinkLabel = t.targetId ? `Sink: ${t.targetId}` : 'Sink: MySQL (default)';
 
         const canPause = t.phase !== 'PAUSED' && t.phase !== 'CANCELED' && t.desiredState !== 'CANCELED';
         const canResume = t.phase === 'PAUSED';
@@ -1759,30 +1788,27 @@
               <span class="arrow-muted">&rarr;</span>
               <span>${escapeHtml(t.targetTable)}</span>
             </div>
-            <div class="cell-sub">id: ${escapeHtml(shortId)}&hellip; &middot; capture: ${escapeHtml(t.captureId)} &middot; gen: ${escapeHtml(t.generation)}</div>
+            <div class="cell-sub">${escapeHtml(shortId)}&hellip; &middot; ${escapeHtml(t.captureId)} &middot; gen: ${escapeHtml(t.generation)}</div>
           </td>
-          <td>${sinkBadge}</td>
-          <td>
+          <td style="white-space:nowrap;">
             <div>${phaseBadgeHtml(t.phase)}</div>
-            <div class="cell-sub">${escapeHtml(t.captureReadiness)} / ${escapeHtml(t.runtimeHealth)}</div>
+            <div class="cell-sub">${escapeHtml(sinkLabel)}</div>
           </td>
-          <td class="mono">
+          <td class="mono" style="white-space:nowrap;">
             <div>Rev <strong>${t.journalRevision}</strong></div>
-            <div class="cell-sub">${t.retryCount > 0 ? `${t.retryCount} retries` : '0 retries'}</div>
+            <div class="cell-sub">${t.retryCount || 0} retries &middot; ${formatRelativeTime(t.observedAt)}</div>
           </td>
           <td>
             ${diag
-              ? `<span class="diag-chip" title="${escapeHtml(diag)}">${escapeHtml(diag)}</span>`
-              : `<span style="color:var(--text-muted);font-size:12px;">Healthy</span>`}
+              ? `<span class="diag-chip" style="max-width:210px;" title="${escapeHtml(diag)}">${escapeHtml(diag)}</span>`
+              : `<span style="color:var(--emerald-fg);font-size:12px;font-weight:600;">Healthy</span>`}
           </td>
-          <td class="mono" style="color:var(--text-muted);white-space:nowrap;">${formatRelativeTime(t.observedAt)}</td>
           <td class="sticky-actions" onclick="event.stopPropagation()">
             <div style="display:inline-flex;gap:5px;justify-content:flex-end;">
               ${canPause ? `<button class="btn btn-sm btn-warn" onclick="taskAction('${t.taskId}','pause')">Pause</button>` : ''}
               ${canResume ? `<button class="btn btn-sm btn-ok" onclick="taskAction('${t.taskId}','resume')">Resume</button>` : ''}
               ${canResync ? `<button class="btn btn-sm" onclick="taskAction('${t.taskId}','resync')">Resync</button>` : ''}
               ${canCancel ? `<button class="btn btn-sm btn-danger" onclick="taskAction('${t.taskId}','cancel')">Cancel</button>` : ''}
-              <button class="btn btn-sm" onclick="inspectTask('${t.taskId}')">Inspect</button>
             </div>
           </td>
         </tr>`;
