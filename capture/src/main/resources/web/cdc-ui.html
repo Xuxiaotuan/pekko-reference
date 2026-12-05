@@ -397,14 +397,15 @@
       background: var(--bg-surface);
       border: 1px solid var(--border);
       border-radius: var(--radius-md);
-      padding: 16px 18px;
+      padding: 14px 15px;
       box-shadow: var(--shadow-sm);
       display: flex;
       flex-direction: column;
       justify-content: space-between;
-      gap: 8px;
+      gap: 7px;
       position: relative;
       overflow: hidden;
+      min-width: 0;
     }
     .kpi-card::before {
       content: "";
@@ -622,22 +623,22 @@
       font-variant-numeric: tabular-nums;
     }
     th {
-      padding: 11px 16px;
+      padding: 10px 12px;
       text-align: left;
-      font-size: 11.5px;
+      font-size: 11px;
       font-weight: 700;
       color: var(--text-muted);
       text-transform: uppercase;
-      letter-spacing: 0.4px;
+      letter-spacing: 0.35px;
       background: var(--bg-subtle);
       border-bottom: 1px solid var(--border);
       white-space: nowrap;
     }
     td {
-      padding: 12px 16px;
+      padding: 10px 12px;
       border-bottom: 1px solid var(--border);
       vertical-align: middle;
-      font-size: 13px;
+      font-size: 12.5px;
     }
     tbody tr:last-child td { border-bottom: none; }
     tbody tr:hover td { background: var(--bg-hover); }
@@ -658,21 +659,27 @@
       color: var(--text-main);
       display: flex;
       align-items: center;
-      gap: 7px;
+      gap: 6px;
       white-space: nowrap;
+      max-width: 290px;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
     .cell-sub {
-      font-size: 11.5px;
+      font-size: 11px;
       color: var(--text-muted);
       font-family: var(--font-mono);
       margin-top: 2px;
       white-space: nowrap;
+      max-width: 290px;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
-    .arrow-muted { color: var(--text-muted); font-weight: 400; }
+    .arrow-muted { color: var(--text-muted); font-weight: 400; flex-shrink: 0; }
     .mono { font-family: var(--font-mono); font-size: 12px; }
 
     /* Stacked Metric Bar Cell (Never Wraps Awkwardly!) */
-    .meter-cell { min-width: 175px; max-width: 220px; }
+    .meter-cell { min-width: 140px; max-width: 190px; }
     .meter-labels {
       display: flex;
       justify-content: space-between;
@@ -962,8 +969,8 @@
 
           <div class="kpi-card" style="--kpi-accent:#f59e0b;">
             <div class="kpi-top">
-              <span class="kpi-title">REPLICATION JOBS</span>
-              <span class="badge badge-slate" id="kpiStreamingPill">0 STREAMING</span>
+              <span class="kpi-title">TABLE JOBS</span>
+              <span class="badge badge-slate" id="kpiStreamingPill">0 Streaming</span>
             </div>
             <div class="kpi-value" id="kpiTotalJobs">0 Active</div>
             <div class="kpi-foot">
@@ -1547,10 +1554,10 @@
         document.getElementById('kpiJournalSaved').textContent = `${(src.journalWritesCoalesced || 0).toLocaleString()} J saved`;
 
         // KPI 4: Jobs
-        document.getElementById('kpiStreamingPill').textContent = `${streamingCount} STREAMING`;
+        document.getElementById('kpiStreamingPill').textContent = `${streamingCount} Streaming`;
         document.getElementById('kpiTotalJobs').textContent = `${activeOrAttentionCount} Active`;
-        document.getElementById('kpiPausedCount').textContent = `${pausedCount} paused · ${canceledCount} canceled`;
-        document.getElementById('kpiRetryCount').textContent = `${src.transientRetriesTotal || 0} retries`;
+        document.getElementById('kpiPausedCount').textContent = `${pausedCount} paused / ${canceledCount} end`;
+        document.getElementById('kpiRetryCount').textContent = `${src.transientRetriesTotal || 0} retry`;
 
         // Pipeline DAG stats
         document.getElementById('dagD1').textContent = `${(cp.items || []).length} domain(s) · ${masterCount} Master(s)`;
@@ -1587,18 +1594,18 @@
           const pct = lg.maxBytes > 0 ? Math.min(100, Math.max(0.5, (lg.usedBytes * 100) / lg.maxBytes)) : 0;
           const ok = c.readiness === 'ADMISSION_READY';
           return `<div>
-            <div class="ledger-row">
-              <div style="display:flex;align-items:center;gap:8px;">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+              <div style="display:flex;align-items:center;gap:8px;min-width:0;overflow:hidden;">
                 <strong class="mono">${escapeHtml(c.captureId)}</strong>
-                <span style="color:var(--text-muted);font-size:12px;">database: <strong style="color:var(--text-secondary);">${escapeHtml(c.database)}</strong></span>
-                <span class="badge ${ok ? 'badge-emerald' : 'badge-amber'}"><span class="badge-dot"></span>${escapeHtml(c.readiness)}</span>
+                <span class="mono" style="color:var(--text-muted);font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(c.database)}">${escapeHtml(c.database)}</span>
               </div>
-              <div class="mono" style="font-size:12px;color:var(--text-secondary);">
-                seq <strong>${Number(lg.nextSeq || 0).toLocaleString()}</strong> &middot; epoch ${escapeHtml(lg.ownerEpoch ?? '-')} &middot;
-                <strong>${formatBytes(lg.usedBytes)}</strong> / ${formatBytes(lg.maxBytes)}
-              </div>
+              <span class="badge ${ok ? 'badge-emerald' : 'badge-amber'}"><span class="badge-dot"></span>${escapeHtml(ok ? 'READY' : c.readiness)}</span>
             </div>
-            <div class="progress-track" style="margin-top:7px;"><div class="progress-fill" style="width:${pct.toFixed(1)}%"></div></div>
+            <div class="mono" style="font-size:11.5px;color:var(--text-secondary);margin-top:5px;">
+              seq <strong>${Number(lg.nextSeq || 0).toLocaleString()}</strong> &middot; epoch ${escapeHtml(lg.ownerEpoch ?? '-')} &middot;
+              <strong>${formatBytes(lg.usedBytes)}</strong> / ${formatBytes(lg.maxBytes)}
+            </div>
+            <div class="progress-track" style="margin-top:6px;"><div class="progress-fill" style="width:${pct.toFixed(1)}%"></div></div>
           </div>`;
         }).join('');
       }
@@ -1800,7 +1807,7 @@
           </td>
           <td>
             ${diag
-              ? `<span class="diag-chip" style="max-width:210px;" title="${escapeHtml(diag)}">${escapeHtml(diag)}</span>`
+              ? `<span class="diag-chip" style="max-width:155px;" title="${escapeHtml(diag)}">${escapeHtml(diag)}</span>`
               : `<span style="color:var(--emerald-fg);font-size:12px;font-weight:600;">Healthy</span>`}
           </td>
           <td class="sticky-actions" onclick="event.stopPropagation()">
