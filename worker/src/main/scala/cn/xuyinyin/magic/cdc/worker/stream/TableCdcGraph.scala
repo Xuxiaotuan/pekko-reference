@@ -138,17 +138,17 @@ final class TableCdcGraph(
       activeSettings.nextBatchSequence,
       activeSettings.batchSize,
       activeSettings.consumerId)(blockingEc)
-    val coalesceEvery          = math.max(1, activeSettings.coalesceAckBatches)
-    var batchesSinceAck        = 0
-    var lastAckFlushMs         = 0L
-    val pendingUnflushed       = new AtomicReference[Option[(CdcCapturedBatch, BatchCheckpoint)]](None)
-    val batchesCommittedCnt    = new AtomicLong(0L)
-    val groupsCommittedCnt     = new AtomicLong(0L)
-    val coalescedSavesCnt      = new AtomicLong(0L)
-    val lastBatchSeqRef        = new AtomicLong(-1L)
-    val lastCursorBoundRef     = new AtomicReference[String]("")
-    val lastCommitDurNanosRef  = new AtomicLong(0L)
-    val lastCommitAtMsRef      = new AtomicLong(0L)
+    val coalesceEvery         = math.max(1, activeSettings.coalesceAckBatches)
+    var batchesSinceAck       = 0
+    var lastAckFlushMs        = 0L
+    val pendingUnflushed      = new AtomicReference[Option[(CdcCapturedBatch, BatchCheckpoint)]](None)
+    val batchesCommittedCnt   = new AtomicLong(0L)
+    val groupsCommittedCnt    = new AtomicLong(0L)
+    val coalescedSavesCnt     = new AtomicLong(0L)
+    val lastBatchSeqRef       = new AtomicLong(-1L)
+    val lastCursorBoundRef    = new AtomicReference[String]("")
+    val lastCommitDurNanosRef = new AtomicLong(0L)
+    val lastCommitAtMsRef     = new AtomicLong(0L)
 
     def persistAndAck(batch: CdcCapturedBatch, checkpoint: BatchCheckpoint): Future[Done] = {
       pendingUnflushed.set(None)

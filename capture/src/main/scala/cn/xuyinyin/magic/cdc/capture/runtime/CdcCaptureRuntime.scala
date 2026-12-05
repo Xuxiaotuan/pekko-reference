@@ -225,7 +225,7 @@ final class CdcCaptureRuntime(
       val rs = st.executeQuery()
       try
         rs.next() &&
-        (rs.getString("desired_state") == "CANCELED" || rs.getString("state") == "CANCELED")
+          (rs.getString("desired_state") == "CANCELED" || rs.getString("state") == "CANCELED")
       finally rs.close()
     } finally st.close()
   }

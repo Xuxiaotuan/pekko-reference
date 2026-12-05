@@ -120,10 +120,7 @@ final class ShardedCdcWorkerService(
       record.definition.table,
       record.definition.targetTable)
     try {
-      val g = kernel.tableGraphFor(
-        record.definition,
-        taskId,
-        onClosed = () => markEntityClosed(taskId))
+      val g = kernel.tableGraphFor(record.definition, taskId, onClosed = () => markEntityClosed(taskId))
       if (record.view.phase == "STREAMING" && (record.view.failureCode.nonEmpty || record.view.failureDetail.nonEmpty || record.view.runtimeHealth != "HEALTHY")) {
         try store.updatePhase(taskId, "STREAMING", "HEALTHY", None, System.currentTimeMillis(), None, Some(0))
         catch { case _: Throwable => () }

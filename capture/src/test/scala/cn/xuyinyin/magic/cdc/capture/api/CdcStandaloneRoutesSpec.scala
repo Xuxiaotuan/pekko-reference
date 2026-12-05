@@ -58,7 +58,12 @@ class CdcStandaloneRoutesSpec extends AnyWordSpecLike with Matchers with Scalate
       canceled :+= id; Future.successful(task.copy(desiredState = "CANCELED", phase = "CANCELING"))
     }
     override def batchLifecycle(action: String, taskIds: Vector[String], reason: Option[String]) =
-      Future.successful(JsObject("action" -> JsString(action), "requested" -> JsNumber(taskIds.size), "succeeded" -> JsNumber(taskIds.size), "failed" -> JsNumber(0)))
+      Future.successful(
+        JsObject(
+          "action"    -> JsString(action),
+          "requested" -> JsNumber(taskIds.size),
+          "succeeded" -> JsNumber(taskIds.size),
+          "failed"    -> JsNumber(0)))
   }
 
   "Standalone CDC Master routes" should {
@@ -103,7 +108,9 @@ class CdcStandaloneRoutesSpec extends AnyWordSpecLike with Matchers with Scalate
         responseAs[String] should include("Layer 1")
       }
       val batchBody = JsObject("action" -> JsString("resume"), "taskIds" -> JsArray(JsString("task-1")))
-      Post("/api/v1/cdc-tasks/batch-action", HttpEntity(ContentTypes.`application/json`, batchBody.compactPrint)) ~> route ~> check {
+      Post(
+        "/api/v1/cdc-tasks/batch-action",
+        HttpEntity(ContentTypes.`application/json`, batchBody.compactPrint)) ~> route ~> check {
         status shouldBe StatusCodes.Accepted
         responseAs[String].parseJson.asJsObject.fields("succeeded") shouldBe JsNumber(1)
       }

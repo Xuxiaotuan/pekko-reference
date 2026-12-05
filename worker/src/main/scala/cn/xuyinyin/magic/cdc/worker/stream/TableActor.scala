@@ -22,11 +22,11 @@ import scala.util.{Failure, Success}
  */
 object TableActor {
 
-  type Command             = TablePushProtocol.Command
-  type PushCompressedBatch = TablePushProtocol.PushCompressedBatch
-  type WakeStart           = TablePushProtocol.WakeStart
-  type RemotePause         = TablePushProtocol.RemotePause
-  type RemoteResume        = TablePushProtocol.RemoteResume
+  type Command              = TablePushProtocol.Command
+  type PushCompressedBatch  = TablePushProtocol.PushCompressedBatch
+  type WakeStart            = TablePushProtocol.WakeStart
+  type RemotePause          = TablePushProtocol.RemotePause
+  type RemoteResume         = TablePushProtocol.RemoteResume
   type RemoteStop           = TablePushProtocol.RemoteStop
   type InspectActor         = TablePushProtocol.InspectActor
   type ActorInspectionReply = TablePushProtocol.ActorInspectionReply
@@ -126,13 +126,13 @@ object TableActor {
       onTransientRetry: (Int, String, String) => Unit = (_, _, _) => (),
       onPermanentPause: (String, String) => Unit = (_, _) => ()) {
 
-    private var retryAttempt: Int         = 0
-    private val createdAtMs: Long          = System.currentTimeMillis()
-    private var lastActivityAtMs: Long     = createdAtMs
-    private var messagesProcessed: Long    = 0L
-    private var arteryPushBatches: Long    = 0L
-    private var arteryCompressedBytes: Long = 0L
-    private var pushedGroupsOffered: Long  = 0L
+    private var retryAttempt: Int              = 0
+    private val createdAtMs: Long              = System.currentTimeMillis()
+    private var lastActivityAtMs: Long         = createdAtMs
+    private var messagesProcessed: Long        = 0L
+    private var arteryPushBatches: Long        = 0L
+    private var arteryCompressedBytes: Long    = 0L
+    private var pushedGroupsOffered: Long      = 0L
     private var lastDiagnostic: Option[String] = None
 
     private def recordMsg(): Unit = {
@@ -253,9 +253,9 @@ object TableActor {
       case Stop(replyTo) =>
         replyTo ! Failed(s"table graph is ${if (busyLabel == "stopping") "already stopping" else busyLabel}");
         Behaviors.same
-      case Status(replyTo)                 => replyTo ! Running(false); Behaviors.same
-      case GetPhase(replyTo)               => replyTo ! PhaseReply(phase, reason); Behaviors.same
-      case InspectActor(replyTo)           => replyTo ! buildInspection(s"Transitional($busyLabel)", None, reason); Behaviors.same
+      case Status(replyTo)       => replyTo ! Running(false); Behaviors.same
+      case GetPhase(replyTo)     => replyTo ! PhaseReply(phase, reason); Behaviors.same
+      case InspectActor(replyTo) => replyTo ! buildInspection(s"Transitional($busyLabel)", None, reason); Behaviors.same
       case Passivate if allowPassivateStop => Behaviors.stopped
       case _                               => Behaviors.same
     }
@@ -557,7 +557,7 @@ object TableActor {
       case GetPhase(replyTo)     => replyTo ! PhaseReply(TablePhase.Initializing, Some(lastReason)); Behaviors.same
       case InspectActor(replyTo) => replyTo ! buildInspection("RetryingBackoff", None, Some(lastReason)); Behaviors.same
       case Passivate             => timers.cancel(AutoRetryTimerKey); Behaviors.stopped
-      case _                 => Behaviors.same
+      case _                     => Behaviors.same
     }
 
     private def paused(reason: String, wasStreaming: Boolean = false): Behavior[Command] = Behaviors.receiveMessage {
@@ -590,10 +590,10 @@ object TableActor {
       case RemotePause(newReason)  => paused(newReason, wasStreaming = wasStreaming)
       case RemoteResume(_)         => context.self ! Resume(context.system.ignoreRef[Reply]); Behaviors.same
       case RemoteStop(_)           => idle()
-      case Status(replyTo)       => replyTo ! Running(false); Behaviors.same
-      case GetPhase(replyTo)     => replyTo ! PhaseReply(TablePhase.Paused, Some(reason)); Behaviors.same
-      case InspectActor(replyTo) => replyTo ! buildInspection("Paused", None, Some(reason)); Behaviors.same
-      case Passivate             => Behaviors.stopped
+      case Status(replyTo)         => replyTo ! Running(false); Behaviors.same
+      case GetPhase(replyTo)       => replyTo ! PhaseReply(TablePhase.Paused, Some(reason)); Behaviors.same
+      case InspectActor(replyTo)   => replyTo ! buildInspection("Paused", None, Some(reason)); Behaviors.same
+      case Passivate               => Behaviors.stopped
       case _                       => Behaviors.same
     }
 
