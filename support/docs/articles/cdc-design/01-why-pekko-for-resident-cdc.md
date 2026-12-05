@@ -1,182 +1,137 @@
-# Pekko CDC 深入解析（一）：资源解耦、共享捕获与表级分片执行模型
+# 设计说明（一）：资源模型、捕获与执行分层及表级隔离边界
 
 作者：xuyinyin
-[系列导读](README.md) · [第一篇：资源与分片模型](01-why-pekko-for-resident-cdc.md) · [第二篇：事件身份与双路传输](02-source-and-recovery-contract.md) · [第三篇：T/J/D 恢复代数](03-real-mysql-journal-failure.md) · [第四篇：无锁批流融合与 DDL](04-batch-to-stream-low-high.md) · [第五篇：Pekko vs Flink 架构思辨](05-pekko-vs-flink-cdc.md)
-
-> **核心命题**：当一个 MySQL 实例里存在数十万乃至 70 万张表，但任意时刻只有少量表被订阅、更少量的表真正发生写入时，常驻 CDC 引擎最先被击穿的从来不是 CPU，而是**连接数、元数据驻留内存与故障爆炸半径**。本文从第一性原理出发，剖析如何用“共享捕获日志 + 表级分片状态机 + 阻塞 IO 预算隔离”将系统资源复杂度从 $O(N)$ 降维至 $O(\text{Capture Shards}) + O(A(t))$。
+[系列总纲](README.md) · [01：资源与隔离域](01-why-pekko-for-resident-cdc.md) · [02：数据面契约](02-source-and-recovery-contract.md) · [03：T/J/D 恢复与回收](03-real-mysql-journal-failure.md) · [04：无锁批流汇合与 DDL](04-batch-to-stream-low-high.md) · [05：与 Flink CDC 架构对照](05-pekko-vs-flink-cdc.md)
 
 ---
 
-## 一、问题的本质：为什么“一张表一个任务”在常驻场景下必然失效？
+## 1. 问题定义与约束条件
 
-在流式数据集成领域，最直观的抽象是“为每一张需要同步的表启动一条独立的 Source → Sink 管道”，或者将所有订阅表塞进同一个单点算子拓扑里。但这两种朴素做法在面对**超大规模表目录 + 长周期常驻 + 动态增删表**时，都会撞上结构性死结：
+本节解决系统的顶层结构划分问题：当单个 MySQL 源实例包含大规模表目录 $N$，已订阅集合为 $S$，任意时刻实际处于全量扫描或增量落库状态的活跃表集合为 $A(t)$ 时，运行时应如何划分进程角色、状态生命周期、线程池与连接预算。
 
-1. **连接与 Dump 线程风暴（若每表独立 Reader）**：MySQL 的每一个 Binlog Dump 连接都需要源库分配独立的 `Binlog Dump` 线程持续扫描磁盘上的同一份物理 Binlog 文件。1,000 张表独立订阅意味着源库同一份 Binlog 被重复读取和网络发送 1,000 遍，源库网卡与线程上下文切换先于业务负载崩溃。
-2. **冷表驻留税（Cold-Table Tax）**：在真实的 SaaS 多租户或分表库中，流量高度符合幂律分布——可能目录中有 $N = 700,000$ 张表，已订阅集合 $S = 5,000$，而在任意 1 秒窗口内真正产生 DML 变更的活跃表集合 $A(t)$ 只有几十张。如果每张冷表都在 JVM 堆内常驻一套 Schema 缓存、反序列化器、连接句柄和心跳定时器，系统 99% 的内存都在为“此刻根本没有数据的表”交税。
-3. **命运耦合与级联雪崩（Fate Sharing）**：如果反过来把所有表硬塞进同一个单进程流作业里，虽然省下了 Binlog 连接，但**所有表绑在了同一根命运绳索上**——某一张业务表执行了不兼容的破坏性 DDL、某一张大表正在做全量快照导致反压、甚至某一张目标表锁等待超时，都会触发整个作业级重启或全局反压，拖垮其余几百张原本完全健康的表。
-
-因此，常驻多表 CDC 首先是一个**资源解耦与故障隔离域（Fault Domain）划分问题**，其次才是并发编程模型问题。
+设计输入约束如下：
+1. **源库连接约束**：单个源实例仅允许维持 1 条活跃 Binlog Dump 连接；快照并发扫描连接数必须有独立硬上限，不能随订阅表数线性增长。
+2. **故障隔离约束**：单张表出现目标端超时、主键/Schema 冲突或人工取消时，影响范围必须封闭在该表内部，不能导致共享捕获器重启或其他表断流。
+3. **常驻内存约束**：未订阅的目录记录不进入 JVM 堆；已订阅但长期无变更的表应能释放运行时流对象与工作线程。
+4. **脑裂与重入安全**：在多副本部署、节点宕机或分片重平衡期间，同一 `captureId` 不允许两个实例并发写捕获日志，同一 `taskId` 的持久化日志 Actor 不允许双活并发写。
 
 ---
 
-## 二、三维解耦模型：拆开 $N$、$S$ 与 $A(t)$
+## 2. 备选方案评估与否决依据（Alternatives Considered）
 
-要打破“省连接就耦合命运，隔离命运就撑爆内存”的二难困境，核心设计思想是将系统的状态与资源拆分为三个严格正交的集合：
+在确定当前“共享捕获写持久日志 `L` + 分片表级 `TableActor`”结构前，我们评估并否决了三种更直接的方案：
 
-- **$N$（Catalog Scale，目录规模）**：数据库控制面登记的任务元数据规模，只存在于持久化索引表（`pekko_cdc_tasks_v1`），在 JVM 内占用的内存严格为 **$0$**；
-- **$S$（Subscribed Set，已订阅集合）**：已在源端注册捕获边界 `B` 的表集合，仅在共享捕获器中维护极轻量的路由元数据与 Schema 指纹；
-- **$A(t)$（Active Execution Set，瞬时活跃集）**：时刻 $t$ 正在执行全量切片扫描或正在排空实时增量的表集合。
+### 方案 A：每张订阅表独立运行嵌入式 Debezium Reader
+- **做法**：每个表任务各自启动一个 Debezium Engine，只过滤自身表名并直接写目标库。
+- **否决原因**：源端资源复杂度为 $O(S)$。当 $S$ 达到数百上千时，源库需要并发维持等量的 `Binlog Dump` 线程重复扫描同一份磁盘 Binlog，源端网络出带宽与线程开销不可接受；且每次新增表都伴随完整的源端 Schema History 初始化开销。
 
-在这一拆分下，系统的核心资源上界由以下三个不变量约束：
+### 方案 B：单进程内共享 Reader，通过内存队列直接反压（Backpressure）分发给各表 Sink
+- **做法**：只保留 1 个 Debezium Reader，解析后按表名放入各表的内存 `BlockingQueue` 或响应式流，队列满时直接反压 Reader 回调线程。
+- **否决原因**：**违反表级故障隔离约束（Head-of-Line Blocking）**。共享 Binlog 流是严格串行的，一旦某一张表的目标库锁等待或发生 Schema 错误停止消费，其内存队列迅速填满并反向阻塞 Reader 回调，导致同一源实例下其余所有健康表全部停摆；若改为丢弃慢表事件，则慢表恢复时无法在不回退全局 Binlog 位点的情况下补齐缺失数据。
+
+### 方案 C：为目录中每张表预先创建常驻 Actor 并直接在 Actor 内执行 JDBC 读写
+- **做法**：启动时按任务表全量实例化 Actor，收到消息后在 `receive` 处理函数内执行数据库查询和提交。
+- **否决原因**：
+  1. 大量冷表长期无写入却常驻占用邮箱、Schema 定义与持久恢复上下文；
+  2. Pekko 的默认 Actor Dispatcher 面向非阻塞短消息调度设计，一旦在 Actor 内部执行阻塞式 JDBC 网络 IO 或慢 SQL，会迅速耗尽 Dispatcher 线程，导致集群心跳（Heartbeat）、Gossip 协议和分片协调消息超时，引发雪崩式节点误判摘除。
+
+### 最终选定方案：基于持久日志 `L` 解耦的双角色分片架构
+将系统拆分为 **`pekko-cdc-capture`（捕获写日志）** 与 **`pekko-cdc-worker`（按表分片消费）** 两个独立角色：
+- 捕获端只对状态库持久日志 `L` 的顺序追加负责，不等待任何下游目标库 `T` 的提交；
+- 执行端按需激活分片 `TableActor`，仅用 Actor 管理状态转移与串行邮箱，将所有阻塞式 JDBC 操作隔离到独立的有界线程池与按角色划分的连接池上。
+
+---
+
+## 3. 核心架构契约与状态机设计
+
+### 3.1 捕获域单写者互斥契约（`CaptureDomainSharding` + `SharedMySQLCapture`）
+
+源码落点：[`CaptureDomainSharding.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/capture/CaptureDomainSharding.scala)、[`SharedMySQLCapture.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/capture/SharedMySQLCapture.scala)。
+
+`pekko-cdc-capture` 部署多个无状态副本以提供进程级高可用，通过 Cluster Sharding 将每个 `captureId` 映射为唯一活跃的 `CaptureDomainActor`。但由于分布式集群成员视图在网络分区期间存在收敛窗口，**仅靠 Cluster Sharding 不能构成数据库层的绝对单写者保证**。因此 `SharedMySQLCapture.start()` 在创建 Debezium Engine 前强制执行三项前置检查：
+
+1. **源库与状态库物理实例分离校验**：
+   分别查询源库连接与状态库连接的 `SELECT @@server_uuid`，要求 `stateUuid != sourceUuid` 且源库满足 `binlog_format = ROW`、`binlog_row_image = FULL`。若状态库与源库同实例，状态表与日志 `L` 的写入会产生新的源库事务元数据事件，造成捕获反馈环路。
+2. **状态库会话级互斥锁**：
+   在专用的长连接 `owner` 上获取 `GET_LOCK('pekko_capture_' + captureId)`，并在每次追加日志或推进 `ACK` 时核验该连接仍然持有锁。即使旧节点尚未退出集群视图，只要会话锁未释放，新分片实例就无法向 `L` 写入数据。
+3. **排空释放守卫（[`CaptureReleaseGuard`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/capture/CaptureReleaseGuard.scala)）**：
+   关闭 Reader 时，先置 `stopping = true` 拒绝新命令，停止本地引擎，随后通过独立观察者连接查询服务端会话与未决事务列表，只有确认本地关闭且服务端无残留未决事务后才标记释放完成；若观察超时或连接异常，保留 `UNKNOWN` 状态阻止盲目重入。
+
+### 3.2 回调前缀屏障 $AckPrefix(n)$ 与有界挂起区
+
+Debezium 向 `SharedMySQLCapture.accept` 投递 `(records, commitHandle)` 时，系统不允许并发回调（`inside.compareAndSet(false, true)`），并维护有界挂起队列 `pending`：
+
+- **挂起区硬限制**：最多允许 `pending.size < 8` 个未完成回调，且挂起记录估算总字节数不超过 `16 MiB`；跨回调未闭合的主键变更半组最多跨越 2 个回调。超出限制时直接在回调入口阻塞或报错停止，避免在 JVM 堆内无界积压 `SourceRecord`。
+- **前缀确认不变量**：单条记录落盘或被过滤仅递减所属回调项的 `remaining` 计数；只有当队列头部回调满足 `pending.head.remaining == 0` 时，`acknowledgeCoveredCallbacks` 才在状态库写入一条引用本批序列号的 `ACK` 帧，随后调用 `commitHandle.markProcessedAndFinished()` 出队：
 
 $$
-\text{Binlog Dump Sessions} = |\text{Capture Domains}| \quad (\text{与 } N, S \text{ 无关})
+AckPrefix(n) = \max\bigl\{\,k \;\big|\; \forall\, i \le k,\; \text{Pending}_i.\text{remaining} = 0 \;\land\; \text{AckFrameDurable}(i)\,\bigr\}
 $$
 
-$$
-\text{JVM Resident Entities}(t) = A(t) + S_{\text{warm}}(t) \ll N \quad (\text{空闲表自动 Passivate 释放堆内存})
-$$
+该不变量保证了：即使第 $k+1$ 批仅含无需落盘的过滤表记录而提前处理完毕，只要第 $k$ 批仍有半组或日志事务未完成，SDK 偏移量也绝不会越过第 $k$ 批提前确认。
 
-$$
-\text{Concurrent Blocking JDBC Threads}(t) \le W_{\text{snapshot}} + W_{\text{tail}} \quad (\text{严格有界线程池预算})
-$$
+### 3.3 单表日志配额熔断与闲时启动唤醒
 
-为承载这三条不变量，我们将运行时彻底拆分为两个职责纯净的分布式平面：**捕获平面（`pekko-cdc-capture`）**与**表级执行平面（`pekko-cdc-worker`）**。
+共享日志 `L` 有两个必须在捕获层解决的运行边界：
+
+1. **慢表/暂停表防憋死契约（`per-table-max-log-bytes`）**：
+   全局日志容量受 `max-log-bytes` 保护。为避免单张表长期 `PAUSED` 导致其未消费 `GROUP` 帧耗尽全局空间，[`MySQLCaptureStore.overQuotaSubscriptions`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/capture/MySQLCaptureStore.scala) 按 `subscription_id` 统计未回收字节数。一旦单表超出 `per-table-max-log-bytes`（默认 `128 MiB`），捕获运行时自动对该表执行 `unsubscribe` 写入停止围栏 `K`，并将任务状态更新为 `PAUSED (subscription_log_quota_exceeded)`。围栏闭合后该表的历史积压帧即可被安全清理，不影响同实例其他订阅表。
+2. **源库零流量启动解冻（`pulseStartupWake`）**：
+   Reader 重启后必须观测到实际 `ACK` 越过启动前的 `ackFloor`，才能将捕获状态从 `STARTING` 切换为 `ADMISSION_READY`。若重启恰逢源库业务完全静默，没有任何新 Binlog 事件产生，系统将长期停留在 `STARTING`。为此，`SharedMySQLCapture.pulseStartupWake` 在检测到静默等待时，向源库控制表写入有界次数的幂等 `WAKE` 标记，主动产生一条单事件控制事务推动 `ACK` 前移完成准入自检。
+
+### 3.4 表级执行实体生命周期、线程池与连接池隔离
+
+源码落点：[`ShardedCdcWorkerService.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/stream/ShardedCdcWorkerService.scala)、[`TableActor.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/stream/TableActor.scala)、[`CdcBootstrapKernel.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/platform/CdcBootstrapKernel.scala)、[`CdcConnectionPool.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/platform/CdcConnectionPool.scala)。
+
+在 Worker 侧，表的控制状态、流式执行与阻塞资源严格分离：
 
 ```mermaid
-flowchart TB
-    subgraph Control["持久化控制面 (O(N) 磁盘索引, 0 常驻堆)"]
-        TS[("CdcTaskStore<br/>pekko_cdc_tasks_v1")]
-    end
-
-    subgraph CapturePlane["捕获平面 pekko-cdc-capture (O(Capture Domains))"]
-        CS["CaptureDomainSharding<br/>按 captureId 分片路由 + KeepMajority SBR"]
-        SR["SharedMySQLCapture<br/>单源唯一 Binlog 会话 + 前缀屏障 AckPrefix(n)<br/>+ 单表配额熔断 (per-table-max-log-bytes)"]
-        CS --> SR
-    end
-
-    subgraph LogPlane["解耦缓冲层"]
-        L[("持久捕获日志 L<br/>pekko_capture_log")]
-    end
-
-    subgraph WorkerPlane["执行平面 pekko-cdc-worker (O(A(t)) 弹性分片)"]
-        WS["TableCdcSharding<br/>按 taskId 一致性哈希分片"]
-        TA1["TableActor (热表 1)<br/>独立状态机 / 30m 空闲钝化"]
-        TA2["TableActor (热表 2)<br/>异常退避 / 独立 PAUSED 隔离"]
-        BP["有界阻塞池 cdc-graph-blocking<br/>+ 角色隔离 HikariCP (CdcConnectionPool)"]
-        WS --> TA1
-        WS --> TA2
-        TA1 --> BP
-        TA2 --> BP
-    end
-
-    TS -.->|"ClusterSingleton 巡检激活"| WS
-    SR -->|"Z1: 微批持久落盘"| L
-    SR ==>|"Artery 二进制压缩直推"| WS
-    L -.->|"追赶 / 断流回退"| BP
+stateDiagram-v2
+    [*] --> Idle
+    Idle --> Initializing: Start (存在未完成初始化)
+    Idle --> Streaming: StartRecovered (已完成初始化)
+    Initializing --> Streaming: BootstrapRunner 推进至 STREAMING
+    Initializing --> Retrying: 可重试基础设施异常 (attempt <= 8)
+    Streaming --> Retrying: 可重试基础设施异常 (attempt <= 8)
+    Retrying --> Initializing: 退避定时器触发 (1s..30s)
+    Retrying --> Streaming: 退避定时器触发 (wasStreaming)
+    Initializing --> Paused: 契约/Schema 冲突或重试耗尽
+    Streaming --> Paused: 契约/Schema 冲突或重试耗尽
+    Paused --> Initializing: 人工调用 Resume
+    Streaming --> Stopping: Cancel / Passivate
+    Idle --> [*]: 30m 空闲触发 ClusterSharding.Passivate
 ```
 
----
+1. **按需实例化与空闲钝化**：
+   控制表 `pekko_cdc_tasks_v1` 保存全量任务记录（规模 $N$）。`ClusterSingleton` 协调器分页扫描 `desired_state = RUNNING` 且未处于 `PAUSED / CANCELED` 的任务，向 `TableCdcSharding` 发送启动消息。冷目录行不创建 Actor；处于 `Idle` 状态满 30 分钟的实体自动触发 `Passivate` 回收内存。
+2. **临时与常驻 EventSourced Actor 的单写者交接**：
+   每张活跃表的进度由 [`BootstrapJournal`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/bootstrap/BootstrapJournal.scala)（`persistenceId = "bootstrap-v1-" + captureId + "-" + taskId`）持久化。`CdcBootstrapKernel.runBootstrapUntilStreaming` 在 `finally` 块中显式发送 `BootstrapJournal.Stop` 终止初始化阶段使用的临时 Actor，随后 `tableGraphFor` 才创建流阶段的 Journal Actor，并在 `TableCdcGraph` 流结束回调 `onClosed` 中同步销毁该 Actor 及扣减本机活跃计数 `activeLocalEntities`，杜绝同一 `persistenceId` 双活与 `/system` 孤儿 Actor 累积。
+3. **阻塞线程池与角色级 HikariCP 隔离**：
+   - 所有快照读取、目标端事务提交和日志轮询均运行在固定大小的守护线程池 `cdc-graph-blocking` 上，不占用 Pekko Actor Dispatcher；
+   - [`CdcJdbcConnections`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/platform/CdcJdbcConnections.scala) 与 `CdcRuntime` 将数据库连接按职责划分为 `source`、`source-observer`、`state`、`capture-log`、`material`、`journal`、`control` 独立的 `HikariDataSource`（以 `(role, jdbcUrl, username)` 为池键），防止快照大查询或日志轮询耗尽控制面与状态写入连接。
 
-## 三、捕获平面设计：如何在共享单条 Binlog 流的同时实现高可用与防憋死？
-
-共享捕获器 [`SharedMySQLCapture`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/capture/SharedMySQLCapture.scala) 的任务看似简单：用一个 Debezium Embedded Engine 读取源库 Binlog 并分发给多张表。但在分布式生产环境下，它必须同时解决四个极其尖锐的工程难题：
-
-### 3.1 分片单写者高可用与“双重脑裂防护”
-
-同一个 `captureId` 绝不允许两个节点同时向持久日志 `L` 追加帧，否则日志序列号与 ACK 父子链会立即分叉。但若只部署单副本 Pod，宿主机重启就会造成数分钟的捕获中断。
-
-为此，[`CaptureDomainSharding`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/capture/CaptureDomainSharding.scala) 采用 **Pekko Cluster Sharding + MySQL 会话锁 + 源/状态实例物理隔离** 的三保险机制：
-
-1. **分片路由唯一性**：`pekko-cdc-capture` 以多副本无状态 Deployment 运行，Cluster Sharding 将每个 `captureId` 路由为集群内唯一的 `CaptureDomainActor` 实体；当主节点宕机或滚动升级时，分片自动在热备节点拉起（实测故障接管耗时约 **542ms**）。
-2. **数据库层会话互斥锁（Fencing）**：即便在极端网络分区过渡期，新拉起的 `SharedMySQLCapture` 也必须在独立的状态库连接上成功获取 `GET_LOCK('pekko_capture_' + captureId)`，并校验源库 `@@server_uuid` 与状态库 `@@server_uuid` **绝不相同**：
-   ```scala
-   // 严禁将状态库与源库混用同一 MySQL 实例，否则状态表写入会反向污染源库自身的 Binlog 事务流！
-   val stateUuid = query(owner, "SELECT @@server_uuid").head
-   require(stateUuid != sourceUuid,
-     "capture state must use a different MySQL instance: transaction metadata feedback")
-   ```
-3. **同 JVM 分片漂移清理**：当分片在同一 JVM 内经历停启重平衡时，`CaptureSnapshotMonitor.beforeStart()` 在确认持有独占 `GET_LOCK` 后主动清理残留的 `debezium.mysql` JMX MBean 命名空间，消除嵌入式引擎重入冲突。
-
-### 3.2 前缀回调屏障 $AckPrefix(n)$：局部乱序完成，全局严格前缀确认
-
-Debezium 每次回调 `handleBatch(records, commitHandle)` 传入一批混合了多张表 DML、DDL 与事务 `END` 事件的记录。如果等待下游目标库 `T` 写完才调用 `commitHandle.markProcessedAndFinished()`，最慢的一张目标表就会把整个源库 Binlog 读取卡死；反之，如果收到回调立刻确认 `commitHandle`，进程崩溃就会永久丢失尚未落盘的事件。
-
-`SharedMySQLCapture` 在内存中构造了一条有界 `pending` 回调队列（硬限制 `pending.size < 8` 且驻留估算字节 `< 16 MiB`），将“单条记录已覆盖”与“SDK 位点可推进”定义为严格的前缀屏障：
+由此可给出单捕获域对源库和目标库的峰值连接上界：
 
 $$
-AckPrefix(n) = \max\bigl\{\,k \;\big|\; \forall\, i \le k,\; \text{Pending}_i.\text{remaining} = 0 \;\land\; \text{DurableInL}(i)\,\bigr\}
+C_{\text{source}} \le 1_{\text{binlog}} + C_{\text{ctrl/obs}} + \min\bigl(P_{\text{source}},\; W_{\text{snapshot}}\bigr), \qquad
+C_{\text{state/target}} \le \sum_{w \in \text{Workers}} \bigl(P_{\text{state}}(w) + P_{\text{log}}(w) + P_{\text{ctrl}}(w)\bigr)
 $$
-
-只有当 `L`（`pekko_capture_log`）已经通过单事务微批 `appendBatchWithMeta` 持久覆盖了队头回调的所有有效事件组，并写下承接上一条 `ACK` 的新 `ACK` 帧后，队头的 `markProcessedAndFinished()` 才被触发。这样一来：
-- **源端 Binlog 推进速度只取决于顺序追加写 `L` 的速度**，与下游任何一张目标表 `T` 的写入快慢彻底解耦；
-- **背压有界且可预测**：一旦 `L` 本身写入受阻触发 `pending` 满额，捕获器在回调边界立即阻塞反压 Debezium 读取队列，绝不无限制吞噬 JVM 堆内存。
-
-### 3.3 源库闲时启动死锁（Idle-Source Trap）与有界 `WAKE` 脉冲
-
-在真实运维中有一个极易踩坑的边界：凌晨业务低峰期源库**零写入**时重启 Capture，Reader 需要看到至少一次越过历史 `ackFloor` 的真实 Binlog 事务与 `ACK` 闭合，才能证明 Binlog 通道畅通并开放 `ADMISSION_READY` 准入。若傻等业务流量，系统在闲时会无限期卡在 `CAPTURE_STARTING`。
-
-为此，`SharedMySQLCapture.pulseStartupWake` 配合 3 秒级 Debezium 心跳实现了**自激励唤醒**：当检测到源库静默导致 `durableAck == ackFloor` 时，自动向源端控制表写入一条有界幂等的 `WAKE` 控制标记，主动激发出一条真实 Binlog 事务完成 `ACK` 闭环，确保零流量窗口下也能在数秒内自证就绪。
-
-### 3.4 单表配额熔断（Per-Table Spool Quota）：拒绝“一颗老鼠屎坏一锅汤”
-
-既然所有订阅表共享持久日志 `L`，就必须回答另一个致命问题：**如果某一张表因为目标库故障长期处于 `PAUSED`，它的未消费 `GROUP` 帧在 `L` 中越积越多，会不会把全局 `max-log-bytes` 撑爆，进而憋死同实例下其余 99 张健康表？**
-
-答案是：如果在共享存储上不做租户级配额隔离，“表级解耦”就是一句空话。因此我们在 `MySQLCaptureStore.overQuotaSubscriptions` 中引入了表级日志配额熔断（`per-table-max-log-bytes`，默认 `128 MiB`）：
-- 后台巡检实时按 `subscription_id` 统计未回收 `GROUP` 字节数；
-- 一旦单表积压越过配额红线，Capture 自动对该订阅发起 `unsubscribe`（写入 `K` 停止围栏）并将该任务置为 `PAUSED (subscription_log_quota_exceeded)`；
-- 停止围栏闭合后，该慢表占用的缓冲区立即释放，其余健康表全程 **0 抖动、0 停机**。
 
 ---
 
-## 四、执行平面设计：表级 Actor 到底是什么，又不是什么？
+## 4. 关键故障窗口分析（Failure Windows）
 
-在 [`pekko-cdc-worker`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/stream/ShardedCdcWorkerService.scala) 中，每一张被调度的表对应 Pekko Cluster Sharding 中的一个 [`TableActor`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/stream/TableActor.scala) 实体。但对 Actor 模型最危险的误用，莫过于把 Actor 当成“轻量级线程”并在 `Behaviors.receiveMessage` 里直接跑 JDBC 事务。
-
-### 4.1 Actor 是“状态机身份 + 因果邮箱 + 钝化单元”，绝不是阻塞执行线程
-
-在我们的架构中，单表的职责被严格切分为三层：
-
-1. **生命周期与自愈状态机（`TableActor`）**：纯异步、无锁、零 `Await.result`。负责管理 `Idle → Initializing → CatchingUp → Streaming → Retrying / Paused → Stopping` 的确定性状态跃迁：
-   - 遇到网络闪断、连接池超时等瞬态基础设施故障（`ExecutionFailure.Retryable`），Actor 利用内置定时器按 $1\text{s}, 2\text{s}, 4\text{s} \dots 30\text{s}$ 指数退避自动拉起恢复；
-   - 遇到破坏性 Schema 冲突、目标表归属权冲突或未知提交状态，立即进入 Fail-Closed 的 `Paused` 状态等待人工介入（`POST /api/v1/cdc-tasks/{id}/resume`），绝不盲目死循环重试，也绝不波及隔壁 `TableActor`；
-   - 当表处于空闲态超过阈值（默认 30 分钟），自动触发 `ClusterSharding.Passivate`，彻底销毁流材质与内存对象，将冷表驻留成本归零。
-2. **单表因果流管线（[`TableCdcGraph`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/stream/TableCdcGraph.scala)）**：通过 Pekko Streams 的 `.mapAsync(1)` 串联 `ensureSchema → Sink(T) → Journal(J) → ACK(L)`。单表内部保持严格批次顺序（保证同一主键 `INSERT → UPDATE → DELETE` 的因果序），跨表之间则由百千个 `TableActor` 在多 Worker Pod 间天然并行；流关闭时通过幂等 `onClosed` 钩子自动停止配套的 `BootstrapJournal` Actor 并归还活跃计数，杜绝 `/system` 孤儿 Actor 泄漏。
-3. **物理阻塞隔离池（`cdc-graph-blocking` + [`CdcConnectionPool`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/platform/CdcConnectionPool.scala)）**：所有耗时的 JDBC 快照扫描、目标端批量 DML 提交与状态库控制查询，全部显式调度到独立的有界阻塞线程池 `graphBlockingEc` 上执行，并通过按角色物理隔离的 HikariCP 连接池（`source`、`state`、`capture-log`、`material`、`control` 各自独立 `HikariDataSource`）访问数据库——慢 SQL 永远不可能饥饿 Pekko 的集群心跳、Gossip 与分片路由调度器（Actor Dispatcher）。
-
-### 4.2 单个捕获域的连接上界审查公式
-
-有了角色隔离连接池与有界执行池，任意时刻系统对外部数据库施加的最坏连接压力不再是一个玄学数字，而是可以用精确公式做容量规划的确定性上界：
-
-$$
-C_{\text{source\_peak}} = 1_{\text{binlog}} + C_{\text{ctrl/obs}} + \min\bigl(P_{\text{source\_pool}},\; W_{\text{snapshot}}\bigr)
-$$
-
-$$
-C_{\text{target\_peak}} = \sum_{w \in \text{Workers}} P_{\text{state\_pool}}(w)
-$$
-
-无论目录表 $N$ 从 1,000 增长到 700,000，源库的 Binlog Dump 会话恒定为 $1$，并发快照读取连接被集群级 `snapshot-parallelism` 硬封顶，彻底消除了业务表扩张拖垮源库的风险。
+| 故障切点 | 系统观测到的持久状态 | 处置行为与安全性依据 |
+|---|---|---|
+| **Capture 节点宕机或滚动升级** | 旧 Pod 连接断开，`GET_LOCK` 随 MySQL 会话关闭自动释放；Cluster Sharding 在存活 Pod 重建 `CaptureDomainActor` | 新实例校验 `server_uuid`、获取 `GET_LOCK`、核验最新 `D` 的 `ACK` 锚点后从断点续读 Binlog；切换窗口约数百毫秒，期间 Worker 自动降级轮询 `L` |
+| **旧 Capture 本地关闭超时，服务端事务未立刻消失** | `CaptureReleaseGuard` 探测到残留会话或观察连接断开 | 本地状态置为释放未确认（`releaseConfirmed = false`），拒绝立即声明干净移交，防止新旧实例并发修改控制表 |
+| **订阅请求已写控制面，但源端 `B` 标记提交结果未知** | 订阅记录停留在 `B_PENDING` | 未观测到真实 Binlog 控制事务结束前，不允许进入 `SCANNING`；若此时取消任务，走 `cancelPending` 仅作废待处理意图，不伪造 `K` 围栏 |
+| **单张目标表连接超时 vs 目标表列类型不兼容** | `TableActor` 捕获流终止异常，经 `ExecutionFailure.classifyMessage` 分类 | 前者归为 `transient_infrastructure`，按 $1\text{s}\dots 30\text{s}$ 退避自动重建流；后者归为 `schema_incompatible`，立即转入 `PAUSED` 并持久化脱敏错误详情，其他表不受影响 |
 
 ---
 
-## 五、三个反直觉的工程反例：为什么看似更简单的捷径不能走？
+## 5. 设计代价与未覆盖边界（Trade-offs & Open Limits）
 
-### 反例一：把 `connection.close()` 返回当成“源端事务已排空，新节点可以立刻接管”
-在早期的真实故障注入实验中，我们曾观察到一个极具欺骗性的现象：旧 Reader 节点的本地 JDBC 连接已经调用 `close()` 返回，甚至从客户端视角看连接池已清空，但在随后数秒窗口内，MySQL 服务端 `information_schema.innodb_trx` 中仍残留一条尚未完成回滚清理的未归属事务。如果新节点仅凭本地 `Future[Done]` 完成就直接接管，新旧两个世代的观察窗口就会发生重叠。这也是 [`CaptureReleaseGuard`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/capture/CaptureReleaseGuard.scala) 坚持把“本地句柄关闭”与“服务端会话/事务排空确认”拆分为两步的原因。
-
-### 反例二：控制标记（Control Marker）与业务目录变更混在同一个数据库事务里
-新增订阅时，系统需要向源端控制表写入一条 `SUBSCRIBE` marker 来锚定 `B`。如果有人图省事把控制表写入与源库其他多行操作混进同一个事务，Debezium 解析出的事务元数据 `event_count` 就不再等于 `1`，导致控制边界与业务行边界纠缠不清。因此 `SharedMySQLCapture` 强制校验控制事务的单事件纯粹性，任何违反协议的混合事务都会被立即拦截。
-
-### 反例三：在每次增量批次里隐式重建无状态辅助对象
-在 JVM 工程实现中，“每次调用 `new` 一个轻量级 Wrapper”看似符合函数式习惯，但一旦该对象内部藏有元数据缓存（例如 JDBC `DatabaseMetaData.getColumns` 目标列类型解析缓存或滑动窗口清理节流时间戳），每批重建就会让 TTL 缓存退化为 **0% 命中率**，导致每一批增量都向目标库额外打出数条 `INFORMATION_SCHEMA` 查询。因此，在 [`MySQLCdcApplyEngine`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/sink/MySQLCdcApplyEngine.scala) 与 [`CaptureTableGraphAccess`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/capture/CaptureTableGraphAccess.scala) 中，表结构元数据缓存必须绑定到进程级或会话级生命周期（以 `schemaFingerprint` 作为天然版本失效键），绝不能随单次 Batch 生命周期生灭。
-
----
-
-## 六、本篇小结与架构代价
-
-将常驻多表 CDC 构建在 Pekko Cluster Sharding、Streams 与共享捕获日志之上，其本质收益可以用一句话概括：**它把源库 Binlog 的读取复杂度固定在实例级 $O(1)$，把运行时内存与线程复杂度固定在活跃集级 $O(A(t))$，并把故障爆炸半径死死锁在单张表 $O(1)$ 内部。** 在 K8s 生产环境中，双副本高可用 Capture + 双副本分片 Worker 常驻总内存仅约 `1.2 GiB`，即可同时承载十万行级跨节点秒级快照与多表毫秒级实时同步。
-
-但我们也必须诚实地指出这套资源解耦模型的代价：**因为捕获器与表级执行器在时间与空间上彻底解耦了，一条数据库变更不再是在同一个内存调用栈里从头跑到尾。** 那么，一条 `UPDATE` 语句离开源库后，究竟如何在没有分布式锁和 XA 事务的情况下穿越网络与磁盘，做到不丢、不乱序、不重放生效？
-
-这正是[第二篇：确定性组身份与双路传输契约](02-source-and-recovery-contract.md)要深入拆解的核心设计。
+1. **状态库写入开销代价**：为了换取捕获端与表级消费端的彻底解耦（慢表不反压源库 Binlog），所有命中订阅的数据事件都必须先写入一次状态库 `pekko_capture_log`。相比纯内存直连管道，这增加了一次关系型数据库的顺序批写成本。
+2. **元数据与连接池固定开销**：按角色隔离 HikariCP 连接池虽然消除了角色间相互饥饿，但每个 Worker 进程需要维护多组最小空闲连接（`minIdle`），部署时需要结合 Worker 副本数核算状态库 `max_connections`。
+3. **尚未验证的规模边界**：当前设计已在单测试集上验证过 700,000 条冷任务目录的索引分页扫描，并在真实 K8s 双副本集群验证过多表并发流与十万行级跨节点快照；但尚未在“同一源实例真实存在数十万张物理表且数千张表同时高频写入 + 并发 DDL”的条件下压测 Debezium 表过滤、Schema History 内存占用与状态库锁竞争曲线。
