@@ -197,7 +197,7 @@ final class PostgresSinkApplyEngine(
           throw e
       } finally {
         try conn.close()
-        catch { case _: Throwable => () }
+        catch { case NonFatal(_) => () }
       }
     }
   }
@@ -305,5 +305,5 @@ final class PostgresSinkApplyEngine(
 
   private def safeRollback(conn: Connection): Unit =
     try conn.rollback()
-    catch { case _: Throwable => () }
+    catch { case NonFatal(_) => () }
 }

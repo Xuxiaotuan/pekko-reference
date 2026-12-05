@@ -21,7 +21,8 @@ import cn.xuyinyin.magic.cdc.model.{
   CdcCaptureCursor,
   CdcCapturedBatch,
   Committed,
-  TableGraphCapture
+  TableGraphCapture,
+  TablePhase
 }
 import cn.xuyinyin.magic.cdc.spi.SinkApplyEngine
 import cn.xuyinyin.magic.cdc.worker.CdcRuntime

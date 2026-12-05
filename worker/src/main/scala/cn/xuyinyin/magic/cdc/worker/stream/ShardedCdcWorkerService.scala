@@ -15,6 +15,7 @@ import cn.xuyinyin.magic.cdc.config.{
   CdcTaskView
 }
 import cn.xuyinyin.magic.cdc.control.{CdcLegacySchemaReclaimer, CdcMetricsRegistry, CdcTaskStore}
+import cn.xuyinyin.magic.cdc.model.CdcLifecycleTypes.{CaptureReadiness, DesiredState, TaskPhase}
 import cn.xuyinyin.magic.cdc.worker.kernel.CdcBootstrapKernel
 
 import com.typesafe.scalalogging.Logger
@@ -121,13 +122,22 @@ final class ShardedCdcWorkerService(
       record.definition.targetTable)
     try {
       val g = kernel.tableGraphFor(record.definition, taskId, onClosed = () => markEntityClosed(taskId))
-      if (record.view.phase == "STREAMING" && (record.view.failureCode.nonEmpty || record.view.failureDetail.nonEmpty || record.view.runtimeHealth != "HEALTHY")) {
-        try store.updatePhase(taskId, "STREAMING", "HEALTHY", None, System.currentTimeMillis(), None, Some(0))
-        catch { case _: Throwable => () }
+      if (TaskPhase.fromWire(record.view.phase).contains(TaskPhase.Streaming) &&
+        (record.view.failureCode.nonEmpty || record.view.failureDetail.nonEmpty || record.view.runtimeHealth != "HEALTHY")) {
+        try
+          store.updatePhase(
+            taskId,
+            TaskPhase.Streaming.wire,
+            "HEALTHY",
+            None,
+            System.currentTimeMillis(),
+            None,
+            Some(0))
+        catch { case NonFatal(_) => () }
       }
       g
     } catch {
-      case e: Throwable =>
+      case NonFatal(e) =>
         markEntityClosed(taskId)
         throw e
     }
@@ -178,18 +188,18 @@ final class ShardedCdcWorkerService(
         logger.debug("Failed to record permanent pause for taskId={}: {}", taskId, e.getMessage)
     }
 
-  private def startTaskReconcilerSingleton(): Unit = {
-    val activatorBehavior: Behavior[String] = Behaviors.setup { ctx =>
-      Behaviors.withTimers { timers =>
-        timers.startSingleTimer("initial-reconcile", "reconcile", 12.seconds)
-        timers.startTimerAtFixedRate("periodic-reconcile", "reconcile", 30.seconds)
+  sealed private trait ReconcilerCommand
+  private case object ReconcileActiveTasksTick extends ReconcilerCommand
 
-        Behaviors.receiveMessage {
-          case "reconcile" =>
-            reconcileRunningTasks(ctx.log)
-            Behaviors.same
-          case _ =>
-            Behaviors.same
+  private def startTaskReconcilerSingleton(): Unit = {
+    val activatorBehavior: Behavior[ReconcilerCommand] = Behaviors.setup { ctx =>
+      Behaviors.withTimers { timers =>
+        timers.startSingleTimer("initial-reconcile", ReconcileActiveTasksTick, 12.seconds)
+        timers.startTimerAtFixedRate("periodic-reconcile", ReconcileActiveTasksTick, 30.seconds)
+
+        Behaviors.receiveMessage { case ReconcileActiveTasksTick =>
+          Future(scala.concurrent.blocking(reconcileRunningTasks(ctx.log)))(ec)
+          Behaviors.same
         }
       }
     }
@@ -200,6 +210,16 @@ final class ShardedCdcWorkerService(
     ()
   }
 
+  private def isEligibleToWake(t: CdcTaskView): Boolean = {
+    val desired   = DesiredState.fromWire(t.desiredState)
+    val phase     = TaskPhase.fromWire(t.phase)
+    val readiness = CaptureReadiness.fromWire(t.captureReadiness)
+    desired.contains(DesiredState.Running) &&
+    !phase.contains(TaskPhase.Paused) &&
+    !phase.contains(TaskPhase.Canceled) &&
+    (!phase.contains(TaskPhase.Queued) || readiness == CaptureReadiness.Ready)
+  }
+
   private def reconcileRunningTasks(log: org.slf4j.Logger): Unit =
     try {
       var after: Option[String] = None
@@ -208,16 +228,12 @@ final class ShardedCdcWorkerService(
       while (!done && !stopping) {
         val page = store.listAfter(after, 100)
         page.items
-          .filter { t =>
-            t.desiredState == "RUNNING" &&
-            t.phase != "PAUSED" &&
-            t.phase != "CANCELED" &&
-            (t.phase != "QUEUED" || t.captureReadiness == "CAPTURE_READY")
-          }
+          .filter(isEligibleToWake)
           .foreach { task =>
             val ref = TableCdcSharding.entityRef(system, task.taskId)
             val cmd: ActorRef[TableActor.Reply] => TableActor.Command =
-              if (task.phase == "STREAMING") replyTo => TableActor.StartRecovered(replyTo)
+              if (TaskPhase.fromWire(task.phase).contains(TaskPhase.Streaming))
+                replyTo => TableActor.StartRecovered(replyTo)
               else replyTo => TableActor.Start(replyTo)
             ref.ask[TableActor.Reply](cmd).onComplete { res =>
               logger.info(
@@ -262,15 +278,15 @@ final class ShardedCdcWorkerService(
   private def dispatchWhenCaptureReady(taskId: String, attempt: Int): Unit =
     if (!stopping) {
       store.get(taskId) match {
-        case Some(view) if view.desiredState == "RUNNING" && view.phase != "CANCELED" && view.phase != "PAUSED" =>
-          if (view.phase != "QUEUED" || view.captureReadiness == "CAPTURE_READY") {
-            val ref = TableCdcSharding.entityRef(system, taskId)
-            ref.ask[TableActor.Reply](replyTo => TableActor.Start(replyTo)).foreach { reply =>
-              logger.info("Submitted task routed to sharded TableActor taskId={} reply={}", taskId, reply)
-            }
-          } else if (attempt < 60) {
-            system.scheduler.scheduleOnce(1.second, () => dispatchWhenCaptureReady(taskId, attempt + 1))(ec)
+        case Some(view) if isEligibleToWake(view) =>
+          val ref = TableCdcSharding.entityRef(system, taskId)
+          ref.ask[TableActor.Reply](replyTo => TableActor.Start(replyTo)).foreach { reply =>
+            logger.info("Submitted task routed to sharded TableActor taskId={} reply={}", taskId, reply)
           }
+        case Some(view)
+            if DesiredState.fromWire(view.desiredState).contains(DesiredState.Running) &&
+              TaskPhase.fromWire(view.phase).contains(TaskPhase.Queued) && attempt < 60 =>
+          system.scheduler.scheduleOnce(1.second, () => dispatchWhenCaptureReady(taskId, attempt + 1))(ec)
         case _ => ()
       }
     }
@@ -286,7 +302,7 @@ final class ShardedCdcWorkerService(
     try {
       request.validate()
       request.targetId.foreach(settings.target)
-    } catch { case e: Throwable => return Future.failed(e) }
+    } catch { case NonFatal(e) => return Future.failed(e) }
 
     kernel.discoverTables(request.captureId, None).map { catalogTables =>
       val byName        = catalogTables.map(t => t.table -> t).toMap

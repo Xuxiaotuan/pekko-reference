@@ -1,6 +1,4 @@
-package cn.xuyinyin.magic.cdc.worker.stream
-
-import cn.xuyinyin.magic.cdc.model.CborSerializable
+package cn.xuyinyin.magic.cdc.model
 
 /** Explicit lifecycle phase of one sharded table entity. */
 sealed trait TablePhase extends CborSerializable

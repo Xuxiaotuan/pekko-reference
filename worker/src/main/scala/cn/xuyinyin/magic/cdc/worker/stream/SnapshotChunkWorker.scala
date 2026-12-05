@@ -1,5 +1,7 @@
 package cn.xuyinyin.magic.cdc.worker.stream
 
+import scala.util.control.NonFatal
+
 import cn.xuyinyin.magic.cdc.model.CborSerializable
 import cn.xuyinyin.magic.cdc.worker.bootstrap.BootstrapStepContinuation
 import cn.xuyinyin.magic.cdc.worker.bootstrap.mysql.{ChunkRange, ChunkSealResult}
@@ -62,7 +64,7 @@ object SnapshotChunkWorker {
       context.system.receptionist ! Receptionist.Register(Key, context.self)
       val nodeAddress =
         try Cluster(context.system).selfMember.address.toString
-        catch { case _: Throwable => context.system.address.toString }
+        catch { case NonFatal(_) => context.system.address.toString }
       context.log.info("Registered distributed SnapshotChunkWorker on node={}", nodeAddress)
 
       Behaviors.receiveMessage { case ExecuteChunk(taskId, windowId, rangeIndex, lower, upper, pageRows, replyTo) =>
@@ -100,7 +102,7 @@ object SnapshotChunkWorker {
           3.seconds)
         listing.serviceInstances(Key).toVector
       } catch {
-        case _: Throwable => Vector.empty
+        case NonFatal(_) => Vector.empty
       }
 
     val initialWorkers = discoverWorkers()
@@ -146,7 +148,7 @@ object SnapshotChunkWorker {
                 }
             }(actorEc)
             .recoverWith {
-              case _: Throwable if attempt < 3 && !canceled() =>
+              case NonFatal(_) if attempt < 3 && !canceled() =>
                 retryAfterDelay(range, attempt + 1)
             }(actorEc)
         }

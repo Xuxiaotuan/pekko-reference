@@ -67,7 +67,7 @@ object CdcRuntime {
         (exchange: HttpExchange) => {
           val counts =
             try store.counts
-            catch { case _: Throwable => Map.empty[String, Long] }
+            catch { case NonFatal(_) => Map.empty[String, Long] }
           val body = CdcMetrics.renderPrometheus(counts).getBytes(StandardCharsets.UTF_8)
           exchange.getResponseHeaders.set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
           exchange.sendResponseHeaders(200, body.length.toLong)

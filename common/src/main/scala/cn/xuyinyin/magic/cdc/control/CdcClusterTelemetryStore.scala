@@ -1,5 +1,7 @@
 package cn.xuyinyin.magic.cdc.control
 
+import scala.util.control.NonFatal
+
 import cn.xuyinyin.magic.cdc.config.{CdcCaptureLedgerSummary, CdcClusterSummary, CdcNodeHeartbeat}
 import cn.xuyinyin.magic.cdc.jdbc.BootstrapJdbc
 import cn.xuyinyin.magic.cdc.model.CdcMetrics
@@ -195,7 +197,7 @@ final class CdcClusterTelemetryStore(val open: () => Connection) {
         ()
       }
     } catch {
-      case _: Throwable => ()
+      case NonFatal(_) => ()
     }
 
   def pruneStaleNodes(cutoffMillis: Long): Int = transaction { c =>
@@ -469,7 +471,7 @@ final class CdcClusterNodeReporter(
     if (schedulerOpt.isEmpty) {
       try reportOnce()
       catch {
-        case e: Throwable =>
+        case NonFatal(e) =>
           logger.warn("Initial cluster node heartbeat failed for nodeId={}: {}", nodeId, e.getMessage)
       }
       val exec = Executors.newSingleThreadScheduledExecutor { r =>
@@ -487,7 +489,7 @@ final class CdcClusterNodeReporter(
               store.pruneStaleNodes(now - 60000L)
             }
           } catch {
-            case e: Throwable =>
+            case NonFatal(e) =>
               logger.debug("Cluster node heartbeat tick skipped for nodeId={}: {}", nodeId, e.getMessage)
           }
         },

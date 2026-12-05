@@ -1,5 +1,7 @@
 package cn.xuyinyin.magic.cdc.control
 
+import scala.util.control.NonFatal
+
 import cn.xuyinyin.magic.cdc.config.{
   CdcPlatformException,
   CdcPlatformLimits,
@@ -280,7 +282,7 @@ final class CdcTaskStore(
           id)
         if (v.initializationEvidence.isEmpty) {
           try update(c, "DELETE FROM pekko_bootstrap_targets WHERE bootstrap_id=?", id)
-          catch { case _: Throwable => () }
+          catch { case NonFatal(_) => () }
         }
         syncCaptureSubscription(c, id, now)
       }

@@ -1,5 +1,7 @@
 package cn.xuyinyin.magic.cdc.control
 
+import scala.util.control.NonFatal
+
 import cn.xuyinyin.magic.cdc.config.{CdcPlatformException, CdcSourceTableInfo}
 
 import java.sql.Connection
@@ -41,7 +43,7 @@ object CdcSourceCatalogDiscovery {
             buf.result()
           } finally ps.close()
         } catch {
-          case _: Throwable => Map.empty
+          case NonFatal(_) => Map.empty
         }
 
       val candidates = Vector.newBuilder[String]
@@ -74,7 +76,7 @@ object CdcSourceCatalogDiscovery {
       }
     } finally {
       try conn.close()
-      catch { case _: Throwable => () }
+      catch { case NonFatal(_) => () }
     }
   }
 }

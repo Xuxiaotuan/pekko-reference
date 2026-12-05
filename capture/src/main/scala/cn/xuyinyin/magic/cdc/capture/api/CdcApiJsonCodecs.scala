@@ -16,141 +16,186 @@ import cn.xuyinyin.magic.cdc.config.{
 }
 import cn.xuyinyin.magic.cdc.model.CdcMetrics
 
+import scala.util.control.NonFatal
+
 import org.apache.pekko.http.scaladsl.model.{StatusCode, StatusCodes}
 import spray.json._
 
 /**
- * Pure JSON serializers, request payload parsers, and error-status mappers for `CdcTaskRoutes`.
+ * Strongly-typed `DefaultJsonProtocol` codecs, request validators, and HTTP error mappers for `CdcTaskRoutes`.
  */
-private[api] object CdcApiJsonCodecs {
+private[api] object CdcApiJsonCodecs extends DefaultJsonProtocol {
 
-  def optional(value: Option[String]): JsValue = value.map(JsString(_)).getOrElse(JsNull)
+  implicit override def optionFormat[T: JsonFormat]: JsonFormat[Option[T]] = new OptionFormat[T] {
+    override def write(option: Option[T]): JsValue = option match {
+      case Some(x) => x.toJson
+      case None    => JsNull
+    }
+    override def read(value: JsValue): Option[T] = value match {
+      case JsNull => None
+      case x      => Some(x.convertTo[T])
+    }
+  }
 
-  def view(task: CdcTaskView): JsObject = JsObject(
-    "taskId"                 -> JsString(task.taskId),
-    "requestId"              -> JsString(task.requestId),
-    "captureId"              -> JsString(task.captureId),
-    "table"                  -> JsString(task.table),
-    "generation"             -> JsString(task.generation),
-    "targetTable"            -> JsString(task.targetTable),
-    "targetId"               -> optional(task.targetId),
-    "definitionFingerprint"  -> JsString(task.definitionFingerprint),
-    "desiredState"           -> JsString(task.desiredState),
-    "controlRevision"        -> JsNumber(task.controlRevision),
-    "phase"                  -> JsString(task.phase),
-    "journalRevision"        -> JsNumber(task.journalRevision),
-    "executionId"            -> optional(task.executionId),
-    "captureReadiness"       -> JsString(task.captureReadiness),
-    "initializationEvidence" -> optional(task.initializationEvidence),
-    "runtimeHealth"          -> JsString(task.runtimeHealth),
-    "releaseStatus"          -> JsString(task.releaseStatus),
-    "failureCode"            -> optional(task.failureCode),
-    "failureDetail"          -> optional(task.failureDetail),
-    "retryCount"             -> JsNumber(task.retryCount),
-    "observedAt"             -> JsNumber(task.observedAt),
-    "lastVerifiedAt"         -> task.lastVerifiedAt.map(JsNumber(_)).getOrElse(JsNull),
-    "cancelAllowed"          -> JsBoolean(task.cancelAllowed),
-    "cancellationEvidence"   -> optional(task.cancellationEvidence)
-  )
+  final case class SourceTableViewDto(
+      table: String,
+      primaryKeyColumns: Vector[String],
+      hasPrimaryKey: Boolean,
+      estimatedRows: Long)
 
-  def status(value: CdcPlatformStatus): JsObject = JsObject(
-    "enabled"        -> JsBoolean(value.enabled),
-    "ownerState"     -> JsString(value.ownerState),
-    "reason"         -> optional(value.reason),
-    "activeSteps"    -> JsNumber(value.activeSteps),
-    "maxActiveSteps" -> JsNumber(value.maxActiveSteps)
-  )
+  final case class ClusterMetricsViewDto(
+      rowsAppliedTotal: Long,
+      snapshotRowsTotal: Long,
+      directPushBatchesTotal: Long,
+      logPollBatchesTotal: Long,
+      directPushHitRatio: BigDecimal,
+      journalWritesCoalesced: Long,
+      transientRetriesTotal: Long,
+      onlineDdlEvolutionsTotal: Long,
+      quotaEvictionsTotal: Long,
+      partitionsDroppedTotal: Long,
+      controlFramesArchivedTotal: Long,
+      workerActiveEntities: Int,
+      sinkCommitCount: Long,
+      captureLogUsedBytes: Map[String, Long],
+      tasksByPhase: Map[String, Long])
 
-  def capture(value: CdcCaptureView): JsObject = JsObject(
-    "captureId"     -> JsString(value.captureId),
-    "database"      -> JsString(value.database),
-    "readiness"     -> JsString(value.readiness),
-    "runtimeHealth" -> JsString(value.runtimeHealth),
-    "reason"        -> optional(value.reason)
-  )
+  final case class ApiErrorBodyDto(code: String, message: String)
+  final case class ApiErrorEnvelopeDto(error: ApiErrorBodyDto)
 
-  def sourceTable(info: CdcSourceTableInfo): JsObject = JsObject(
-    "table"             -> JsString(info.table),
-    "primaryKeyColumns" -> JsArray(info.primaryKeyColumns.map(JsString(_))),
-    "hasPrimaryKey"     -> JsBoolean(info.hasPrimaryKey),
-    "estimatedRows"     -> JsNumber(info.estimatedRows)
-  )
+  implicit val platformStatusFormat: RootJsonFormat[CdcPlatformStatus]        = jsonFormat5(CdcPlatformStatus)
+  implicit val captureViewFormat: RootJsonFormat[CdcCaptureView]              = jsonFormat5(CdcCaptureView)
+  implicit val sourceTableDtoFormat: RootJsonFormat[SourceTableViewDto]       = jsonFormat4(SourceTableViewDto)
+  implicit val batchActionErrFormat: RootJsonFormat[BatchActionErrorDto]      = jsonFormat2(BatchActionErrorDto)
+  implicit val batchActionResultFormat: RootJsonFormat[BatchActionResultDto]  = jsonFormat5(BatchActionResultDto)
+  implicit val clusterMetricsDtoFormat: RootJsonFormat[ClusterMetricsViewDto] = jsonFormat15(ClusterMetricsViewDto)
+  implicit val apiErrorBodyFormat: RootJsonFormat[ApiErrorBodyDto]            = jsonFormat2(ApiErrorBodyDto)
+  implicit val apiErrorEnvelopeFormat: RootJsonFormat[ApiErrorEnvelopeDto]    = jsonFormat1(ApiErrorEnvelopeDto)
+
+  implicit val taskViewFormat: RootJsonFormat[CdcTaskView] = new RootJsonFormat[CdcTaskView] {
+    override def write(task: CdcTaskView): JsValue = JsObject(
+      "taskId"                 -> task.taskId.toJson,
+      "requestId"              -> task.requestId.toJson,
+      "captureId"              -> task.captureId.toJson,
+      "table"                  -> task.table.toJson,
+      "generation"             -> task.generation.toJson,
+      "targetTable"            -> task.targetTable.toJson,
+      "targetId"               -> task.targetId.toJson,
+      "definitionFingerprint"  -> task.definitionFingerprint.toJson,
+      "desiredState"           -> task.desiredState.toJson,
+      "controlRevision"        -> task.controlRevision.toJson,
+      "phase"                  -> task.phase.toJson,
+      "journalRevision"        -> task.journalRevision.toJson,
+      "executionId"            -> task.executionId.toJson,
+      "captureReadiness"       -> task.captureReadiness.toJson,
+      "initializationEvidence" -> task.initializationEvidence.toJson,
+      "runtimeHealth"          -> task.runtimeHealth.toJson,
+      "releaseStatus"          -> task.releaseStatus.toJson,
+      "failureCode"            -> task.failureCode.toJson,
+      "failureDetail"          -> task.failureDetail.toJson,
+      "retryCount"             -> task.retryCount.toJson,
+      "observedAt"             -> task.observedAt.toJson,
+      "lastVerifiedAt"         -> task.lastVerifiedAt.toJson,
+      "cancelAllowed"          -> task.cancelAllowed.toJson,
+      "cancellationEvidence"   -> task.cancellationEvidence.toJson
+    )
+    override def read(json: JsValue): CdcTaskView =
+      deserializationError("CdcTaskView is write-only on API layer")
+  }
+
+  implicit val taskAcceptanceFormat: RootJsonFormat[CdcTaskAcceptance]   = jsonFormat2(CdcTaskAcceptance)
+  implicit val batchTaskResultFormat: RootJsonFormat[CdcBatchTaskResult] = jsonFormat4(CdcBatchTaskResult)
+
+  def optional(value: Option[String]): JsValue = value.toJson
+
+  def view(task: CdcTaskView): JsObject = task.toJson.asJsObject
+
+  def status(value: CdcPlatformStatus): JsObject = value.toJson.asJsObject
+
+  def capture(value: CdcCaptureView): JsObject = value.toJson.asJsObject
+
+  def sourceTable(info: CdcSourceTableInfo): JsObject =
+    SourceTableViewDto(info.table, info.primaryKeyColumns, info.hasPrimaryKey, info.estimatedRows).toJson.asJsObject
+
+  def acceptanceJson(accepted: CdcTaskAcceptance): JsObject = accepted.toJson.asJsObject
+
+  def batchResultJson(result: CdcBatchTaskResult): JsObject = result.toJson.asJsObject
 
   def nodeJson(node: CdcNodeHeartbeat): JsObject = JsObject(
-    "nodeId"                     -> JsString(node.nodeId),
-    "role"                       -> JsString(node.role),
-    "address"                    -> JsString(node.address),
-    "startedAt"                  -> JsNumber(node.startedAt),
-    "updatedAt"                  -> JsNumber(node.updatedAt),
-    "heapUsedBytes"              -> JsNumber(node.heapUsedBytes),
-    "heapMaxBytes"               -> JsNumber(node.heapMaxBytes),
-    "nonHeapUsedBytes"           -> JsNumber(node.nonHeapUsedBytes),
-    "liveThreads"                -> JsNumber(node.liveThreads),
-    "gcCount"                    -> JsNumber(node.gcCount),
-    "gcTimeMs"                   -> JsNumber(node.gcTimeMs),
-    "hostedShards"               -> JsNumber(node.hostedShards),
-    "cpuCores"                   -> JsNumber(node.cpuCores),
-    "activeEntities"             -> JsNumber(node.activeEntities),
-    "activeEntityIds"            -> JsArray(node.activeEntityIds.map(JsString(_))),
-    "rowsAppliedTotal"           -> JsNumber(node.rowsAppliedTotal),
-    "snapshotRowsTotal"          -> JsNumber(node.snapshotRowsTotal),
-    "directPushBatchesTotal"     -> JsNumber(node.directPushBatchesTotal),
-    "logPollBatchesTotal"        -> JsNumber(node.logPollBatchesTotal),
-    "journalWritesCoalesced"     -> JsNumber(node.journalWritesCoalesced),
-    "transientRetriesTotal"      -> JsNumber(node.transientRetriesTotal),
-    "onlineDdlEvolutionsTotal"   -> JsNumber(node.onlineDdlEvolutionsTotal),
-    "quotaEvictionsTotal"        -> JsNumber(node.quotaEvictionsTotal),
-    "partitionsDroppedTotal"     -> JsNumber(node.partitionsDroppedTotal),
-    "controlFramesArchivedTotal" -> JsNumber(node.controlFramesArchivedTotal),
-    "sinkCommitCount"            -> JsNumber(node.sinkCommitCount),
-    "captureGroupsAppendedTotal" -> JsNumber(node.captureGroupsAppendedTotal),
-    "captureGcFreedBytesTotal"   -> JsNumber(node.captureGcFreedBytesTotal),
-    "sinkP50Ms"                  -> JsNumber(node.sinkP50Ms),
-    "sinkP95Ms"                  -> JsNumber(node.sinkP95Ms),
-    "sinkP99Ms"                  -> JsNumber(node.sinkP99Ms)
+    "nodeId"                     -> node.nodeId.toJson,
+    "role"                       -> node.role.toJson,
+    "address"                    -> node.address.toJson,
+    "startedAt"                  -> node.startedAt.toJson,
+    "updatedAt"                  -> node.updatedAt.toJson,
+    "heapUsedBytes"              -> node.heapUsedBytes.toJson,
+    "heapMaxBytes"               -> node.heapMaxBytes.toJson,
+    "nonHeapUsedBytes"           -> node.nonHeapUsedBytes.toJson,
+    "liveThreads"                -> node.liveThreads.toJson,
+    "gcCount"                    -> node.gcCount.toJson,
+    "gcTimeMs"                   -> node.gcTimeMs.toJson,
+    "hostedShards"               -> node.hostedShards.toJson,
+    "cpuCores"                   -> node.cpuCores.toJson,
+    "activeEntities"             -> node.activeEntities.toJson,
+    "activeEntityIds"            -> node.activeEntityIds.toJson,
+    "rowsAppliedTotal"           -> node.rowsAppliedTotal.toJson,
+    "snapshotRowsTotal"          -> node.snapshotRowsTotal.toJson,
+    "directPushBatchesTotal"     -> node.directPushBatchesTotal.toJson,
+    "logPollBatchesTotal"        -> node.logPollBatchesTotal.toJson,
+    "journalWritesCoalesced"     -> node.journalWritesCoalesced.toJson,
+    "transientRetriesTotal"      -> node.transientRetriesTotal.toJson,
+    "onlineDdlEvolutionsTotal"   -> node.onlineDdlEvolutionsTotal.toJson,
+    "quotaEvictionsTotal"        -> node.quotaEvictionsTotal.toJson,
+    "partitionsDroppedTotal"     -> node.partitionsDroppedTotal.toJson,
+    "controlFramesArchivedTotal" -> node.controlFramesArchivedTotal.toJson,
+    "sinkCommitCount"            -> node.sinkCommitCount.toJson,
+    "captureGroupsAppendedTotal" -> node.captureGroupsAppendedTotal.toJson,
+    "captureGcFreedBytesTotal"   -> node.captureGcFreedBytesTotal.toJson,
+    "sinkP50Ms"                  -> node.sinkP50Ms.toJson,
+    "sinkP95Ms"                  -> node.sinkP95Ms.toJson,
+    "sinkP99Ms"                  -> node.sinkP99Ms.toJson
   )
 
   def ledgerJson(ledger: CdcCaptureLedgerSummary): JsObject = JsObject(
-    "captureId"           -> JsString(ledger.captureId),
-    "nextSeq"             -> JsNumber(ledger.nextSeq),
-    "ackCheckpointSeq"    -> JsNumber(ledger.ackCheckpointSeq),
-    "activeSubscriptions" -> JsNumber(ledger.activeSubscriptions),
-    "usedBytes"           -> JsNumber(ledger.usedBytes),
-    "maxBytes"            -> JsNumber(ledger.maxBytes),
-    "ownerAttempt"        -> optional(ledger.ownerAttempt),
-    "ownerState"          -> optional(ledger.ownerState),
-    "ownerEpoch"          -> ledger.ownerEpoch.map(JsNumber(_)).getOrElse(JsNull)
+    "captureId"           -> ledger.captureId.toJson,
+    "nextSeq"             -> ledger.nextSeq.toJson,
+    "ackCheckpointSeq"    -> ledger.ackCheckpointSeq.toJson,
+    "activeSubscriptions" -> ledger.activeSubscriptions.toJson,
+    "usedBytes"           -> ledger.usedBytes.toJson,
+    "maxBytes"            -> ledger.maxBytes.toJson,
+    "ownerAttempt"        -> ledger.ownerAttempt.toJson,
+    "ownerState"          -> ledger.ownerState.toJson,
+    "ownerEpoch"          -> ledger.ownerEpoch.toJson
   )
 
   def clusterSummaryJson(summary: CdcClusterSummary): JsObject = JsObject(
-    "observedAt"                 -> JsNumber(summary.observedAt),
-    "captureMastersActive"       -> JsNumber(summary.captureMastersActive),
-    "captureNodesActive"         -> JsNumber(summary.captureMastersActive),
-    "workerNodesActive"          -> JsNumber(summary.workerNodesActive),
-    "workerActiveEntities"       -> JsNumber(summary.workerActiveEntities),
-    "rowsAppliedTotal"           -> JsNumber(summary.rowsAppliedTotal),
-    "snapshotRowsTotal"          -> JsNumber(summary.snapshotRowsTotal),
-    "directPushBatchesTotal"     -> JsNumber(summary.directPushBatchesTotal),
-    "logPollBatchesTotal"        -> JsNumber(summary.logPollBatchesTotal),
-    "directPushHitRatio"         -> JsNumber(summary.directPushHitRatio),
-    "journalWritesCoalesced"     -> JsNumber(summary.journalWritesCoalesced),
-    "transientRetriesTotal"      -> JsNumber(summary.transientRetriesTotal),
-    "onlineDdlEvolutionsTotal"   -> JsNumber(summary.onlineDdlEvolutionsTotal),
-    "quotaEvictionsTotal"        -> JsNumber(summary.quotaEvictionsTotal),
-    "partitionsDroppedTotal"     -> JsNumber(summary.partitionsDroppedTotal),
-    "controlFramesArchivedTotal" -> JsNumber(summary.controlFramesArchivedTotal),
-    "captureGroupsAppendedTotal" -> JsNumber(summary.captureGroupsAppendedTotal),
-    "captureGcFreedBytesTotal"   -> JsNumber(summary.captureGcFreedBytesTotal),
-    "sinkCommitCount"            -> JsNumber(summary.sinkCommitCount),
-    "sinkP50Ms"                  -> JsNumber(summary.sinkP50Ms),
-    "sinkP95Ms"                  -> JsNumber(summary.sinkP95Ms),
-    "sinkP99Ms"                  -> JsNumber(summary.sinkP99Ms),
-    "totalHeapUsedBytes"         -> JsNumber(summary.totalHeapUsedBytes),
-    "totalHeapMaxBytes"          -> JsNumber(summary.totalHeapMaxBytes),
-    "totalCpuCores"              -> JsNumber(summary.totalCpuCores),
+    "observedAt"                 -> summary.observedAt.toJson,
+    "captureMastersActive"       -> summary.captureMastersActive.toJson,
+    "captureNodesActive"         -> summary.captureMastersActive.toJson,
+    "workerNodesActive"          -> summary.workerNodesActive.toJson,
+    "workerActiveEntities"       -> summary.workerActiveEntities.toJson,
+    "rowsAppliedTotal"           -> summary.rowsAppliedTotal.toJson,
+    "snapshotRowsTotal"          -> summary.snapshotRowsTotal.toJson,
+    "directPushBatchesTotal"     -> summary.directPushBatchesTotal.toJson,
+    "logPollBatchesTotal"        -> summary.logPollBatchesTotal.toJson,
+    "directPushHitRatio"         -> summary.directPushHitRatio.toJson,
+    "journalWritesCoalesced"     -> summary.journalWritesCoalesced.toJson,
+    "transientRetriesTotal"      -> summary.transientRetriesTotal.toJson,
+    "onlineDdlEvolutionsTotal"   -> summary.onlineDdlEvolutionsTotal.toJson,
+    "quotaEvictionsTotal"        -> summary.quotaEvictionsTotal.toJson,
+    "partitionsDroppedTotal"     -> summary.partitionsDroppedTotal.toJson,
+    "controlFramesArchivedTotal" -> summary.controlFramesArchivedTotal.toJson,
+    "captureGroupsAppendedTotal" -> summary.captureGroupsAppendedTotal.toJson,
+    "captureGcFreedBytesTotal"   -> summary.captureGcFreedBytesTotal.toJson,
+    "sinkCommitCount"            -> summary.sinkCommitCount.toJson,
+    "sinkP50Ms"                  -> summary.sinkP50Ms.toJson,
+    "sinkP95Ms"                  -> summary.sinkP95Ms.toJson,
+    "sinkP99Ms"                  -> summary.sinkP99Ms.toJson,
+    "totalHeapUsedBytes"         -> summary.totalHeapUsedBytes.toJson,
+    "totalHeapMaxBytes"          -> summary.totalHeapMaxBytes.toJson,
+    "totalCpuCores"              -> summary.totalCpuCores.toJson,
     "nodes"                      -> JsArray(summary.nodes.map(nodeJson)),
     "captureLedgers"             -> JsArray(summary.captureLedgers.map(ledgerJson)),
-    "tasksByPhase"               -> JsObject(summary.tasksByPhase.map { case (k, v) => k -> JsNumber(v) })
+    "tasksByPhase"               -> summary.tasksByPhase.toJson
   )
 
   def fallbackClusterSummary(counts: Map[String, Long]): CdcClusterSummary = {
@@ -189,35 +234,24 @@ private[api] object CdcApiJsonCodecs {
     )
   }
 
-  def clusterAggregatedMetricsJson(summary: CdcClusterSummary): JsObject = JsObject(
-    "rowsAppliedTotal"           -> JsNumber(summary.rowsAppliedTotal),
-    "snapshotRowsTotal"          -> JsNumber(summary.snapshotRowsTotal),
-    "directPushBatchesTotal"     -> JsNumber(summary.directPushBatchesTotal),
-    "logPollBatchesTotal"        -> JsNumber(summary.logPollBatchesTotal),
-    "directPushHitRatio"         -> JsNumber(summary.directPushHitRatio),
-    "journalWritesCoalesced"     -> JsNumber(summary.journalWritesCoalesced),
-    "transientRetriesTotal"      -> JsNumber(summary.transientRetriesTotal),
-    "onlineDdlEvolutionsTotal"   -> JsNumber(summary.onlineDdlEvolutionsTotal),
-    "quotaEvictionsTotal"        -> JsNumber(summary.quotaEvictionsTotal),
-    "partitionsDroppedTotal"     -> JsNumber(summary.partitionsDroppedTotal),
-    "controlFramesArchivedTotal" -> JsNumber(summary.controlFramesArchivedTotal),
-    "workerActiveEntities"       -> JsNumber(summary.workerActiveEntities),
-    "sinkCommitCount"            -> JsNumber(summary.sinkCommitCount),
-    "captureLogUsedBytes" -> JsObject(summary.captureLedgers.map(l => l.captureId -> JsNumber(l.usedBytes)).toMap),
-    "tasksByPhase"        -> JsObject(summary.tasksByPhase.map { case (k, v) => k -> JsNumber(v) })
-  )
-
-  def acceptanceJson(accepted: CdcTaskAcceptance): JsObject = JsObject(
-    "task"    -> view(accepted.task),
-    "created" -> JsBoolean(accepted.created)
-  )
-
-  def batchResultJson(result: CdcBatchTaskResult): JsObject = JsObject(
-    "submitted"           -> JsNumber(result.submitted),
-    "created"             -> JsNumber(result.created),
-    "skippedNoPrimaryKey" -> JsArray(result.skippedNoPrimaryKey.map(JsString(_))),
-    "tasks"               -> JsArray(result.tasks.map(acceptanceJson))
-  )
+  def clusterAggregatedMetricsJson(summary: CdcClusterSummary): JsObject =
+    ClusterMetricsViewDto(
+      rowsAppliedTotal = summary.rowsAppliedTotal,
+      snapshotRowsTotal = summary.snapshotRowsTotal,
+      directPushBatchesTotal = summary.directPushBatchesTotal,
+      logPollBatchesTotal = summary.logPollBatchesTotal,
+      directPushHitRatio = summary.directPushHitRatio,
+      journalWritesCoalesced = summary.journalWritesCoalesced,
+      transientRetriesTotal = summary.transientRetriesTotal,
+      onlineDdlEvolutionsTotal = summary.onlineDdlEvolutionsTotal,
+      quotaEvictionsTotal = summary.quotaEvictionsTotal,
+      partitionsDroppedTotal = summary.partitionsDroppedTotal,
+      controlFramesArchivedTotal = summary.controlFramesArchivedTotal,
+      workerActiveEntities = summary.workerActiveEntities,
+      sinkCommitCount = summary.sinkCommitCount,
+      captureLogUsedBytes = summary.captureLedgers.map(l => l.captureId -> l.usedBytes).toMap,
+      tasksByPhase = summary.tasksByPhase
+    ).toJson.asJsObject
 
   private val invalid =
     Set("INVALID_DEFINITION", "INVALID_PAGE", "INVALID_TASK_ID", "CAPTURE_NOT_CONFIGURED", "TARGET_NOT_CONFIGURED")
@@ -248,7 +282,7 @@ private[api] object CdcApiJsonCodecs {
       else if (conflicts(code)) "Request conflicts with an existing task or active operation permit"
       else if (code == "NOT_FOUND") "CDC task not found"
       else "CDC platform temporarily unavailable; retain and retry the original requestId if acceptance is uncertain"
-    http -> JsObject("error" -> JsObject("code" -> JsString(code), "message" -> JsString(message)))
+    http -> ApiErrorEnvelopeDto(ApiErrorBodyDto(code, message)).toJson
   }
 
   def identifier(value: String): Unit =
@@ -371,7 +405,7 @@ private[api] object CdcApiJsonCodecs {
     else {
       val fields =
         try trimmed.parseJson.asJsObject.fields
-        catch { case _: Throwable => throw new CdcPlatformException("INVALID_DEFINITION") }
+        catch { case NonFatal(_) => throw new CdcPlatformException("INVALID_DEFINITION") }
       if (!fields.keySet.subsetOf(Set(fieldName)))
         throw new CdcPlatformException("INVALID_DEFINITION")
       fields.get(fieldName) match {

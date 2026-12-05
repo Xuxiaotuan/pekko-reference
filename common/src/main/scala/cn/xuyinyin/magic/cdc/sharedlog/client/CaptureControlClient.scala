@@ -1,5 +1,7 @@
 package cn.xuyinyin.magic.cdc.sharedlog.client
 
+import scala.util.control.NonFatal
+
 import cn.xuyinyin.magic.cdc.config.MySQLCdcSourceConfig
 import cn.xuyinyin.magic.cdc.model.{
   CdcCapturedBatch,
@@ -239,7 +241,7 @@ final class SharedLogCaptureClient(
         throw unknown
     } finally {
       try conn.close()
-      catch { case _: Throwable => () }
+      catch { case NonFatal(_) => () }
     }
   }
 }

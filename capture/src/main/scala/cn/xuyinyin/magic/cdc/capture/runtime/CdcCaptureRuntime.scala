@@ -1,5 +1,7 @@
 package cn.xuyinyin.magic.cdc.capture.runtime
 
+import scala.util.control.NonFatal
+
 import cn.xuyinyin.magic.cdc.capture.gc.{CaptureLogPhysicalReclaimer, PhysicalReclaimPolicy}
 import cn.xuyinyin.magic.cdc.capture.mysql.{DebeziumEngineFactory, SharedMySQLCapture}
 import cn.xuyinyin.magic.cdc.cluster.{
@@ -75,6 +77,18 @@ final class CdcCaptureRuntime(
     thread
   }
 
+  private val domainBlockingExecutor = Executors.newFixedThreadPool(
+    4,
+    (r: Runnable) => {
+      val thread = new Thread(r, "cdc-capture-domain-io")
+      thread.setDaemon(true)
+      thread
+    }
+  )
+
+  private[capture] val domainBlockingEc: ExecutionContext =
+    ExecutionContext.fromExecutorService(domainBlockingExecutor)
+
   private val pools = new CdcConnectionPool(
     CdcPoolSettings(maxPoolSize = 4, minIdle = 1, poolNamePrefix = "cdc-capture"))
 
@@ -141,7 +155,7 @@ final class CdcCaptureRuntime(
         syncTask.setString(2, subscription.requestId)
         syncTask.setString(3, subscription.status)
         syncTask.executeUpdate()
-      } catch { case _: Throwable => () }
+      } catch { case NonFatal(_) => () }
       finally syncTask.close()
     } finally connection.close()
   }
@@ -378,7 +392,7 @@ final class CdcCaptureRuntime(
         syncTask.setLong(2, nowMs)
         syncTask.setString(3, requestId)
         syncTask.executeUpdate()
-      } catch { case _: Throwable => () }
+      } catch { case NonFatal(_) => () }
       finally syncTask.close()
       logger.warn(
         "CDC capture subscription paused due to active table capture={} request={} table={} generation={} activeRequest={} activeGeneration={}",
@@ -490,7 +504,7 @@ final class CdcCaptureRuntime(
         () =>
           try renewLeases()
           catch {
-            case error: Throwable => logger.warn("CDC capture heartbeat failed", error)
+            case NonFatal(error) => logger.warn("CDC capture heartbeat failed", error)
           },
         1000L,
         1000L,
@@ -499,7 +513,7 @@ final class CdcCaptureRuntime(
         () =>
           try runBackgroundGc()
           catch {
-            case error: Throwable => logger.warn("CDC capture background GC failed", error)
+            case NonFatal(error) => logger.warn("CDC capture background GC failed", error)
           },
         10L,
         15L,
@@ -611,7 +625,7 @@ final class CdcCaptureRuntime(
           Long.box(remaining))
       }
     } catch {
-      case error: Throwable => logger.warn("CDC capture startup GC skipped capture={}", config.id, error)
+      case NonFatal(error) => logger.warn("CDC capture startup GC skipped capture={}", config.id, error)
     }
 
   private def enforcePerTableQuota(entry: Entry): Unit =
@@ -653,7 +667,7 @@ final class CdcCaptureRuntime(
             } finally q.close()
           } finally ctrl.close()
         } catch {
-          case err: Throwable =>
+          case NonFatal(err) =>
             logger.warn(
               "CDC slow-table circuit breaker deferred capture={} subscription={} reason={}",
               entry.config.id,
@@ -662,7 +676,7 @@ final class CdcCaptureRuntime(
         }
       }
     } catch {
-      case err: Throwable =>
+      case NonFatal(err) =>
         logger.warn("CDC over-quota check skipped capture={} reason={}", entry.config.id, err.getMessage)
     }
 
@@ -734,7 +748,7 @@ final class CdcCaptureRuntime(
             Long.box(res.afterMetrics.freeBytes))
         }
       } catch {
-        case error: Throwable =>
+        case NonFatal(error) =>
           logger.warn("CDC capture physical reclaim deferred capture={} reason={}", entry.config.id, error.getMessage)
       }
     }
@@ -772,6 +786,7 @@ final class CdcCaptureRuntime(
     val results: Future[Seq[Boolean]] = Future.sequence(closing)
     results.map { outcome =>
       pools.close()
+      domainBlockingExecutor.shutdown()
       outcome.forall(identity)
     }
   }
@@ -780,6 +795,7 @@ final class CdcCaptureRuntime(
     heartbeat.shutdownNow()
     gcScheduler.shutdownNow()
     Await.result(stop(), Duration.Inf)
+    domainBlockingExecutor.shutdownNow()
     ()
   }
 }

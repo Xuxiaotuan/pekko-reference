@@ -1,5 +1,7 @@
 package cn.xuyinyin.magic.cdc.worker.stream
 
+import scala.util.control.NonFatal
+
 import cn.xuyinyin.magic.cdc.journal.{BootstrapJournal, BootstrapJournalAccess}
 import cn.xuyinyin.magic.cdc.model.{
   AlreadyCommitted,
@@ -106,7 +108,7 @@ final class TableCdcGraph(
   private def runOnClosedOnce(): Unit =
     if (closedOnce.compareAndSet(false, true)) {
       try onClosed()
-      catch { case _: Throwable => () }
+      catch { case NonFatal(_) => () }
     }
 
   def materialize(): TableGraphMaterialized = {

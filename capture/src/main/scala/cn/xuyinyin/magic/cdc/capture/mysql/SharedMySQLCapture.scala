@@ -1112,7 +1112,7 @@ class SharedMySQLCapture(
           if (rs.next()) Some(rs.getLong(1)) else None
         } finally rs.close()
       } finally st.close()
-    } catch { case _: Throwable => None }
+    } catch { case NonFatal(_) => None }
 
   private def stateTableExists(conn: Connection, name: String): Boolean = {
     require(name.matches("[A-Za-z0-9_]+"), "invalid checkpoint table")
@@ -1196,5 +1196,5 @@ class SharedMySQLCapture(
 
   private def diagnostic(kind: String, data: JsObject): Unit =
     try observe(kind, data)
-    catch { case _: Throwable => () }
+    catch { case NonFatal(_) => () }
 }

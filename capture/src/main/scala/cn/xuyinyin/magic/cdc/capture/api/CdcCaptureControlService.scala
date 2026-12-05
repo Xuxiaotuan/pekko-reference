@@ -23,10 +23,13 @@ import cn.xuyinyin.magic.cdc.control.{
   CdcSourceCatalogDiscovery,
   CdcTaskStore
 }
+import cn.xuyinyin.magic.cdc.model.CdcLifecycleTypes.{BatchLifecycleAction, CaptureReadiness, DesiredState, TaskPhase}
 
 import java.sql.Connection
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 import scala.concurrent.duration._
-import scala.concurrent.{ExecutionContext, Future}
+import scala.concurrent.{ExecutionContext, Future, blocking}
 import scala.util.control.NonFatal
 
 import com.typesafe.config.Config
@@ -38,12 +41,12 @@ import spray.json._
 /**
  * Control-Plane service hosted on `pekko-cdc-capture`.
  *
- * Coordinates:
- *   - Durable task catalog mutations (`CdcTaskStore`) and upstream table discovery (`CdcSourceCatalogDiscovery`).
- *   - Artery TCP sharding control dispatch (`WakeStart`, `RemotePause`, `RemoteResume`, `RemoteStop`)
- *     to `pekko-cdc-worker` nodes (`TablePushProtocol.TypeKey`, `role = "worker"`).
- *   - Delegates live Pekko Actor topology & `InspectActor` introspection to [[CdcTopologyInspector]]
- *     and credential-redacted configuration rendering to [[CdcRuntimeConfigView]].
+ * Design invariants:
+ *   - **Dedicated blocking pool (`controlBlockingEc`)**: all catalog, telemetry, and upstream metadata
+ *     JDBC queries execute on a bounded daemon thread pool so HTTP `/ui` polling never starves Pekko's
+ *     `default-dispatcher` ForkJoinPool.
+ *   - **Strongly-typed lifecycle ADTs**: uses `DesiredState`, `TaskPhase`, `CaptureReadiness`, and
+ *     `BatchLifecycleAction` ADTs rather than ad-hoc string matching.
  */
 final class CdcCaptureControlService(
     settings: CdcPlatformSettings,
@@ -60,6 +63,21 @@ final class CdcCaptureControlService(
   private val captureMaxBytes          = settings.captures.map(c => c.id -> c.maxLogBytes).toMap
   @volatile private var stopping       = false
   @volatile private var cachedActiveHw = 0
+
+  private val threadSeq = new AtomicInteger(1)
+  private val controlBlockingPool = Executors.newFixedThreadPool(
+    8,
+    (r: Runnable) => {
+      val t = new Thread(r, s"cdc-control-blocking-${threadSeq.getAndIncrement()}")
+      t.setDaemon(true)
+      t
+    }
+  )
+  private val controlBlockingEc: ExecutionContext =
+    ExecutionContext.fromExecutorService(controlBlockingPool)
+
+  private def blockingFuture[A](thunk: => A): Future[A] =
+    Future(blocking(thunk))(controlBlockingEc)
 
   private def numberOfShards: Int =
     runtimeConfigOpt
@@ -83,7 +101,8 @@ final class CdcCaptureControlService(
     captureMaxBytes = captureMaxBytes,
     shardingSystemOpt = shardingSystemOpt,
     systemNameFn = () => systemName,
-    numberOfShardsFn = () => numberOfShards
+    numberOfShardsFn = () => numberOfShards,
+    blockingEc = controlBlockingEc
   )
 
   private def sendToWorkerEntity(taskId: String, cmd: TablePushProtocol.Command): Unit =
@@ -100,22 +119,28 @@ final class CdcCaptureControlService(
       }
     }
 
+  private def isEligibleToWake(view: CdcTaskView): Boolean = {
+    val desired   = DesiredState.fromWire(view.desiredState)
+    val phase     = TaskPhase.fromWire(view.phase)
+    val readiness = CaptureReadiness.fromWire(view.captureReadiness)
+    desired.contains(DesiredState.Running) &&
+    !phase.contains(TaskPhase.Canceled) &&
+    !phase.contains(TaskPhase.Paused) &&
+    (!phase.contains(TaskPhase.Queued) || readiness == CaptureReadiness.Ready)
+  }
+
   private def dispatchWakeWhenReady(taskId: String, attempt: Int): Unit =
     if (!stopping && shardingSystemOpt.isDefined) {
-      try {
-        store.get(taskId) match {
-          case Some(view) if view.desiredState == "RUNNING" && view.phase != "CANCELED" && view.phase != "PAUSED" =>
-            if (view.phase != "QUEUED" || view.captureReadiness == "CAPTURE_READY") {
-              sendToWorkerEntity(taskId, TablePushProtocol.WakeStart())
-            } else if (attempt < 60) {
-              shardingSystemOpt.foreach { sys =>
-                sys.scheduler.scheduleOnce(1.second, () => dispatchWakeWhenReady(taskId, attempt + 1))(ec)
-              }
-            }
-          case _ => ()
-        }
-      } catch {
-        case NonFatal(_) => ()
+      blockingFuture(store.get(taskId)).foreach {
+        case Some(view) if isEligibleToWake(view) =>
+          sendToWorkerEntity(taskId, TablePushProtocol.WakeStart())
+        case Some(view)
+            if DesiredState.fromWire(view.desiredState).contains(DesiredState.Running) &&
+              TaskPhase.fromWire(view.phase).contains(TaskPhase.Queued) && attempt < 60 =>
+          shardingSystemOpt.foreach { sys =>
+            sys.scheduler.scheduleOnce(1.second, () => dispatchWakeWhenReady(taskId, attempt + 1))(ec)
+          }
+        case _ => ()
       }
     }
 
@@ -135,7 +160,7 @@ final class CdcCaptureControlService(
     )
   }
 
-  override def captures(): Future[Vector[CdcCaptureView]] = Future {
+  override def captures(): Future[Vector[CdcCaptureView]] = blockingFuture {
     val summary     = telemetryStore.aggregate(System.currentTimeMillis(), captureMaxBytes)
     val ledgerByCap = summary.captureLedgers.map(l => l.captureId -> l).toMap
     val failed      = failedCapturesFn()
@@ -162,7 +187,7 @@ final class CdcCaptureControlService(
     }
   }
 
-  override def clusterSummary(): Future[Option[CdcClusterSummary]] = Future {
+  override def clusterSummary(): Future[Option[CdcClusterSummary]] = blockingFuture {
     val counts  = store.counts
     val summary = telemetryStore.aggregate(System.currentTimeMillis(), captureMaxBytes, counts)
     cachedActiveHw = summary.workerActiveEntities
@@ -172,22 +197,23 @@ final class CdcCaptureControlService(
   override def topologyJson(): Future[JsObject] =
     topologyInspector.topologyJson()
 
-  override def configJson(): Future[JsObject] = Future {
+  override def configJson(): Future[JsObject] = blockingFuture {
     CdcRuntimeConfigView.render(settings, runtimeConfigOpt, systemName, numberOfShards)
   }
 
   override def taskActorDetailJson(taskId: String): Future[JsObject] =
     topologyInspector.taskActorDetailJson(taskId)
 
-  override def discoverTables(captureId: String, pattern: Option[String]): Future[Vector[CdcSourceTableInfo]] = Future {
-    if (captureId == null || !captureId.matches("[A-Za-z0-9_-]{1,64}"))
-      throw new CdcPlatformException("INVALID_DEFINITION")
-    val cap =
-      settings.captures.find(_.id == captureId).getOrElse(throw new CdcPlatformException("CAPTURE_NOT_CONFIGURED"))
-    CdcSourceCatalogDiscovery.discover(() => openSourceForCapture(cap), pattern)
-  }
+  override def discoverTables(captureId: String, pattern: Option[String]): Future[Vector[CdcSourceTableInfo]] =
+    blockingFuture {
+      if (captureId == null || !captureId.matches("[A-Za-z0-9_-]{1,64}"))
+        throw new CdcPlatformException("INVALID_DEFINITION")
+      val cap =
+        settings.captures.find(_.id == captureId).getOrElse(throw new CdcPlatformException("CAPTURE_NOT_CONFIGURED"))
+      CdcSourceCatalogDiscovery.discover(() => openSourceForCapture(cap), pattern)
+    }
 
-  override def submit(request: CdcTaskRequest): Future[CdcTaskAcceptance] = Future {
+  override def submit(request: CdcTaskRequest): Future[CdcTaskAcceptance] = blockingFuture {
     request.validate()
     if (!settings.captures.exists(_.id == request.captureId))
       throw new CdcPlatformException("CAPTURE_NOT_CONFIGURED")
@@ -203,72 +229,74 @@ final class CdcCaptureControlService(
       if (!settings.captures.exists(_.id == request.captureId))
         throw new CdcPlatformException("CAPTURE_NOT_CONFIGURED")
       request.targetId.foreach(settings.target)
-    } catch { case e: Throwable => return Future.failed(e) }
+    } catch { case NonFatal(e) => return Future.failed(e) }
 
-    discoverTables(request.captureId, None).map { catalogTables =>
-      val byName        = catalogTables.map(t => t.table -> t).toMap
-      val compiledRegex = request.tablePattern.map(java.util.regex.Pattern.compile)
-      val regexMatched = compiledRegex
-        .map(re => catalogTables.filter(t => re.matcher(t.table).matches()).map(_.table))
-        .getOrElse(Vector.empty)
+    discoverTables(request.captureId, None).flatMap { catalogTables =>
+      blockingFuture {
+        val byName        = catalogTables.map(t => t.table -> t).toMap
+        val compiledRegex = request.tablePattern.map(java.util.regex.Pattern.compile)
+        val regexMatched = compiledRegex
+          .map(re => catalogTables.filter(t => re.matcher(t.table).matches()).map(_.table))
+          .getOrElse(Vector.empty)
 
-      val unknownExplicit = request.tables.filterNot(byName.contains)
-      if (unknownExplicit.nonEmpty) {
-        throw new CdcPlatformException("INVALID_DEFINITION")
-      }
+        val unknownExplicit = request.tables.filterNot(byName.contains)
+        if (unknownExplicit.nonEmpty) {
+          throw new CdcPlatformException("INVALID_DEFINITION")
+        }
 
-      val selectedNames           = (request.tables ++ regexMatched).distinct.sorted
-      val (pkTables, nonPkTables) = selectedNames.partition(name => byName.get(name).exists(_.hasPrimaryKey))
-      val now                     = System.currentTimeMillis()
-      val acceptances = pkTables.map { srcTable =>
-        val singleReq = CdcTaskRequest(
-          requestId = request.requestIdFor(srcTable),
-          captureId = request.captureId,
-          table = srcTable,
-          generation = request.generation,
-          targetTable = request.targetTableFor(srcTable),
-          targetId = request.targetId
+        val selectedNames           = (request.tables ++ regexMatched).distinct.sorted
+        val (pkTables, nonPkTables) = selectedNames.partition(name => byName.get(name).exists(_.hasPrimaryKey))
+        val now                     = System.currentTimeMillis()
+        val acceptances = pkTables.map { srcTable =>
+          val singleReq = CdcTaskRequest(
+            requestId = request.requestIdFor(srcTable),
+            captureId = request.captureId,
+            table = srcTable,
+            generation = request.generation,
+            targetTable = request.targetTableFor(srcTable),
+            targetId = request.targetId
+          )
+          val acc = store.submit(singleReq, now)
+          dispatchWakeWhenReady(acc.task.taskId, 0)
+          acc
+        }
+
+        CdcBatchTaskResult(
+          submitted = acceptances.size,
+          created = acceptances.count(_.created),
+          skippedNoPrimaryKey = nonPkTables,
+          tasks = acceptances
         )
-        val acc = store.submit(singleReq, now)
-        dispatchWakeWhenReady(acc.task.taskId, 0)
-        acc
       }
-
-      CdcBatchTaskResult(
-        submitted = acceptances.size,
-        created = acceptances.count(_.created),
-        skippedNoPrimaryKey = nonPkTables,
-        tasks = acceptances
-      )
     }
   }
 
   override def get(taskId: String): Future[Option[CdcTaskView]] =
-    Future(store.get(taskId))
+    blockingFuture(store.get(taskId))
 
   override def listAfter(after: Option[String], limit: Int): Future[CdcTaskPage] =
-    Future(store.listAfter(after, limit))
+    blockingFuture(store.listAfter(after, limit))
 
-  override def cancel(taskId: String): Future[CdcTaskView] = Future {
+  override def cancel(taskId: String): Future[CdcTaskView] = blockingFuture {
     val view = store.cancel(taskId, System.currentTimeMillis())
     sendToWorkerEntity(taskId, TablePushProtocol.RemoteStop())
     view
   }
 
-  override def pause(taskId: String, reason: Option[String]): Future[CdcTaskView] = Future {
+  override def pause(taskId: String, reason: Option[String]): Future[CdcTaskView] = blockingFuture {
     val cleanReason = reason.map(_.trim).filter(_.nonEmpty).getOrElse("Paused by operator")
     val view        = store.pause(taskId, cleanReason, System.currentTimeMillis())
     sendToWorkerEntity(taskId, TablePushProtocol.RemotePause(cleanReason))
     view
   }
 
-  override def resume(taskId: String): Future[CdcTaskView] = Future {
+  override def resume(taskId: String): Future[CdcTaskView] = blockingFuture {
     val view = store.resume(taskId, System.currentTimeMillis())
     sendToWorkerEntity(taskId, TablePushProtocol.RemoteResume())
     view
   }
 
-  override def resync(taskId: String, nextGeneration: Option[String]): Future[CdcTaskAcceptance] = Future {
+  override def resync(taskId: String, nextGeneration: Option[String]): Future[CdcTaskAcceptance] = blockingFuture {
     val (canceledView, acceptance) = store.resync(taskId, nextGeneration, System.currentTimeMillis())
     sendToWorkerEntity(canceledView.taskId, TablePushProtocol.RemoteStop())
     dispatchWakeWhenReady(acceptance.task.taskId, 0)
@@ -276,61 +304,65 @@ final class CdcCaptureControlService(
   }
 
   override def batchLifecycle(action: String, taskIds: Vector[String], reason: Option[String]): Future[JsObject] =
-    Future {
-      val cleanAction = Option(action).map(_.trim.toLowerCase).getOrElse("")
-      if (!Set("resume", "pause", "cancel").contains(cleanAction))
-        throw new CdcPlatformException("INVALID_DEFINITION")
+    blockingFuture {
+      val parsedAction =
+        BatchLifecycleAction.parse(action).getOrElse(throw new CdcPlatformException("INVALID_DEFINITION"))
       val uniqueIds = taskIds.map(_.trim).filter(_.nonEmpty).distinct.take(200)
       if (uniqueIds.isEmpty)
         throw new CdcPlatformException("INVALID_DEFINITION")
 
       val now       = System.currentTimeMillis()
       var succeeded = 0
-      val errors    = Vector.newBuilder[JsObject]
+      val errors    = Vector.newBuilder[BatchActionErrorDto]
 
       uniqueIds.foreach { tid =>
         try {
-          cleanAction match {
-            case "resume" =>
+          parsedAction match {
+            case BatchLifecycleAction.Resume =>
               store.resume(tid, now)
               sendToWorkerEntity(tid, TablePushProtocol.RemoteResume())
               dispatchWakeWhenReady(tid, 0)
               succeeded += 1
-            case "pause" =>
+            case BatchLifecycleAction.Pause =>
               val r = reason.map(_.trim).filter(_.nonEmpty).getOrElse("Batch paused by operator")
               store.pause(tid, r, now)
               sendToWorkerEntity(tid, TablePushProtocol.RemotePause(r))
               succeeded += 1
-            case "cancel" =>
+            case BatchLifecycleAction.Cancel =>
               store.cancel(tid, now)
               sendToWorkerEntity(tid, TablePushProtocol.RemoteStop())
               succeeded += 1
           }
         } catch {
           case NonFatal(e) =>
-            errors += JsObject(
-              "taskId" -> JsString(tid),
-              "error"  -> JsString(Option(e.getMessage).getOrElse(e.getClass.getSimpleName))
+            errors += BatchActionErrorDto(
+              taskId = tid,
+              error = Option(e.getMessage).getOrElse(e.getClass.getSimpleName)
             )
         }
       }
 
       val errVec = errors.result()
-      JsObject(
-        "action"    -> JsString(cleanAction),
-        "requested" -> JsNumber(uniqueIds.size),
-        "succeeded" -> JsNumber(succeeded),
-        "failed"    -> JsNumber(errVec.size),
-        "errors"    -> JsArray(errVec)
-      )
+      CdcApiJsonCodecs.batchActionResultFormat
+        .write(
+          BatchActionResultDto(
+            action = parsedAction.wire,
+            requested = uniqueIds.size,
+            succeeded = succeeded,
+            failed = errVec.size,
+            errors = errVec
+          ))
+        .asJsObject
     }
 
   override def phaseCounts(): Future[Map[String, Long]] =
-    Future(store.counts)
+    blockingFuture(store.counts)
 
   override def reclaimLegacyTables(): Future[Vector[String]] =
-    Future(CdcLegacySchemaReclaimer.reclaimRetiredTables(store.open))
+    blockingFuture(CdcLegacySchemaReclaimer.reclaimRetiredTables(store.open))
 
-  override def close(): Unit =
+  override def close(): Unit = {
     stopping = true
+    controlBlockingPool.shutdown()
+  }
 }

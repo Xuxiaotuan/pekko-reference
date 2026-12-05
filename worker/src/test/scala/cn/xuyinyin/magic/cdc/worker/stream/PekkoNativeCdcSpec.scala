@@ -8,7 +8,8 @@ import cn.xuyinyin.magic.cdc.model.{
   Committed,
   MySQLCdcGroup,
   SourceCursor,
-  TableGraphCapture
+  TableGraphCapture,
+  TablePhase
 }
 import cn.xuyinyin.magic.cdc.schema.{CdcSchemaEvolutionExecutor, CdcTableSchema}
 import cn.xuyinyin.magic.cdc.worker.bootstrap.mysql.{ChunkRange, ChunkSealResult, OnlineDdlTableGraphEvolver}

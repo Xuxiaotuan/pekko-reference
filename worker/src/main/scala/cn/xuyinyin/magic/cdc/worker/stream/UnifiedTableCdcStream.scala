@@ -1,6 +1,13 @@
 package cn.xuyinyin.magic.cdc.worker.stream
 
-import cn.xuyinyin.magic.cdc.model.{AlreadyCommitted, BatchCheckpoint, CdcCapturedBatch, Committed, TableGraphCapture}
+import cn.xuyinyin.magic.cdc.model.{
+  AlreadyCommitted,
+  BatchCheckpoint,
+  CdcCapturedBatch,
+  Committed,
+  TableGraphCapture,
+  TablePhase
+}
 import cn.xuyinyin.magic.cdc.worker.bootstrap.mysql.{
   ChunkRange,
   ChunkSealResult,

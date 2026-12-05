@@ -1,5 +1,7 @@
 package cn.xuyinyin.magic.cdc.cluster
 
+import scala.util.control.NonFatal
+
 import java.sql.{Connection, PreparedStatement}
 import java.util.UUID
 
@@ -57,7 +59,7 @@ final class CdcRuntimeLeaseStore(open: () => Connection) {
     } catch {
       case error: Throwable =>
         try connection.rollback()
-        catch { case _: Throwable => () }
+        catch { case NonFatal(_) => () }
         throw error
     } finally connection.setAutoCommit(previous)
   }

@@ -3,23 +3,24 @@ package cn.xuyinyin.magic.cdc.capture.runtime
 import cn.xuyinyin.magic.cdc.config.CdcPlatformSettings
 import cn.xuyinyin.magic.cdc.model.CborSerializable
 
-import scala.util.control.NonFatal
-
+import org.apache.pekko.actor.typed._
 import org.apache.pekko.actor.typed.scaladsl.Behaviors
-import org.apache.pekko.actor.typed.{ActorRef, ActorSystem, Behavior, PostStop}
 import org.apache.pekko.cluster.sharding.typed.ShardingEnvelope
 import org.apache.pekko.cluster.sharding.typed.scaladsl.{ClusterSharding, Entity, EntityRef, EntityTypeKey}
 import org.apache.pekko.cluster.typed.{ClusterSingleton, ClusterSingletonSettings, SingletonActor}
 
 import scala.concurrent.duration._
+import scala.concurrent.{Future, blocking}
+import scala.util.{Failure, Success}
 
 /**
- * Pekko Cluster Sharding coordinator for capture domains (`captureId`).
+ * Non-blocking Pekko Cluster Sharding coordinator for capture domains (`captureId`).
  *
- * Distributes `SharedMySQLCapture` instances across `pekko-cdc-capture` pods (`role = "capture"`):
- *   - Supports multi-replica rolling deployments with zero lock-contention crash loops.
- *   - Balances multiple MySQL source domains automatically across active capture pods.
- *   - Keeps warm standby capture pods ready for sub-second failover on single-source deployments.
+ * Design invariants:
+ *   - **Zero JDBC on Actor Dispatcher**: `startDomain` (`GET_LOCK` + Debezium boot) and `stopDomain`
+ *     execute strictly on `runtime.domainBlockingEc` and report back via `context.pipeToSelf`.
+ *   - **Typed protocols everywhere**: both the sharded entity and the `ClusterSingleton` activator
+ *     use exhaustively `sealed` message algebras (never raw `Behavior[String]`).
  */
 object CaptureDomainSharding {
 
@@ -28,62 +29,123 @@ object CaptureDomainSharding {
   case object RetryAcquire extends Command
   case object StopDomain   extends Command
 
+  sealed private trait InternalCmd
+  final private case class Wire(cmd: Command)                     extends InternalCmd
+  final private case class ActivationCompleted(acquired: Boolean) extends InternalCmd
+  final private case class ActivationFailed(reason: String)       extends InternalCmd
+  private case object StopCompleted                               extends InternalCmd
+
+  sealed private trait ActivatorCommand
+  private case object ReconcileDomainsTick extends ActivatorCommand
+
+  private case object RetryTimerKey
+  private case object InitTickKey
+  private case object PeriodicTickKey
+
   val TypeKey: EntityTypeKey[Command] = EntityTypeKey[Command]("pekko-cdc-capture-domain")
 
+  private val wireInterceptor: BehaviorInterceptor[Command, InternalCmd] =
+    new BehaviorInterceptor[Command, InternalCmd] {
+      override def aroundReceive(
+          ctx: TypedActorContext[Command],
+          msg: Command,
+          target: BehaviorInterceptor.ReceiveTarget[InternalCmd]): Behavior[InternalCmd] =
+        target(ctx, Wire(msg))
+    }
+
   private def domainBehavior(captureId: String, runtime: CdcCaptureRuntime): Behavior[Command] =
-    Behaviors.setup { context =>
-      Behaviors.withTimers { timers =>
-        def tryActivate(): Behavior[Command] = {
-          if (runtime.isDomainActive(captureId)) {
-            Behaviors.same
-          } else {
-            try {
-              if (runtime.startDomain(captureId)) {
+    Behaviors.intercept(() => wireInterceptor)(
+      Behaviors.setup[InternalCmd] { context =>
+        Behaviors.withTimers { timers =>
+          def launchAsyncActivation(): Behavior[InternalCmd] = {
+            val fut = Future(blocking(runtime.startDomain(captureId)))(runtime.domainBlockingEc)
+            context.pipeToSelf(fut) {
+              case Success(acquired) => ActivationCompleted(acquired)
+              case Failure(err)      => ActivationFailed(Option(err.getMessage).getOrElse(err.toString))
+            }
+            activating(stopRequested = false)
+          }
+
+          def launchAsyncStop(): Behavior[InternalCmd] = {
+            timers.cancelAll()
+            val fut = Future(blocking(runtime.stopDomain(captureId)))(runtime.domainBlockingEc)
+            context.pipeToSelf(fut)(_ => StopCompleted)
+            stopping()
+          }
+
+          def standby(): Behavior[InternalCmd] = Behaviors.receiveMessage {
+            case Wire(EnsureActive) | Wire(RetryAcquire) =>
+              if (runtime.isDomainActive(captureId)) active()
+              else launchAsyncActivation()
+
+            case Wire(StopDomain) =>
+              launchAsyncStop()
+
+            case ActivationCompleted(_) | ActivationFailed(_) | StopCompleted =>
+              Behaviors.same
+          }
+
+          def activating(stopRequested: Boolean): Behavior[InternalCmd] = Behaviors.receiveMessage {
+            case ActivationCompleted(true) =>
+              if (stopRequested) launchAsyncStop()
+              else {
                 context.log.info("Sharded CaptureDomainActor activated captureId={} on this Capture Pod", captureId)
-                timers.cancel("retry-acquire")
+                timers.cancel(RetryTimerKey)
                 active()
-              } else {
+              }
+
+            case ActivationCompleted(false) =>
+              if (stopRequested) launchAsyncStop()
+              else {
                 context.log.info("Capture lease busy during handoff; retrying in 2s captureId={}", captureId)
-                timers.startSingleTimer("retry-acquire", RetryAcquire, 2.seconds)
+                timers.startSingleTimer(RetryTimerKey, Wire(RetryAcquire), 2.seconds)
                 standby()
               }
-            } catch {
-              case NonFatal(e) =>
-                context.log.warn("CaptureDomainActor activation deferred captureId={} reason={}", captureId, e.toString)
-                timers.startSingleTimer("retry-acquire", RetryAcquire, 3.seconds)
+
+            case ActivationFailed(reason) =>
+              if (stopRequested) launchAsyncStop()
+              else {
+                context.log.warn("CaptureDomainActor activation deferred captureId={} reason={}", captureId, reason)
+                timers.startSingleTimer(RetryTimerKey, Wire(RetryAcquire), 3.seconds)
                 standby()
-            }
-          }
-        }
+              }
 
-        def standby(): Behavior[Command] = Behaviors.receiveMessage {
-          case EnsureActive | RetryAcquire =>
-            tryActivate()
-          case StopDomain =>
-            timers.cancelAll()
-            runtime.stopDomain(captureId)
-            Behaviors.stopped
-        }
+            case Wire(StopDomain) =>
+              activating(stopRequested = true)
 
-        def active(): Behavior[Command] =
-          Behaviors
-            .receiveMessage[Command] {
-              case EnsureActive | RetryAcquire =>
-                if (!runtime.isDomainActive(captureId)) tryActivate()
-                else Behaviors.same
-              case StopDomain =>
-                timers.cancelAll()
-                runtime.stopDomain(captureId)
-                Behaviors.stopped
-            }
-            .receiveSignal { case (_, PostStop) =>
-              runtime.stopDomain(captureId)
+            case Wire(EnsureActive) | Wire(RetryAcquire) | StopCompleted =>
               Behaviors.same
-            }
+          }
 
-        standby()
+          def active(): Behavior[InternalCmd] =
+            Behaviors
+              .receiveMessage[InternalCmd] {
+                case Wire(EnsureActive) | Wire(RetryAcquire) =>
+                  if (!runtime.isDomainActive(captureId)) launchAsyncActivation()
+                  else Behaviors.same
+
+                case Wire(StopDomain) =>
+                  launchAsyncStop()
+
+                case ActivationCompleted(_) | ActivationFailed(_) | StopCompleted =>
+                  Behaviors.same
+              }
+              .receiveSignal { case (_, PostStop) =>
+                Future(blocking(runtime.stopDomain(captureId)))(runtime.domainBlockingEc)
+                Behaviors.same
+              }
+
+          def stopping(): Behavior[InternalCmd] = Behaviors.receiveMessage {
+            case StopCompleted =>
+              Behaviors.stopped
+            case Wire(_) | ActivationCompleted(_) | ActivationFailed(_) =>
+              Behaviors.same
+          }
+
+          standby()
+        }
       }
-    }
+    )
 
   def init(
       system: ActorSystem[_],
@@ -93,27 +155,26 @@ object CaptureDomainSharding {
     val region = ClusterSharding(system).init(
       Entity(TypeKey)(entityCtx => domainBehavior(entityCtx.entityId, runtime))
         .withRole("capture")
-        .withStopMessage(StopDomain))
+        .withStopMessage(StopDomain)
+    )
 
-    val activator: Behavior[String] = Behaviors.setup { ctx =>
+    val activator: Behavior[ActivatorCommand] = Behaviors.setup { _ =>
       Behaviors.withTimers { timers =>
-        timers.startSingleTimer("init-ensure", "tick", 2.seconds)
-        timers.startTimerAtFixedRate("periodic-ensure", "tick", 5.seconds)
-        Behaviors.receiveMessage {
-          case "tick" =>
-            settings.captures.foreach { c =>
-              entityRef(system, c.id) ! EnsureActive
-            }
-            Behaviors.same
-          case _ =>
-            Behaviors.same
+        timers.startSingleTimer(InitTickKey, ReconcileDomainsTick, 2.seconds)
+        timers.startTimerAtFixedRate(PeriodicTickKey, ReconcileDomainsTick, 5.seconds)
+        Behaviors.receiveMessage { case ReconcileDomainsTick =>
+          settings.captures.foreach { c =>
+            entityRef(system, c.id) ! EnsureActive
+          }
+          Behaviors.same
         }
       }
     }
 
     ClusterSingleton(system).init(
       SingletonActor(activator, "pekko-cdc-capture-domain-activator")
-        .withSettings(ClusterSingletonSettings(system).withRole("capture")))
+        .withSettings(ClusterSingletonSettings(system).withRole("capture"))
+    )
 
     region
   }
