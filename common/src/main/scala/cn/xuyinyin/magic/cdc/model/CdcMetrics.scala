@@ -13,14 +13,16 @@ import scala.jdk.CollectionConverters._
  */
 object CdcMetrics {
 
-  private val rowsAppliedTotal         = new AtomicLong(0L)
-  private val snapshotRowsTotal        = new AtomicLong(0L)
-  private val pushBatchesTotal         = new AtomicLong(0L)
-  private val logPollBatchesTotal      = new AtomicLong(0L)
-  private val journalCoalescedSaved    = new AtomicLong(0L)
-  private val transientRetriesTotal    = new AtomicLong(0L)
-  private val onlineDdlEvolutionsTotal = new AtomicLong(0L)
-  private val quotaEvictionsTotal      = new AtomicLong(0L)
+  private val rowsAppliedTotal           = new AtomicLong(0L)
+  private val snapshotRowsTotal          = new AtomicLong(0L)
+  private val pushBatchesTotal           = new AtomicLong(0L)
+  private val logPollBatchesTotal        = new AtomicLong(0L)
+  private val journalCoalescedSaved      = new AtomicLong(0L)
+  private val transientRetriesTotal      = new AtomicLong(0L)
+  private val onlineDdlEvolutionsTotal   = new AtomicLong(0L)
+  private val quotaEvictionsTotal        = new AtomicLong(0L)
+  private val partitionsDroppedTotal     = new AtomicLong(0L)
+  private val controlFramesArchivedTotal = new AtomicLong(0L)
 
   private val tableRowsApplied    = new ConcurrentHashMap[String, AtomicLong]()
   private val tableLastLagMs      = new ConcurrentHashMap[String, AtomicLong]()
@@ -67,6 +69,11 @@ object CdcMetrics {
     ()
   }
 
+  def recordPartitionMaintenance(droppedPartitions: Int, archivedControls: Int): Unit = {
+    if (droppedPartitions > 0) partitionsDroppedTotal.addAndGet(droppedPartitions.toLong)
+    if (archivedControls > 0) controlFramesArchivedTotal.addAndGet(archivedControls.toLong)
+  }
+
   def updateCaptureLogUsage(captureId: String, usedBytes: Long, maxBytes: Long, newlyFreedBytes: Long = 0L): Unit = {
     captureLogUsedBytes.computeIfAbsent(captureId, _ => new AtomicLong(0L)).set(math.max(0L, usedBytes))
     if (maxBytes > 0L) captureLogMaxBytes.computeIfAbsent(captureId, _ => new AtomicLong(0L)).set(maxBytes)
@@ -109,6 +116,15 @@ object CdcMetrics {
     sb.append("# HELP cdc_quota_evictions_total Slow-table spool quota circuit-breaker isolations.\n")
     sb.append("# TYPE cdc_quota_evictions_total counter\n")
     sb.append(s"cdc_quota_evictions_total ${quotaEvictionsTotal.get()}\n")
+
+    sb.append("# HELP cdc_capture_log_partitions_dropped_total Sealed range partitions dropped in O(1) DDL time.\n")
+    sb.append("# TYPE cdc_capture_log_partitions_dropped_total counter\n")
+    sb.append(s"cdc_capture_log_partitions_dropped_total ${partitionsDroppedTotal.get()}\n")
+
+    sb.append(
+      "# HELP cdc_capture_log_control_archived_total Long-lived control/anchor frames archived prior to partition drop.\n")
+    sb.append("# TYPE cdc_capture_log_control_archived_total counter\n")
+    sb.append(s"cdc_capture_log_control_archived_total ${controlFramesArchivedTotal.get()}\n")
 
     if (!tableRowsApplied.isEmpty) {
       sb.append("# HELP cdc_subscription_rows_applied_total Per-subscription incremental groups applied.\n")
@@ -164,15 +180,17 @@ object CdcMetrics {
       if (total > 0L) BigDecimal(push.toDouble / total.toDouble).setScale(4, BigDecimal.RoundingMode.HALF_UP)
       else BigDecimal(0)
     JsObject(
-      "rowsAppliedTotal"         -> JsNumber(rowsAppliedTotal.get()),
-      "snapshotRowsTotal"        -> JsNumber(snapshotRowsTotal.get()),
-      "directPushBatchesTotal"   -> JsNumber(push),
-      "logPollBatchesTotal"      -> JsNumber(poll),
-      "directPushHitRatio"       -> JsNumber(pushRatio),
-      "journalWritesCoalesced"   -> JsNumber(journalCoalescedSaved.get()),
-      "transientRetriesTotal"    -> JsNumber(transientRetriesTotal.get()),
-      "onlineDdlEvolutionsTotal" -> JsNumber(onlineDdlEvolutionsTotal.get()),
-      "quotaEvictionsTotal"      -> JsNumber(quotaEvictionsTotal.get()),
+      "rowsAppliedTotal"           -> JsNumber(rowsAppliedTotal.get()),
+      "snapshotRowsTotal"          -> JsNumber(snapshotRowsTotal.get()),
+      "directPushBatchesTotal"     -> JsNumber(push),
+      "logPollBatchesTotal"        -> JsNumber(poll),
+      "directPushHitRatio"         -> JsNumber(pushRatio),
+      "journalWritesCoalesced"     -> JsNumber(journalCoalescedSaved.get()),
+      "transientRetriesTotal"      -> JsNumber(transientRetriesTotal.get()),
+      "onlineDdlEvolutionsTotal"   -> JsNumber(onlineDdlEvolutionsTotal.get()),
+      "quotaEvictionsTotal"        -> JsNumber(quotaEvictionsTotal.get()),
+      "partitionsDroppedTotal"     -> JsNumber(partitionsDroppedTotal.get()),
+      "controlFramesArchivedTotal" -> JsNumber(controlFramesArchivedTotal.get()),
       "captureLogUsedBytes" -> JsObject(
         captureLogUsedBytes.entrySet().asScala.map(e => e.getKey -> JsNumber(e.getValue.get())).toMap),
       "tasksByPhase" -> JsObject(phaseCounts.map { case (k, v) => k -> JsNumber(v) })

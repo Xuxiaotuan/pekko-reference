@@ -3,7 +3,7 @@ package cn.xuyinyin.magic.cdc.sharedlog.ack
 import cn.xuyinyin.magic.cdc.jdbc.FencedJdbc
 import cn.xuyinyin.magic.cdc.model.MySQLCdcGroup
 import cn.xuyinyin.magic.cdc.sharedlog.codec.CapturePayloadCodec
-import cn.xuyinyin.magic.cdc.sharedlog.store.CapturePoint
+import cn.xuyinyin.magic.cdc.sharedlog.store.{CaptureLogPartitionManager, CapturePoint}
 import cn.xuyinyin.magic.cdc.model.JsonFields._
 
 import spray.json._
@@ -113,7 +113,16 @@ final private[cdc] class CaptureAckChainStore(
 
     val parentSql =
       "SELECT * FROM pekko_capture_log WHERE capture_id = ? AND kind = 'ACK' ORDER BY seq DESC LIMIT 1"
-    val parent       = jdbc.query(conn, parentSql, captureId).headOption
+    val parent = jdbc
+      .query(conn, parentSql, captureId)
+      .headOption
+      .orElse(
+        jdbc
+          .query(
+            conn,
+            "SELECT * FROM pekko_capture_log_pinned WHERE capture_id = ? AND kind = 'ACK' ORDER BY seq DESC LIMIT 1",
+            captureId)
+          .headOption)
     val distinctRefs = references.distinct.sorted
     val refFrames =
       if (distinctRefs.isEmpty) Map.empty[Long, String]
@@ -153,36 +162,43 @@ final private[cdc] class CaptureAckChainStore(
   }
 
   private def loadAndVerifyRefDigests(conn: Connection, distinctRefs: Vector[Long]): Map[Long, String] = {
-    val acc = Map.newBuilder[Long, String]
-    distinctRefs.grouped(256).foreach { chunk =>
-      val placeholders = chunk.map(_ => "?").mkString(",")
-      val sql =
-        s"""SELECT seq, kind, table_name, subscription_id, schema_id, payload, digest, point_json
-           |FROM pekko_capture_log
-           |WHERE capture_id = ? AND seq IN ($placeholders)""".stripMargin
-      val ps = conn.prepareStatement(sql)
-      ps.setQueryTimeout(10)
-      try {
-        ps.setString(1, captureId)
-        chunk.zipWithIndex.foreach { case (s, i) => ps.setLong(i + 2, s) }
-        val rs = ps.executeQuery()
+    val found = mutable.Map.empty[Long, String]
+    def scanTable(tableName: String, seqs: Vector[Long]): Unit =
+      seqs.grouped(256).foreach { chunk =>
+        val placeholders = chunk.map(_ => "?").mkString(",")
+        val sql =
+          s"""SELECT seq, kind, table_name, subscription_id, schema_id, payload, digest, point_json
+             |FROM $tableName
+             |WHERE capture_id = ? AND seq IN ($placeholders)""".stripMargin
+        val ps = conn.prepareStatement(sql)
+        ps.setQueryTimeout(10)
         try {
-          while (rs.next()) {
-            val seq     = rs.getLong(1)
-            val kind    = rs.getString(2)
-            val tbl     = rs.getString(3)
-            val sub     = rs.getString(4)
-            val schema  = rs.getString(5)
-            val payload = CapturePayloadCodec.decodeStoredPayload(rs.getString(6))
-            val digest  = rs.getString(7)
-            val point   = Option(rs.getString(8))
-            require(frameDigest(kind, tbl, sub, schema, payload, point) == digest, "capture frame corrupted")
-            acc += (seq -> digest)
-          }
-        } finally rs.close()
-      } finally ps.close()
+          ps.setString(1, captureId)
+          chunk.zipWithIndex.foreach { case (s, i) => ps.setLong(i + 2, s) }
+          val rs = ps.executeQuery()
+          try {
+            while (rs.next()) {
+              val seq     = rs.getLong(1)
+              val kind    = rs.getString(2)
+              val tbl     = rs.getString(3)
+              val sub     = rs.getString(4)
+              val schema  = rs.getString(5)
+              val payload = CapturePayloadCodec.decodeStoredPayload(rs.getString(6))
+              val digest  = rs.getString(7)
+              val point   = Option(rs.getString(8))
+              require(frameDigest(kind, tbl, sub, schema, payload, point) == digest, "capture frame corrupted")
+              found.update(seq, digest)
+            }
+          } finally rs.close()
+        } finally ps.close()
+      }
+
+    scanTable("pekko_capture_log", distinctRefs)
+    val missing = distinctRefs.filterNot(found.contains)
+    if (missing.nonEmpty) {
+      scanTable("pekko_capture_log_pinned", missing)
     }
-    acc.result()
+    found.toMap
   }
 
   def verifyChain(conn: Connection, head: Long): Unit = {
@@ -212,11 +228,7 @@ final private[cdc] class CaptureAckChainStore(
     val f = refJson.asJsObject.fields
     val n = f.long("sequence")
     require(n < ackSeq, "capture proof cycle")
-    val sql =
-      """SELECT kind, table_name, subscription_id, schema_id, payload, digest, point_json
-        |FROM pekko_capture_log
-        |WHERE capture_id = ? AND seq = ?""".stripMargin
-    jdbc.query(conn, sql, captureId, n).headOption.foreach { r =>
+    CaptureLogPartitionManager.lookupFrameRow(jdbc, conn, captureId, n).foreach { r =>
       val decoded = CapturePayloadCodec.decodeStoredPayload(r("payload"))
       val actual =
         frameDigest(r("kind"), r("table_name"), r("subscription_id"), r("schema_id"), decoded, Option(r("point_json")))
@@ -356,12 +368,16 @@ final private[cdc] class CaptureAckChainStore(
         "ACK checkpoint anchor corrupted")
 
       val upsertCkptSql =
-        """INSERT INTO pekko_capture_ack_checkpoints_v1(capture_id, checkpoint_seq, checkpoint_digest, updated_at)
-          |VALUES(?, ?, ?, ?)
-          |ON DUPLICATE KEY UPDATE
-          |  checkpoint_seq    = GREATEST(checkpoint_seq, VALUES(checkpoint_seq)),
-          |  checkpoint_digest = IF(VALUES(checkpoint_seq) >= checkpoint_seq, VALUES(checkpoint_digest), checkpoint_digest),
-          |  updated_at        = VALUES(updated_at)""".stripMargin
+        if (CaptureLogPartitionManager.isMySql(conn))
+          """INSERT INTO pekko_capture_ack_checkpoints_v1(capture_id, checkpoint_seq, checkpoint_digest, updated_at)
+            |VALUES(?, ?, ?, ?)
+            |ON DUPLICATE KEY UPDATE
+            |  checkpoint_seq    = GREATEST(checkpoint_seq, VALUES(checkpoint_seq)),
+            |  checkpoint_digest = IF(VALUES(checkpoint_seq) >= checkpoint_seq, VALUES(checkpoint_digest), checkpoint_digest),
+            |  updated_at        = VALUES(updated_at)""".stripMargin
+        else
+          """MERGE INTO pekko_capture_ack_checkpoints_v1(capture_id, checkpoint_seq, checkpoint_digest, updated_at)
+            |KEY(capture_id) VALUES(?, ?, ?, ?)""".stripMargin
       jdbc.update(conn, upsertCkptSql, captureId, anchorSeq, anchorDigest, System.currentTimeMillis())
 
       val ckpt = jdbc
@@ -377,7 +393,13 @@ final private[cdc] class CaptureAckChainStore(
           captureId)
         .foreach(r => pinned += r("covered_seq").toLong)
       jdbc
-        .query(conn, "SELECT payload FROM pekko_capture_log WHERE capture_id = ? AND kind = 'B_INTENT'", captureId)
+        .query(
+          conn,
+          """SELECT payload FROM pekko_capture_log WHERE capture_id = ? AND kind = 'B_INTENT'
+            |UNION
+            |SELECT payload FROM pekko_capture_log_pinned WHERE capture_id = ? AND kind = 'B_INTENT'""".stripMargin,
+          captureId,
+          captureId)
         .foreach { r =>
           r("payload").parseJson.asJsObject.optLong("ack").foreach(pinned += _)
         }

@@ -2,7 +2,7 @@ package cn.xuyinyin.magic.cdc.sharedlog.store
 
 import cn.xuyinyin.magic.cdc.jdbc.FencedJdbc
 import cn.xuyinyin.magic.cdc.journal.{BootstrapJournal, BootstrapJournalProgressVerifier}
-import cn.xuyinyin.magic.cdc.model.{MySQLCdcGroup, MySQLCdcGroupProtocol, PushedCaptureGroup}
+import cn.xuyinyin.magic.cdc.model.{CdcFastJson, MySQLCdcGroup, MySQLCdcGroupProtocol, PushedCaptureGroup}
 import cn.xuyinyin.magic.cdc.schema.{CdcSchemaEvolution, CdcTableSchema, SchemaEvolutionResult}
 import cn.xuyinyin.magic.cdc.sharedlog.ack.{CaptureAckChainStore, CaptureConsumerStore, CaptureWake}
 import cn.xuyinyin.magic.cdc.sharedlog.codec.CapturePayloadCodec
@@ -26,8 +26,9 @@ final class MySQLCaptureStore(
     open: () => Connection,
     val captureId: String,
     val lineage: String,
-    val maxBytes: Long) {
-  require(captureId.matches("[A-Za-z0-9_-]{1,64}") && lineage.nonEmpty && maxBytes > 0)
+    val maxBytes: Long,
+    val partitionStep: Long = CaptureLogPartitionManager.DefaultPartitionStep) {
+  require(captureId.matches("[A-Za-z0-9_-]{1,64}") && lineage.nonEmpty && maxBytes > 0 && partitionStep >= 16L)
 
   val protocol: MySQLCdcGroupProtocol = MySQLCdcGroupProtocol(captureId, "capture-v1", lineage)
 
@@ -93,7 +94,7 @@ final class MySQLCaptureStore(
    * `pekko_capture_consumers_v1`, `pekko_capture_ack_checkpoints_v1`) exist and match `lineage`.
    */
   def initialize(): Unit = connection { c =>
-    CaptureStoreSchema.initialize(jdbc, c, captureId, lineage)
+    CaptureStoreSchema.initialize(jdbc, c, captureId, lineage, partitionStep)
   }
 
   private def frameDigest(
@@ -103,8 +104,7 @@ final class MySQLCaptureStore(
       schema: String,
       payload: String,
       point: Option[String]): String =
-    MySQLCdcGroup.hash(
-      MySQLCdcGroup.canonical(JsArray(Vector(kind, table, sub, schema, payload, point.getOrElse("")).map(JsString(_)))))
+    CdcFastJson.computeFrameDigest(kind, table, sub, schema, payload, point)
 
   private def appendRaw(
       c: Connection,
@@ -118,12 +118,9 @@ final class MySQLCaptureStore(
       resume: String = ""): Long = {
     val digest  = frameDigest(kind, table, sub, schema, payload, point.map(_.json))
     val keyHash = MySQLCdcGroup.hash(key)
-    jdbc
-      .query(c, "SELECT seq, digest FROM pekko_capture_log WHERE capture_id = ? AND source_key = ?", captureId, keyHash)
-      .headOption match {
-      case Some(r) =>
-        require(r("digest") == digest, "capture occurrence content conflict")
-        val seq = r("seq").toLong
+    CaptureLogPartitionManager.lookupBySourceKey(jdbc, c, captureId, keyHash) match {
+      case Some((seq, existingDigest)) =>
+        require(existingDigest == digest, "capture occurrence content conflict")
         if (kind == "GROUP") require(frame(c, seq)("payload") == payload, "capture occurrence payload conflict")
         seq
       case None =>
@@ -158,9 +155,8 @@ final class MySQLCaptureStore(
   }
 
   private def frame(c: Connection, sequence: Long): Map[String, String] = {
-    val raw = jdbc
-      .query(c, "SELECT * FROM pekko_capture_log WHERE capture_id = ? AND seq = ?", captureId, sequence)
-      .headOption
+    val raw = CaptureLogPartitionManager
+      .lookupFrameRow(jdbc, c, captureId, sequence)
       .getOrElse(throw new IllegalArgumentException("capture proof references a missing frame"))
     val decoded = raw.updated("payload", CapturePayloadCodec.decodeStoredPayload(raw("payload")))
     val actual = frameDigest(
@@ -216,10 +212,10 @@ final class MySQLCaptureStore(
 
   def schemaSequence(table: String, id: String): Long = connection { c =>
     val keyHash = MySQLCdcGroup.hash(s"schema:$table:$id")
-    jdbc
-      .query(c, "SELECT seq FROM pekko_capture_log WHERE capture_id = ? AND source_key = ?", captureId, keyHash)
-      .head("seq")
-      .toLong
+    CaptureLogPartitionManager
+      .lookupBySourceKey(jdbc, c, captureId, keyHash)
+      .getOrElse(throw new NoSuchElementException(s"missing schema sequence for $table:$id"))
+      ._1
   }
 
   def validatePosition(id: String, sequence: Long): Unit = connection { c =>
@@ -240,10 +236,7 @@ final class MySQLCaptureStore(
 
   def barrierSequence(id: String, stop: Boolean): Option[Long] = connection { c =>
     val keyHash = MySQLCdcGroup.hash((if (stop) "K:" else "B:") + id)
-    jdbc
-      .query(c, "SELECT seq FROM pekko_capture_log WHERE capture_id = ? AND source_key = ?", captureId, keyHash)
-      .headOption
-      .map(_("seq").toLong)
+    CaptureLogPartitionManager.lookupBySourceKey(jdbc, c, captureId, keyHash).map(_._1)
   }
 
   def rememberSchema(table: String, definition: String): CaptureSchema = tx { c =>
@@ -281,19 +274,21 @@ final class MySQLCaptureStore(
     }
     appendRaw(c, s"schema:$table:$id", "SCHEMA", table, "", id, canonical)
     val upsertSql =
-      """INSERT INTO pekko_capture_schemas VALUES(?, ?, ?, ?)
-        |ON DUPLICATE KEY UPDATE schema_id = VALUES(schema_id), definition = VALUES(definition)""".stripMargin
+      if (CaptureLogPartitionManager.isMySql(c))
+        """INSERT INTO pekko_capture_schemas VALUES(?, ?, ?, ?)
+          |ON DUPLICATE KEY UPDATE schema_id = VALUES(schema_id), definition = VALUES(definition)""".stripMargin
+      else
+        "MERGE INTO pekko_capture_schemas KEY(capture_id, table_name) VALUES(?, ?, ?, ?)"
     jdbc.update(c, upsertSql, captureId, table, id, canonical)
     CaptureSchema(table, id, canonical)
   }
 
   private def schemaVersionOn(c: Connection, table: String, id: String): CaptureSchema = {
     val keyHash = MySQLCdcGroup.hash(s"schema:$table:$id")
-    val record = jdbc
-      .query(c, "SELECT seq FROM pekko_capture_log WHERE capture_id = ? AND source_key = ?", captureId, keyHash)
-      .headOption
+    val (seq, _) = CaptureLogPartitionManager
+      .lookupBySourceKey(jdbc, c, captureId, keyHash)
       .getOrElse(throw new IllegalArgumentException("sealed capture schema missing"))
-    val f = frame(c, record("seq").toLong)
+    val f = frame(c, seq)
     val valid =
       f("kind") == "SCHEMA" &&
         f("table_name") == table &&
@@ -386,7 +381,7 @@ final class MySQLCaptureStore(
   // --- Group Ingestion (`append` / `appendBatchWithMeta`) ---
 
   def append(group: MySQLCdcGroup): Option[Long] = tx { c =>
-    MySQLCdcGroup.parse(group.canonicalJson, protocol)
+    MySQLCdcGroup.validateInMemory(group, protocol)
     val e        = group.members.head._2
     val p        = CapturePoint.from(e)
     val selected = subscriptionStore.routes(c, e.source.table).filter(_.accepts(p))
@@ -446,7 +441,7 @@ final class MySQLCaptureStore(
         val subProtocolCache = mutable.Map.empty[String, MySQLCdcGroupProtocol]
 
         val resolved: Vector[(String, Option[RoutedGroup])] = groups.map { group =>
-          MySQLCdcGroup.parse(group.canonicalJson, protocol)
+          MySQLCdcGroup.validateInMemory(group, protocol)
           val e           = group.members.head._2
           val p           = CapturePoint.from(e)
           val tableRoutes = routeCache.getOrElseUpdate(e.source.table, subscriptionStore.routes(c, e.source.table))
@@ -613,15 +608,22 @@ final class MySQLCaptureStore(
     val unionSql =
       """SELECT table_name FROM pekko_capture_subscriptions WHERE capture_id = ?
         |UNION
-        |SELECT table_name FROM pekko_capture_log WHERE capture_id = ? AND kind = 'BARRIER'""".stripMargin
-    jdbc.query(c, unionSql, captureId, captureId).map(_("table_name")).foreach(subscriptionStore.routes(c, _))
+        |SELECT table_name FROM pekko_capture_log WHERE capture_id = ? AND kind = 'BARRIER'
+        |UNION
+        |SELECT table_name FROM pekko_capture_log_pinned WHERE capture_id = ? AND kind = 'BARRIER'""".stripMargin
+    jdbc
+      .query(c, unionSql, captureId, captureId, captureId)
+      .map(_("table_name"))
+      .foreach(subscriptionStore.routes(c, _))
     val offsetHash = MySQLCdcGroup.hash(ackChainStore.offsetKey(offset))
+    val ackSql =
+      """SELECT seq FROM (
+        |  SELECT seq FROM pekko_capture_log WHERE capture_id = ? AND kind = 'ACK' AND table_name = ?
+        |  UNION ALL
+        |  SELECT seq FROM pekko_capture_log_pinned WHERE capture_id = ? AND kind = 'ACK' AND table_name = ?
+        |) acks ORDER BY seq DESC LIMIT 1""".stripMargin
     val proof = jdbc
-      .query(
-        c,
-        "SELECT seq FROM pekko_capture_log WHERE capture_id = ? AND kind = 'ACK' AND table_name = ? ORDER BY seq DESC LIMIT 1",
-        captureId,
-        offsetHash)
+      .query(c, ackSql, captureId, offsetHash, captureId, offsetHash)
       .headOption
       .getOrElse(throw new IllegalArgumentException("D has no durable capture coverage"))
     val seq = proof("seq").toLong
@@ -633,7 +635,11 @@ final class MySQLCaptureStore(
     jdbc
       .query(
         c,
-        "SELECT COALESCE(MAX(seq), 0) AS n FROM pekko_capture_log WHERE capture_id = ? AND kind = 'ACK'",
+        """SELECT GREATEST(
+          |  (SELECT COALESCE(MAX(seq), 0) FROM pekko_capture_log WHERE capture_id = ? AND kind = 'ACK'),
+          |  (SELECT COALESCE(MAX(seq), 0) FROM pekko_capture_log_pinned WHERE capture_id = ? AND kind = 'ACK')
+          |) AS n""".stripMargin,
+        captureId,
         captureId)
       .head("n")
       .toLong
@@ -670,6 +676,14 @@ final class MySQLCaptureStore(
     if (perTableMaxBytes <= 0L) Vector.empty
     else connection(subscriptionStore.overQuotaSubscriptions(_, perTableMaxBytes))
 
+  /**
+   * Pre-splits ahead-of-write `RANGE (seq)` partitions on `pekko_capture_log` and drops sealed
+   * historical partitions below the cluster-wide consumer/ACK safe ceiling in $O(1)$ metadata time.
+   */
+  def maintainPartitions(): PartitionMaintenanceResult = tx { c =>
+    CaptureLogPartitionManager.maintainPartitions(jdbc, c, partitionStep)
+  }
+
   def checkpointAndReclaimHistoricalAcks(retainRecentAcks: Int = 256, maxDeleteRows: Int = 10000): (Int, Long, Long) = {
     require(retainRecentAcks >= 32 && maxDeleteRows > 0 && maxDeleteRows <= 50000, "invalid ACK GC bounds")
     tx(ackChainStore.checkpointAndReclaimHistoricalAcks(_, retainRecentAcks, maxDeleteRows))
@@ -697,14 +711,14 @@ final class MySQLCaptureStore(
     val head = jdbc
       .query(c, "SELECT next_seq, used_bytes, frontier FROM pekko_capture_readers WHERE capture_id = ?", captureId)
       .head
-    val framesSql =
-      "SELECT COUNT(*) AS n, COUNT(DISTINCT seq) AS distinct_n, COALESCE(MAX(seq), 0) AS maximum FROM pekko_capture_log WHERE capture_id = ?"
-    val frames     = jdbc.query(c, framesSql, captureId).head
-    val frameCount = frames("n").toLong
-    val maxSeq     = frames("maximum").toLong
-    val nextSeq    = head("next_seq").toLong
-    if (frames("distinct_n") != frames(
-        "n") || (frameCount > 0L && nextSeq != maxSeq + 1L) || (frameCount == 0L && nextSeq < 1L)) {
+    val maxSql =
+      """SELECT GREATEST(
+        |  (SELECT COALESCE(MAX(seq), 0) FROM pekko_capture_log WHERE capture_id = ?),
+        |  (SELECT COALESCE(MAX(seq), 0) FROM pekko_capture_log_pinned WHERE capture_id = ?)
+        |) AS maximum""".stripMargin
+    val maxSeq  = jdbc.query(c, maxSql, captureId, captureId).head("maximum").toLong
+    val nextSeq = head("next_seq").toLong
+    if ((maxSeq > 0L && nextSeq != maxSeq + 1L) || (maxSeq == 0L && nextSeq < 1L)) {
       throw new CaptureAdmissionException("CAPTURE_LOG_HEAD_INCONSISTENT")
     }
     val priorHead = nextSeq > 1 || head("used_bytes").toLong > 0 || head("frontier") != null
@@ -742,8 +756,9 @@ final class MySQLCaptureStore(
     connection { c =>
       c.setAutoCommit(false)
       try {
+        val shareLock = if (CaptureLogPartitionManager.isMySql(c)) " FOR SHARE" else ""
         val head =
-          jdbc.query(c, "SELECT lineage FROM pekko_capture_readers WHERE capture_id = ? FOR SHARE", captureId).head
+          jdbc.query(c, s"SELECT lineage FROM pekko_capture_readers WHERE capture_id = ?$shareLock", captureId).head
         require(head("lineage") == lineage, "capture source lineage conflict")
         val state = jdbc
           .query(

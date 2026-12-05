@@ -514,19 +514,9 @@ final class CdcCaptureRuntime(
 
   private def runStartupGarbageCollection(config: CdcCaptureSettings, store: MySQLCaptureStore): Unit =
     try {
-      val (deleted, freed, remaining) = store.reclaimConsumedGroups(maxDeleteRows = 20000)
-      if (deleted > 0) {
-        logger.info(
-          "CDC capture startup GROUP GC reclaimed capture={} deletedGroups={} freedBytes={} remainingUsedBytes={}",
-          config.id,
-          Int.box(deleted),
-          Long.box(freed),
-          Long.box(remaining))
-      }
-
       var totalAckDeleted = 0
       var totalAckFreed   = 0L
-      var ackRemaining    = remaining
+      var ackRemaining    = 0L
       var ackRound        = 0
       var moreAcks        = true
       while (moreAcks && ackRound < 25) {
@@ -538,13 +528,28 @@ final class CdcCaptureRuntime(
         ackRound += 1
         moreAcks = ackDel >= 5000
       }
-      if (totalAckDeleted > 0) {
+
+      val partRes = store.maintainPartitions()
+      if (partRes.preSplitAdded.nonEmpty || partRes.droppedPartitions.nonEmpty) {
+        CdcMetrics.recordPartitionMaintenance(partRes.droppedPartitions.size, partRes.archivedControlRows)
         logger.info(
-          "CDC capture startup ACK checkpoint GC reclaimed capture={} deletedAcks={} freedBytes={} remainingUsedBytes={}",
+          "CDC capture startup partition maintenance capture={} preSplit={} dropped={} archivedControls={} freedBytes={}",
           config.id,
+          partRes.preSplitAdded.mkString(","),
+          partRes.droppedPartitions.mkString(","),
+          Int.box(partRes.archivedControlRows),
+          Long.box(partRes.freedBytes))
+      }
+
+      val (deleted, freed, remaining) = store.reclaimConsumedGroups(maxDeleteRows = 20000)
+      if (deleted > 0 || totalAckDeleted > 0) {
+        logger.info(
+          "CDC capture startup GC reclaimed capture={} deletedGroups={} deletedAcks={} freedBytes={} remainingUsedBytes={}",
+          config.id,
+          Int.box(deleted),
           Int.box(totalAckDeleted),
-          Long.box(totalAckFreed),
-          Long.box(ackRemaining))
+          Long.box(freed + totalAckFreed + partRes.freedBytes),
+          Long.box(remaining))
       }
     } catch {
       case error: Throwable => logger.warn("CDC capture startup GC skipped capture={}", config.id, error)
@@ -603,6 +608,24 @@ final class CdcCaptureRuntime(
     }
 
   private def reclaimConsumedAndHistoricalLogs(entry: Entry): Unit = {
+    // 1. Fold ACK checkpoint anchor first so sealed historical partitions become eligible for O(1) DROP PARTITION
+    val (ackDeleted, ackFreed, _) =
+      entry.store.checkpointAndReclaimHistoricalAcks(retainRecentAcks = 256, maxDeleteRows = 10000)
+
+    // 2. Pre-split ahead-of-write partitions and drop fully covered historical partitions in O(1) metadata time
+    val partRes = entry.store.maintainPartitions()
+    if (partRes.preSplitAdded.nonEmpty || partRes.droppedPartitions.nonEmpty) {
+      CdcMetrics.recordPartitionMaintenance(partRes.droppedPartitions.size, partRes.archivedControlRows)
+      logger.info(
+        "CDC capture partition maintenance capture={} preSplit={} dropped={} archivedControls={} freedBytes={}",
+        entry.config.id,
+        partRes.preSplitAdded.mkString(","),
+        partRes.droppedPartitions.mkString(","),
+        Int.box(partRes.archivedControlRows),
+        Long.box(partRes.freedBytes))
+    }
+
+    // 3. Reclaim any remaining intra-partition consumed groups or stopped-subscription orphans
     var totalDeleted = 0
     var totalFreed   = 0L
     var remaining    = 0L
@@ -616,25 +639,17 @@ final class CdcCaptureRuntime(
       round += 1
       more = deleted >= 5000
     }
-    if (totalDeleted > 0) {
+
+    val totalCycleFreed = partRes.freedBytes + ackFreed + totalFreed
+    CdcMetrics.updateCaptureLogUsage(entry.config.id, remaining, entry.config.maxLogBytes, totalCycleFreed)
+    if (totalDeleted > 0 || ackDeleted > 0) {
       logger.info(
-        "CDC capture log GC reclaimed capture={} deletedGroups={} freedBytes={} remainingUsedBytes={}",
+        "CDC capture intra-window GC reclaimed capture={} deletedGroups={} deletedAcks={} freedBytes={} remainingUsedBytes={}",
         entry.config.id,
         Int.box(totalDeleted),
-        Long.box(totalFreed),
-        Long.box(remaining))
-    }
-
-    val (ackDeleted, ackFreed, ackRem) =
-      entry.store.checkpointAndReclaimHistoricalAcks(retainRecentAcks = 256, maxDeleteRows = 10000)
-    CdcMetrics.updateCaptureLogUsage(entry.config.id, ackRem, entry.config.maxLogBytes, totalFreed + ackFreed)
-    if (ackDeleted > 0) {
-      logger.info(
-        "CDC capture ACK checkpoint GC reclaimed capture={} deletedAcks={} freedBytes={} remainingUsedBytes={}",
-        entry.config.id,
         Int.box(ackDeleted),
-        Long.box(ackFreed),
-        Long.box(ackRem))
+        Long.box(totalFreed + ackFreed),
+        Long.box(remaining))
     }
   }
 

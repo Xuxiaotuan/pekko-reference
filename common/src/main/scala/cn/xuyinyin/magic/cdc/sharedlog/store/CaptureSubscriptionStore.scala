@@ -48,12 +48,10 @@ final private[cdc] class CaptureSubscriptionStore(
 
     def verifyBarrier(stop: Boolean, point: CapturePoint): Unit = {
       val key = MySQLCdcGroup.hash((if (stop) "K:" else "B:") + s.requestId)
-      val record = jdbc
-        .query(conn, "SELECT seq FROM pekko_capture_log WHERE capture_id = ? AND source_key = ?", captureId, key)
-        .headOption
+      val (seq, _) = CaptureLogPartitionManager
+        .lookupBySourceKey(jdbc, conn, captureId, key)
         .getOrElse(throw new IllegalArgumentException("subscription barrier missing"))
-      val seq = record("seq").toLong
-      val f   = readFrame(conn, seq)
+      val f = readFrame(conn, seq)
       val expected = MySQLCdcGroup.canonical(
         JsObject(
           "requestId"  -> JsString(s.requestId),
@@ -301,7 +299,11 @@ final private[cdc] class CaptureSubscriptionStore(
     val bound = jdbc
       .query(
         conn,
-        "SELECT DISTINCT subscription_id FROM pekko_capture_log WHERE capture_id = ? AND table_name = ? AND kind = 'BARRIER'",
+        """SELECT DISTINCT subscription_id FROM pekko_capture_log WHERE capture_id = ? AND table_name = ? AND kind = 'BARRIER'
+          |UNION
+          |SELECT DISTINCT subscription_id FROM pekko_capture_log_pinned WHERE capture_id = ? AND table_name = ? AND kind = 'BARRIER'""".stripMargin,
+        captureId,
+        table,
         captureId,
         table)
       .map(_("subscription_id"))
@@ -349,26 +351,16 @@ final private[cdc] class CaptureSubscriptionStore(
         .map(checked(conn, _))
       val valid = pending.forall { s =>
         val intentHash = MySQLCdcGroup.hash("B_INTENT:" + s.requestId)
-        val record = jdbc
-          .query(
-            conn,
-            "SELECT seq FROM pekko_capture_log WHERE capture_id = ? AND source_key = ?",
-            captureId,
-            intentHash)
-          .headOption
-        record.exists { r =>
-          val intentSeq = r("seq").toLong
-          val f         = readFrame(conn, intentSeq)
-          val p         = f("payload").parseJson.asJsObject.fields
-          val anchored  = p.long("ack")
-          val a         = readFrame(conn, anchored)
-          val bExists = jdbc
-            .query(
-              conn,
-              "SELECT 1 FROM pekko_capture_log WHERE capture_id = ? AND source_key = ?",
-              captureId,
-              MySQLCdcGroup.hash("B:" + s.requestId))
-            .nonEmpty
+        val record     = CaptureLogPartitionManager.lookupBySourceKey(jdbc, conn, captureId, intentHash)
+        record.exists { case (intentSeq, _) =>
+          val f        = readFrame(conn, intentSeq)
+          val p        = f("payload").parseJson.asJsObject.fields
+          val anchored = p.long("ack")
+          val a        = readFrame(conn, anchored)
+          val bExists =
+            CaptureLogPartitionManager
+              .lookupBySourceKey(jdbc, conn, captureId, MySQLCdcGroup.hash("B:" + s.requestId))
+              .nonEmpty
 
           intentSeq > anchored &&
           a("kind") == "ACK" &&

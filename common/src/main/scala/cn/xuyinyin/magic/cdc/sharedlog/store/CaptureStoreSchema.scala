@@ -93,10 +93,28 @@ private[cdc] object CaptureStoreSchema {
       |  point_json      TEXT NULL,
       |  resume_json     LONGTEXT NULL,
       |  PRIMARY KEY(capture_id, seq),
-      |  UNIQUE KEY occurrence(capture_id, source_key),
+      |  INDEX occurrence(capture_id, source_key),
       |  INDEX deliveries(capture_id, subscription_id, seq),
       |  INDEX idx_capture_table_kind(capture_id, table_name, kind, subscription_id),
-      |  INDEX idx_capture_kind_seq(capture_id, kind, seq)
+      |  INDEX idx_capture_kind_seq(capture_id, kind, seq),
+      |  INDEX idx_capture_seq(seq)
+      |)""".stripMargin,
+    """CREATE TABLE IF NOT EXISTS pekko_capture_log_pinned(
+      |  capture_id      VARCHAR(64),
+      |  seq             BIGINT,
+      |  source_key      CHAR(64) NOT NULL,
+      |  kind            VARCHAR(16) NOT NULL,
+      |  table_name      VARCHAR(128) NOT NULL,
+      |  subscription_id VARCHAR(128) NOT NULL,
+      |  schema_id       CHAR(64) NOT NULL,
+      |  payload         LONGTEXT NOT NULL,
+      |  digest          CHAR(64) NOT NULL,
+      |  point_json      TEXT NULL,
+      |  resume_json     LONGTEXT NULL,
+      |  PRIMARY KEY(capture_id, seq),
+      |  UNIQUE KEY occurrence_pinned(capture_id, source_key),
+      |  INDEX idx_pinned_table_kind(capture_id, table_name, kind, subscription_id),
+      |  INDEX idx_pinned_kind_seq(capture_id, kind, seq)
       |)""".stripMargin
   )
 
@@ -109,6 +127,7 @@ private[cdc] object CaptureStoreSchema {
       |    'pekko_capture_schemas',
       |    'pekko_capture_subscriptions',
       |    'pekko_capture_log',
+      |    'pekko_capture_log_pinned',
       |    'pekko_capture_fences',
       |    'pekko_capture_gc_state_v1',
       |    'pekko_capture_consumers_v1',
@@ -116,21 +135,47 @@ private[cdc] object CaptureStoreSchema {
       |  )
       |  AND engine = 'InnoDB'""".stripMargin
 
-  def initialize(jdbc: FencedJdbc, conn: Connection, captureId: String, lineage: String): Unit = {
-    DdlStatements.foreach(ddl => jdbc.update(conn, ddl + TableEngineSuffix))
-    require(jdbc.query(conn, VerifyInnoDbSql).head("total") == "8", "capture state requires InnoDB")
+  def initialize(
+      jdbc: FencedJdbc,
+      conn: Connection,
+      captureId: String,
+      lineage: String,
+      partitionStep: Long = CaptureLogPartitionManager.DefaultPartitionStep): Unit = {
+    val mySql  = CaptureLogPartitionManager.isMySql(conn)
+    val suffix = if (mySql) TableEngineSuffix else ""
+    DdlStatements.foreach(ddl => jdbc.update(conn, ddl + suffix))
+    if (mySql) {
+      require(jdbc.query(conn, VerifyInnoDbSql).head("total") == "9", "capture state requires InnoDB")
+      CaptureLogPartitionManager.ensureMySqlPartitioned(jdbc, conn, partitionStep)
+    }
 
-    jdbc.update(conn, "INSERT IGNORE INTO pekko_capture_readers VALUES(?,?,1,0,NULL)", captureId, lineage)
-    jdbc.update(conn, "INSERT IGNORE INTO pekko_capture_epochs_v1 VALUES(?,0)", captureId)
-    jdbc.update(conn, "INSERT IGNORE INTO pekko_capture_gc_state_v1 VALUES(?,'UNKNOWN','OPEN')", captureId)
+    val insertIgnoreReader =
+      if (mySql) "INSERT IGNORE INTO pekko_capture_readers VALUES(?,?,1,0,NULL)"
+      else
+        "MERGE INTO pekko_capture_readers KEY(capture_id) VALUES(?, ?, COALESCE((SELECT next_seq FROM pekko_capture_readers WHERE capture_id=?), 1), COALESCE((SELECT used_bytes FROM pekko_capture_readers WHERE capture_id=?), 0), (SELECT frontier FROM pekko_capture_readers WHERE capture_id=?))"
+    if (mySql) {
+      jdbc.update(conn, insertIgnoreReader, captureId, lineage)
+      jdbc.update(conn, "INSERT IGNORE INTO pekko_capture_epochs_v1 VALUES(?,0)", captureId)
+      jdbc.update(conn, "INSERT IGNORE INTO pekko_capture_gc_state_v1 VALUES(?,'UNKNOWN','OPEN')", captureId)
+    } else {
+      if (jdbc.query(conn, "SELECT 1 FROM pekko_capture_readers WHERE capture_id=?", captureId).isEmpty)
+        jdbc.update(conn, "INSERT INTO pekko_capture_readers VALUES(?,?,1,0,NULL)", captureId, lineage)
+      if (jdbc.query(conn, "SELECT 1 FROM pekko_capture_epochs_v1 WHERE capture_id=?", captureId).isEmpty)
+        jdbc.update(conn, "INSERT INTO pekko_capture_epochs_v1 VALUES(?,0)", captureId)
+      if (jdbc.query(conn, "SELECT 1 FROM pekko_capture_gc_state_v1 WHERE capture_id=?", captureId).isEmpty)
+        jdbc.update(conn, "INSERT INTO pekko_capture_gc_state_v1 VALUES(?,'UNKNOWN','OPEN')", captureId)
+    }
 
     val headSql =
       """SELECT lineage,
         |       next_seq,
-        |       (SELECT COALESCE(MAX(seq), 0) FROM pekko_capture_log WHERE capture_id = ?) AS maximum
+        |       GREATEST(
+        |         (SELECT COALESCE(MAX(seq), 0) FROM pekko_capture_log WHERE capture_id = ?),
+        |         (SELECT COALESCE(MAX(seq), 0) FROM pekko_capture_log_pinned WHERE capture_id = ?)
+        |       ) AS maximum
         |FROM pekko_capture_readers
         |WHERE capture_id = ?""".stripMargin
-    val head = jdbc.query(conn, headSql, captureId, captureId).head
+    val head = jdbc.query(conn, headSql, captureId, captureId, captureId).head
     require(head("lineage") == lineage, "capture lineage changed")
     require(head("next_seq").toLong > head("maximum").toLong, "capture head inconsistent with L")
   }

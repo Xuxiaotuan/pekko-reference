@@ -1,0 +1,234 @@
+package cn.xuyinyin.magic.cdc.sharedlog.store
+
+import cn.xuyinyin.magic.cdc.model.{
+  CdcFastJson,
+  CdcOperation,
+  MySQLCdcEnvelope,
+  MySQLCdcGroup,
+  MySQLCdcGroupProtocol,
+  MySQLCdcSourcePosition
+}
+import cn.xuyinyin.magic.testkit.STSpec
+import spray.json._
+
+import java.nio.charset.StandardCharsets.UTF_8
+import java.security.MessageDigest
+import java.sql.{Connection, DriverManager}
+import java.util.{HexFormat, UUID}
+
+class CaptureLogPartitionAndFastCodecSpec extends STSpec {
+
+  private def referenceCanonical(value: JsValue): String = value match {
+    case JsObject(fields) =>
+      fields.toVector
+        .sortBy(_._1)
+        .map { case (k, v) => JsString(k).compactPrint + ":" + referenceCanonical(v) }
+        .mkString("{", ",", "}")
+    case JsArray(elems) => elems.map(referenceCanonical).mkString("[", ",", "]")
+    case scalar         => scalar.compactPrint
+  }
+
+  private def referenceSha256(value: String): String =
+    HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(value.getBytes(UTF_8)))
+
+  private def newH2MySqlModeDb(): () => Connection = {
+    val dbName = "cdc_part_spec_" + UUID.randomUUID().toString.replace("-", "")
+    val url    = s"jdbc:h2:mem:$dbName;MODE=MySQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1"
+    () => DriverManager.getConnection(url, "sa", "")
+  }
+
+  "CdcFastJson hot-path codec" should {
+
+    "produce byte-for-byte identical canonical JSON and SHA-256 digests against spray-json reference" in {
+      val protocol   = MySQLCdcGroupProtocol("cap-primary", "gen-7", "lineage-uuid-01")
+      val trickyText = "quote\" slash\\ tab\t newline\n ctrl\u0007 unicode-\u96ea-\u200b-end"
+      val env = MySQLCdcEnvelope(
+        version = 1,
+        op = CdcOperation.Update,
+        key = JsObject("tenant_id" -> JsNumber(9), "id" -> JsNumber(9007199254740993L)),
+        before = Some(
+          JsObject(
+            "z_note"    -> JsString(trickyText),
+            "amount"    -> JsString("999999999999.99"),
+            "active"    -> JsBoolean(false),
+            "nullable"  -> JsNull,
+            "id"        -> JsNumber(9007199254740993L),
+            "tenant_id" -> JsNumber(9)
+          )),
+        after = Some(
+          JsObject(
+            "z_note"    -> JsString(trickyText + "!"),
+            "amount"    -> JsString("1000000000000.00"),
+            "active"    -> JsBoolean(true),
+            "nullable"  -> JsString("filled"),
+            "id"        -> JsNumber(9007199254740993L),
+            "tenant_id" -> JsNumber(9)
+          )),
+        source = MySQLCdcSourcePosition(
+          connectorId = "cap-primary",
+          database = "shop",
+          table = "orders",
+          snapshot = false,
+          file = Some("mysql-bin.000042"),
+          position = Some(839201L),
+          row = Some(3),
+          eventTimestampMillis = Some(1704164645123L)
+        )
+      )
+
+      val expectedEnvJson = referenceCanonical(
+        JsObject(
+          "version" -> JsNumber(1),
+          "op"      -> JsString("u"),
+          "key"     -> env.key,
+          "before"  -> env.before.get,
+          "after"   -> env.after.get,
+          "source" -> JsObject(
+            "connectorId"          -> JsString("cap-primary"),
+            "database"             -> JsString("shop"),
+            "table"                -> JsString("orders"),
+            "snapshot"             -> JsBoolean(false),
+            "file"                 -> JsString("mysql-bin.000042"),
+            "position"             -> JsNumber(839201L),
+            "row"                  -> JsNumber(3),
+            "eventTimestampMillis" -> JsNumber(1704164645123L)
+          )
+        ))
+
+      env.canonicalJson shouldBe expectedEnvJson
+
+      val expectedGid = referenceSha256(
+        referenceCanonical(
+          JsArray(
+            Vector(
+              protocol.json,
+              JsString("shop"),
+              JsString("orders"),
+              JsString("mysql-bin.000042"),
+              JsNumber(839201L),
+              JsNumber(3)))))
+      val actualGid = MySQLCdcGroup.id(protocol, env)
+      actualGid shouldBe expectedGid
+
+      val group  = MySQLCdcGroup(actualGid, Vector("single.u" -> env))
+      val parsed = MySQLCdcGroup.parse(group.canonicalJson, protocol)
+      parsed shouldBe group
+
+      // Duplicate JSON keys must be rejected by strict Jackson streaming parser
+      intercept[Exception] {
+        CdcFastJson.parseJsValue("""{"a":1,"a":2}""")
+      }
+    }
+  }
+
+  "CaptureLogPartitionManager (Rolling RANGE Partitioning & Control-Frame Rescue)" should {
+
+    "render valid MySQL REORGANIZE PARTITION and DROP PARTITION DDL statements" in {
+      CaptureLogPartitionManager.buildPreSplitSql(200000L) should include("REORGANIZE PARTITION p_max INTO")
+      CaptureLogPartitionManager.buildPreSplitSql(200000L) should include(
+        "PARTITION p_200000 VALUES LESS THAN (200000)")
+      CaptureLogPartitionManager.buildDropPartitionSql("p_100000") shouldBe
+      "ALTER TABLE `pekko_capture_log` DROP PARTITION `p_100000`"
+
+      intercept[IllegalArgumentException] {
+        CaptureLogPartitionManager.buildDropPartitionSql("p_max")
+      }
+    }
+
+    "preserve SCHEMA, BARRIER, PROFILE, and ACK proofs in pekko_capture_log_pinned after historical partitions drop" in {
+      val open  = newH2MySqlModeDb()
+      val store = new MySQLCaptureStore(open, "cap-1", "uuid-1", maxBytes = 64L * 1024 * 1024, partitionStep = 32L)
+      store.initialize()
+
+      // 1. Seal early metadata frames in window [0, 32): PROFILE (seq=1), SCHEMA (seq=2), BARRIER B (seq=3)
+      store.rememberProfile("""{"database":"shop","protocol":1}""") shouldBe 1L
+      val schema = store.rememberSchema(
+        "orders",
+        """{"columns":[{"name":"id","jdbcType":-5,"typeName":"BIGINT"}],"primaryKeyColumnNames":["id"]}""")
+      store.register("sub-orders", "orders", "gen-1", schema.id)
+      val bPoint = CapturePoint("mysql-bin.000001", 100L, 0)
+      store.bind("sub-orders", bPoint, "{}", stop = false)
+
+      val consumerId = "c" * 64
+      store.registerConsumer(consumerId, "WORKFLOW", "sub-orders", "worker-1", 0L)
+
+      val protocol   = store.protocol
+      var lastOffset = ""
+      var lastSeq    = 0L
+      val groupSeqs  = Vector.newBuilder[Long]
+
+      // 2. Append 80 GROUP + ACK pairs (crossing partition windows p_32, p_64, p_96, p_128, p_160)
+      for (i <- 1 to 80) {
+        val pos = 100L + i * 10L
+        val env = MySQLCdcEnvelope(
+          version = 1,
+          op = CdcOperation.Create,
+          key = JsObject("id" -> JsNumber(i)),
+          before = None,
+          after = Some(JsObject("id" -> JsNumber(i))),
+          source = MySQLCdcSourcePosition(
+            "cap-1",
+            "shop",
+            "orders",
+            snapshot = false,
+            Some("mysql-bin.000001"),
+            Some(pos),
+            Some(0),
+            Some(1700000000000L + i))
+        )
+        val group = MySQLCdcGroup(MySQLCdcGroup.id(protocol, env), Vector("single.c" -> env))
+        val gSeq  = store.append(group).get
+        groupSeqs += gSeq
+        lastSeq = gSeq
+        lastOffset = s"""{"offset":{"file":"mysql-bin.000001","pos":$pos,"row":1}}"""
+        store.cover(lastOffset, Vector(gSeq))
+      }
+
+      val recordedGroupSeqs = groupSeqs.result()
+
+      // 3. Advance consumer floor to the 60th GROUP sequence and fold ACK checkpoint anchor retaining recent 32 ACKs
+      store.projectConsumerJournal(
+        consumer = consumerId,
+        kind = "WORKFLOW",
+        subscription = "sub-orders",
+        node = "worker-1",
+        floor = recordedGroupSeqs(59),
+        revision = 10L,
+        checkpointId = "ckpt-10"
+      )
+      store.checkpointAndReclaimHistoricalAcks(retainRecentAcks = 32, maxDeleteRows = 5000)
+
+      // 4. Execute rolling partition drop: windows [0, 32), [32, 64), [64, 96) must be dropped,
+      //    while PROFILE, SCHEMA, and BARRIER B from [0, 32) are rescued into pekko_capture_log_pinned!
+      val maint = store.maintainPartitions()
+      maint.droppedPartitions should contain("p_32")
+      maint.droppedPartitions should contain("p_64")
+      maint.archivedControlRows should be >= 3
+      maint.freedBytes should be > 0L
+
+      // 5. Verify early GROUP rows in [0, 64) are physically gone from pekko_capture_log,
+      //    while pinned metadata & active tail proofs remain 100% cryptographically valid!
+      val checkConn = open()
+      try {
+        val rs = checkConn.createStatement().executeQuery("SELECT COUNT(*) FROM pekko_capture_log WHERE seq < 64")
+        rs.next() shouldBe true
+        rs.getInt(1) shouldBe 0
+        rs.close()
+
+        val pinnedRs = checkConn.createStatement().executeQuery("SELECT COUNT(*) FROM pekko_capture_log_pinned")
+        pinnedRs.next() shouldBe true
+        pinnedRs.getInt(1) should be >= 3
+        pinnedRs.close()
+      } finally checkConn.close()
+
+      store.schema("orders").map(_.id) shouldBe Some(schema.id)
+      store.subscription("sub-orders").flatMap(_.b) shouldBe Some(bPoint)
+      store.verifyOffset(lastOffset)
+      store.recoveryInventory._1 shouldBe true
+
+      val tailEntries = store.read("sub-orders", after = 140L, limit = 50)
+      tailEntries should not be empty
+      tailEntries.last.sequence shouldBe lastSeq
+    }
+  }
+}

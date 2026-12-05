@@ -40,24 +40,7 @@ final case class MySQLCdcEnvelope(
     before: Option[JsObject],
     after: Option[JsObject],
     source: MySQLCdcSourcePosition) {
-  lazy val canonicalJson: String = MySQLCdcEnvelope.canonicalJson(
-    JsObject(
-      "version" -> JsNumber(version),
-      "op"      -> JsString(op.code),
-      "key"     -> key,
-      "before"  -> before.getOrElse(JsNull),
-      "after"   -> after.getOrElse(JsNull),
-      "source" -> JsObject(
-        "connectorId"          -> JsString(source.connectorId),
-        "database"             -> JsString(source.database),
-        "table"                -> JsString(source.table),
-        "snapshot"             -> JsBoolean(source.snapshot),
-        "file"                 -> source.file.map(JsString(_)).getOrElse(JsNull),
-        "position"             -> source.position.map(JsNumber(_)).getOrElse(JsNull),
-        "row"                  -> source.row.map(JsNumber(_)).getOrElse(JsNull),
-        "eventTimestampMillis" -> source.eventTimestampMillis.map(JsNumber(_)).getOrElse(JsNull)
-      )
-    ))
+  lazy val canonicalJson: String = CdcFastJson.encodeCanonicalEnvelope(this)
 }
 
 object MySQLCdcEnvelope {
@@ -65,6 +48,9 @@ object MySQLCdcEnvelope {
 
   def parse(json: String): Either[CdcDecodeFailure, MySQLCdcEnvelope] =
     attempt(parseJson(json))
+
+  private[cdc] def parseFromObject(value: JsValue): Either[CdcDecodeFailure, MySQLCdcEnvelope] =
+    attempt(parseRootValue(value))
 
   private[cdc] def attempt[A](body: => A): Either[CdcDecodeFailure, A] =
     try Right(body)
@@ -84,8 +70,11 @@ object MySQLCdcEnvelope {
     case _                                     => ()
   }
 
-  private def parseJson(json: String): MySQLCdcEnvelope = {
-    val root = json.parseJson match {
+  private def parseJson(json: String): MySQLCdcEnvelope =
+    parseRootValue(CdcFastJson.parseJsValue(json))
+
+  private def parseRootValue(raw: JsValue): MySQLCdcEnvelope = {
+    val root = raw match {
       case v: JsObject => v
       case _           => fail("envelope must be an object")
     }
@@ -180,17 +169,7 @@ object MySQLCdcEnvelope {
     case (name, _)                                              => fail(s"$path.$name must be a scalar JSON value")
   }
 
-  private[cdc] def canonicalJson(value: JsValue): String = value match {
-    case JsObject(fields) =>
-      fields.toVector
-        .sortBy(_._1)
-        .map { case (key, child) =>
-          JsString(key).compactPrint + ":" + canonicalJson(child)
-        }
-        .mkString("{", ",", "}")
-    case JsArray(elements) => elements.map(canonicalJson).mkString("[", ",", "]")
-    case scalar            => scalar.compactPrint
-  }
+  private[cdc] def canonicalJson(value: JsValue): String = CdcFastJson.canonical(value)
 
   private[cdc] def fail(message: String): Nothing = throw new DecodeException(message)
 

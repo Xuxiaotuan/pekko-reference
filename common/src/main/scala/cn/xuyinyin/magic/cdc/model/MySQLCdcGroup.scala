@@ -1,10 +1,6 @@
 package cn.xuyinyin.magic.cdc.model
 
-import java.nio.charset.StandardCharsets.UTF_8
-import java.util.HexFormat
-
 import spray.json._
-import java.security.MessageDigest
 
 /** Versioned, streaming-only contract. A generation must outlive ordinary process recovery. */
 final case class MySQLCdcGroupProtocol(replicationId: String, generation: String, sourceLineage: String) {
@@ -42,15 +38,7 @@ object MySQLCdcGroupProtocol {
  *     same logical changes always yields the exact same `groupId` (`I_g`) and `payloadDigest`.
  */
 final case class MySQLCdcGroup(groupId: String, members: Vector[(String, MySQLCdcEnvelope)]) {
-  lazy val canonicalJson: String = {
-    val quotedGroupId = JsString(groupId).compactPrint
-    val memberJson = members.map { case (role, envelope) =>
-      val eid        = MySQLCdcGroup.eventId(groupId, role)
-      val quotedRole = JsString(role).compactPrint
-      s"""{"envelope":${envelope.canonicalJson},"eventId":"$eid","role":$quotedRole}"""
-    }
-    s"""{"groupId":$quotedGroupId,"members":[${memberJson.mkString(",")}],"version":1}"""
-  }
+  lazy val canonicalJson: String = CdcFastJson.encodeCanonicalGroup(groupId, members)
 }
 
 object MySQLCdcGroup extends DefaultJsonProtocol {
@@ -60,38 +48,23 @@ object MySQLCdcGroup extends DefaultJsonProtocol {
     require(
       s.file.exists(_.nonEmpty) && s.position.exists(_ >= 0) && s.row.exists(_ >= 0),
       "CDC group requires physical file/pos/row")
-    hash(
-      canonical(
-        JsArray(
-          Vector(
-            protocol.json,
-            JsString(s.database),
-            JsString(s.table),
-            JsString(s.file.get),
-            JsNumber(s.position.get),
-            JsNumber(s.row.get)))))
+    CdcFastJson.computeGroupId(protocol, s.database, s.table, s.file.get, s.position.get, s.row.get)
   }
 
-  def eventId(groupId: String, role: String): String = hash(canonical(JsArray(JsString(groupId), JsString(role))))
+  def eventId(groupId: String, role: String): String = CdcFastJson.computeEventId(groupId, role)
 
-  def parse(json: String, protocol: MySQLCdcGroupProtocol): MySQLCdcGroup = {
-    val f = json.parseJson.asJsObject.fields
-    require(f.keySet == Set("version", "groupId", "members") && f("version") == JsNumber(1), "invalid CDC group fields")
-    val gid = f("groupId").convertTo[String]
-    val members = f("members") match {
-      case JsArray(values) =>
-        values.map { value =>
-          val m = value.asJsObject.fields
-          require(m.keySet == Set("eventId", "role", "envelope"), "invalid CDC group member fields")
-          val role = m("role").convertTo[String]
-          val e = MySQLCdcEnvelope
-            .parse(canonical(m("envelope")))
-            .fold(error => throw new IllegalArgumentException(error.message), identity)
-          require(id(protocol, e) == gid && m("eventId") == JsString(eventId(gid, role)), "CDC group identity mismatch")
-          role -> e
-        }.toVector
-      case _ => throw new IllegalArgumentException("CDC group members must be an array")
+  /**
+   * Validates an already-decoded `MySQLCdcGroup` in memory without serializing and re-parsing JSON.
+   */
+  def validateInMemory(group: MySQLCdcGroup, protocol: MySQLCdcGroupProtocol): Unit = {
+    group.members.foreach { case (_, e) =>
+      MySQLCdcEnvelope.requireImages(e.op, e.before, e.after)
+      require(id(protocol, e) == group.groupId, "CDC group identity mismatch")
     }
+    validateMemberTopology(group.members)
+  }
+
+  private def validateMemberTopology(members: Vector[(String, MySQLCdcEnvelope)]): Unit =
     members match {
       case Vector((role, e)) => require(role == "single." + e.op.code, "invalid single CDC group role")
       case Vector(("pk.d", d), ("pk.c", c)) =>
@@ -104,20 +77,30 @@ object MySQLCdcGroup extends DefaultJsonProtocol {
         require(oldImage.fields.keySet == newImage.fields.keySet, "primary-key CDC group schema mismatch")
       case _ => throw new IllegalArgumentException("incomplete or unordered CDC group")
     }
+
+  def parse(json: String, protocol: MySQLCdcGroupProtocol): MySQLCdcGroup = {
+    val f = CdcFastJson.parseJsValue(json).asJsObject.fields
+    require(f.keySet == Set("version", "groupId", "members") && f("version") == JsNumber(1), "invalid CDC group fields")
+    val gid = f("groupId").convertTo[String]
+    val members = f("members") match {
+      case JsArray(values) =>
+        values.map { value =>
+          val m = value.asJsObject.fields
+          require(m.keySet == Set("eventId", "role", "envelope"), "invalid CDC group member fields")
+          val role = m("role").convertTo[String]
+          val e = MySQLCdcEnvelope
+            .parseFromObject(m("envelope"))
+            .fold(error => throw new IllegalArgumentException(error.message), identity)
+          require(id(protocol, e) == gid && m("eventId") == JsString(eventId(gid, role)), "CDC group identity mismatch")
+          role -> e
+        }.toVector
+      case _ => throw new IllegalArgumentException("CDC group members must be an array")
+    }
+    validateMemberTopology(members)
     MySQLCdcGroup(gid, members)
   }
 
-  def canonical(value: JsValue): String = value match {
-    case JsObject(f) =>
-      f.toVector
-        .sortBy(_._1)
-        .map { case (k, v) => JsString(k).compactPrint + ":" + canonical(v) }
-        .mkString("{", ",", "}")
-    case JsArray(v) => v.map(canonical).mkString("[", ",", "]")
-    case v          => v.compactPrint
-  }
+  def canonical(value: JsValue): String = CdcFastJson.canonical(value)
 
-  private val Hex = HexFormat.of()
-
-  def hash(value: String): String = Hex.formatHex(MessageDigest.getInstance("SHA-256").digest(value.getBytes(UTF_8)))
+  def hash(value: String): String = CdcFastJson.sha256Hex(value)
 }

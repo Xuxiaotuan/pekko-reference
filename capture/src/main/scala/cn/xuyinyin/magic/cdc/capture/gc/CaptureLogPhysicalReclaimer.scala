@@ -163,6 +163,16 @@ final class CaptureLogPhysicalReclaimer(
 
   private def evaluateOn(c: Connection, now: Long): PhysicalReclaimDecision = {
     val metrics = inspectTableSpace(c)
+    val isPartitioned =
+      c.getMetaData.getDatabaseProductName.toLowerCase(Locale.ROOT).contains("mysql") &&
+        query(
+          c,
+          "SELECT COUNT(*) AS cnt FROM information_schema.partitions WHERE table_schema=DATABASE() AND table_name='pekko_capture_log' AND partition_name IS NOT NULL"
+        ).headOption.exists(r => r("cnt").toInt > 0)
+
+    if (isPartitioned)
+      return PhysicalReclaimDecision(eligible = false, "PARTITIONED_DROP_MANAGED", metrics, 0L, 0)
+
     val activeOps =
       if (tableExists(c, "pekko_capture_gc_operations_v1"))
         query(
