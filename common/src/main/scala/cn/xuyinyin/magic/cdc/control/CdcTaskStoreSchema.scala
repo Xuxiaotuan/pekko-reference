@@ -1,11 +1,10 @@
-package cn.xuyinyin.magic.cdc.worker.api
+package cn.xuyinyin.magic.cdc.control
 
 import cn.xuyinyin.magic.cdc.cluster.CdcRuntimeSchemaVersion
 import cn.xuyinyin.magic.cdc.jdbc.BootstrapJdbc
 
-import java.util.Locale
-
 import java.sql.{Connection, SQLException}
+import java.util.Locale
 
 /** Initializes the v2 control-plane tables owned by CdcTaskStore and CdcCaptureRuntime. */
 private[cdc] object CdcTaskStoreSchema {

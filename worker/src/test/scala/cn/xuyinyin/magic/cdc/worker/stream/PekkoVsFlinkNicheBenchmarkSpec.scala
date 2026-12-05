@@ -9,7 +9,7 @@ import cn.xuyinyin.magic.cdc.model.{
   Committed,
   TableGraphCapture
 }
-import cn.xuyinyin.magic.cdc.worker.api.CdcTaskStore
+import cn.xuyinyin.magic.cdc.control.CdcTaskStore
 import cn.xuyinyin.magic.cdc.worker.bootstrap.mysql.{CdcSchemaEvolutionException, TableGraphSchemaEvolver}
 
 import com.typesafe.config.ConfigFactory

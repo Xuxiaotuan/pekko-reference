@@ -28,7 +28,8 @@ flowchart LR
     TABLES["Upstream InnoDB Tables"]
   end
 
-  subgraph CAP["pekko-cdc-capture (Capture Role)"]
+  subgraph CAP["pekko-cdc-capture (Master & Capture Role)"]
+    API["Master Control Plane & Web UI<br/>(:8080/ui + /api/v1/*)"]
     CDS["CaptureDomainSharding<br/>(Active / Warm-Standby HA)"]
     SMC["SharedMySQLCapture<br/>(Link_buf Prefix Barrier)"]
   end
@@ -71,9 +72,9 @@ The repository is split into three compiler-isolated SBT modules with cohesive, 
 
 | Module | SBT Project ID | Deliverable | Responsibility & Classpath Isolation |
 | :--- | :--- | :--- | :--- |
-| [`common/`](common/src/main/scala/cn/xuyinyin/magic/cdc) | `pekko-cdc-common` | Shared Kernel Library | Core domain algebra (`model`), pluggable dialect traits (`spi`), fenced JDBC & pools (`jdbc`), shared log `L` store/ACK/codec (`sharedlog.*`), table journal (`journal`), schema AST (`schema`), config (`config`), and cluster wire protocol (`cluster`). **Zero `io.debezium` or `pekko-http` dependencies.** |
-| [`capture/`](capture/src/main/scala/cn/xuyinyin/magic/cdc/capture) | `pekko-cdc-capture` | Container `pekko-cdc-capture`<br/>(`CaptureMain`) | Exclusive owner of `io.debezium` dependencies. Hosts sharded HA runtime (`capture.runtime`), startup/release guards (`capture.guard`), tablespace GC (`capture.gc`), and the MySQL Debezium capture implementation (`capture.mysql`). |
-| [`worker/`](worker/src/main/scala/cn/xuyinyin/magic/cdc/worker) | `pekko-cdc-worker` | Container `pekko-cdc-worker`<br/>(`WorkerMain`) | Exclusive owner of `pekko-http` and table execution pipelines. Hosts built-in Runtime Web UI (`/ui`) & REST control plane (`worker.api`), session kernel (`worker.kernel`), sharded actors & stream graphs (`worker.stream`), lockless bootstrap coordinator (`worker.bootstrap`), MySQL snapshot/sink dialects (`worker.bootstrap.mysql`, `worker.sink.mysql`), and PostgreSQL sink dialect (`worker.sink.postgres`). **Zero `io.debezium` JARs at runtime.** |
+| [`common/`](common/src/main/scala/cn/xuyinyin/magic/cdc) | `pekko-cdc-common` | Shared Kernel Library | Core domain algebra (`model`), pluggable dialect traits (`spi`), control catalog & cluster telemetry (`control`), fenced JDBC & pools (`jdbc`), shared log `L` store/ACK/codec (`sharedlog.*`), table journal (`journal`), schema AST (`schema`), config (`config`), and cluster wire protocol (`cluster`). **Zero `io.debezium` or `pekko-http` dependencies.** |
+| [`capture/`](capture/src/main/scala/cn/xuyinyin/magic/cdc/capture) | `pekko-cdc-capture` | Container `pekko-cdc-capture`<br/>(`CaptureMain`) | **Master Coordinator & Source Manager** (Flink JobManager / Spark Master counterpart). Exclusive owner of `io.debezium` and `pekko-http`: hosts the global REST control plane & cluster-aggregated Runtime Web UI (`capture.api` on `:8080/ui`), sharded HA runtime (`capture.runtime`), startup/release guards (`capture.guard`), tablespace GC (`capture.gc`), and MySQL Debezium capture (`capture.mysql`). |
+| [`worker/`](worker/src/main/scala/cn/xuyinyin/magic/cdc/worker) | `pekko-cdc-worker` | Container `pekko-cdc-worker`<br/>(`WorkerMain`) | **Headless Elastic TaskManager** (Flink TaskManager / Spark Executor counterpart). Hosts session kernel (`worker.kernel`), sharded actors & stream graphs (`worker.stream`), lockless bootstrap coordinator (`worker.bootstrap`), MySQL snapshot/sink dialects (`worker.bootstrap.mysql`, `worker.sink.mysql`), and PostgreSQL sink dialect (`worker.sink.postgres`). **Zero `io.debezium` and zero `pekko-http` JARs at runtime.** |
 
 ---
 

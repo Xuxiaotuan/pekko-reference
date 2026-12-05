@@ -1,9 +1,12 @@
-package cn.xuyinyin.magic.cdc.worker.api
+package cn.xuyinyin.magic.cdc.capture.api
 
 import cn.xuyinyin.magic.cdc.config.{
   CdcBatchTaskRequest,
   CdcBatchTaskResult,
+  CdcCaptureLedgerSummary,
   CdcCaptureView,
+  CdcClusterSummary,
+  CdcNodeHeartbeat,
   CdcPlatformException,
   CdcPlatformStatus,
   CdcSourceTableInfo,
@@ -12,14 +15,16 @@ import cn.xuyinyin.magic.cdc.config.{
   CdcTaskService,
   CdcTaskView
 }
+import cn.xuyinyin.magic.cdc.control.CdcMetricsRegistry
+import cn.xuyinyin.magic.cdc.model.CdcMetrics
 
+import scala.concurrent.{ExecutionContext, Future}
+import scala.io.Source
 import scala.util.control.NonFatal
 
 import org.apache.pekko.http.scaladsl.marshallers.sprayjson.SprayJsonSupport._
 import org.apache.pekko.http.scaladsl.model.{ContentTypes, HttpEntity, StatusCode, StatusCodes, Uri}
 import org.apache.pekko.http.scaladsl.server.{Directives, ExceptionHandler, Route}
-import scala.concurrent.{ExecutionContext, Future}
-import scala.io.Source
 import spray.json._
 
 private object CdcTaskRoutes {
@@ -32,7 +37,9 @@ private object CdcTaskRoutes {
   }
 }
 
-/** Metadata commands/queries only. The service owns persistence, bounded work and cancellation. */
+/**
+ * Global Master REST Control Plane & Cluster Runtime UI routes hosted on `pekko-cdc-capture`.
+ */
 final class CdcTaskRoutes(service: Option[CdcTaskService])(implicit ec: ExecutionContext) extends Directives {
   private def optional(value: Option[String]): JsValue = value.map(JsString(_)).getOrElse(JsNull)
 
@@ -81,6 +88,118 @@ final class CdcTaskRoutes(service: Option[CdcTaskService])(implicit ec: Executio
     "primaryKeyColumns" -> JsArray(info.primaryKeyColumns.map(JsString(_))),
     "hasPrimaryKey"     -> JsBoolean(info.hasPrimaryKey),
     "estimatedRows"     -> JsNumber(info.estimatedRows)
+  )
+
+  private def nodeJson(node: CdcNodeHeartbeat): JsObject = JsObject(
+    "nodeId"                     -> JsString(node.nodeId),
+    "role"                       -> JsString(node.role),
+    "address"                    -> JsString(node.address),
+    "startedAt"                  -> JsNumber(node.startedAt),
+    "updatedAt"                  -> JsNumber(node.updatedAt),
+    "heapUsedBytes"              -> JsNumber(node.heapUsedBytes),
+    "heapMaxBytes"               -> JsNumber(node.heapMaxBytes),
+    "cpuCores"                   -> JsNumber(node.cpuCores),
+    "activeEntities"             -> JsNumber(node.activeEntities),
+    "rowsAppliedTotal"           -> JsNumber(node.rowsAppliedTotal),
+    "snapshotRowsTotal"          -> JsNumber(node.snapshotRowsTotal),
+    "directPushBatchesTotal"     -> JsNumber(node.directPushBatchesTotal),
+    "logPollBatchesTotal"        -> JsNumber(node.logPollBatchesTotal),
+    "journalWritesCoalesced"     -> JsNumber(node.journalWritesCoalesced),
+    "transientRetriesTotal"      -> JsNumber(node.transientRetriesTotal),
+    "onlineDdlEvolutionsTotal"   -> JsNumber(node.onlineDdlEvolutionsTotal),
+    "quotaEvictionsTotal"        -> JsNumber(node.quotaEvictionsTotal),
+    "partitionsDroppedTotal"     -> JsNumber(node.partitionsDroppedTotal),
+    "controlFramesArchivedTotal" -> JsNumber(node.controlFramesArchivedTotal),
+    "sinkCommitCount"            -> JsNumber(node.sinkCommitCount)
+  )
+
+  private def ledgerJson(ledger: CdcCaptureLedgerSummary): JsObject = JsObject(
+    "captureId"    -> JsString(ledger.captureId),
+    "nextSeq"      -> JsNumber(ledger.nextSeq),
+    "usedBytes"    -> JsNumber(ledger.usedBytes),
+    "maxBytes"     -> JsNumber(ledger.maxBytes),
+    "ownerAttempt" -> optional(ledger.ownerAttempt),
+    "ownerState"   -> optional(ledger.ownerState),
+    "ownerEpoch"   -> ledger.ownerEpoch.map(JsNumber(_)).getOrElse(JsNull)
+  )
+
+  private def clusterSummaryJson(summary: CdcClusterSummary): JsObject = JsObject(
+    "observedAt"                 -> JsNumber(summary.observedAt),
+    "captureMastersActive"       -> JsNumber(summary.captureMastersActive),
+    "workerNodesActive"          -> JsNumber(summary.workerNodesActive),
+    "workerActiveEntities"       -> JsNumber(summary.workerActiveEntities),
+    "rowsAppliedTotal"           -> JsNumber(summary.rowsAppliedTotal),
+    "snapshotRowsTotal"          -> JsNumber(summary.snapshotRowsTotal),
+    "directPushBatchesTotal"     -> JsNumber(summary.directPushBatchesTotal),
+    "logPollBatchesTotal"        -> JsNumber(summary.logPollBatchesTotal),
+    "directPushHitRatio"         -> JsNumber(summary.directPushHitRatio),
+    "journalWritesCoalesced"     -> JsNumber(summary.journalWritesCoalesced),
+    "transientRetriesTotal"      -> JsNumber(summary.transientRetriesTotal),
+    "onlineDdlEvolutionsTotal"   -> JsNumber(summary.onlineDdlEvolutionsTotal),
+    "quotaEvictionsTotal"        -> JsNumber(summary.quotaEvictionsTotal),
+    "partitionsDroppedTotal"     -> JsNumber(summary.partitionsDroppedTotal),
+    "controlFramesArchivedTotal" -> JsNumber(summary.controlFramesArchivedTotal),
+    "sinkCommitCount"            -> JsNumber(summary.sinkCommitCount),
+    "totalHeapUsedBytes"         -> JsNumber(summary.totalHeapUsedBytes),
+    "totalHeapMaxBytes"          -> JsNumber(summary.totalHeapMaxBytes),
+    "totalCpuCores"              -> JsNumber(summary.totalCpuCores),
+    "nodes"                      -> JsArray(summary.nodes.map(nodeJson)),
+    "captureLedgers"             -> JsArray(summary.captureLedgers.map(ledgerJson)),
+    "tasksByPhase"               -> JsObject(summary.tasksByPhase.map { case (k, v) => k -> JsNumber(v) })
+  )
+
+  private def fallbackClusterSummary(counts: Map[String, Long]): CdcClusterSummary = {
+    val snap  = CdcMetrics.snapshotCounters()
+    val total = snap.directPushBatchesTotal + snap.logPollBatchesTotal
+    val ratio =
+      if (total > 0L)
+        BigDecimal(snap.directPushBatchesTotal.toDouble / total.toDouble).setScale(4, BigDecimal.RoundingMode.HALF_UP)
+      else BigDecimal(0)
+    val rt       = Runtime.getRuntime
+    val heapUsed = math.max(0L, rt.totalMemory() - rt.freeMemory())
+    val heapMax  = math.max(heapUsed, rt.maxMemory())
+    CdcClusterSummary(
+      observedAt = System.currentTimeMillis(),
+      captureMastersActive = 1,
+      workerNodesActive = 0,
+      workerActiveEntities = snap.workerActiveEntities,
+      rowsAppliedTotal = snap.rowsAppliedTotal,
+      snapshotRowsTotal = snap.snapshotRowsTotal,
+      directPushBatchesTotal = snap.directPushBatchesTotal,
+      logPollBatchesTotal = snap.logPollBatchesTotal,
+      directPushHitRatio = ratio,
+      journalWritesCoalesced = snap.journalWritesCoalesced,
+      transientRetriesTotal = snap.transientRetriesTotal,
+      onlineDdlEvolutionsTotal = snap.onlineDdlEvolutionsTotal,
+      quotaEvictionsTotal = snap.quotaEvictionsTotal,
+      partitionsDroppedTotal = snap.partitionsDroppedTotal,
+      controlFramesArchivedTotal = snap.controlFramesArchivedTotal,
+      sinkCommitCount = snap.sinkCommitCount,
+      totalHeapUsedBytes = heapUsed,
+      totalHeapMaxBytes = heapMax,
+      totalCpuCores = math.max(1, rt.availableProcessors()),
+      nodes = Vector.empty,
+      captureLedgers = Vector.empty,
+      tasksByPhase = counts
+    )
+  }
+
+  private def clusterAggregatedMetricsJson(summary: CdcClusterSummary): JsObject = JsObject(
+    "rowsAppliedTotal"           -> JsNumber(summary.rowsAppliedTotal),
+    "snapshotRowsTotal"          -> JsNumber(summary.snapshotRowsTotal),
+    "directPushBatchesTotal"     -> JsNumber(summary.directPushBatchesTotal),
+    "logPollBatchesTotal"        -> JsNumber(summary.logPollBatchesTotal),
+    "directPushHitRatio"         -> JsNumber(summary.directPushHitRatio),
+    "journalWritesCoalesced"     -> JsNumber(summary.journalWritesCoalesced),
+    "transientRetriesTotal"      -> JsNumber(summary.transientRetriesTotal),
+    "onlineDdlEvolutionsTotal"   -> JsNumber(summary.onlineDdlEvolutionsTotal),
+    "quotaEvictionsTotal"        -> JsNumber(summary.quotaEvictionsTotal),
+    "partitionsDroppedTotal"     -> JsNumber(summary.partitionsDroppedTotal),
+    "controlFramesArchivedTotal" -> JsNumber(summary.controlFramesArchivedTotal),
+    "workerActiveEntities"       -> JsNumber(summary.workerActiveEntities),
+    "sinkCommitCount"            -> JsNumber(summary.sinkCommitCount),
+    "captureLogUsedBytes" -> JsObject(summary.captureLedgers.map(l => l.captureId -> JsNumber(l.usedBytes)).toMap),
+    "tasksByPhase"        -> JsObject(summary.tasksByPhase.map { case (k, v) => k -> JsNumber(v) })
   )
 
   private def acceptanceJson(accepted: CdcTaskAcceptance): JsObject = JsObject(
@@ -269,11 +388,31 @@ final class CdcTaskRoutes(service: Option[CdcTaskService])(implicit ec: Executio
       pathPrefix("api" / "v1") {
         concat(
           path("cdc-status") { get { withService(s => complete(StatusCodes.OK -> status(s.status))) } },
+          path("cdc-cluster") {
+            get {
+              withService { s =>
+                completeResult {
+                  for {
+                    optSummary <- s.clusterSummary()
+                    summary <- optSummary match {
+                      case Some(sum) => Future.successful(sum)
+                      case None      => s.phaseCounts().map(fallbackClusterSummary)
+                    }
+                  } yield StatusCodes.OK -> clusterSummaryJson(summary)
+                }
+              }
+            }
+          },
           path("cdc-metrics") {
             get {
               withService { s =>
                 completeResult {
-                  s.phaseCounts().map(counts => StatusCodes.OK -> CdcMetricsRegistry.renderJson(counts))
+                  s.clusterSummary().flatMap {
+                    case Some(sum) if sum.nodes.nonEmpty =>
+                      Future.successful(StatusCodes.OK -> clusterAggregatedMetricsJson(sum))
+                    case _ =>
+                      s.phaseCounts().map(counts => StatusCodes.OK -> CdcMetricsRegistry.renderJson(counts))
+                  }
                 }
               }
             }

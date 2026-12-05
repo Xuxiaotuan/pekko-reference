@@ -6,7 +6,7 @@ metadata:
 spec:
   selector: {app: pekko-cdc-worker}
   ports:
-    - {name: http, port: 8080, targetPort: http}
+    - {name: metrics, port: 9090, targetPort: metrics}
     - {name: management, port: 8558, targetPort: management}
 ---
 apiVersion: v1

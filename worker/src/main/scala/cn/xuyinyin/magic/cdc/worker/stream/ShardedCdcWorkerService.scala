@@ -14,8 +14,8 @@ import cn.xuyinyin.magic.cdc.config.{
   CdcTaskService,
   CdcTaskView
 }
-import cn.xuyinyin.magic.cdc.worker.api.{CdcMetricsRegistry, CdcTaskStore}
-import cn.xuyinyin.magic.cdc.worker.kernel.{CdcBootstrapKernel, CdcLegacySchemaReclaimer}
+import cn.xuyinyin.magic.cdc.control.{CdcLegacySchemaReclaimer, CdcMetricsRegistry, CdcTaskStore}
+import cn.xuyinyin.magic.cdc.worker.kernel.CdcBootstrapKernel
 
 import com.typesafe.scalalogging.Logger
 import org.apache.pekko.Done
@@ -52,6 +52,8 @@ final class ShardedCdcWorkerService(
   implicit private val askTimeout: Timeout  = Timeout(15.seconds)
   private val activeLocalEntities           = new AtomicInteger(0)
   @volatile private var stopping            = false
+
+  def activeLocalEntityCount: Int = activeLocalEntities.get()
 
   initializeRuntime()
 

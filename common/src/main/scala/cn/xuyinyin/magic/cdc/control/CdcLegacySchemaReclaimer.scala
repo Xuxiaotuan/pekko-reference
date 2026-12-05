@@ -1,4 +1,4 @@
-package cn.xuyinyin.magic.cdc.worker.kernel
+package cn.xuyinyin.magic.cdc.control
 
 import java.sql.Connection
 import java.util.Locale

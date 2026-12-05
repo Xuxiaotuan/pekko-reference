@@ -13,6 +13,20 @@ import scala.jdk.CollectionConverters._
  */
 object CdcMetrics {
 
+  final case class NodeCounterSnapshot(
+      rowsAppliedTotal: Long,
+      snapshotRowsTotal: Long,
+      directPushBatchesTotal: Long,
+      logPollBatchesTotal: Long,
+      journalWritesCoalesced: Long,
+      transientRetriesTotal: Long,
+      onlineDdlEvolutionsTotal: Long,
+      quotaEvictionsTotal: Long,
+      partitionsDroppedTotal: Long,
+      controlFramesArchivedTotal: Long,
+      workerActiveEntities: Int,
+      sinkCommitCount: Long)
+
   private val rowsAppliedTotal           = new AtomicLong(0L)
   private val snapshotRowsTotal          = new AtomicLong(0L)
   private val pushBatchesTotal           = new AtomicLong(0L)
@@ -252,6 +266,22 @@ object CdcMetrics {
 
     sb.toString()
   }
+
+  def snapshotCounters(): NodeCounterSnapshot =
+    NodeCounterSnapshot(
+      rowsAppliedTotal = rowsAppliedTotal.get(),
+      snapshotRowsTotal = snapshotRowsTotal.get(),
+      directPushBatchesTotal = pushBatchesTotal.get(),
+      logPollBatchesTotal = logPollBatchesTotal.get(),
+      journalWritesCoalesced = journalCoalescedSaved.get(),
+      transientRetriesTotal = transientRetriesTotal.get(),
+      onlineDdlEvolutionsTotal = onlineDdlEvolutionsTotal.get(),
+      quotaEvictionsTotal = quotaEvictionsTotal.get(),
+      partitionsDroppedTotal = partitionsDroppedTotal.get(),
+      controlFramesArchivedTotal = controlFramesArchivedTotal.get(),
+      workerActiveEntities = workerActiveEntities.get(),
+      sinkCommitCount = sinkCommitCount.get()
+    )
 
   def renderJson(phaseCounts: Map[String, Long] = Map.empty): JsObject = {
     val push  = pushBatchesTotal.get()

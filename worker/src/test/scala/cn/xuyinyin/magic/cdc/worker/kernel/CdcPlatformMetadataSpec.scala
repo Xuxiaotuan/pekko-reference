@@ -2,7 +2,7 @@ package cn.xuyinyin.magic.cdc.worker.kernel
 
 import cn.xuyinyin.magic.cdc.config.{CdcPlatformLimits, CdcTaskRequest}
 import cn.xuyinyin.magic.cdc.journal.CdcMetadataDiskSize
-import cn.xuyinyin.magic.cdc.worker.api.CdcTaskStore
+import cn.xuyinyin.magic.cdc.control.CdcTaskStore
 
 import cn.xuyinyin.magic.tags.ExternalIntegration
 import org.scalatest.matchers.should.Matchers

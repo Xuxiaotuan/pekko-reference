@@ -1,4 +1,4 @@
-package cn.xuyinyin.magic.cdc.worker.api
+package cn.xuyinyin.magic.cdc.capture.api
 
 import cn.xuyinyin.magic.cdc.config.{
   CdcCaptureView,
@@ -11,11 +11,12 @@ import cn.xuyinyin.magic.cdc.config.{
   CdcTaskView
 }
 
+import scala.concurrent.Future
+
 import org.apache.pekko.http.scaladsl.model.{ContentTypes, HttpEntity, StatusCodes}
 import org.apache.pekko.http.scaladsl.testkit.ScalatestRouteTest
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpecLike
-import scala.concurrent.Future
 import spray.json._
 
 class CdcTaskRoutesSpec extends AnyWordSpecLike with Matchers with ScalatestRouteTest {
@@ -76,7 +77,7 @@ class CdcTaskRoutesSpec extends AnyWordSpecLike with Matchers with ScalatestRout
     }
   }
 
-  "CDC task API" should {
+  "CDC Master task API" should {
     "report an unconfigured platform as unavailable instead of returning demo tasks" in {
       Get("/api/v1/cdc-tasks") ~> new CdcTaskRoutes(None)(system.dispatcher).routes ~> check {
         status shouldBe StatusCodes.ServiceUnavailable

@@ -3,6 +3,7 @@ kind: Kustomization
 namespace: bigdata-lab
 resources:
   - capture-deployment.yaml
+  - capture-service.yaml
   - worker-deployment.yaml
   - worker-service.yaml
   - worker-hpa.yaml

@@ -26,7 +26,7 @@ echo "    State  MySQL server_uuid = $CDC_STATE_LINEAGE"
 echo "==> [2/5] Launching pekko-cdc-worker (x2) and pekko-cdc-capture..."
 docker compose -f "$COMPOSE_FILE" up -d cdc-worker-1 cdc-worker-2 cdc-capture
 
-echo "==> [3/5] Waiting for Worker API (http://127.0.0.1:8080/api/v1/cdc-status) and Capture ADMISSION_READY..."
+echo "==> [3/5] Waiting for Capture Master API & Web UI (http://127.0.0.1:8080/ui)..."
 for _ in $(seq 1 60); do
   if curl -fsS http://127.0.0.1:8080/api/v1/cdc-status >/dev/null 2>&1; then
     break
@@ -37,7 +37,7 @@ done
 echo "==> [4/5] Submitting resident table sync task (shop.orders -> cdc_state.orders_mirror)..."
 curl -fsS -X POST http://127.0.0.1:8080/api/v1/cdc-tasks \
   -H 'Content-Type: application/json' \
-  -d '{"captureId":"primary","table":"orders","targetTable":"orders_mirror","generation":"quickstart-1"}'
+  -d '{"requestId":"quickstart-orders-1","captureId":"primary","table":"orders","targetTable":"orders_mirror","generation":"quickstart-1"}'
 echo ""
 
 echo "==> [5/5] Inserting live incremental row (id=1004) on source-mysql and verifying mirror..."

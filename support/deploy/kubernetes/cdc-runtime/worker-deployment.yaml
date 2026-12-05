@@ -15,7 +15,7 @@ spec:
       labels: {app: pekko-cdc-worker}
       annotations:
         prometheus.io/scrape: "true"
-        prometheus.io/port: "8080"
+        prometheus.io/port: "9090"
         prometheus.io/path: "/metrics"
     spec:
       terminationGracePeriodSeconds: 60
@@ -43,9 +43,9 @@ spec:
             - name: DB_PASSWORD
               valueFrom: {secretKeyRef: {name: pekko-cdc-runtime-config, key: CDC_STATE_PASSWORD}}
           ports:
-            - {name: http, containerPort: 8080}
             - {name: artery, containerPort: 2551}
             - {name: management, containerPort: 8558}
+            - {name: metrics, containerPort: 9090}
           volumeMounts:
             - {name: config, mountPath: /opt/docker/conf/application-cdc-worker.conf, subPath: application-cdc-worker.conf, readOnly: true}
           resources:

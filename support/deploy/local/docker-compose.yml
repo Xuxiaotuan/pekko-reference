@@ -63,7 +63,7 @@ services:
     volumes:
       - ./worker-local.conf:/opt/docker/conf/worker-local.conf:ro
     ports:
-      - "8080:8080"
+      - "9091:9090"
       - "2552:2551"
     depends_on:
       state-mysql:
@@ -88,7 +88,7 @@ services:
     volumes:
       - ./worker-local.conf:/opt/docker/conf/worker-local.conf:ro
     ports:
-      - "8081:8080"
+      - "9092:9090"
       - "2553:2551"
     depends_on:
       state-mysql:
@@ -100,6 +100,11 @@ services:
     environment:
       JAVA_OPTS: "-Dconfig.file=/opt/docker/conf/capture-local.conf"
       PEKKO_HOSTNAME: cdc-capture
+      DB_HOST: state-mysql
+      DB_PORT: "3306"
+      DB_NAME: cdc_state
+      DB_USER: cdc_state
+      DB_PASSWORD: ${CDC_STATE_PASSWORD:-state_local_pass}
       CDC_SOURCE_PASSWORD: ${CDC_SOURCE_PASSWORD:-source_local_pass}
       CDC_STATE_PASSWORD: ${CDC_STATE_PASSWORD:-state_local_pass}
       CDC_SDK_PASSWORD: ${CDC_SDK_PASSWORD:-sdk_local_pass}
@@ -108,6 +113,7 @@ services:
     volumes:
       - ./capture-local.conf:/opt/docker/conf/capture-local.conf:ro
     ports:
+      - "8080:8080"
       - "2551:2551"
       - "8558:8558"
     depends_on:

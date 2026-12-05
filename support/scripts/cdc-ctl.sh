@@ -3,7 +3,7 @@
 # Pekko CDC Headless Control-Plane CLI (`cdc-ctl.sh`)
 #
 # Environment:
-#   CDC_API_URL   Worker HTTP base URL (default: http://127.0.0.1:8080)
+#   CDC_API_URL   Capture Master HTTP base URL (default: http://127.0.0.1:8080)
 #
 # Examples:
 #   ./support/scripts/cdc-ctl.sh status
@@ -34,7 +34,8 @@ usage() {
 Usage: cdc-ctl.sh <command> [args...]
 
 Commands:
-  status                                           Show Worker runtime status and phase summary
+  status                                           Show Master runtime status and phase summary
+  cluster                                          Show cluster-wide Capture Master & Worker node telemetry
   captures                                         List configured capture domains and readiness
   discover <captureId> [regexPattern]              Discover upstream tables and primary-key columns
   submit <captureId> <table> [targetTable] [gen] [targetId]
@@ -57,8 +58,12 @@ case "$cmd" in
   status)
     echo "=== Platform Status ==="
     curl -fsSL "$API_URL/api/v1/cdc-status" | pretty_json
-    echo "=== Metrics & Phase Summary ==="
+    echo "=== Cluster Aggregated Metrics ==="
     curl -fsSL "$API_URL/api/v1/cdc-metrics" | pretty_json
+    ;;
+
+  cluster)
+    curl -fsSL "$API_URL/api/v1/cdc-cluster" | pretty_json
     ;;
 
   captures)

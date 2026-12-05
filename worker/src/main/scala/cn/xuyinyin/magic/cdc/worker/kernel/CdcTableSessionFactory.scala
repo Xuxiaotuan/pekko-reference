@@ -14,7 +14,7 @@ import cn.xuyinyin.magic.cdc.sharedlog.ack.CaptureConsumerIdentity
 import cn.xuyinyin.magic.cdc.sharedlog.client.CaptureControlClient
 import cn.xuyinyin.magic.cdc.sharedlog.store.MySQLCaptureStore
 import cn.xuyinyin.magic.cdc.spi.{SinkApplyEngine, TargetSchemaEvolver}
-import cn.xuyinyin.magic.cdc.worker.api.CdcMetricsRegistry
+import cn.xuyinyin.magic.cdc.control.CdcMetricsRegistry
 import cn.xuyinyin.magic.cdc.worker.bootstrap.{BootstrapRunner, BootstrapStore, BootstrapTarget}
 import cn.xuyinyin.magic.cdc.worker.bootstrap.mysql.{
   BootstrapRowCodec,

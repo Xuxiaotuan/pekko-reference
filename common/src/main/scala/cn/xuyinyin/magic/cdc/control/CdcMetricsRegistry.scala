@@ -1,10 +1,10 @@
-package cn.xuyinyin.magic.cdc.worker.api
+package cn.xuyinyin.magic.cdc.control
 
 import cn.xuyinyin.magic.cdc.model.CdcMetrics
 
 import spray.json.JsObject
 
-/** Platform-layer façade delegating directly to `cdc.model.CdcMetrics`. */
+/** Control-plane facade delegating directly to `cdc.model.CdcMetrics`. */
 object CdcMetricsRegistry {
   def recordRowsApplied(subscriptionId: String, rows: Int, lagMs: Long = -1L): Unit =
     CdcMetrics.recordRowsApplied(subscriptionId, rows, lagMs)

@@ -1,5 +1,6 @@
-package cn.xuyinyin.magic.cdc.worker.api
+package cn.xuyinyin.magic.cdc.worker.stream
 
+import cn.xuyinyin.magic.cdc.capture.CdcCaptureRuntimeMain
 import cn.xuyinyin.magic.cdc.config.{
   CdcBatchTaskRequest,
   CdcBatchTaskResult,
@@ -13,6 +14,7 @@ import cn.xuyinyin.magic.cdc.config.{
   CdcTaskService,
   CdcTaskView
 }
+import cn.xuyinyin.magic.cdc.control.CdcTaskStore
 import cn.xuyinyin.magic.cdc.model.{
   BatchCheckpoint,
   BatchCommitResult,
@@ -23,13 +25,12 @@ import cn.xuyinyin.magic.cdc.model.{
 }
 import cn.xuyinyin.magic.cdc.spi.SinkApplyEngine
 import cn.xuyinyin.magic.cdc.worker.CdcRuntime
-import cn.xuyinyin.magic.cdc.worker.stream.{
-  TableActor,
-  TableCdcGraph,
-  TableGraphJournal,
-  TableGraphSettings,
-  TablePhase
-}
+
+import java.sql.{Connection, DriverManager}
+import java.util.UUID
+import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
+import scala.concurrent.{ExecutionContext, Future}
+
 import com.typesafe.config.ConfigFactory
 import org.apache.pekko.{Done, NotUsed}
 import org.apache.pekko.actor.testkit.typed.scaladsl.ActorTestKit
@@ -41,11 +42,6 @@ import org.scalatest.BeforeAndAfterAll
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpecLike
 import spray.json._
-
-import java.sql.{Connection, DriverManager}
-import java.util.UUID
-import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
-import scala.concurrent.{ExecutionContext, Future}
 
 class CdcBatchAndLifecycleSpec extends AnyWordSpecLike with Matchers with ScalatestRouteTest with BeforeAndAfterAll {
 
@@ -136,7 +132,11 @@ class CdcBatchAndLifecycleSpec extends AnyWordSpecLike with Matchers with Scalat
       Future.successful(store.resync(taskId, nextGeneration, 4000L)._2)
   }
 
-  "Headless batch onboarding and lifecycle control plane" should {
+  "Master batch onboarding and headless Worker TableActor lifecycle" should {
+
+    "reject disabled Worker runtime configurations before opening resources" in {
+      intercept[IllegalArgumentException](CdcRuntime.start(ConfigFactory.empty()))
+    }
 
     "discover upstream tables, batch-onboard PK tables idempotently, and skip non-PK tables" in {
       val (store, _) = newH2Store()
@@ -147,7 +147,7 @@ class CdcBatchAndLifecycleSpec extends AnyWordSpecLike with Matchers with Scalat
         CdcSourceTableInfo("users", Vector("id"), 800L)
       )
       val service = new StoreBackedRouteService(store, catalog)
-      val route   = CdcRuntime.routes(service)(system.dispatcher)
+      val route   = CdcCaptureRuntimeMain.routes(service)(system.dispatcher)
 
       Get("/api/v1/cdc-captures/primary/tables?pattern=%5Eorder.*") ~> route ~> check {
         status shouldBe StatusCodes.OK
@@ -172,7 +172,6 @@ class CdcBatchAndLifecycleSpec extends AnyWordSpecLike with Matchers with Scalat
         fields("skippedNoPrimaryKey") shouldBe JsArray(JsString("audit_logs_no_pk"))
       }
 
-      // Duplicate submission must be idempotent (created == 0)
       Post(
         "/api/v1/cdc-tasks/batch",
         HttpEntity(ContentTypes.`application/json`, batchBody.compactPrint)) ~> route ~> check {
@@ -183,17 +182,16 @@ class CdcBatchAndLifecycleSpec extends AnyWordSpecLike with Matchers with Scalat
       }
     }
 
-    "drive pause -> resume -> resync transitions deterministically across store and REST routes" in {
+    "drive pause -> resume -> resync transitions deterministically across store and Master REST routes" in {
       val (store, _) = newH2Store()
       val catalog    = Vector(CdcSourceTableInfo("orders", Vector("id"), 100L))
       val service    = new StoreBackedRouteService(store, catalog)
-      val route      = CdcRuntime.routes(service)(system.dispatcher)
+      val route      = CdcCaptureRuntimeMain.routes(service)(system.dispatcher)
 
       val accepted =
         store.submit(CdcTaskRequest("req-orders-gen-1", "primary", "orders", "gen-1", "orders_mirror"), 1000L)
       val taskId = accepted.task.taskId
 
-      // Pause with explicit reason
       Post(
         s"/api/v1/cdc-tasks/$taskId/pause",
         HttpEntity(ContentTypes.`application/json`, """{"reason":"online index rebuild"}""")) ~> route ~> check {
@@ -204,14 +202,12 @@ class CdcBatchAndLifecycleSpec extends AnyWordSpecLike with Matchers with Scalat
         f("failureDetail") shouldBe JsString("online index rebuild")
       }
 
-      // Filter tasks by PAUSED phase
       Get("/api/v1/cdc-tasks?pageSize=100&phase=PAUSED") ~> route ~> check {
         status shouldBe StatusCodes.OK
         val items = responseAs[String].parseJson.asJsObject.fields("items").asInstanceOf[JsArray].elements
         items.size shouldBe 1
       }
 
-      // Resume clears failureCode and restores schedulability
       Post(s"/api/v1/cdc-tasks/$taskId/resume") ~> route ~> check {
         status shouldBe StatusCodes.Accepted
         val f = responseAs[String].parseJson.asJsObject.fields
@@ -219,7 +215,6 @@ class CdcBatchAndLifecycleSpec extends AnyWordSpecLike with Matchers with Scalat
         f("failureCode") shouldBe JsNull
       }
 
-      // Resync without body auto-increments gen-1 -> gen-2 and cancels gen-1
       Post(s"/api/v1/cdc-tasks/$taskId/resync") ~> route ~> check {
         status shouldBe StatusCodes.Accepted
         val taskObj = responseAs[String].parseJson.asJsObject.fields("task").asJsObject.fields
@@ -235,7 +230,7 @@ class CdcBatchAndLifecycleSpec extends AnyWordSpecLike with Matchers with Scalat
       store.nextGenerationId("initial") shouldBe "initial-r2"
     }
 
-    "resume a streaming TableActor via materializeRecovered without re-running initial snapshot" in {
+    "drive TableActor via remote Master sharding wire commands (WakeStart / RemotePause / RemoteResume / RemoteStop)" in {
       val ec  = typedTestKit.system.executionContext
       val mat = SystemMaterializer(typedTestKit.system).materializer
 
@@ -321,26 +316,34 @@ class CdcBatchAndLifecycleSpec extends AnyWordSpecLike with Matchers with Scalat
           })
         ))
 
-      val replyProbe = typedTestKit.createTestProbe[TableActor.Reply]()
       val phaseProbe = typedTestKit.createTestProbe[TableActor.PhaseReply]()
 
-      actor ! TableActor.Start(replyProbe.ref)
-      replyProbe.expectMessage(TableActor.Started)
+      actor ! TableActor.WakeStart()
+      phaseProbe.awaitAssert {
+        actor ! TableActor.GetPhase(phaseProbe.ref)
+        phaseProbe.receiveMessage() shouldBe TableActor.PhaseReply(TablePhase.Streaming, None)
+      }
       snapshotRuns.get() shouldBe 1
 
-      actor ! TableActor.Pause("maintenance", replyProbe.ref)
-      replyProbe.expectMessage(TableActor.PausedReply("maintenance"))
+      actor ! TableActor.RemotePause("master-maintenance")
+      phaseProbe.awaitAssert {
+        actor ! TableActor.GetPhase(phaseProbe.ref)
+        phaseProbe.receiveMessage() shouldBe TableActor.PhaseReply(TablePhase.Paused, Some("master-maintenance"))
+      }
 
-      actor ! TableActor.GetPhase(phaseProbe.ref)
-      phaseProbe.expectMessage(TableActor.PhaseReply(TablePhase.Paused, Some("maintenance")))
-
-      actor ! TableActor.Resume(replyProbe.ref)
-      replyProbe.expectMessage(TableActor.Started)
+      actor ! TableActor.RemoteResume()
+      phaseProbe.awaitAssert {
+        actor ! TableActor.GetPhase(phaseProbe.ref)
+        phaseProbe.receiveMessage() shouldBe TableActor.PhaseReply(TablePhase.Streaming, None)
+      }
       snapshotRuns.get() shouldBe 1
       recoverRuns.get() shouldBe 1
 
-      actor ! TableActor.Stop(replyProbe.ref)
-      replyProbe.expectMessage(TableActor.Stopped)
+      actor ! TableActor.RemoteStop()
+      phaseProbe.awaitAssert {
+        actor ! TableActor.GetPhase(phaseProbe.ref)
+        phaseProbe.receiveMessage() shouldBe TableActor.PhaseReply(TablePhase.Idle, None)
+      }
     }
   }
 }

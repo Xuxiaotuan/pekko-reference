@@ -1,4 +1,4 @@
-package cn.xuyinyin.magic.cdc.worker.api
+package cn.xuyinyin.magic.cdc.control
 
 import cn.xuyinyin.magic.cdc.config.{
   CdcPlatformException,
@@ -19,9 +19,11 @@ import java.sql.{Connection, SQLException}
  *
  * Architectural boundary:
  *   - Stores desired subscription intent (`RUNNING` / `CANCELED`) and projects capture-owned fields
- *     to `pekko_cdc_capture_subscription_v1` so `CaptureMain` stays decoupled from Worker scheduling.
+ *     to `pekko_cdc_capture_subscription_v1` so `CaptureMain` (Master) and `WorkerMain` (TaskManager)
+ *     coordinate cleanly over durable state + Cluster Sharding.
  *   - Never mutates `BootstrapJournal` (`J`), capture log (`L`), Debezium offsets (`D`), or target ledger (`T`).
- *   - In cluster mode, `ShardedCdcWorkerService` reads active tasks here and routes them into `TableCdcSharding`.
+ *   - In cluster mode, `CaptureMain` writes operator commands and dispatches sharded control signals,
+ *     while `ShardedCdcWorkerService` reconciles active tasks into `TableCdcSharding`.
  */
 final class CdcTaskStore(
     val open: () => Connection,
@@ -264,7 +266,6 @@ final class CdcTaskStore(
           !immediate,
           id)
         if (v.initializationEvidence.isEmpty) {
-          // Release unactivated target table lock so the same target table can be re-used cleanly!
           try update(c, "DELETE FROM pekko_bootstrap_targets WHERE bootstrap_id=?", id)
           catch { case _: Throwable => () }
         }
@@ -341,9 +342,7 @@ final class CdcTaskStore(
     }
   }
 
-  /**
-   * Computes the next monotonic generation identifier when `resync` is invoked without an explicit generation.
-   */
+  /** Computes the next monotonic generation identifier when `resync` is invoked without an explicit generation. */
   def nextGenerationId(current: String): String = {
     val trailingNumber = "^(.*?)(\\d+)$".r
     val candidate = current match {

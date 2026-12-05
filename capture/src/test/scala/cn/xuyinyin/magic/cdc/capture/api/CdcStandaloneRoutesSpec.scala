@@ -1,5 +1,6 @@
-package cn.xuyinyin.magic.cdc.worker.api
+package cn.xuyinyin.magic.cdc.capture.api
 
+import cn.xuyinyin.magic.cdc.capture.CdcCaptureRuntimeMain
 import cn.xuyinyin.magic.cdc.config.{
   CdcCaptureView,
   CdcPlatformStatus,
@@ -9,17 +10,17 @@ import cn.xuyinyin.magic.cdc.config.{
   CdcTaskService,
   CdcTaskView
 }
-import cn.xuyinyin.magic.cdc.worker.CdcRuntime
+
+import scala.concurrent.Future
 
 import com.typesafe.config.ConfigFactory
 import org.apache.pekko.http.scaladsl.model.{ContentTypes, HttpEntity, StatusCodes}
 import org.apache.pekko.http.scaladsl.testkit.ScalatestRouteTest
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpecLike
-import scala.concurrent.Future
 import spray.json._
 
-/** Verifies the actual standalone route assembly, not the persistence or CDC data path. */
+/** Verifies the Master standalone route assembly, loopback guard, and built-in `/ui`. */
 class CdcStandaloneRoutesSpec extends AnyWordSpecLike with Matchers with ScalatestRouteTest {
   override def testConfigSource: String = "pekko.actor.provider = local"
   private val request                   = CdcTaskRequest("request-1", "capture-1", "orders", "g1", "target_orders")
@@ -44,6 +45,7 @@ class CdcStandaloneRoutesSpec extends AnyWordSpecLike with Matchers with Scalate
     1L,
     None,
     true)
+
   final private class Service extends CdcTaskService {
     var submitted  = Vector.empty[CdcTaskRequest]
     var canceled   = Vector.empty[String]
@@ -56,20 +58,20 @@ class CdcStandaloneRoutesSpec extends AnyWordSpecLike with Matchers with Scalate
       canceled :+= id; Future.successful(task.copy(desiredState = "CANCELED", phase = "CANCELING"))
     }
   }
-  "Standalone CDC routes" should {
-    "reject disabled configurations before opening resources" in {
-      intercept[IllegalArgumentException](CdcRuntime.start(ConfigFactory.empty()))
-    }
-    "require an explicit loopback management endpoint" in {
-      CdcRuntime.httpAddress(ConfigFactory.parseString("pekko.cdc-standalone.http.port=0")) shouldBe ("127.0.0.1" -> 0)
-      intercept[IllegalArgumentException](CdcRuntime.httpAddress(ConfigFactory.empty()))
+
+  "Standalone CDC Master routes" should {
+    "require an explicit loopback management endpoint in standalone mode" in {
+      CdcCaptureRuntimeMain.httpAddress(
+        ConfigFactory.parseString("pekko.cdc-standalone.http.port=0")) shouldBe ("127.0.0.1" -> 0)
+      intercept[IllegalArgumentException](CdcCaptureRuntimeMain.httpAddress(ConfigFactory.empty()))
       intercept[IllegalArgumentException](
-        CdcRuntime.httpAddress(ConfigFactory.parseString("pekko.cdc-standalone.http { host=0.0.0.0, port=8080 }")))
+        CdcCaptureRuntimeMain.httpAddress(
+          ConfigFactory.parseString("pekko.cdc-standalone.http { host=0.0.0.0, port=8080 }")))
     }
 
-    "expose CDC operations and runtime Web UI (/ui) while omitting legacy workflow/schedule routes" in {
+    "expose CDC operations, cluster summary (/api/v1/cdc-cluster), and Master runtime Web UI (/ui)" in {
       val service = new Service
-      val route   = CdcRuntime.routes(service)(system.dispatcher)
+      val route   = CdcCaptureRuntimeMain.routes(service)(system.dispatcher)
       val body = JsObject(
         "requestId"   -> JsString(request.requestId),
         "captureId"   -> JsString(request.captureId),
@@ -84,12 +86,18 @@ class CdcStandaloneRoutesSpec extends AnyWordSpecLike with Matchers with Scalate
       Post("/api/v1/cdc-tasks/task-1/cancel") ~> route ~> check { status shouldBe StatusCodes.Accepted }
       service.submitted shouldBe Vector(request)
       service.canceled shouldBe Vector("task-1")
+      Get("/api/v1/cdc-cluster") ~> route ~> check {
+        status shouldBe StatusCodes.OK
+        val fields = responseAs[String].parseJson.asJsObject.fields
+        fields should contain key "captureMastersActive"
+        fields should contain key "workerNodesActive"
+      }
       Get("/") ~> route ~> check {
         status shouldBe StatusCodes.Found
       }
       Get("/ui") ~> route ~> check {
         status shouldBe StatusCodes.OK
-        responseAs[String] should include("Apache Pekko CDC Runtime")
+        responseAs[String] should include("Master Runtime UI")
       }
       for (path <- Vector("/api/v1/workflows", "/api/v1/schedules")) {
         Get(path) ~> route ~> check { handled shouldBe false }

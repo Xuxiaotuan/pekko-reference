@@ -5,10 +5,10 @@ All notable architectural milestones and releases of **Pekko CDC** are documente
 ## [1.0.0-rc1] — 2026-12-05
 
 ### Highlights
-- **Compiler-Isolated Three-Module Architecture (`common` / `capture` / `worker`)**:
-  - `pekko-cdc-common`: shared domain algebra, `cdc.spi` dialect interfaces, fenced JDBC pools, range-partitioned shared log (`L`), event-sourced table journal (`J`), and cluster wire protocol (zero `io.debezium` or `pekko-http` dependencies).
-  - `pekko-cdc-capture`: exclusive owner of `io.debezium`, active/warm-standby `CaptureDomainSharding`, `Link_buf` prefix callback barrier, and `:9090/metrics` Prometheus exporter.
-  - `pekko-cdc-worker`: exclusive owner of `pekko-http`, built-in Flink/Spark-style Runtime Web UI (`/ui`), sharded `TableActor` entities with 30-minute cold-table passivation (`Passivate`), distributed lockless `SnapshotChunkWorker` pool, and multi-dialect target sinks (zero `io.debezium` JARs at runtime).
+- **Flink JobManager / TaskManager Role Split Across Three Compiler-Isolated Modules (`common` / `capture` / `worker`)**:
+  - `pekko-cdc-common`: shared domain algebra, `cdc.spi` dialect interfaces, `cdc.control` task catalog & cluster telemetry store (`pekko_cdc_cluster_nodes_v1`), fenced JDBC pools, range-partitioned shared log (`L`), event-sourced table journal (`J`), and cluster wire protocol (zero `io.debezium` or `pekko-http` dependencies).
+  - `pekko-cdc-capture` (**Master Coordinator & Source Manager**): exclusive owner of `io.debezium` and `pekko-http`, hosting the global REST Control Plane (`/api/v1/*`), `/api/v1/cdc-cluster` node aggregation, Flink/Spark-style Master Runtime Web UI (`:8080/ui`), active/warm-standby `CaptureDomainSharding`, and `Link_buf` prefix callback barrier.
+  - `pekko-cdc-worker` (**Headless Elastic TaskManager**): pure background execution node hosting sharded `TableActor` entities with 30-minute cold-table passivation (`Passivate`), distributed lockless `SnapshotChunkWorker` pool, `:9090/metrics` exporter, and multi-dialect target sinks (**zero `io.debezium` JARs and zero `pekko-http` JARs at runtime**).
 
 ### Added
 - **Built-in Real-Time Runtime Web UI (`GET /ui`) & CLI (`support/scripts/cdc-ctl.sh`)**:

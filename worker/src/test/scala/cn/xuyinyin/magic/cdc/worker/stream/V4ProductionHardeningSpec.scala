@@ -19,9 +19,9 @@ import cn.xuyinyin.magic.cdc.model.{
   MySQLCdcSourcePosition,
   TableGraphCapture
 }
-import cn.xuyinyin.magic.cdc.worker.api.{CdcMetricsRegistry, CdcTaskRoutes}
+import cn.xuyinyin.magic.cdc.capture.api.CdcTaskRoutes
+import cn.xuyinyin.magic.cdc.control.{CdcLegacySchemaReclaimer, CdcMetricsRegistry}
 import cn.xuyinyin.magic.cdc.worker.bootstrap.mysql.{BootstrapRowCodec, BootstrapSnapshot}
-import cn.xuyinyin.magic.cdc.worker.kernel.CdcLegacySchemaReclaimer
 
 import org.apache.pekko.http.scaladsl.model.StatusCodes
 import org.apache.pekko.http.scaladsl.testkit.ScalatestRouteTest

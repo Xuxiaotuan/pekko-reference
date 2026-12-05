@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Pekko CDC — Distributed Runtime UI</title>
+  <title>Apache Pekko CDC — Master Runtime UI</title>
   <style>
     :root {
       --bg-app: #0f1419;
@@ -25,6 +25,7 @@
       --red-bg: rgba(239, 68, 68, 0.15);
       --blue: #3b82f6;
       --blue-bg: rgba(59, 130, 246, 0.15);
+      --purple-bg: rgba(168, 85, 247, 0.16);
       --slate-bg: rgba(148, 163, 184, 0.14);
       --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
       --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
@@ -40,7 +41,6 @@
       min-height: 100vh;
     }
 
-    /* Top Navigation Bar (Flink/Spark Web UI header style) */
     .topbar {
       display: flex;
       align-items: center;
@@ -103,9 +103,8 @@
       font-size: 11px;
     }
 
-    /* Layout Container */
     .container {
-      max-width: 1560px;
+      max-width: 1580px;
       margin: 0 auto;
       padding: 16px 20px 36px;
       display: flex;
@@ -113,7 +112,6 @@
       gap: 14px;
     }
 
-    /* Buttons & Inputs */
     button, select, input {
       font-family: inherit;
       font-size: 12px;
@@ -160,7 +158,6 @@
     }
     select:focus, input[type="text"]:focus { border-color: var(--accent); }
 
-    /* KPI Strip */
     .kpi-grid {
       display: grid;
       grid-template-columns: repeat(6, minmax(0, 1fr));
@@ -193,7 +190,6 @@
       margin-top: 3px;
     }
 
-    /* Two-column Topology + Live Sparkline Row */
     .mid-grid {
       display: grid;
       grid-template-columns: 1.55fr 1fr;
@@ -223,7 +219,6 @@
     }
     .panel-body { padding: 12px 14px; }
 
-    /* D -> L -> J -> T Pipeline Topology */
     .pipeline {
       display: grid;
       grid-template-columns: 1fr auto 1fr auto 1fr auto 1fr;
@@ -256,7 +251,6 @@
       font-weight: 700;
     }
 
-    /* Capture Domain Mini Table */
     .captures-strip {
       margin-top: 10px;
       padding-top: 10px;
@@ -277,7 +271,6 @@
       font-size: 11px;
     }
 
-    /* Badges */
     .badge {
       display: inline-flex;
       align-items: center;
@@ -289,11 +282,28 @@
     }
     .badge-green { background: var(--green-bg); color: #4ade80; }
     .badge-blue { background: var(--blue-bg); color: #60a5fa; }
+    .badge-purple { background: var(--purple-bg); color: #c084fc; }
     .badge-amber { background: var(--amber-bg); color: #fbbf24; }
     .badge-red { background: var(--red-bg); color: #f87171; }
     .badge-slate { background: var(--slate-bg); color: #cbd5e1; }
 
-    /* Filter Tabs & Search Toolbar */
+    .heap-bar {
+      width: 84px;
+      height: 6px;
+      background: #0c1117;
+      border: 1px solid var(--border);
+      border-radius: 3px;
+      overflow: hidden;
+      display: inline-block;
+      vertical-align: middle;
+      margin-right: 6px;
+    }
+    .heap-bar > span {
+      display: block;
+      height: 100%;
+      background: var(--accent);
+    }
+
     .toolbar {
       display: flex;
       flex-wrap: wrap;
@@ -325,7 +335,6 @@
       font-weight: 600;
     }
 
-    /* Tasks Data Table */
     .table-wrap { overflow-x: auto; }
     table {
       width: 100%;
@@ -366,7 +375,6 @@
       white-space: nowrap;
     }
 
-    /* Modal / Drawer */
     .modal-backdrop {
       position: fixed;
       inset: 0;
@@ -436,7 +444,7 @@
   <header class="topbar">
     <div class="brand">
       <span class="brand-mark">CDC</span>
-      <span>Apache Pekko CDC Runtime</span>
+      <span>Apache Pekko CDC &mdash; Master Runtime UI</span>
       <span class="brand-sub" id="ownerBadge">CONNECTING</span>
     </div>
     <div class="topbar-controls">
@@ -453,7 +461,7 @@
   </header>
 
   <main class="container">
-    <!-- 1. KPI Summary Strip -->
+    <!-- 1. Cluster-Aggregated KPI Summary Strip -->
     <section class="kpi-grid">
       <div class="kpi-card">
         <div class="kpi-label">Subscribed Tables</div>
@@ -461,24 +469,24 @@
         <div class="kpi-sub" id="kpiStreamingSub">0 STREAMING</div>
       </div>
       <div class="kpi-card">
-        <div class="kpi-label">Hot JVM TableActors</div>
+        <div class="kpi-label">Worker TaskManagers</div>
         <div class="kpi-val" id="kpiActiveActors">0</div>
-        <div class="kpi-sub" id="kpiPassivatedSub">0 cold passivated</div>
+        <div class="kpi-sub" id="kpiPassivatedSub">0 workers &middot; 0 passivated</div>
       </div>
       <div class="kpi-card">
-        <div class="kpi-label">Live Apply Rate</div>
+        <div class="kpi-label">Cluster Apply Rate</div>
         <div class="kpi-val" id="kpiApplyRate">0 /s</div>
         <div class="kpi-sub" id="kpiTotalRows">0 groups total</div>
       </div>
       <div class="kpi-card">
-        <div class="kpi-label">Artery Direct Push</div>
+        <div class="kpi-label">Cluster Artery Push</div>
         <div class="kpi-val" id="kpiPushRatio">0.0%</div>
         <div class="kpi-sub" id="kpiPushCounts">0 push / 0 poll</div>
       </div>
       <div class="kpi-card">
-        <div class="kpi-label">O(1) Dropped L Partitions</div>
+        <div class="kpi-label">Shared Log L &amp; GC</div>
         <div class="kpi-val" id="kpiDroppedParts">0</div>
-        <div class="kpi-sub" id="kpiCoalesced">0 J writes coalesced</div>
+        <div class="kpi-sub" id="kpiCoalesced">0 B used &middot; 0 J saved</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-label">Paused / Retrying</div>
@@ -487,18 +495,18 @@
       </div>
     </section>
 
-    <!-- 2. Pipeline State Domains (D/L/J/T) + Throughput Trend -->
+    <!-- 2. Pipeline State Domains (D/L/J/T) + Cluster Throughput Trend -->
     <section class="mid-grid">
       <div class="panel">
         <div class="panel-header">
-          <span class="panel-title">Four-Domain Execution Pipeline (D &rarr; L &rarr; J &rarr; T)</span>
+          <span class="panel-title">Four-Domain Execution Pipeline (Master D/L &rarr; Sharded Worker J/T)</span>
           <a href="/metrics" target="_blank" class="meta-text" style="color:var(--accent);text-decoration:none;">Prometheus /metrics &nearr;</a>
         </div>
         <div class="panel-body">
           <div class="pipeline">
             <div class="stage-box">
               <div>
-                <div class="stage-tag">DOMAIN D</div>
+                <div class="stage-tag">DOMAIN D (MASTER)</div>
                 <div class="stage-name">Binlog Capture</div>
               </div>
               <div class="stage-metric" id="domD">1 conn / upstream</div>
@@ -506,7 +514,7 @@
             <div class="stage-arrow">&rarr;</div>
             <div class="stage-box">
               <div>
-                <div class="stage-tag">DOMAIN L</div>
+                <div class="stage-tag">DOMAIN L (MASTER)</div>
                 <div class="stage-name">Range-Partitioned Log</div>
               </div>
               <div class="stage-metric" id="domL">Z1 + Artery Push</div>
@@ -514,7 +522,7 @@
             <div class="stage-arrow">&rarr;</div>
             <div class="stage-box">
               <div>
-                <div class="stage-tag">DOMAIN J</div>
+                <div class="stage-tag">DOMAIN J (WORKER)</div>
                 <div class="stage-name">Sharded TableActor</div>
               </div>
               <div class="stage-metric" id="domJ">EventSourced + Passivate</div>
@@ -522,7 +530,7 @@
             <div class="stage-arrow">&rarr;</div>
             <div class="stage-box">
               <div>
-                <div class="stage-tag">DOMAIN T</div>
+                <div class="stage-tag">DOMAIN T (WORKER)</div>
                 <div class="stage-name">Atomic Sink + Ledger</div>
               </div>
               <div class="stage-metric" id="domT">MySQL / PostgreSQL SPI</div>
@@ -536,7 +544,7 @@
 
       <div class="panel">
         <div class="panel-header">
-          <span class="panel-title">Real-Time Throughput Sparkline (Groups / sec)</span>
+          <span class="panel-title">Cluster Throughput Sparkline (Groups / sec)</span>
           <span class="meta-text" id="sparkPeak">Peak: 0 /s</span>
         </div>
         <div class="panel-body">
@@ -551,7 +559,35 @@
       </div>
     </section>
 
-    <!-- 3. Sharded Table Tasks Explorer (Flink Jobs-style) -->
+    <!-- 3. Cluster Nodes: Capture Masters & Worker TaskManagers (Flink TaskManagers / Spark Executors style) -->
+    <section class="panel">
+      <div class="panel-header">
+        <span class="panel-title">Cluster Nodes &mdash; Capture Masters &amp; Worker TaskManagers</span>
+        <span class="meta-text" id="clusterResourceMeta">0 Masters &middot; 0 Workers &middot; 0 Cores</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Node ID</th>
+              <th>Role</th>
+              <th>Endpoint Address</th>
+              <th>CPU Cores</th>
+              <th>JVM Heap</th>
+              <th>Hot Entities</th>
+              <th>Applied Groups</th>
+              <th>Push / Poll Batches</th>
+              <th>Last Heartbeat</th>
+            </tr>
+          </thead>
+          <tbody id="nodesBody">
+            <tr><td colspan="9" class="muted" style="text-align:center;padding:16px;">Waiting for node heartbeats...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- 4. Sharded Table Tasks Explorer (Flink Jobs-style) -->
     <section class="panel">
       <div class="toolbar">
         <div class="phase-tabs" id="phaseTabs">
@@ -666,6 +702,14 @@
     const rateHistory = new Array(32).fill(0);
     let peakRate = 0;
 
+    function formatBytes(bytes) {
+      const b = Number(bytes || 0);
+      if (b < 1024) return `${b} B`;
+      if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
+      if (b < 1024 * 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(1)} MB`;
+      return `${(b / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+    }
+
     function showToast(msg) {
       const el = document.getElementById('toast');
       el.textContent = msg;
@@ -704,38 +748,45 @@
 
     async function refreshAll() {
       try {
-        const [statusResp, metricsResp, capResp, tasks] = await Promise.all([
+        const [statusResp, clusterResp, metricsResp, capResp, tasks] = await Promise.all([
           fetch('/api/v1/cdc-status'),
+          fetch('/api/v1/cdc-cluster'),
           fetch('/api/v1/cdc-metrics'),
           fetch('/api/v1/cdc-captures'),
           fetchAllTasksPaginated()
         ]);
 
         const st = statusResp.ok ? await statusResp.json() : {};
+        const cl = clusterResp.ok ? await clusterResp.json() : {};
         const mt = metricsResp.ok ? await metricsResp.json() : {};
         const cp = capResp.ok ? await capResp.json() : { items: [] };
         allTasks = tasks;
 
+        const hasClusterNodes = Array.isArray(cl.nodes) && cl.nodes.length > 0;
+        const src = hasClusterNodes ? cl : mt;
+        const masterCount = cl.captureMastersActive != null ? cl.captureMastersActive : 1;
+        const workerCount = cl.workerNodesActive != null ? cl.workerNodesActive : 0;
+        const totalCores = cl.totalCpuCores || 0;
+
         document.getElementById('liveDot').className = 'status-dot';
-        document.getElementById('ownerBadge').textContent = `${st.ownerState || 'UNKNOWN'} (${st.activeSteps || 0}/${st.maxActiveSteps || 0} slots)`;
+        document.getElementById('ownerBadge').textContent =
+          `MASTER ${st.ownerState || 'ACTIVE'} · ${masterCount}M / ${workerCount}W`;
         document.getElementById('lastUpdated').textContent = 'Updated ' + new Date().toLocaleTimeString();
 
-        // Phase counts
         const counts = {};
         allTasks.forEach(t => { counts[t.phase] = (counts[t.phase] || 0) + 1; });
         const streamingCount = counts['STREAMING'] || 0;
         const pausedCount = counts['PAUSED'] || 0;
-        const activeActors = mt.workerActiveEntities != null ? mt.workerActiveEntities : (st.activeSteps || 0);
+        const activeActors = src.workerActiveEntities != null ? src.workerActiveEntities : (st.activeSteps || 0);
         const coldPassivated = Math.max(0, streamingCount - activeActors);
 
         document.getElementById('kpiTotalTables').textContent = allTasks.length;
         document.getElementById('kpiStreamingSub').textContent = `${streamingCount} STREAMING`;
-        document.getElementById('kpiActiveActors').textContent = activeActors;
-        document.getElementById('kpiPassivatedSub').textContent = `${coldPassivated} cold passivated`;
+        document.getElementById('kpiActiveActors').textContent = `${activeActors} hot`;
+        document.getElementById('kpiPassivatedSub').textContent = `${workerCount} workers · ${coldPassivated} passivated`;
 
-        // Live rate delta
         const now = Date.now();
-        const rowsTotal = mt.rowsAppliedTotal || 0;
+        const rowsTotal = src.rowsAppliedTotal || 0;
         let rate = 0;
         if (lastRowsTotal !== null && lastSampleTime !== null && now > lastSampleTime) {
           rate = Math.max(0, Math.round(((rowsTotal - lastRowsTotal) * 1000) / (now - lastSampleTime)));
@@ -749,30 +800,32 @@
         document.getElementById('kpiApplyRate').textContent = `${rate} /s`;
         document.getElementById('kpiTotalRows').textContent = `${rowsTotal.toLocaleString()} groups total`;
 
-        const pushBatches = mt.directPushBatchesTotal || 0;
-        const pollBatches = mt.logPollBatchesTotal || 0;
-        const ratioPct = ((mt.directPushHitRatio || 0) * 100).toFixed(1);
+        const pushBatches = src.directPushBatchesTotal || 0;
+        const pollBatches = src.logPollBatchesTotal || 0;
+        const ratioPct = ((src.directPushHitRatio || 0) * 100).toFixed(1);
         document.getElementById('kpiPushRatio').textContent = `${ratioPct}%`;
         document.getElementById('kpiPushCounts').textContent = `${pushBatches} push / ${pollBatches} poll`;
 
-        document.getElementById('kpiDroppedParts').textContent = mt.partitionsDroppedTotal || 0;
-        document.getElementById('kpiCoalesced').textContent = `${(mt.journalWritesCoalesced || 0).toLocaleString()} J writes saved`;
+        const ledgers = Array.isArray(cl.captureLedgers) ? cl.captureLedgers : [];
+        const totalLogUsed = ledgers.reduce((acc, l) => acc + (l.usedBytes || 0), 0);
+        document.getElementById('kpiDroppedParts').textContent = `${src.partitionsDroppedTotal || 0} drops`;
+        document.getElementById('kpiCoalesced').textContent =
+          `${formatBytes(totalLogUsed)} L · ${(src.journalWritesCoalesced || 0).toLocaleString()} J saved`;
         document.getElementById('kpiPaused').textContent = pausedCount;
-        document.getElementById('kpiRetries').textContent = `${mt.transientRetriesTotal || 0} transient retries`;
+        document.getElementById('kpiRetries').textContent = `${src.transientRetriesTotal || 0} transient retries`;
 
-        // Pipeline domain labels
-        document.getElementById('domD').textContent = `${(cp.items || []).length} capture domain(s)`;
-        document.getElementById('domL').textContent = `${mt.partitionsDroppedTotal || 0} dropped / ${ratioPct}% push`;
-        document.getElementById('domJ').textContent = `${activeActors} hot / ${coldPassivated} passivated`;
-        document.getElementById('domT').textContent = `${(mt.sinkCommitCount || 0).toLocaleString()} commits`;
+        document.getElementById('domD').textContent = `${(cp.items || []).length} domain(s) · ${masterCount} Master(s)`;
+        document.getElementById('domL').textContent = `${formatBytes(totalLogUsed)} used · ${ratioPct}% push`;
+        document.getElementById('domJ').textContent = `${workerCount} Worker(s) · ${activeActors} hot`;
+        document.getElementById('domT').textContent = `${(src.sinkCommitCount || 0).toLocaleString()} commits`;
 
-        // Sparkline SVG
         renderSparkline();
         document.getElementById('sparkPeak').textContent = `Peak: ${peakRate} /s`;
-        document.getElementById('sparkSnap').textContent = `Snapshot Rows: ${(mt.snapshotRowsTotal || 0).toLocaleString()}`;
-        document.getElementById('sparkDdl').textContent = `Online DDL Evolutions: ${mt.onlineDdlEvolutionsTotal || 0}`;
+        document.getElementById('sparkSnap').textContent = `Snapshot Rows: ${(src.snapshotRowsTotal || 0).toLocaleString()}`;
+        document.getElementById('sparkDdl').textContent = `Online DDL Evolutions: ${src.onlineDdlEvolutionsTotal || 0}`;
 
-        // Captures strip
+        const ledgerByCap = {};
+        ledgers.forEach(l => { ledgerByCap[l.captureId] = l; });
         const strip = document.getElementById('capturesStrip');
         const caps = cp.items || [];
         if (caps.length === 0) {
@@ -780,16 +833,19 @@
         } else {
           strip.innerHTML = caps.map(c => {
             const ok = c.readiness === 'ADMISSION_READY' || c.runtimeHealth === 'HEALTHY';
+            const lg = ledgerByCap[c.captureId];
+            const seqInfo = lg ? `seq=${lg.nextSeq} · L=${formatBytes(lg.usedBytes)}/${formatBytes(lg.maxBytes)}` : '';
             return `<div class="capture-chip">
               <strong>${escapeHtml(c.captureId)}</strong>
               <span class="muted">db=${escapeHtml(c.database)}</span>
               <span class="badge ${ok ? 'badge-green' : 'badge-amber'}">${escapeHtml(c.readiness)}</span>
-              <span class="muted">${escapeHtml(c.runtimeHealth)}</span>
+              ${seqInfo ? `<span class="muted">${escapeHtml(seqInfo)}</span>` : ''}
             </div>`;
           }).join('');
         }
 
-        // Update phase filter tabs
+        renderNodes(cl);
+
         document.querySelectorAll('#phaseTabs .tab').forEach(btn => {
           const ph = btn.getAttribute('data-phase');
           const n = ph === 'ALL' ? allTasks.length : (counts[ph] || 0);
@@ -802,6 +858,43 @@
         document.getElementById('liveDot').className = 'status-dot err';
         document.getElementById('lastUpdated').textContent = 'Connection lost';
       }
+    }
+
+    function renderNodes(cl) {
+      const nodes = Array.isArray(cl.nodes) ? cl.nodes : [];
+      const meta = document.getElementById('clusterResourceMeta');
+      meta.textContent =
+        `${cl.captureMastersActive || 0} Capture Master(s) · ${cl.workerNodesActive || 0} Worker TaskManager(s) · ${cl.totalCpuCores || 0} CPU Cores · Heap ${formatBytes(cl.totalHeapUsedBytes)} / ${formatBytes(cl.totalHeapMaxBytes)}`;
+
+      const tbody = document.getElementById('nodesBody');
+      if (nodes.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="9" class="muted" style="text-align:center;padding:16px;">Standalone / single-JVM mode (no remote cluster heartbeats yet)</td></tr>';
+        return;
+      }
+
+      const now = Date.now();
+      tbody.innerHTML = nodes.map(n => {
+        const isMaster = n.role === 'capture';
+        const roleBadge = isMaster
+          ? '<span class="badge badge-purple">CAPTURE MASTER</span>'
+          : '<span class="badge badge-blue">WORKER TASKMANAGER</span>';
+        const pct = n.heapMaxBytes > 0 ? Math.min(100, Math.round((n.heapUsedBytes * 100) / n.heapMaxBytes)) : 0;
+        const ageSec = Math.max(0, Math.round((now - (n.updatedAt || now)) / 1000));
+        return `<tr>
+          <td class="mono"><strong>${escapeHtml(n.nodeId)}</strong></td>
+          <td>${roleBadge}</td>
+          <td class="mono muted">${escapeHtml(n.address)}</td>
+          <td class="mono">${n.cpuCores}</td>
+          <td class="mono">
+            <span class="heap-bar"><span style="width:${pct}%"></span></span>
+            ${formatBytes(n.heapUsedBytes)} / ${formatBytes(n.heapMaxBytes)} (${pct}%)
+          </td>
+          <td class="mono">${n.activeEntities}</td>
+          <td class="mono">${(n.rowsAppliedTotal || 0).toLocaleString()}</td>
+          <td class="mono muted">${n.directPushBatchesTotal || 0} / ${n.logPollBatchesTotal || 0}</td>
+          <td class="mono muted">${ageSec}s ago</td>
+        </tr>`;
+      }).join('');
     }
 
     function renderSparkline() {

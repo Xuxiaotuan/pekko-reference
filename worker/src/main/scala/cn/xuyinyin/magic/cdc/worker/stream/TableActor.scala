@@ -24,7 +24,15 @@ object TableActor {
 
   type Command             = TablePushProtocol.Command
   type PushCompressedBatch = TablePushProtocol.PushCompressedBatch
+  type WakeStart           = TablePushProtocol.WakeStart
+  type RemotePause         = TablePushProtocol.RemotePause
+  type RemoteResume        = TablePushProtocol.RemoteResume
+  type RemoteStop          = TablePushProtocol.RemoteStop
   val PushCompressedBatch = TablePushProtocol.PushCompressedBatch
+  val WakeStart           = TablePushProtocol.WakeStart
+  val RemotePause         = TablePushProtocol.RemotePause
+  val RemoteResume        = TablePushProtocol.RemoteResume
+  val RemoteStop          = TablePushProtocol.RemoteStop
 
   final case class Start(replyTo: ActorRef[Reply])                                                extends Command
   final case class StartRecovered(replyTo: ActorRef[Reply])                                       extends Command
@@ -219,6 +227,22 @@ object TableActor {
           replyTo ! Stopped
           Behaviors.same
 
+        case WakeStart(_) =>
+          context.self ! Start(context.system.ignoreRef[Reply])
+          Behaviors.same
+
+        case RemotePause(reason) =>
+          context.self ! Pause(reason, context.system.ignoreRef[Reply])
+          Behaviors.same
+
+        case RemoteResume(_) =>
+          context.self ! Resume(context.system.ignoreRef[Reply])
+          Behaviors.same
+
+        case RemoteStop(_) =>
+          context.self ! Stop(context.system.ignoreRef[Reply])
+          Behaviors.same
+
         case Status(replyTo) =>
           replyTo ! Running(false)
           Behaviors.same
@@ -359,6 +383,14 @@ object TableActor {
           context.pipeToSelf(materialized.stop())(_ => StopCompleted(Some(replyTo), terminate = false))
           stopping()
 
+        case RemotePause(reason) =>
+          context.self ! Pause(reason, context.system.ignoreRef[Reply])
+          Behaviors.same
+
+        case RemoteStop(_) =>
+          context.self ! Stop(context.system.ignoreRef[Reply])
+          Behaviors.same
+
         case Passivate =>
           cancelIdlePassivation()
           context.pipeToSelf(materialized.stop())(_ => StopCompleted(None, terminate = true))
@@ -426,6 +458,18 @@ object TableActor {
         replyTo ! PausedReply(reason)
         paused(reason)
 
+      case RemotePause(reason) =>
+        context.self ! Pause(reason, context.system.ignoreRef[Reply])
+        Behaviors.same
+
+      case RemoteResume(_) =>
+        context.self ! Resume(context.system.ignoreRef[Reply])
+        Behaviors.same
+
+      case RemoteStop(_) =>
+        context.self ! Stop(context.system.ignoreRef[Reply])
+        Behaviors.same
+
       case Status(replyTo)   => replyTo ! Running(false); Behaviors.same
       case GetPhase(replyTo) => replyTo ! PhaseReply(TablePhase.Initializing, Some(lastReason)); Behaviors.same
       case Passivate         => timers.cancel(AutoRetryTimerKey); Behaviors.stopped
@@ -459,6 +503,9 @@ object TableActor {
       case Start(replyTo)          => replyTo ! Failed(s"table graph is paused: $reason"); Behaviors.same
       case StartRecovered(replyTo) => replyTo ! Failed(s"table graph is paused: $reason"); Behaviors.same
       case Stop(replyTo)           => replyTo ! Stopped; idle()
+      case RemotePause(newReason)  => paused(newReason, wasStreaming = wasStreaming)
+      case RemoteResume(_)         => context.self ! Resume(context.system.ignoreRef[Reply]); Behaviors.same
+      case RemoteStop(_)           => idle()
       case Status(replyTo)         => replyTo ! Running(false); Behaviors.same
       case GetPhase(replyTo)       => replyTo ! PhaseReply(TablePhase.Paused, Some(reason)); Behaviors.same
       case Passivate               => Behaviors.stopped

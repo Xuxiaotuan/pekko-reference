@@ -14,7 +14,11 @@ object TablePushProtocol {
 
   trait Command extends CborSerializable
 
-  final case class PushCompressedBatch(batch: CompressedPushBatch) extends Command
+  final case class PushCompressedBatch(batch: CompressedPushBatch)           extends Command
+  final case class WakeStart(tsMillis: Long = System.currentTimeMillis())    extends Command
+  final case class RemotePause(reason: String)                               extends Command
+  final case class RemoteResume(tsMillis: Long = System.currentTimeMillis()) extends Command
+  final case class RemoteStop(tsMillis: Long = System.currentTimeMillis())   extends Command
 
   val TypeKey: EntityTypeKey[Command] = EntityTypeKey[Command]("pekko-cdc-table")
 }

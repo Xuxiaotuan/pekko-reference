@@ -156,7 +156,7 @@ lazy val cdcCommon = Project(id = "pekko-cdc-common", base = file("common"))
   )
 
 // ===========================================================================
-// 4. Module 2: `capture` — Shared MySQL Binlog Reader & Sharded HA (`D` & `L`)
+// 4. Module 2: `capture` — Master Coordinator, Control Plane UI & Shared Binlog (`D` & `L`)
 // ===========================================================================
 
 lazy val cdcCapture = Project(id = "pekko-cdc-capture", base = file("capture"))
@@ -164,17 +164,20 @@ lazy val cdcCapture = Project(id = "pekko-cdc-capture", base = file("capture"))
   .dependsOn(cdcCommon % "compile->compile;test->test")
   .settings(
     commonSettings,
-    cdcDockerAppSettings("pekko-cdc-capture", "cn.xuyinyin.magic.cdc.capture.CaptureMain", Seq(2551, 8558, 9090)),
+    cdcDockerAppSettings("pekko-cdc-capture", "cn.xuyinyin.magic.cdc.capture.CaptureMain", Seq(8080, 2551, 8558)),
     libraryDependencies ++= pekkoManagementDeps ++ Seq(
-      "io.debezium" % "debezium-api"             % debeziumVersion,
-      "io.debezium" % "debezium-embedded"        % debeziumVersion,
-      "io.debezium" % "debezium-connector-mysql" % debeziumVersion,
-      "io.debezium" % "debezium-storage-jdbc"    % debeziumVersion
+      "org.apache.pekko" %% "pekko-http"               % pekkoHttpVersion,
+      "org.apache.pekko" %% "pekko-http-spray-json"    % pekkoHttpVersion,
+      "io.debezium"       % "debezium-api"             % debeziumVersion,
+      "io.debezium"       % "debezium-embedded"        % debeziumVersion,
+      "io.debezium"       % "debezium-connector-mysql" % debeziumVersion,
+      "io.debezium"       % "debezium-storage-jdbc"    % debeziumVersion,
+      "org.apache.pekko" %% "pekko-http-testkit"       % pekkoHttpVersion % Test
     )
   )
 
 // ===========================================================================
-// 5. Module 3: `worker` — Lockless Snapshot, Sharded Table Graph, Sink & API (`J` & `T`)
+// 5. Module 3: `worker` — Headless Elastic TaskManager, Sharded Graph & Sink (`J` & `T`)
 // ===========================================================================
 
 lazy val cdcWorker = Project(id = "pekko-cdc-worker", base = file("worker"))
@@ -185,12 +188,9 @@ lazy val cdcWorker = Project(id = "pekko-cdc-worker", base = file("worker"))
   )
   .settings(
     commonSettings,
-    cdcDockerAppSettings("pekko-cdc-worker", "cn.xuyinyin.magic.cdc.worker.WorkerMain", Seq(8080, 2551, 8558)),
+    cdcDockerAppSettings("pekko-cdc-worker", "cn.xuyinyin.magic.cdc.worker.WorkerMain", Seq(2551, 8558, 9090)),
     libraryDependencies ++= pekkoManagementDeps ++ Seq(
-      "org.apache.pekko" %% "pekko-http"            % pekkoHttpVersion,
-      "org.apache.pekko" %% "pekko-http-spray-json" % pekkoHttpVersion,
-      "org.postgresql"    % "postgresql"            % postgresJdbcVersion,
-      "org.apache.pekko" %% "pekko-http-testkit"    % pekkoHttpVersion % Test
+      "org.postgresql" % "postgresql" % postgresJdbcVersion
     )
   )
 
