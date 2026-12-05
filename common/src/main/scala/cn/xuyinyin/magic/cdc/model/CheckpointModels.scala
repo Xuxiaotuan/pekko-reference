@@ -1,7 +1,5 @@
 package cn.xuyinyin.magic.cdc.model
 
-import cn.xuyinyin.magic.cdc.model.CborSerializable
-
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 

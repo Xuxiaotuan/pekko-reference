@@ -1,0 +1,535 @@
+package cn.xuyinyin.magic.cdc.sharedlog.store
+
+import cn.xuyinyin.magic.cdc.jdbc.FencedJdbc
+import cn.xuyinyin.magic.cdc.model.MySQLCdcGroup
+import cn.xuyinyin.magic.cdc.sharedlog.ack.CaptureWake
+import cn.xuyinyin.magic.cdc.model.JsonFields._
+
+import spray.json._
+
+import java.sql.Connection
+
+/**
+ * Manages capture subscription lifecycles (`B_PENDING` -> `CAPTURE_READY` -> `CAPTURE_STOPPED` / `CANCELED`),
+ * source barrier bindings (`B` / `K`), per-table backlog quota inspection, and bootstrap `CaptureFence` rows.
+ */
+final private[cdc] class CaptureSubscriptionStore(
+    captureId: String,
+    lineage: String,
+    jdbc: FencedJdbc,
+    readFrame: (Connection, Long) => Map[String, String],
+    appendRaw: (Connection, String, String, String, String, String, String, Option[CapturePoint], String) => Long,
+    protectGcAdmission: (Connection, String, String) => Unit,
+    verifyChain: (Connection, Long) => Unit,
+    ackAncestor: (Connection, Long, Long) => Boolean) {
+
+  private val ValidStatuses = Set("B_PENDING", "CAPTURE_READY", "CAPTURE_STOPPED", "CANCELED")
+
+  def markerId(id: String, stop: Boolean): String =
+    MySQLCdcGroup.hash(s"$captureId|${if (stop) "K" else "B"}|$id")
+
+  def fenceOperation(id: String): String =
+    MySQLCdcGroup.hash(s"$captureId|bootstrap|$id")
+
+  private def decode(r: Map[String, String]): CaptureSubscription =
+    CaptureSubscription(
+      r("request_id"),
+      r("table_name"),
+      r("generation"),
+      r("status"),
+      r("schema_id"),
+      Option(r("b_point")).map(CapturePoint.parse),
+      Option(r("k_point")).map(CapturePoint.parse),
+      Option(r("b_seq")).map(_.toLong))
+
+  def checked(conn: Connection, r: Map[String, String]): CaptureSubscription = {
+    val s = decode(r)
+    require(ValidStatuses.contains(s.status), "invalid capture subscription status")
+
+    def verifyBarrier(stop: Boolean, point: CapturePoint): Unit = {
+      val key = MySQLCdcGroup.hash((if (stop) "K:" else "B:") + s.requestId)
+      val record = jdbc
+        .query(conn, "SELECT seq FROM pekko_capture_log WHERE capture_id = ? AND source_key = ?", captureId, key)
+        .headOption
+        .getOrElse(throw new IllegalArgumentException("subscription barrier missing"))
+      val seq = record("seq").toLong
+      val f   = readFrame(conn, seq)
+      val expected = MySQLCdcGroup.canonical(
+        JsObject(
+          "requestId"  -> JsString(s.requestId),
+          "generation" -> JsString(s.generation),
+          "point"      -> point.json.parseJson,
+          "stop"       -> JsBoolean(stop)))
+      val valid =
+        f("kind") == "BARRIER" &&
+          f("table_name") == s.table &&
+          f("subscription_id") == s.requestId &&
+          (stop || f("schema_id") == s.schemaId) &&
+          f("payload") == expected &&
+          f("point_json") == point.json
+      require(valid, "subscription barrier binding conflict")
+      if (!stop) require(s.bSequence.contains(seq), "subscription B sequence conflict")
+    }
+
+    s.b.foreach(verifyBarrier(stop = false, _))
+    s.k.foreach(verifyBarrier(stop = true, _))
+    require(s.b.isDefined == s.bSequence.isDefined, "incomplete subscription B")
+    val stateMatchesBarriers =
+      if (s.status == "CAPTURE_READY") s.b.nonEmpty && s.k.isEmpty
+      else if (s.status == "CAPTURE_STOPPED") s.b.nonEmpty && s.k.nonEmpty
+      else s.b.isEmpty && s.k.isEmpty
+    require(stateMatchesBarriers, "subscription state conflicts with barriers")
+    if (s.status == "CAPTURE_STOPPED") require(s.k.get.after(s.b.get), "subscription K precedes B")
+    s
+  }
+
+  def find(conn: Connection, id: String): Option[CaptureSubscription] =
+    jdbc
+      .query(conn, "SELECT * FROM pekko_capture_subscriptions WHERE capture_id = ? AND request_id = ?", captureId, id)
+      .headOption
+      .map(checked(conn, _))
+
+  def activeSubscription(conn: Connection, table: String): Option[CaptureSubscription] = {
+    val sql =
+      """SELECT * FROM pekko_capture_subscriptions
+        |WHERE capture_id = ? AND table_name = ? AND status IN ('B_PENDING', 'CAPTURE_READY')
+        |ORDER BY request_id LIMIT 1""".stripMargin
+    jdbc.query(conn, sql, captureId, table).headOption.map(checked(conn, _))
+  }
+
+  def hasActive(conn: Connection, table: String): Boolean = {
+    val sql =
+      """SELECT request_id FROM pekko_capture_subscriptions
+        |WHERE capture_id = ? AND table_name = ? AND status IN ('B_PENDING', 'CAPTURE_READY')
+        |LIMIT 1""".stripMargin
+    jdbc.query(conn, sql, captureId, table).nonEmpty
+  }
+
+  def pendingBIdsAtMostTwo(conn: Connection): Vector[String] = {
+    val h =
+      jdbc.query(conn, "SELECT lineage FROM pekko_capture_readers WHERE capture_id = ? FOR UPDATE", captureId).head
+    require(h("lineage") == lineage, "capture source lineage conflict")
+    val unfinishedFence =
+      jdbc.query(conn, "SELECT 1 FROM pekko_capture_fences WHERE capture_id = ? AND seq IS NULL LIMIT 1", captureId)
+    require(unfinishedFence.isEmpty, "unfinished capture fence prevents startup")
+    val sql =
+      "SELECT request_id FROM pekko_capture_subscriptions WHERE capture_id = ? AND status = 'B_PENDING' ORDER BY request_id LIMIT 2"
+    jdbc.query(conn, sql, captureId).map(_("request_id"))
+  }
+
+  def cancelPending(conn: Connection, id: String): Unit = {
+    val s = find(conn, id).getOrElse(throw new IllegalArgumentException("unknown subscription"))
+    require(s.status == "B_PENDING" || s.status == "CANCELED", "capture already effective; K required")
+    appendRaw(conn, "cancel:" + id, "CANCEL", s.table, id, s.schemaId, id, None, "")
+    jdbc.update(
+      conn,
+      "UPDATE pekko_capture_subscriptions SET status = 'CANCELED' WHERE capture_id = ? AND request_id = ?",
+      captureId,
+      id)
+  }
+
+  def wakeOwner(conn: Connection, operation: String, table: String, generation: String): Option[String] = {
+    val named = CaptureWake.decode(operation, table, generation)
+    val legacy =
+      if (table == "pekko_capture_control" && generation.matches("[A-Za-z0-9-]{1,128}")) {
+        val captures =
+          jdbc.query(conn, "SELECT capture_id FROM pekko_capture_readers WHERE lineage = ? LIMIT 33", lineage)
+        require(captures.size <= 32, "wake capture inventory exceeds bound")
+        captures
+          .find(r => operation == MySQLCdcGroup.hash(s"${r("capture_id")}|wake|$generation"))
+          .map(r => r("capture_id") -> generation)
+      } else None
+
+    named
+      .orElse(legacy)
+      .filter { case (cap, _) =>
+        jdbc
+          .query(conn, "SELECT 1 FROM pekko_capture_readers WHERE capture_id = ? AND lineage = ? LIMIT 1", cap, lineage)
+          .nonEmpty
+      }
+      .map(_._2)
+  }
+
+  def markerIntent(
+      conn: Connection,
+      operationId: String,
+      table: String,
+      generation: String,
+      stop: Boolean): Option[CaptureSubscription] =
+    jdbc
+      .query(
+        conn,
+        "SELECT * FROM pekko_capture_subscriptions WHERE capture_id = ? AND table_name = ? AND generation = ?",
+        captureId,
+        table,
+        generation)
+      .map(checked(conn, _))
+      .find(s => markerId(s.requestId, stop) == operationId)
+
+  def register(
+      conn: Connection,
+      id: String,
+      table: String,
+      generation: String,
+      schemaId: String,
+      anchor: Option[(String, Long)]): CaptureSubscription = {
+    require(
+      id.matches("[A-Za-z0-9_-]{1,128}") &&
+        table.matches("[A-Za-z_][A-Za-z0-9_]{0,127}") &&
+        generation.matches("[A-Za-z0-9_-]{1,128}"))
+    find(conn, id) match {
+      case Some(s) =>
+        require(
+          s.table == table && s.generation == generation && s.schemaId == schemaId,
+          "subscription request conflict")
+        s
+      case None =>
+        val genUsed = jdbc.query(
+          conn,
+          "SELECT request_id FROM pekko_capture_subscriptions WHERE capture_id = ? AND table_name = ? AND generation = ?",
+          captureId,
+          table,
+          generation)
+        require(genUsed.isEmpty, "subscription generation already used")
+
+        val activeExists = jdbc.query(
+          conn,
+          "SELECT request_id FROM pekko_capture_subscriptions WHERE capture_id = ? AND table_name = ? AND status IN ('B_PENDING', 'CAPTURE_READY')",
+          captureId,
+          table)
+        require(activeExists.isEmpty, "table already subscribed")
+
+        val schemaReady = jdbc
+          .query(
+            conn,
+            "SELECT schema_id FROM pekko_capture_schemas WHERE capture_id = ? AND table_name = ?",
+            captureId,
+            table)
+          .headOption
+          .exists(_("schema_id") == schemaId)
+        require(schemaReady, "schema not ready")
+
+        val insertSql =
+          """INSERT INTO pekko_capture_subscriptions(capture_id, request_id, table_name, generation, status, schema_id)
+            |VALUES(?, ?, ?, ?, 'B_PENDING', ?)""".stripMargin
+        jdbc.update(conn, insertSql, captureId, id, table, generation, schemaId)
+        protectGcAdmission(conn, "subscription:" + id, "RECOVERY")
+
+        anchor.foreach { case (offset, sequence) =>
+          val ack = readFrame(conn, sequence)
+          require(ack("kind") == "ACK" && ack("table_name") == MySQLCdcGroup.hash(offset), "anchor ACK changed")
+          verifyChain(conn, sequence)
+          val payload = MySQLCdcGroup.canonical(
+            JsObject(
+              "version"    -> JsNumber(1),
+              "requestId"  -> JsString(id),
+              "generation" -> JsString(generation),
+              "offset"     -> offset.parseJson,
+              "ack"        -> JsNumber(sequence),
+              "digest"     -> JsString(ack("digest"))))
+          appendRaw(conn, "B_INTENT:" + id, "B_INTENT", table, id, schemaId, payload, None, "")
+        }
+        find(conn, id).get
+    }
+  }
+
+  def bind(conn: Connection, id: String, point: CapturePoint, resume: String, stop: Boolean): CaptureSubscription = {
+    val s        = find(conn, id).getOrElse(throw new IllegalArgumentException("unknown marker intent"))
+    val previous = if (stop) s.k else s.b
+    if (s.status == "CANCELED") s
+    else if (previous.nonEmpty) {
+      require(previous.contains(point), "barrier changed")
+      s
+    } else {
+      require(if (stop) s.status == "CAPTURE_READY" else s.status == "B_PENDING", "invalid barrier state")
+      val currentSchemaId = jdbc
+        .query(
+          conn,
+          "SELECT schema_id FROM pekko_capture_schemas WHERE capture_id = ? AND table_name = ?",
+          captureId,
+          s.table)
+        .headOption
+        .map(_("schema_id"))
+        .getOrElse(s.schemaId)
+      if (!stop) require(currentSchemaId == s.schemaId, "barrier schema changed")
+
+      val payload = MySQLCdcGroup.canonical(
+        JsObject(
+          "requestId"  -> JsString(id),
+          "generation" -> JsString(s.generation),
+          "point"      -> point.json.parseJson,
+          "stop"       -> JsBoolean(stop)))
+      val effectiveSchema = if (stop) currentSchemaId else s.schemaId
+      val seq = appendRaw(
+        conn,
+        (if (stop) "K:" else "B:") + id,
+        "BARRIER",
+        s.table,
+        id,
+        effectiveSchema,
+        payload,
+        Some(point),
+        resume)
+      if (stop) {
+        jdbc.update(
+          conn,
+          "UPDATE pekko_capture_subscriptions SET status = 'CAPTURE_STOPPED', k_point = ? WHERE capture_id = ? AND request_id = ?",
+          point.json,
+          captureId,
+          id)
+      } else {
+        jdbc.update(
+          conn,
+          "UPDATE pekko_capture_subscriptions SET status = 'CAPTURE_READY', b_point = ?, b_seq = ? WHERE capture_id = ? AND request_id = ?",
+          point.json,
+          seq,
+          captureId,
+          id)
+      }
+      find(conn, id).get
+    }
+  }
+
+  def routes(conn: Connection, table: String): Vector[CaptureSubscription] = {
+    val subscriptions = jdbc
+      .query(
+        conn,
+        "SELECT * FROM pekko_capture_subscriptions WHERE capture_id = ? AND table_name = ?",
+        captureId,
+        table)
+      .map(checked(conn, _))
+    val bound = jdbc
+      .query(
+        conn,
+        "SELECT DISTINCT subscription_id FROM pekko_capture_log WHERE capture_id = ? AND table_name = ? AND kind = 'BARRIER'",
+        captureId,
+        table)
+      .map(_("subscription_id"))
+      .toSet
+    require(bound.subsetOf(subscriptions.map(_.requestId).toSet), "durable barrier lost its subscription registry")
+    subscriptions
+  }
+
+  def overQuotaSubscriptions(conn: Connection, perTableMaxBytes: Long): Vector[(String, String, Long)] = {
+    val activeSql =
+      """SELECT s.request_id, s.table_name, COALESCE(MIN(con.observed_floor), 0) AS floor_seq
+        |FROM pekko_capture_subscriptions s
+        |LEFT JOIN pekko_capture_consumers_v1 con
+        |  ON con.capture_id = s.capture_id AND con.subscription_id = s.request_id
+        |WHERE s.capture_id = ? AND s.status = 'CAPTURE_READY'
+        |GROUP BY s.request_id, s.table_name""".stripMargin
+    val backlogSql =
+      """SELECT COALESCE(SUM(OCTET_LENGTH(payload) + OCTET_LENGTH(COALESCE(resume_json, '')) + 256), 0) AS bytes
+        |FROM pekko_capture_log
+        |WHERE capture_id = ? AND subscription_id = ? AND kind = 'GROUP' AND seq >= ?""".stripMargin
+
+    jdbc.query(conn, activeSql, captureId).flatMap { r =>
+      val subId    = r("request_id")
+      val tbl      = r("table_name")
+      val floorSeq = r("floor_seq").toLong
+      val backlogBytes = jdbc
+        .query(conn, backlogSql, captureId, subId, floorSeq)
+        .headOption
+        .map(_("bytes").toLong)
+        .getOrElse(0L)
+      if (backlogBytes > perTableMaxBytes) Some((subId, tbl, backlogBytes)) else None
+    }
+  }
+
+  def recoverablePendingAt(conn: Connection, ack: Long, canonicalOffset: String): Vector[String] = {
+    val unfinishedFence =
+      jdbc.query(conn, "SELECT 1 FROM pekko_capture_fences WHERE capture_id = ? AND seq IS NULL LIMIT 1", captureId)
+    if (unfinishedFence.nonEmpty) Vector.empty
+    else {
+      val pending = jdbc
+        .query(
+          conn,
+          "SELECT * FROM pekko_capture_subscriptions WHERE capture_id = ? AND status = 'B_PENDING' ORDER BY request_id",
+          captureId)
+        .map(checked(conn, _))
+      val valid = pending.forall { s =>
+        val intentHash = MySQLCdcGroup.hash("B_INTENT:" + s.requestId)
+        val record = jdbc
+          .query(
+            conn,
+            "SELECT seq FROM pekko_capture_log WHERE capture_id = ? AND source_key = ?",
+            captureId,
+            intentHash)
+          .headOption
+        record.exists { r =>
+          val intentSeq = r("seq").toLong
+          val f         = readFrame(conn, intentSeq)
+          val p         = f("payload").parseJson.asJsObject.fields
+          val anchored  = p.long("ack")
+          val a         = readFrame(conn, anchored)
+          val bExists = jdbc
+            .query(
+              conn,
+              "SELECT 1 FROM pekko_capture_log WHERE capture_id = ? AND source_key = ?",
+              captureId,
+              MySQLCdcGroup.hash("B:" + s.requestId))
+            .nonEmpty
+
+          intentSeq > anchored &&
+          a("kind") == "ACK" &&
+          a("table_name") == MySQLCdcGroup.hash(canonicalOffset) &&
+          ackAncestor(conn, ack, anchored) &&
+          !bExists &&
+          f("kind") == "B_INTENT" &&
+          f("table_name") == s.table &&
+          f("subscription_id") == s.requestId &&
+          f("schema_id") == s.schemaId &&
+          p.get("version").contains(JsNumber(1)) &&
+          p.get("requestId").contains(JsString(s.requestId)) &&
+          p.get("generation").contains(JsString(s.generation)) &&
+          p.get("offset").contains(canonicalOffset.parseJson) &&
+          p.get("digest").contains(JsString(a("digest")))
+        }
+      }
+      if (valid) pending.map(_.requestId) else Vector.empty
+    }
+  }
+
+  def requiredControls(
+      conn: Connection,
+      after: String,
+      limit: Int): Vector[(String, String, String, String, String)] = {
+    require(limit > 0 && limit <= 128)
+    val sql =
+      """SELECT * FROM (
+        |  SELECT CONCAT('B:', request_id) AS cursor_key, request_id AS identity_key, 'SUBSCRIBE' AS action, table_name, generation
+        |    FROM pekko_capture_subscriptions WHERE capture_id = ? AND b_point IS NOT NULL
+        |  UNION ALL
+        |  SELECT CONCAT('K:', request_id), request_id, 'STOP', table_name, generation
+        |    FROM pekko_capture_subscriptions WHERE capture_id = ? AND k_point IS NOT NULL
+        |  UNION ALL
+        |  SELECT CONCAT('F:', f.fence_id), f.fence_id, f.action, s.table_name, s.generation
+        |    FROM pekko_capture_fences f
+        |    JOIN pekko_capture_subscriptions s ON f.capture_id = s.capture_id AND f.subscription_id = s.request_id
+        |    WHERE f.capture_id = ? AND f.seq IS NOT NULL
+        |) controls
+        |WHERE cursor_key > ?
+        |ORDER BY cursor_key
+        |LIMIT ?""".stripMargin
+    jdbc.query(conn, sql, captureId, captureId, captureId, after, limit).map { r =>
+      val action = r("action")
+      val operation =
+        if (action == "SUBSCRIBE" || action == "STOP") markerId(r("identity_key"), action == "STOP")
+        else fenceOperation(r("identity_key"))
+      (r("cursor_key"), operation, action, r("table_name"), r("generation"))
+    }
+  }
+
+  def registerFence(
+      conn: Connection,
+      id: String,
+      subscriptionId: String,
+      action: String,
+      context: String): CaptureFence = {
+    require(id.matches("[A-Za-z0-9_-]{1,128}") && Set("LOW", "HIGH", "F").contains(action), "invalid bootstrap fence")
+    val sub = find(conn, subscriptionId).getOrElse(throw new IllegalArgumentException("unknown fence subscription"))
+    require(sub.status == "CAPTURE_READY", "fence requires active capture")
+    val payload = MySQLCdcGroup.canonical(context.parseJson)
+    fenceOn(conn, id) match {
+      case Some(f) =>
+        require(
+          f.subscriptionId == subscriptionId && f.action == action && f.context == payload,
+          "bootstrap fence intent conflict")
+        f
+      case None =>
+        val insertSql =
+          """INSERT INTO pekko_capture_fences(capture_id, fence_id, operation_id, subscription_id, action, context_json)
+            |VALUES(?, ?, ?, ?, ?, ?)""".stripMargin
+        jdbc.update(conn, insertSql, captureId, id, fenceOperation(id), subscriptionId, action, payload)
+        fenceOn(conn, id).get
+    }
+  }
+
+  def fenceOn(conn: Connection, id: String): Option[CaptureFence] =
+    jdbc
+      .query(conn, "SELECT * FROM pekko_capture_fences WHERE capture_id = ? AND fence_id = ?", captureId, id)
+      .headOption
+      .map { r =>
+        val seq   = Option(r("seq")).map(_.toLong)
+        val point = Option(r("point_json")).map(CapturePoint.parse)
+        require(seq.isDefined == point.isDefined, "incomplete bootstrap fence")
+        seq.foreach { n =>
+          val f = readFrame(conn, n)
+          val expected = MySQLCdcGroup.canonical(
+            JsObject("id" -> JsString(id), "action" -> JsString(r("action")), "context" -> r("context_json").parseJson))
+          val matches =
+            f("kind") == "FENCE" &&
+              f("subscription_id") == r("subscription_id") &&
+              f("payload") == expected &&
+              f("point_json") == r("point_json")
+          require(matches, "bootstrap fence binding conflict")
+        }
+        val covered = Option(r("covered_seq")).exists { a =>
+          val ack = readFrame(conn, a.toLong)
+          require(ack("kind") == "ACK", "bootstrap coverage is not an ACK proof")
+          val refs = ack("payload").parseJson.asJsObject.arr("references")
+          val hasRef = seq.exists { n =>
+            val expectedDigest = JsString(readFrame(conn, n)("digest"))
+            refs.exists { v =>
+              val f = v.asJsObject.fields
+              f.get("sequence").contains(JsNumber(n)) && f.get("digest").contains(expectedDigest)
+            }
+          }
+          require(hasRef, "bootstrap coverage reference missing")
+          true
+        }
+        val obsolete = point.exists(p => find(conn, r("subscription_id")).flatMap(_.k).exists(p.after))
+        CaptureFence(
+          id,
+          r("subscription_id"),
+          r("action"),
+          r("context_json"),
+          point,
+          seq,
+          covered && !obsolete,
+          obsolete)
+      }
+
+  def fenceIntent(
+      conn: Connection,
+      operation: String,
+      table: String,
+      generation: String): Option[(CaptureFence, CaptureSubscription)] =
+    jdbc
+      .query(
+        conn,
+        "SELECT fence_id FROM pekko_capture_fences WHERE capture_id = ? AND operation_id = ?",
+        captureId,
+        operation)
+      .headOption
+      .flatMap(r => fenceOn(conn, r("fence_id")))
+      .map { f =>
+        val sub = find(conn, f.subscriptionId).get
+        require(sub.table == table && sub.generation == generation, "bootstrap marker identity conflict")
+        f -> sub
+      }
+
+  def bindFence(conn: Connection, id: String, point: CapturePoint, resume: String): Long = {
+    val f   = fenceOn(conn, id).getOrElse(throw new IllegalArgumentException("unknown bootstrap fence"))
+    val sub = find(conn, f.subscriptionId).get
+    f.sequence match {
+      case Some(n) =>
+        require(f.point.contains(point), "bootstrap fence moved")
+        n
+      case None =>
+        require(sub.b.exists(point.after), "bootstrap fence precedes capture interval")
+        val payload = MySQLCdcGroup.canonical(
+          JsObject("id" -> JsString(id), "action" -> JsString(f.action), "context" -> f.context.parseJson))
+        val n =
+          appendRaw(conn, "fence:" + id, "FENCE", sub.table, sub.requestId, sub.schemaId, payload, Some(point), resume)
+        jdbc.update(
+          conn,
+          "UPDATE pekko_capture_fences SET point_json = ?, seq = ? WHERE capture_id = ? AND fence_id = ?",
+          point.json,
+          n,
+          captureId,
+          id)
+        n
+    }
+  }
+}

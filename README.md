@@ -1,106 +1,114 @@
 # Pekko CDC
 
-面向**多表常驻运行（Multi-Table Resident CDC）**场景设计的分布式 MySQL 实时同步引擎，基于 **Scala 2.13 / Java 17 / Apache Pekko 1.1.3 / Debezium 3.6** 构建。
+**Distributed, Actor-Sharded Resident Change Data Capture Engine for Multi-Table OLTP Replication**
+Built on **Scala 2.13 · Java 17 · Apache Pekko 1.1.3 · Debezium 3.6**
 
-不同于把每张表的同步建模为批流计算引擎上的“常驻算子拓扑”，Pekko CDC 将**源库单点 Binlog 捕获**与**表级分布式状态机调度**在物理进程与存储域上解耦：同一 MySQL 源实例只维持单条 Binlog dump 连接，成百上千张表作为轻量级 Pekko Cluster Sharding 实体按需激活、独立全量切片、独立退避自愈、空闲自动钝化（Passivate）释放堆内存。
+[Architecture & SPI Guide](docs/guide/architecture.md) · [Configuration Reference](docs/guide/configuration.md) · [Deployment Guide](docs/guide/deployment.md) · [Design Deep-Dive Series (EN)](docs/articles/README.md) · [内核设计系列 (中文)](docs/zh/articles/README.md)
 
 ---
 
-## 核心架构与状态域
+## Why Pekko CDC?
+
+Traditional stream-compute CDC pipelines model every synchronization job as a static, monolithic operator graph coordinated by global Chandy-Lamport barriers. When synchronizing **hundreds or thousands of resident tables** from a single upstream MySQL instance—with dynamic table onboarding, skewed update frequencies, and occasional poison-pill schema changes—static operator topologies suffer from binlog connection multiplication, global checkpoint stalling, and high idle memory overhead.
+
+**Pekko CDC** decouples **single-connection upstream binlog capture** from **per-table distributed state-machine execution**:
+- **One Binlog Connection per Upstream Instance**: `SharedMySQLCapture` reads the upstream replication stream once, pairs cross-callback primary-key updates into atomic transaction groups, appends `Z1:` compressed frames to a shared log (`L`), and broadcasts low-latency fast-path batches over Pekko Artery TCP.
+- **Per-Table Sharded Entities with Zero Cold-Table Footprint**: Each subscribed table runs as an independent, non-blocking `TableActor` sharded across `pekko-cdc-worker` pods—supporting dynamic runtime onboarding, isolated exponential-backoff retries, fail-closed online DDL evolution, and automatic 30-minute idle passivation (`Passivate`).
+- **Lockless Parallel Snapshot & Watermark Alignment**: Large tables are split across composite/unsigned primary-key ranges without `FLUSH TABLES WITH READ LOCK`, scanned in parallel across cluster `SnapshotChunkWorker` nodes, and converged deterministically against bounded `(B, F]` shared-log replay.
+- **Effectively-Once Without Distributed XA**: Target DML and a cryptographic group deduplication ledger (`pekko_sync_cdc_group_ledger`) commit atomically in the same local target transaction (`T`), enabling 80%+ journal write coalescing (`J`) without risking duplicate or lost changes.
+
+---
+
+## System Architecture & Four State Domains (`D / L / J / T`)
 
 ```mermaid
 flowchart LR
-  subgraph SRC["Source MySQL"]
+  subgraph SRC["Source Database"]
     BINLOG["ROW/FULL Binlog +<br/>pekko_capture_control"]
-    TABLES["业务源表 (InnoDB)"]
+    TABLES["Upstream InnoDB Tables"]
   end
 
   subgraph CAP["pekko-cdc-capture (Capture Role)"]
-    CDS["CaptureDomainSharding<br/>(主备热切 HA)"]
-    SMC["SharedMySQLCapture<br/>(Link_buf 前缀屏障)"]
+    CDS["CaptureDomainSharding<br/>(Active / Warm-Standby HA)"]
+    SMC["SharedMySQLCapture<br/>(Link_buf Prefix Barrier)"]
   end
 
-  subgraph STATE["State / Control MySQL"]
+  subgraph STATE["State / Control Database"]
     D[("D: Offset / History")]
-    L[("L: pekko_capture_log<br/>(Z1 压缩 + ACK 哈希链)")]
-    J[("J: event_journal<br/>(表级事件溯源进度)")]
+    L[("L: pekko_capture_log<br/>(Z1 Frames + SHA-256 ACK Chain)")]
+    J[("J: event_journal<br/>(Per-Table EventSourced Progress)")]
   end
 
   subgraph WRK["pekko-cdc-worker (Worker Role >= 2)"]
-    SCW["SnapshotChunkWorker<br/>(跨节点并行无锁全量)"]
-    TA["TableCdcSharding / TableActor<br/>(每表独立状态机 + 空闲钝化)"]
-    TCG["TableCdcGraph<br/>(mapAsync(1) + ACK 合并)"]
+    SCW["SnapshotChunkWorker<br/>(Cluster-Wide Lockless Chunks)"]
+    TA["TableCdcSharding / TableActor<br/>(Per-Table FSM + Idle Passivate)"]
+    TCG["TableCdcGraph<br/>(mapAsync(1) + ACK Coalescing)"]
   end
 
-  subgraph TGT["Target MySQL"]
-    T[("T: 业务目标表 +<br/>pekko_sync_cdc_group_ledger")]
+  subgraph TGT["Target Database"]
+    T[("T: Target Tables +<br/>pekko_sync_cdc_group_ledger")]
   end
 
   BINLOG --> CDS --> SMC
-  SMC -->|"持久追加"| L
-  SMC -->|"连续前缀确认"| D
-  SMC -.->|"Artery TCP 直推快路"| TA
-  L -->|"缺口兜底补齐"| TCG
-  TABLES -->|"无表锁主键切片"| SCW --> T
+  SMC -->|"1. Durable Append"| L
+  SMC -->|"Contiguous Prefix ACK"| D
+  SMC -.->|"2. Artery TCP Fast Push"| TA
+  L -->|"Gap-Healing Fallback Pull"| TCG
+  TABLES -->|"Lockless PK Range Scan"| SCW --> T
   TA --> TCG
-  TCG -->|"1. 同事务幂等落库"| T
-  TCG -->|"2. 持久化流进度"| J
-  TCG -->|"3. 确认消费水位"| L
+  TCG -->|"1. Atomic Upsert + Ledger"| T
+  TCG -->|"2. Coalesced Progress"| J
+  TCG -->|"3. Consumer Watermark ACK"| L
 ```
 
-核心提交顺序不变式：**目标表 DML 与完整组去重账本同事务先行提交（`T`），再推进单表事件溯源日志（`J`），随后向共享捕获域确认消费水位（`L`），最后仅在连续前缀全部覆盖后推进源库恢复位点（`D`）。**
+**Core Ordering Invariant**: Target DML and its group ledger commit atomically first (`T`), followed by the per-table event-sourced journal (`J`), then consumer watermark acknowledgement in the shared log (`L`), and finally upstream Debezium restart offset release (`D`) strictly across contiguous covered callback prefixes.
 
 ---
 
-## 三模块物理结构
+## Modular Architecture & Extensibility (`cdc.spi`)
 
-工程按编译期职责边界严格拆分为三个 SBT 模块（`worker` 生产运行期零 Debezium 依赖，`capture` 生产运行期零 HTTP / Sink 依赖）：
+The repository is split into three compiler-isolated SBT modules with cohesive, non-overlapping sub-packages and a clean Service Provider Interface (`cn.xuyinyin.magic.cdc.spi`) for adding new source/sink database dialects:
 
-| 模块目录 | SBT Project ID | 交付产物 | 核心职责与依赖边界 |
+| Module | SBT Project ID | Deliverable | Responsibility & Classpath Isolation |
 | :--- | :--- | :--- | :--- |
-| [`common/`](common/src/main/scala/cn/xuyinyin/magic/cdc) | `pekko-cdc-common` | 内部共享库 JAR | 领域代数模型（`model`）、代际栅栏 JDBC（`jdbc`）、共享日志 `L` 存储与编解码（`MySQLCaptureStore`）、分片推送协议（`TablePushProtocol`）与平台配置契约 |
-| [`capture/`](capture/src/main/scala/cn/xuyinyin/magic/cdc/capture) | `pekko-cdc-capture` | 容器镜像 `pekko-cdc-capture`<br/>入口 `CaptureMain` | 独享 `io.debezium` 依赖；承载 `SharedMySQLCapture`、`MySQLCdcGroupAssembler`、`CaptureDomainSharding` 热备分片、慢表配额熔断与三层后台 GC |
-| [`worker/`](worker/src/main/scala/cn/xuyinyin/magic/cdc) | `pekko-cdc-worker` | 容器镜像 `pekko-cdc-worker`<br/>入口 `WorkerMain` | 独享 `pekko-http` 与完整执行管线；承载无锁全量（`bootstrap`）、分片表实体与流图（`stream`）、目标端同事务幂等账本（`sink`）与 `/api/v1/cdc-*` 管控 API |
+| [`common/`](common/src/main/scala/cn/xuyinyin/magic/cdc) | `pekko-cdc-common` | Shared Kernel Library | Core domain algebra (`model`), pluggable dialect traits (`spi`), fenced JDBC & pools (`jdbc`), shared log `L` store/ACK/codec (`sharedlog.*`), table journal (`journal`), schema AST (`schema`), config (`config`), and cluster wire protocol (`cluster`). **Zero `io.debezium` or `pekko-http` dependencies.** |
+| [`capture/`](capture/src/main/scala/cn/xuyinyin/magic/cdc/capture) | `pekko-cdc-capture` | Container `pekko-cdc-capture`<br/>(`CaptureMain`) | Exclusive owner of `io.debezium` dependencies. Hosts sharded HA runtime (`capture.runtime`), startup/release guards (`capture.guard`), tablespace GC (`capture.gc`), and the MySQL Debezium capture implementation (`capture.mysql`). |
+| [`worker/`](worker/src/main/scala/cn/xuyinyin/magic/cdc/worker) | `pekko-cdc-worker` | Container `pekko-cdc-worker`<br/>(`WorkerMain`) | Exclusive owner of `pekko-http` and table execution pipelines. Hosts REST control plane (`worker.api`), session kernel (`worker.kernel`), sharded actors & stream graphs (`worker.stream`), lockless bootstrap coordinator (`worker.bootstrap`), and MySQL snapshot/sink dialects (`worker.bootstrap.mysql`, `worker.sink.mysql`). **Zero `io.debezium` JARs at runtime.** |
 
 ---
 
-## 快速构建与验证
+## Quick Start & Build Verification
 
-环境要求：**JDK 17**、**SBT 1.9.x**。
+Prerequisites: **JDK 17+**, **SBT 1.9.x**.
 
 ```bash
-# 1. 编译全部三个模块（主代码 + 测试代码）
+# 1. Compile all 3 modules (main + test) with strict scalac lint checks
 sbt 'Test / compile'
 
-# 2. 运行全部单元与集成测试套件
+# 2. Run all unit and end-to-end integration test suites across common, capture, and worker
 sbt testAll
 
-# 3. 代码格式检查（遵循 .scalafmt.conf, maxColumn = 120）
+# 3. Verify Scalafmt formatting (maxColumn = 120)
 cs launch org.scalameta:scalafmt-cli_2.13:3.5.9 -- --check --config .scalafmt.conf \
   common/src capture/src worker/src
 
-# 4. 构建两个独立角色的生产容器镜像到本地 Docker
+# 4. Build both production container images locally (pekko-cdc-capture & pekko-cdc-worker)
 sbt dockerBuild
 
-# 5. 校验三模块目录结构与文档完整性
+# 5. Verify canonical 3-module package layout and documentation tree
 python3 support/scripts/check-layout.py
 ```
 
 ---
 
-## 文档导航
+## Documentation
 
-仓库文档统一收敛于 [`docs/`](docs) 目录，无额外散落索引：
+### Engineering Reference Guides ([`docs/guide/`](docs/guide))
+- **[Architecture & SPI Extension Guide](docs/guide/architecture.md)** — Sub-package map, `cdc.spi` extension contracts for custom sources/sinks, `D / L / J / T` database schema inventory, and REST API endpoints.
+- **[Configuration & Account Isolation](docs/guide/configuration.md)** — Complete `pekko.cdc.*` HOCON reference, MySQL binlog prerequisites, and least-privilege account isolation rules.
+- **[Deployment & Operations](docs/guide/deployment.md)** — Local dual-role execution, Docker Compose topology, and production Kubernetes Kustomize deployment (`CaptureDomainSharding` + `Worker HPA`).
 
-### 1. 工程参考指南（[`docs/guide/`](docs/guide)）
-- **[架构与源码导读](docs/guide/architecture.md)**：三模块物理分层、7 个子包核心类索引、`D / L / J / T` 库表清单、HTTP API 与内置监控指标。
-- **[配置与账号规范](docs/guide/configuration.md)**：`pekko.cdc.*` 完整 HOCON 配置字典、源库与状态库账号最小权限隔离边界、MySQL 初始化脚本。
-- **[部署与运维手册](docs/guide/deployment.md)**：本地双角色联调、Docker Compose 演练与 Kubernetes（`CaptureDomainSharding` + `Worker HPA`）生产部署指南。
-
-### 2. 内核设计系列文章（[`docs/articles/`](docs/articles/README.md)）
-面向数据库内核与流计算开发者的五篇深度设计解析（附完整源码行号锚点与实测数据）：
-1. [第一篇：多表常驻 CDC 为什么选择 Actor 分片而不是重型流算子图](docs/articles/01-why-pekko-for-resident-cdc.md)
-2. [第二篇：单源共享捕获、跨回调事务组配对与 Artery 推拉自愈](docs/articles/02-source-and-recovery-contract.md)
-3. [第三篇：四状态域崩溃恢复矩阵、`CommitUnknown` 自证与三层日志回收](docs/articles/03-real-mysql-journal-failure.md)
-4. [第四篇：无表锁一致性快照、跨节点并行 Chunk 读取与 Online DDL 演进](docs/articles/04-batch-to-stream-low-high.md)
-5. [第五篇：Pekko CDC 与 Flink CDC 3.6 的架构边界、实测数据对比与机理解释](docs/articles/05-pekko-vs-flink-cdc.md)
+### Technical Design Deep-Dive Series
+ Five in-depth systems engineering articles dissecting the core protocols, failure matrices, and empirical benchmarks against Apache Flink CDC 3.6:
+- **English Edition**: [`docs/articles/README.md`](docs/articles/README.md) ([01](docs/articles/01-why-pekko-for-resident-cdc.md) · [02](docs/articles/02-source-and-recovery-contract.md) · [03](docs/articles/03-real-mysql-journal-failure.md) · [04](docs/articles/04-batch-to-stream-low-high.md) · [05](docs/articles/05-pekko-vs-flink-cdc.md))
+- **Chinese Edition (中文版)**: [`docs/zh/articles/README.md`](docs/zh/articles/README.md) ([01](docs/zh/articles/01-why-pekko-for-resident-cdc.md) · [02](docs/zh/articles/02-source-and-recovery-contract.md) · [03](docs/zh/articles/03-real-mysql-journal-failure.md) · [04](docs/zh/articles/04-batch-to-stream-low-high.md) · [05](docs/zh/articles/05-pekko-vs-flink-cdc.md))

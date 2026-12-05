@@ -1,0 +1,575 @@
+package cn.xuyinyin.magic.cdc.worker.sink.mysql
+
+import cn.xuyinyin.magic.cdc.model.{
+  AlreadyCommitted,
+  BatchCheckpoint,
+  BatchCommitResult,
+  CdcExecutionException,
+  CdcOperation,
+  Committed,
+  ExecutionFailure,
+  MySQLCdcEnvelope,
+  MySQLCdcGroup,
+  SnapshotBoundary,
+  SourceBatch
+}
+
+import java.util.concurrent.ConcurrentHashMap
+import scala.util.control.NonFatal
+
+import org.apache.pekko.Done
+import spray.json._
+
+import java.sql.{Connection, DriverManager, ResultSet, SQLException}
+import java.util.Locale
+import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
+import scala.concurrent.duration.Duration
+import scala.concurrent.{Await, ExecutionContext, Future}
+
+/**
+ * Idempotent MySQL CDC target apply engine (the `T` evidence layer in `T / J / D`).
+ *
+ * Delegates specialized responsibilities to cohesive collaborators:
+ *   - [[TargetTableMetadata]] : JDBC metadata caching, `StreamIdentity` parsing, and compatibility rules.
+ *   - [[MySQLRowValueBinder]] : Lossless JSON-to-JDBC value decoding and parameter binding.
+ *   - [[GroupLedgerStore]]    : Atomic `pekko_sync_cdc_group_ledger` verification, inserts, and window trimming.
+ */
+class MySQLCdcApplyEngine {
+  import MySQLCdcApplyEngine._
+
+  protected[sink] def openConnection(config: MySQLCdcApplyConfig): Connection =
+    DriverManager.getConnection(MySQLCdcApplyEngine.jdbcUrl(config), config.username, config.password)
+
+  protected[sink] def beforeLedgerClaim(batchId: String): Unit = ()
+
+  /** Invoked inside the target transaction before any group or row is written. */
+  protected[magic] def beforeTargetWrite(
+      connection: Connection,
+      config: MySQLCdcApplyConfig,
+      workflowId: String,
+      batch: SourceBatch): Unit = ()
+
+  protected[sink] def targetTypeName(rows: ResultSet): String =
+    TargetTableMetadata.requiredMetadata(rows, "TYPE_NAME")
+
+  private[magic] def validateReadyConfigured(
+      config: MySQLCdcApplyConfig,
+      onLog: String => Unit
+    )(implicit blockingEc: ExecutionContext): Future[Done] =
+    Future {
+      var connection: Connection = null
+      try {
+        connection = openConnection(config)
+        TargetTableMetadata.resolveTarget(connection, config, targetTypeName)
+        GroupLedgerStore.validateBatchLedger(connection)
+        safeLog(onLog, s"MySQL CDC apply target ready database=${config.database} table=${config.table}")
+        Done
+      } catch {
+        case error: IllegalStateException => throw error
+        case NonFatal(error) => throw new IllegalStateException("MySQL CDC apply readiness validation failed", error)
+      } finally close(connection)
+    }(blockingEc)
+
+  private[magic] def validateSourceBoundaryConfigured(
+      config: MySQLCdcApplyConfig,
+      boundary: SnapshotBoundary,
+      onLog: String => Unit
+    )(implicit blockingEc: ExecutionContext): Future[Done] = {
+    val identity = TargetTableMetadata.parseBoundary(boundary)
+    Future {
+      var connection: Connection = null
+      val cacheKey = s"${config.host}:${config.port}/${config.database}/${config.table}/${identity.schemaFingerprint}"
+      try {
+        connection = openConnection(config)
+        val target = resolveTargetCached(connection, config, cacheKey)
+        TargetTableMetadata.validateCompatibility(identity, target)
+        if (identity.groupProtocol.nonEmpty) GroupLedgerStore.validateGroupLedger(connection, target.name)
+        safeLog(
+          onLog,
+          s"MySQL CDC apply source boundary validated database=${identity.database} table=${identity.table}")
+        Done
+      } catch {
+        case error: IllegalStateException => throw error
+        case NonFatal(error) => throw new IllegalStateException("MySQL CDC source boundary validation failed", error)
+      } finally close(connection)
+    }(blockingEc)
+  }
+
+  /**
+   * Commits an ordered batch of captured CDC groups to the target MySQL table within an atomic
+   * local transaction alongside `pekko_sync_cdc_group_ledger` (`T`).
+   *
+   * Execution guarantees:
+   *   - Verifies target-table ownership and schema compatibility (`FOR UPDATE` on `pekko_bootstrap_targets`
+   *     when bound through `BootstrapReplaySink`) prior to issuing any DML.
+   *   - Deduplicates already-committed groups via `pekko_sync_cdc_group_ledger` and fails closed on
+   *     canonical evidence mismatch (`ProtocolConflict`).
+   *   - Automatically partitions single-member batches across `config.applyParallelism` deterministic
+   *     primary-key hash buckets while falling back to a single serial connection whenever a primary-key
+   *     update (`pk.d + pk.c`) is present.
+   */
+  private[magic] def commitBatchConfigured(
+      config: MySQLCdcApplyConfig,
+      workflowId: String,
+      executionId: String,
+      batch: SourceBatch,
+      transformedRows: Vector[String],
+      onLog: String => Unit,
+      closeTracker: Option[ConnectionCloseTracker] = None
+    )(implicit blockingEc: ExecutionContext): Future[BatchCommitResult] =
+    Future {
+      if (transformedRows.size != batch.rows.size) {
+        throw new IllegalStateException("CDC transformed row count does not match source row count")
+      }
+      val identity = TargetTableMetadata.parseBatchIdentity(batch)
+      val groups = identity.groupProtocol.map { protocol =>
+        require(transformedRows == batch.rows, "CDC group transformations are not supported")
+        transformedRows.map(MySQLCdcGroup.parse(_, protocol))
+      }
+      val envelopes = groups.map(_.flatMap(_.members.map(_._2))).getOrElse(transformedRows.map(parseEnvelope))
+      var connection: Connection = null
+      val cacheKey = s"${config.host}:${config.port}/${config.database}/${config.table}/${identity.schemaFingerprint}"
+      try {
+        connection = openTracked(config, closeTracker)
+        val target = resolveTargetCached(connection, config, cacheKey)
+        TargetTableMetadata.validateCompatibility(identity, target)
+
+        val plannedGroups = groups.map(_.map(g => g -> g.members.map { case (_, env) => plan(env, identity, target) }))
+        val planned       = if (groups.isEmpty) envelopes.map(env => plan(env, identity, target)) else Vector.empty
+        val checkpoint = BatchCheckpoint(
+          batch.sourceNodeId,
+          batch.partitionId,
+          batch.batchSequence,
+          batch.batchId,
+          batch.cursor,
+          envelopes.size.toLong,
+          envelopes.size.toLong
+        )
+        val expected = LedgerRecord(batch.batchId, workflowId, executionId, checkpoint)
+        connection.setAutoCommit(false)
+        beforeTargetWrite(connection, config, workflowId, batch)
+
+        val result =
+          if (groups.nonEmpty) {
+            applyGroupedBatch(
+              connection,
+              config,
+              batch,
+              target,
+              cacheKey,
+              plannedGroups.get,
+              checkpoint,
+              onLog,
+              closeTracker)(blockingEc)
+          } else {
+            applyLegacyEnvelopeBatch(connection, batch, target, expected, planned, checkpoint)
+          }
+        safeLog(onLog, s"MySQL CDC delivery covered batchId=${batch.batchId} events=${envelopes.size}")
+        result
+      } catch {
+        case error: IllegalStateException =>
+          invalidateMetadataCache(cacheKey)
+          rollback(connection)
+          throw error
+        case NonFatal(error) =>
+          invalidateMetadataCache(cacheKey)
+          rollback(connection)
+          throw new IllegalStateException("MySQL CDC batch apply failed", error)
+      } finally closeTracked(connection, closeTracker)
+    }(blockingEc)
+
+  private def applyGroupedBatch(
+      connection: Connection,
+      config: MySQLCdcApplyConfig,
+      batch: SourceBatch,
+      target: TargetTable,
+      cacheKey: String,
+      plannedList: Vector[(MySQLCdcGroup, Vector[PlannedEvent])],
+      checkpoint: BatchCheckpoint,
+      onLog: String => Unit,
+      closeTracker: Option[ConnectionCloseTracker]
+    )(implicit blockingEc: ExecutionContext): BatchCommitResult = {
+    validateGroupLedgerCached(connection, target.name, cacheKey)
+    val canonicalIdentity = MySQLCdcGroup.canonical(batch.cursor.upperBound.parseJson)
+    val quotedTargetTable = JsString(target.name).compactPrint
+    val expectedByGroup: Vector[(MySQLCdcGroup, String, Vector[PlannedEvent])] = plannedList.map {
+      case (group, events) =>
+        (group, groupEvidenceCanonical(group.canonicalJson, canonicalIdentity, quotedTargetTable), events)
+    }
+
+    val existingMap = GroupLedgerStore.fetchExistingGroupLedger(connection, expectedByGroup.map(_._1.groupId))
+    val newGroups   = Vector.newBuilder[(MySQLCdcGroup, String, Vector[PlannedEvent])]
+    expectedByGroup.foreach { case item @ (group, evidence, _) =>
+      existingMap.get(group.groupId) match {
+        case Some(existingEv) =>
+          if (existingEv != evidence) {
+            throw new CdcExecutionException(
+              ExecutionFailure(ExecutionFailure.ProtocolConflict, "group-evidence", Some(batch.batchId)),
+              new IllegalStateException(s"conflicting CDC group evidence: ${group.groupId}"))
+          }
+        case None =>
+          newGroups += item
+      }
+    }
+
+    val toApply = newGroups.result()
+    val appliedGroups =
+      if (toApply.isEmpty) {
+        commitOrUnknown(connection, batch.batchId, "target-commit")
+        0
+      } else if (config.applyParallelism > 1 && toApply.size >= 16 && toApply.forall(_._3.size == 1)) {
+        connection.commit()
+        val buckets = partitionByPrimaryKeyHash(toApply, target, config.applyParallelism)
+        val bucketFutures = buckets.map { bucket =>
+          Future {
+            var bucketConn: Connection = null
+            try {
+              bucketConn = openTracked(config, closeTracker)
+              bucketConn.setAutoCommit(false)
+              using(new JdbcStatementScope(bucketConn)) { statements =>
+                GroupLedgerStore.insertGroupLedgerBatch(statements, bucket)
+                applyEventsBatched(statements, target, bucket.flatMap(_._3))
+              }
+              bucketConn.commit()
+              bucket.size
+            } catch {
+              case NonFatal(err) =>
+                rollback(bucketConn)
+                throw err
+            } finally closeTracked(bucketConn, closeTracker)
+          }(blockingEc)
+        }
+        try Await.result(Future.sequence(bucketFutures), Duration(60, "seconds")).sum
+        catch {
+          case NonFatal(error) =>
+            throw new CdcExecutionException(
+              ExecutionFailure(ExecutionFailure.CommitUnknown, "target-parallel-commit", Some(batch.batchId)),
+              error)
+        }
+      } else {
+        using(new JdbcStatementScope(connection)) { statements =>
+          GroupLedgerStore.insertGroupLedgerBatch(statements, toApply)
+          applyEventsBatched(statements, target, toApply.flatMap(_._3))
+        }
+        commitOrUnknown(connection, batch.batchId, "target-commit")
+        toApply.size
+      }
+
+    safeLog(
+      onLog,
+      s"CDC complete groups covered batchId=${batch.batchId} newGroups=$appliedGroups replayedGroups=${plannedList.size - appliedGroups}")
+    maybeTrimGroupLedger(config, closeTracker)
+    if (appliedGroups > 0) Committed(checkpoint) else AlreadyCommitted(checkpoint)
+  }
+
+  private def applyLegacyEnvelopeBatch(
+      connection: Connection,
+      batch: SourceBatch,
+      target: TargetTable,
+      expected: LedgerRecord,
+      planned: Vector[PlannedEvent],
+      checkpoint: BatchCheckpoint): BatchCommitResult =
+    GroupLedgerStore.findBatchLedger(connection, batch.batchId) match {
+      case Some(existing) =>
+        connection.rollback()
+        if (existing == expected) AlreadyCommitted(existing.checkpoint)
+        else throw conflictingLedger(batch.batchId)
+      case None =>
+        beforeLedgerClaim(batch.batchId)
+        val duplicate =
+          try {
+            GroupLedgerStore.insertBatchLedger(connection, expected)
+            None
+          } catch {
+            case sql: SQLException if GroupLedgerStore.isDuplicateKey(sql) =>
+              connection.rollback()
+              Some(sql)
+          }
+        duplicate match {
+          case Some(sql) =>
+            GroupLedgerStore.findBatchLedger(connection, expected.batchId) match {
+              case Some(existing) if existing == expected => AlreadyCommitted(existing.checkpoint)
+              case Some(_)                                => throw conflictingLedger(expected.batchId)
+              case None => throw new IllegalStateException("MySQL CDC ledger claim failed", sql)
+            }
+          case None =>
+            using(new JdbcStatementScope(connection)) { statements =>
+              applyEventsBatched(statements, target, planned)
+            }
+            connection.commit()
+            Committed(checkpoint)
+        }
+    }
+
+  private def commitOrUnknown(connection: Connection, batchId: String, component: String): Unit =
+    try connection.commit()
+    catch {
+      case NonFatal(error) =>
+        throw new CdcExecutionException(
+          ExecutionFailure(ExecutionFailure.CommitUnknown, component, Some(batchId)),
+          error)
+    }
+
+  private def maybeTrimGroupLedger(config: MySQLCdcApplyConfig, closeTracker: Option[ConnectionCloseTracker]): Unit =
+    if (config.ledgerRetentionMinutes > 0) {
+      val dbKey = s"${config.host}:${config.port}/${config.database}"
+      val now   = System.currentTimeMillis()
+      val prev  = lastLedgerTrimAt.get(dbKey)
+      if (prev == null || (now - prev.longValue()) >= LedgerTrimIntervalMs) {
+        lastLedgerTrimAt.put(dbKey, java.lang.Long.valueOf(now))
+        var trimConn: Connection = null
+        try {
+          trimConn = openTracked(config, closeTracker)
+          trimConn.setAutoCommit(true)
+          val ready = GroupLedgerStore.ensureTrimIndexAndDeleteExpired(
+            trimConn,
+            config.ledgerRetentionMinutes,
+            ledgerIndexReady.contains(dbKey))
+          if (ready) {
+            ledgerIndexReady.add(dbKey)
+            ()
+          }
+        } catch {
+          case NonFatal(_) => ()
+        } finally closeTracked(trimConn, closeTracker)
+      }
+    }
+
+  private def plan(envelope: MySQLCdcEnvelope, identity: StreamIdentity, target: TargetTable): PlannedEvent = {
+    if (envelope.version != 1) throw new IllegalStateException("unsupported CDC envelope version")
+    val sameSource =
+      envelope.source.connectorId == identity.connectorId &&
+        envelope.source.database == identity.database &&
+        envelope.source.table == identity.table
+    if (!sameSource) {
+      throw new IllegalStateException("CDC envelope source does not match batch stream identity")
+    }
+    val keyValues = identity.primaryKeys.map(pk => pk -> exactField(envelope.key, pk, "key"))
+    val boundKeys =
+      target.primaryKeys.zip(keyValues).map { case (tCol, (_, kv)) => MySQLRowValueBinder.bindValue(tCol, kv) }
+
+    def checkedImage(image: JsObject, path: String): Vector[(TargetColumn, BoundValue)] = {
+      val expected = identity.columns.map(_.lowerName).toSet
+      val actual   = image.fields.keys.map(_.toLowerCase(Locale.ROOT)).toSet
+      if (actual != expected) {
+        throw new IllegalStateException(s"CDC $path image is not a complete source row")
+      }
+      identity.columns.map { source =>
+        val column = target.byLowerName(source.lowerName)
+        column -> MySQLRowValueBinder.bindValue(column, exactField(image, source.name, path))
+      }
+    }
+
+    def requireSameKey(image: JsObject, path: String): Unit =
+      keyValues.foreach { case (pk, kv) =>
+        if (exactField(image, pk, path) != kv) {
+          throw new IllegalStateException(s"CDC $path primary key $pk does not match event key")
+        }
+      }
+
+    envelope.op match {
+      case CdcOperation.Read | CdcOperation.Create =>
+        val after = envelope.after.getOrElse(throw new IllegalStateException("CDC upsert requires after image"))
+        requireSameKey(after, "after")
+        Upsert(checkedImage(after, "after"))
+      case CdcOperation.Update =>
+        val before = envelope.before.getOrElse(throw new IllegalStateException("CDC update requires before image"))
+        val after  = envelope.after.getOrElse(throw new IllegalStateException("CDC update requires after image"))
+        requireSameKey(before, "before")
+        requireSameKey(after, "after")
+        Upsert(checkedImage(after, "after"))
+      case CdcOperation.Delete =>
+        val before = envelope.before.getOrElse(throw new IllegalStateException("CDC delete requires before image"))
+        requireSameKey(before, "before")
+        Delete(boundKeys)
+    }
+  }
+
+  private def partitionByPrimaryKeyHash(
+      entries: Vector[(MySQLCdcGroup, String, Vector[PlannedEvent])],
+      target: TargetTable,
+      parallelism: Int): Vector[Vector[(MySQLCdcGroup, String, Vector[PlannedEvent])]] = {
+    val buckets = Array.fill(parallelism)(Vector.newBuilder[(MySQLCdcGroup, String, Vector[PlannedEvent])])
+    entries.foreach { case item @ (_, _, events) =>
+      val keyHash = events.headOption match {
+        case Some(Upsert(values)) =>
+          target.primaryKeys.foldLeft(1) { (acc, pkCol) =>
+            31 * acc + values.find(_._1.name.equalsIgnoreCase(pkCol.name)).map(_._2.hashCode()).getOrElse(0)
+          }
+        case Some(Delete(keys)) => keys.hashCode()
+        case None               => 0
+      }
+      buckets(Math.floorMod(keyHash, parallelism)) += item
+    }
+    buckets.iterator.map(_.result()).filter(_.nonEmpty).toVector
+  }
+
+  private def upsertSql(target: TargetTable, columns: Vector[TargetColumn]): String = {
+    val pkLower = target.primaryKeys.map(_.lowerName).toSet
+    val nonKey  = columns.filterNot(c => pkLower.contains(c.lowerName))
+    val assignments =
+      if (nonKey.nonEmpty) nonKey.map(c => s"${target.quoted(c.name)}=VALUES(${target.quoted(c.name)})")
+      else
+        Vector(s"${target.quoted(target.primaryKeys.head.name)}=VALUES(${target.quoted(target.primaryKeys.head.name)})")
+    s"INSERT INTO ${target.quoted(target.name)} (${columns.map(c => target.quoted(c.name)).mkString(", ")}) " +
+    s"VALUES (${Vector.fill(columns.size)("?").mkString(", ")}) ON DUPLICATE KEY UPDATE ${assignments.mkString(", ")}"
+  }
+
+  private def deleteSql(target: TargetTable): String =
+    s"DELETE FROM ${target.quoted(target.name)} WHERE ${target.primaryKeys.map(pk => s"${target.quoted(pk.name)} = ?").mkString(" AND ")}"
+
+  private def applyEventsBatched(
+      statements: JdbcStatementScope,
+      target: TargetTable,
+      events: Vector[PlannedEvent]): Unit = {
+    var i = 0
+    val n = events.size
+    while (i < n) {
+      events(i) match {
+        case Upsert(firstCols) =>
+          val sql       = upsertSql(target, firstCols.map(_._1))
+          val statement = statements.prepare(sql)
+          var j         = i
+          var sameSql   = true
+          while (j < n && sameSql && events(j).isInstanceOf[Upsert]) {
+            val u    = events(j).asInstanceOf[Upsert]
+            val uSql = if (j == i) sql else upsertSql(target, u.values.map(_._1))
+            if (uSql != sql) {
+              sameSql = false
+            } else {
+              u.values.zipWithIndex.foreach { case ((_, v), idx) =>
+                MySQLRowValueBinder.setParameter(statement, idx + 1, v)
+              }
+              statement.addBatch()
+              j += 1
+            }
+          }
+          statement.executeBatch()
+          i = j
+        case Delete(_) =>
+          val statement = statements.prepare(deleteSql(target))
+          var j         = i
+          while (j < n && events(j).isInstanceOf[Delete]) {
+            val d = events(j).asInstanceOf[Delete]
+            d.keys.zipWithIndex.foreach { case (kv, idx) => MySQLRowValueBinder.setParameter(statement, idx + 1, kv) }
+            statement.addBatch()
+            j += 1
+          }
+          statement.executeBatch()
+          i = j
+      }
+    }
+  }
+
+  private def resolveTargetCached(connection: Connection, config: MySQLCdcApplyConfig, key: String): TargetTable = {
+    val now    = System.currentTimeMillis()
+    val cached = targetCache.get(key)
+    if (cached != null && (now - cached._1) < MetadataCacheTtlMs) cached._2
+    else {
+      val resolved = TargetTableMetadata.resolveTarget(connection, config, targetTypeName)
+      targetCache.put(key, (now, resolved))
+      resolved
+    }
+  }
+
+  private def validateGroupLedgerCached(connection: Connection, targetTable: String, key: String): Unit = {
+    val now    = System.currentTimeMillis()
+    val cached = groupLedgerCache.get(key)
+    if (cached == null || (now - cached.longValue()) >= MetadataCacheTtlMs) {
+      GroupLedgerStore.validateGroupLedger(connection, targetTable)
+      groupLedgerCache.put(key, java.lang.Long.valueOf(now))
+      ()
+    }
+  }
+
+  private def invalidateMetadataCache(key: String): Unit = {
+    targetCache.remove(key)
+    groupLedgerCache.remove(key)
+    ()
+  }
+
+  private def openTracked(config: MySQLCdcApplyConfig, tracker: Option[ConnectionCloseTracker]): Connection = {
+    val c = openConnection(config)
+    tracker.foreach(_.openCount.incrementAndGet())
+    c
+  }
+
+  private def closeTracked(connection: Connection, tracker: Option[ConnectionCloseTracker]): Unit =
+    if (connection != null) {
+      try {
+        connection.close()
+        tracker.foreach(_.closeCount.incrementAndGet())
+      } catch {
+        case NonFatal(err) =>
+          tracker.foreach(_.closeError.compareAndSet(null, err))
+      }
+    }
+
+  private def parseEnvelope(json: String): MySQLCdcEnvelope = MySQLCdcEnvelope.parse(json) match {
+    case Right(envelope) => envelope
+    case Left(failure)   => throw new IllegalStateException(s"invalid CDC envelope: ${failure.message}")
+  }
+
+  private def exactField(value: JsObject, name: String, path: String): JsValue = {
+    val matches = value.fields.collect { case (field, v) if field.equalsIgnoreCase(name) => v }.toVector
+    if (matches.size != 1) throw new IllegalStateException(s"CDC $path must contain exactly one $name field")
+    matches.head
+  }
+
+  private def conflictingLedger(batchId: String): IllegalStateException =
+    new IllegalStateException(s"conflicting MySQL CDC ledger identity for batch $batchId")
+
+  private def rollback(connection: Connection): Unit =
+    if (connection != null)
+      try connection.rollback()
+      catch { case NonFatal(_) => () }
+
+  private def close(connection: Connection): Unit =
+    if (connection != null)
+      try connection.close()
+      catch { case NonFatal(_) => () }
+
+  private def safeLog(onLog: String => Unit, message: String): Unit =
+    try onLog(message)
+    catch { case NonFatal(_) => () }
+
+  private def using[A <: AutoCloseable, B](resource: A)(body: A => B): B =
+    try body(resource)
+    finally if (resource != null) resource.close()
+}
+
+object MySQLCdcApplyEngine {
+  private val targetCache          = new ConcurrentHashMap[String, (Long, TargetTable)]()
+  private val groupLedgerCache     = new ConcurrentHashMap[String, java.lang.Long]()
+  private val ledgerIndexReady     = ConcurrentHashMap.newKeySet[String]()
+  private val lastLedgerTrimAt     = new ConcurrentHashMap[String, java.lang.Long]()
+  private val MetadataCacheTtlMs   = 30000L
+  private val LedgerTrimIntervalMs = 60000L
+
+  final private[magic] class ConnectionCloseTracker {
+    val openCount  = new AtomicInteger(0)
+    val closeCount = new AtomicInteger(0)
+    val closeError = new AtomicReference[Throwable]()
+    def hasUnconfirmedClose: Boolean =
+      openCount.get() > 0 && (closeCount.get() < openCount.get() || closeError.get() != null)
+  }
+
+  private[cdc] def groupEvidenceCanonical(
+      groupCanonicalJson: String,
+      canonicalIdentity: String,
+      quotedTargetTable: String): String =
+    s"""{"group":$groupCanonicalJson,"identity":$canonicalIdentity,"targetTable":$quotedTargetTable}"""
+
+  private[cdc] def cachedTargetCount: Int = targetCache.size()
+
+  private[cdc] def clearMetadataCaches(): Unit = {
+    targetCache.clear()
+    groupLedgerCache.clear()
+    ledgerIndexReady.clear()
+    lastLedgerTrimAt.clear()
+  }
+
+  private[cdc] def jdbcUrl(config: MySQLCdcApplyConfig): String =
+    s"jdbc:mysql://${config.host}:${config.port}/${config.database}" +
+      "?useSSL=false&connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true&connectTimeout=5000&socketTimeout=30000"
+}

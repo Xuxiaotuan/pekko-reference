@@ -1,0 +1,290 @@
+package cn.xuyinyin.magic.cdc.worker.stream
+
+import cn.xuyinyin.magic.cdc.config.{
+  CdcCaptureView,
+  CdcPlatformException,
+  CdcPlatformSettings,
+  CdcPlatformStatus,
+  CdcTaskAcceptance,
+  CdcTaskPage,
+  CdcTaskRequest,
+  CdcTaskService,
+  CdcTaskView
+}
+import cn.xuyinyin.magic.cdc.worker.api.{CdcMetricsRegistry, CdcTaskStore}
+import cn.xuyinyin.magic.cdc.worker.kernel.{CdcBootstrapKernel, CdcLegacySchemaReclaimer}
+
+import com.typesafe.scalalogging.Logger
+import org.apache.pekko.Done
+import org.apache.pekko.actor.typed.scaladsl.Behaviors
+import org.apache.pekko.actor.typed.{ActorRef, ActorSystem, Behavior}
+import org.apache.pekko.cluster.typed.{ClusterSingleton, ClusterSingletonSettings, SingletonActor}
+import org.apache.pekko.util.Timeout
+
+import java.util.concurrent.atomic.AtomicInteger
+import scala.concurrent.duration._
+import scala.concurrent.{ExecutionContext, Future}
+import scala.util.control.NonFatal
+
+/**
+ * Pekko Cluster Sharding Worker service (`pekko-cdc-worker`).
+ *
+ * Runtime model:
+ *   - Every Worker pod is an active Cluster Sharding host (`role = "worker"`).
+ *   - Each subscribed table runs as an isolated `TableActor` entity balanced across Worker pods,
+ *     automatically passivating out of JVM heap after 30 minutes of inactivity.
+ *   - Each Worker pod registers a `SnapshotChunkWorker` via Pekko `Receptionist` so large table
+ *     snapshots fan out across all live Worker pods simultaneously.
+ *   - A lightweight `ClusterSingleton` reconciler periodically ensures `RUNNING` tasks are materialized.
+ */
+final class ShardedCdcWorkerService(
+    system: ActorSystem[_],
+    val store: CdcTaskStore,
+    kernel: CdcBootstrapKernel,
+    settings: CdcPlatformSettings)
+    extends CdcTaskService {
+
+  private val logger                        = Logger(getClass)
+  implicit private val ec: ExecutionContext = system.executionContext
+  implicit private val askTimeout: Timeout  = Timeout(15.seconds)
+  private val activeLocalEntities           = new AtomicInteger(0)
+  @volatile private var stopping            = false
+
+  initializeRuntime()
+
+  // ===========================================================================
+  // 1. Cluster Worker Initialization
+  // ===========================================================================
+
+  private def initializeRuntime(): Unit = {
+    store.initialize()
+    kernel.start()
+    registerSnapshotWorker()
+    initTableSharding()
+    startTaskReconcilerSingleton()
+    logger.info("ShardedCdcWorkerService started (mode=cluster-sharding, role=worker, passivate=30m)")
+  }
+
+  private def registerSnapshotWorker(): Unit = {
+    val workerBehavior = SnapshotChunkWorker { (taskId, windowId, _, lower, upper, pageRows) =>
+      val record = store.getRecord(taskId).getOrElse(throw new CdcPlatformException("NOT_FOUND"))
+      kernel.executeSnapshotChunk(record.definition, taskId, windowId, lower, upper, pageRows)
+    }
+    system.systemActorOf(workerBehavior, "pekko-cdc-snapshot-chunk-worker")
+    ()
+  }
+
+  private def initTableSharding(): Unit = {
+    TableCdcSharding.init(
+      system = system,
+      graphForTable = buildTableGraph,
+      idlePassivateAfter = Some(30.minutes),
+      snapshotForTable = taskId => Some(() => runTableBootstrap(taskId)),
+      role = Some("worker"),
+      onTransientRetry = recordTransientRetry,
+      onPermanentPause = recordPermanentPause
+    )
+    ()
+  }
+
+  private def buildTableGraph(taskId: String): TableCdcGraph = {
+    val record = store.getRecord(taskId).getOrElse(throw new CdcPlatformException("NOT_FOUND"))
+    activeLocalEntities.incrementAndGet()
+    logger.info(
+      "Sharded TableActor activating on this Worker node taskId={} table={} target={}",
+      taskId,
+      record.definition.table,
+      record.definition.targetTable)
+    try {
+      kernel.tableGraphFor(
+        record.definition,
+        taskId,
+        onClosed = () => {
+          activeLocalEntities.updateAndGet(v => math.max(0, v - 1))
+          ()
+        })
+    } catch {
+      case e: Throwable =>
+        activeLocalEntities.updateAndGet(v => math.max(0, v - 1))
+        throw e
+    }
+  }
+
+  private def runTableBootstrap(taskId: String): Future[Done] = {
+    val record = store.getRecord(taskId).getOrElse(throw new CdcPlatformException("NOT_FOUND"))
+    kernel.runBootstrapUntilStreaming(
+      record.definition,
+      taskId,
+      onPhaseDetail = (phase, failureCode, failureDetail) => {
+        val health     = if (phase == "STREAMING") "HEALTHY" else if (phase == "PAUSED") "PAUSED" else "VERIFYING"
+        val resetRetry = if (phase == "STREAMING") Some(0) else None
+        store.updatePhase(taskId, phase, health, failureCode, System.currentTimeMillis(), failureDetail, resetRetry)
+      })
+  }
+
+  private def recordTransientRetry(taskId: String, attempt: Int, code: String, detail: String): Unit =
+    try {
+      CdcMetricsRegistry.recordTransientRetry()
+      store.incrementRetry(taskId, code, detail, System.currentTimeMillis())
+      store.get(taskId).foreach { view =>
+        if (view.phase == "PAUSED") {
+          val resumePhase = if (view.initializationEvidence.nonEmpty) "STREAMING" else "QUEUED"
+          store.updatePhase(
+            taskId,
+            resumePhase,
+            "RETRYING",
+            Some(code),
+            System.currentTimeMillis(),
+            Some(detail),
+            Some(attempt))
+        }
+      }
+    } catch {
+      case NonFatal(e) =>
+        logger.debug("Failed to record retry for taskId={}: {}", taskId, e.getMessage)
+    }
+
+  private def recordPermanentPause(taskId: String, code: String, detail: String): Unit =
+    try {
+      store.updatePhase(taskId, "PAUSED", "PAUSED", Some(code), System.currentTimeMillis(), Some(detail))
+    } catch {
+      case NonFatal(e) =>
+        logger.debug("Failed to record permanent pause for taskId={}: {}", taskId, e.getMessage)
+    }
+
+  private def startTaskReconcilerSingleton(): Unit = {
+    val activatorBehavior: Behavior[String] = Behaviors.setup { ctx =>
+      Behaviors.withTimers { timers =>
+        timers.startSingleTimer("initial-reconcile", "reconcile", 12.seconds)
+        timers.startTimerAtFixedRate("periodic-reconcile", "reconcile", 30.seconds)
+
+        Behaviors.receiveMessage {
+          case "reconcile" =>
+            reconcileRunningTasks(ctx.log)
+            Behaviors.same
+          case _ =>
+            Behaviors.same
+        }
+      }
+    }
+
+    ClusterSingleton(system).init(
+      SingletonActor(activatorBehavior, "pekko-cdc-sharded-activator")
+        .withSettings(ClusterSingletonSettings(system).withRole("worker")))
+    ()
+  }
+
+  private def reconcileRunningTasks(log: org.slf4j.Logger): Unit =
+    try {
+      var after: Option[String] = None
+      var routed                = 0
+      var done                  = false
+      while (!done && !stopping) {
+        val page = store.listAfter(after, 100)
+        page.items
+          .filter { t =>
+            t.desiredState == "RUNNING" &&
+            t.phase != "PAUSED" &&
+            t.phase != "CANCELED" &&
+            (t.phase != "QUEUED" || t.captureReadiness == "CAPTURE_READY")
+          }
+          .foreach { task =>
+            val ref = TableCdcSharding.entityRef(system, task.taskId)
+            val cmd: ActorRef[TableActor.Reply] => TableActor.Command =
+              if (task.phase == "STREAMING") replyTo => TableActor.StartRecovered(replyTo)
+              else replyTo => TableActor.Start(replyTo)
+            ref.ask[TableActor.Reply](cmd).onComplete { res =>
+              logger.info(
+                "Sharded TableActor reconcile taskId={} table={} phase={} result={}",
+                task.taskId.take(12),
+                task.table,
+                task.phase,
+                res)
+            }
+            routed += 1
+          }
+        after = page.nextAfter
+        if (after.isEmpty) done = true
+      }
+      log.info("ShardedTaskActivator reconciled active RUNNING tasks routed={} across Pekko Cluster Sharding", routed)
+    } catch {
+      case NonFatal(e) =>
+        log.warn("ShardedTaskActivator reconcile failed (will retry in 30s): {}", e.getMessage)
+    }
+
+  // ===========================================================================
+  // 2. Control-Plane Task Service API
+  // ===========================================================================
+
+  override def status: CdcPlatformStatus =
+    CdcPlatformStatus(
+      enabled = true,
+      ownerState = if (stopping) "STOPPING" else "ACTIVE",
+      reason = None,
+      activeSteps = activeLocalEntities.get(),
+      maxActiveSteps = settings.limits.snapshotSteps + settings.limits.tailSteps)
+
+  override def captures(): Future[Vector[CdcCaptureView]] =
+    Future.successful(kernel.captures)
+
+  override def submit(request: CdcTaskRequest): Future[CdcTaskAcceptance] = Future {
+    val acceptance = store.submit(request, System.currentTimeMillis())
+    val taskId     = acceptance.task.taskId
+
+    def dispatchWhenCaptureReady(attempt: Int): Unit =
+      if (!stopping) {
+        store.get(taskId) match {
+          case Some(view) if view.desiredState == "RUNNING" && view.phase != "CANCELED" && view.phase != "PAUSED" =>
+            if (view.phase != "QUEUED" || view.captureReadiness == "CAPTURE_READY") {
+              val ref = TableCdcSharding.entityRef(system, taskId)
+              ref.ask[TableActor.Reply](replyTo => TableActor.Start(replyTo)).foreach { reply =>
+                logger.info("Submitted task routed to sharded TableActor taskId={} reply={}", taskId, reply)
+              }
+            } else if (attempt < 60) {
+              system.scheduler.scheduleOnce(1.second, () => dispatchWhenCaptureReady(attempt + 1))(ec)
+            }
+          case _ => ()
+        }
+      }
+
+    dispatchWhenCaptureReady(0)
+    acceptance
+  }
+
+  override def get(taskId: String): Future[Option[CdcTaskView]] =
+    Future(store.get(taskId))
+
+  override def listAfter(after: Option[String], limit: Int): Future[CdcTaskPage] =
+    Future(store.listAfter(after, limit))
+
+  override def cancel(taskId: String): Future[CdcTaskView] = Future {
+    val view = store.cancel(taskId, System.currentTimeMillis())
+    val ref  = TableCdcSharding.entityRef(system, taskId)
+    ref.ask[TableActor.Reply](replyTo => TableActor.Stop(replyTo)).foreach { reply =>
+      logger.info("Cancel routed to sharded TableActor taskId={} reply={}", taskId, reply)
+    }
+    view
+  }
+
+  override def resume(taskId: String): Future[CdcTaskView] = Future {
+    val view = store.resume(taskId, System.currentTimeMillis())
+    val ref  = TableCdcSharding.entityRef(system, taskId)
+    ref.ask[TableActor.Reply](replyTo => TableActor.Resume(replyTo)).foreach { reply =>
+      logger.info("Resume routed to sharded TableActor taskId={} reply={}", taskId, reply)
+    }
+    view
+  }
+
+  override def phaseCounts(): Future[Map[String, Long]] =
+    Future(store.counts)
+
+  override def reclaimLegacyTables(): Future[Vector[String]] =
+    Future(CdcLegacySchemaReclaimer.reclaimRetiredTables(store.open))
+
+  def stop(): Future[Done] = Future {
+    stopping = true
+    kernel.requestStop()
+    kernel.closeAndVerify()
+    Done
+  }
+}

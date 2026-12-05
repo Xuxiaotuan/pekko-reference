@@ -1,47 +1,49 @@
-# 从共享捕获到表级分片：Pekko CDC 内核设计与源码剖析
+# From Shared Capture to Per-Table Sharding: Pekko CDC Kernel Design Series
 
-作者：xuyinyin
+**Author:** xuyinyin · **[中文版系列目录](../zh/articles/README.md)** · **[Architecture & SPI Guide](../guide/architecture.md)**
 
-一个 MySQL 实例里有几十万张表，业务按需挑出其中一部分，先追平存量再持续同步增量，运行期间还要随时加表、退订表，且任意一张表出问题不能拖停其他表——这是本系列五篇文章共同拆解的工程问题。
+Consider an upstream OLTP MySQL instance hosting tens or hundreds of thousands of tables. Downstream consumers selectively subscribe to hundreds or thousands of those tables—requiring an initial consistent backfill followed by continuous low-latency replication, dynamic runtime table addition and removal without restarting running streams, and strict fault isolation so a poison-pill DDL or target lock timeout on one table never stalls its siblings.
 
-全文基于仓库 `main` 分支物理拆分的 `common`、`capture`、`worker` 三个模块（涵盖 `cn.xuyinyin.magic.cdc.{model,jdbc,capture,bootstrap,stream,sink,platform}` 七个包）展开，沿着**运行时与资源模型 → 单条行变更的数据结构与读写路径 → 跨存储域的崩溃恢复与 Purge → 无锁全量转流与多版本 Schema → 与 Flink CDC 全局 Barrier 模型的路线对照**五条线索，直接进入表结构、内存状态与关键源码实现。完整的模块与配置速查见[架构与源码导读](../guide/architecture.md)。
+This five-part technical design series dissects how **Pekko CDC** solves multi-table resident replication across three compiler-isolated modules (`common`, `capture`, `worker`) and extensible `cdc.spi` dialect contracts—moving from **execution & resource modeling**, through **the end-to-end lifecycle of a row mutation**, **four-domain crash recovery & garbage collection**, and **lockless parallel snapshot cutover with online DDL**, to **an architectural and empirical comparison against Apache Flink CDC 3.6**.
 
 ---
 
-## 运行时结构速览
+## Runtime Topology at a Glance
 
-生产环境拆为两个独立的集群角色：`pekko-cdc-capture` 负责读取源库 Binlog 并写入状态库的持久化日志 `pekko_capture_log`（下称 `L`）；`pekko-cdc-worker` 按表分片承载全量扫描与增量落库，不直接持有源库 Binlog Dump 会话。
+Production deployments separate upstream log capture from per-table execution across two Pekko Cluster roles: `pekko-cdc-capture` owns the single upstream Binlog dump connection per `captureId` and appends deterministic transaction groups into the shared state log `pekko_capture_log` (`L`), while `pekko-cdc-worker` shards per-table lifecycles across elastic Worker pods without opening upstream replication sessions.
 
 ```text
-Source MySQL (ROW + FULL)
+Source MySQL (ROW + FULL + binlog_order_commits=1)
   │
-  │ ① 单条 Binlog Dump 连接 (每个 captureId 全局唯一)
+  │ ① Single Binlog Dump Connection (1 active owner per captureId)
   ▼
-pekko-cdc-capture (Cluster Sharding, role=capture)
-  └── CaptureDomainActor ──► SharedMySQLCapture
-                               ├── pending[0..7] 回调前缀屏障 (类似 InnoDB Link_buf)
-                               ├── 微批写入状态库 pekko_capture_log (Z1: Deflate 压缩帧)
-                               └── Artery 旁路推送 PushCompressedBatch ────────┐
-                                                                               │
-pekko-cdc-worker (Cluster Sharding, role=worker)                               ▼
-  └── TableActor (按 taskId 分片, 空闲 30m 自动 Passivate)  ◄──────────────────┘
-        ├── 全量阶段: SnapshotChunkWorker (跨节点有界主键区间直扫直写)
-        └── 流式阶段: TableCdcGraph (pushQueue 连续快路 / readBatch 查库慢路)
-                        ├── OnlineDdlTableGraphEvolver (schemaId 变界前置演进)
-                        ├── MySQLCdcApplyEngine        (同事务写业务表 T + group_ledger)
-                        └── BootstrapJournal           (合并推进 J 与消费者水位)
+pekko-cdc-capture (Cluster Sharding, role=capture, Active + Warm Standby)
+  └── CaptureDomainActor ──► SharedMySQLCapture (implements SourceCaptureEngine SPI)
+                                ├── pending[0..7] Prefix Barrier (analogous to InnoDB Link_buf)
+                                ├── Micro-batched append to pekko_capture_log (Z1: Deflate frames)
+                                └── Artery TCP Fast Push (CompressedPushBatch) ────────┐
+                                                                                       │
+pekko-cdc-worker (Cluster Sharding, role=worker, HPA 2..N)                             ▼
+  └── TableActor (sharded by taskId, 30m idle Passivate)  ◄────────────────────────────┘
+        ├── Snapshot Phase: SnapshotChunkWorker (cluster-wide lockless PK-chunk scan & apply)
+        └── Streaming Phase: TableCdcGraph (pushQueue fast path / readBatch gap-healing pull)
+                               ├── OnlineDdlTableGraphEvolver (TargetSchemaEvolver SPI)
+                               ├── MySQLCdcApplyEngine        (SinkApplyEngine SPI: T + group_ledger)
+                               └── BootstrapJournal           (coalesced J & consumer ACK progression)
 ```
 
-这套结构刻意放弃了两件事：一是**不做跨表事务的瞬时原子可见**（同一源端事务改了两张表，目标端两张表由各自的 `TableActor` 独立落库，只保证单表内按主键因果有序与最终一致）；二是**不内置流式 SQL 算子图**（多流 Join、窗口聚合属于计算引擎的职责）。换来的是单源只有一条 Binlog 连接、冷表不占 JVM 内存、以及单表故障的爆炸半径严格收敛在单表内部。
+This architecture deliberately trades away two non-goals:
+1. **No cross-table instantaneous atomic visibility**: multi-table upstream transactions are applied independently per `TableActor`, guaranteeing strict per-table causal primary-key order and eventual cross-table convergence rather than distributed two-phase commit across target tables.
+2. **No embedded stateful SQL Join / Window DAG**: multi-stream relational analytics belong in downstream stream processors or OLAP engines. In exchange, Pekko CDC achieves **one binlog connection per source instance, zero heap footprint for cold tables, and single-table blast-radius isolation**.
 
 ---
 
-## 五篇目录与核心问题
+## Series Index
 
-| 篇目 | 拆解的核心问题 | 涉及的核心结构与源码 |
-|---|---|---|
-| **[一：从连接绑定到分片解耦：多表常驻 CDC 的执行模型与资源边界](01-why-pekko-for-resident-cdc.md)** | 静态管道在多表常驻下哪里失配；本系统两类节点、三条运行通路与四个状态域（`D/L/J/T`）如何协同；单源 Binlog 怎么摆脱慢表反压，几十万冷目录表与物理线程怎么解耦 | `CdcCaptureRuntimeMain` · `CdcRuntimeMain` · `CaptureDomainSharding` · `SharedMySQLCapture`（`Pending` 前缀屏障）· `TableActor` 四层粒度与七角色连接池 |
-| **[二：一条行变更的内核生命周期：事件组组装、双路队列与目标账本](02-source-and-recovery-contract.md)** | 主键更新跨回调拆包怎么配对成不可变组 $I_g$；Artery 内存直推与持久日志 `L` 怎么靠单链表前驱指针无锁切换；无 XA 下目标端怎么判重并省掉 80%+ 状态库写操作 | `MySQLCdcGroup` · `MySQLCdcGroupAssembler` · `pekko_capture_log` · `CaptureTableGraphAccess` · `MySQLCdcApplyEngine` |
-| **[三：跨存储域崩溃恢复与日志 Purge：T / J / D 如何对齐与回收](03-real-mysql-journal-failure.md)** | 源端位点 `D`、事件日志 `J`、目标账本 `T` 在宕机或 `COMMIT` 回复丢失（`08S01`）时怎么对齐；长 `ACK` 链怎么折叠校验；常驻运行下三类历史数据按什么水位 Purge | `MySQLCaptureStore`（`pekko_capture_ack_checkpoints_v1` 锚点折叠）· `BootstrapJournalProgressVerifier`（`FOR SHARE` 交叉核验）· 三层在线 Purge |
-| **[四：无锁全量转流与多版本 Schema：从一致性快照切分到在线加列](04-batch-to-stream-low-high.md)** | 跨连接 `REPEATABLE READ` 续扫游标为什么会漏行；跨节点无锁并行直扫 + `(B, F]` 全镜像回放为什么能精确收敛；流式途中源表执行 `ALTER TABLE` 怎么卡准批次边界演进 | `BootstrapRowCodec` · `BootstrapSnapshot`（复合键字典序谓词）· `BootstrapRunner` · `SnapshotChunkWorker` · `OnlineDdlTableGraphEvolver` |
-| **[五：路线裁决与实测对照：表级 Actor 状态机与 Flink CDC 全局 Barrier 算子图](05-pekko-vs-flink-cdc.md)** | Flink CDC 3.6 与本系统各自如何组织全量切分、高低水位合并与一致性恢复；同 K8s 集群及专项基准实测数据（内存、全量/增量吞吐、毒丸隔离、冷表唤醒）为何呈现显著差异；自建内核付出了哪些协议代价 | `MySqlSourceEnumerator / MySqlSnapshotSplitReader`（Flink CDC 3.6）对照 `SharedMySQLCapture / TableActor / SnapshotChunkWorker` · `PekkoVsFlinkNicheBenchmarkSpec` |
+| Part | Core Engineering Question | Key Data Structures & Source Files |
+| :--- | :--- | :--- |
+| **[Part 01: Execution Model & Resource Boundaries for Multi-Table Resident CDC](01-why-pekko-for-resident-cdc.md)** | Why static operator graphs struggle under resident multi-table workloads; how two cluster roles, three runtime paths, and four persistent state domains (`D / L / J / T`) decouple upstream binlog capture from per-table threads and cold-table metadata | [`CaptureDomainSharding.scala`](../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/runtime/CaptureDomainSharding.scala) · [`SharedMySQLCapture.scala`](../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/mysql/SharedMySQLCapture.scala) · [`TableActor.scala`](../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/stream/TableActor.scala) · [`CdcBootstrapKernel.scala`](../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/kernel/CdcBootstrapKernel.scala) |
+| **[Part 02: Kernel Lifecycle of a Row Mutation: Group Assembly, Dual-Path Queue & Target Ledger](02-source-and-recovery-contract.md)** | How cross-callback primary-key updates (`DELETE + CREATE`) pair into immutable transaction groups ($I_g$); how a single `prevSubscriptionSeq` pointer heals Artery push gaps lock-free; how target-side group ledgers eliminate XA and cut state-DB writes by 80%+ | [`MySQLCdcGroup.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/model/MySQLCdcGroup.scala) · [`MySQLCdcGroupAssembler.scala`](../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/mysql/MySQLCdcGroupAssembler.scala) · [`CaptureTableGraphAccess.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/client/CaptureTableGraphAccess.scala) · [`MySQLCdcApplyEngine.scala`](../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/sink/mysql/MySQLCdcApplyEngine.scala) |
+| **[Part 03: Four-Domain Crash Recovery, `CommitUnknown` Resolution & Three-Tier Log Purge](03-real-mysql-journal-failure.md)** | How `T`, `J`, `L`, and `D` reconcile after mid-flight crashes or lost TCP `COMMIT` responses (`SQLState 08S01`); how unbounded `ACK` hash chains fold into constant-time anchors; how online GC reclaims frames and InnoDB tablespace without stalling readers | [`CaptureAckChainStore.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/ack/CaptureAckChainStore.scala) · [`BootstrapJournalProgressVerifier.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/journal/BootstrapJournalProgressVerifier.scala) · [`CaptureLogPhysicalReclaimer.scala`](../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/gc/CaptureLogPhysicalReclaimer.scala) |
+| **[Part 04: Lockless Snapshot-to-Stream Cutover, Composite PK Splitting & Online DDL](04-batch-to-stream-low-high.md)** | Why resuming `REPEATABLE READ` cursors across pooled JDBC connections silently drops rows; how cluster-wide lockless chunk scanning + bounded `(B, F]` replay converges deterministically; how `schemaId`-aligned batches evolve target DDL safely | [`BootstrapSnapshot.scala`](../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/bootstrap/mysql/BootstrapSnapshot.scala) · [`BootstrapSnapshotStrategy.scala`](../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/bootstrap/mysql/BootstrapSnapshotStrategy.scala) · [`SnapshotChunkWorker.scala`](../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/stream/SnapshotChunkWorker.scala) · [`OnlineDdlTableGraphEvolver.scala`](../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/bootstrap/mysql/OnlineDdlTableGraphEvolver.scala) |
+| **[Part 05: Architectural Tradeoffs & Empirical Benchmarks: Pekko CDC vs. Apache Flink CDC 3.6](05-pekko-vs-flink-cdc.md)** | Side-by-side internal comparison against Flink CDC 3.6 (`Enumerator + SplitReader + Global Checkpoint Barrier`), live Kubernetes & benchmark suite measurements (heap footprint, snapshot/incremental throughput, poison-pill isolation, cold wake), and root-cause physical explanations | [`PekkoVsFlinkNicheBenchmarkSpec.scala`](../../worker/src/test/scala/cn/xuyinyin/magic/cdc/worker/stream/PekkoVsFlinkNicheBenchmarkSpec.scala) · [`PekkoCdcE2EComparisonSpec.scala`](../../worker/src/test/scala/cn/xuyinyin/magic/cdc/worker/stream/PekkoCdcE2EComparisonSpec.scala) |

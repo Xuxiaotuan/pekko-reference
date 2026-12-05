@@ -1,6 +1,5 @@
 package cn.xuyinyin.magic.cdc.model
 
-import cn.xuyinyin.magic.cdc.model.CborSerializable
 import java.sql.SQLException
 
 /** Safe control data, never a Throwable, SQL text, credential or row payload. */

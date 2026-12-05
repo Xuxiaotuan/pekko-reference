@@ -1,42 +1,42 @@
-# 部署与运维手册
+# Deployment & Operations Guide
 
-Pekko CDC 在生产环境中由两个职责独立的应用镜像组成：
-- **`pekko-cdc-capture`**（模块 `capture/`，入口 `cn.xuyinyin.magic.cdc.capture.CaptureMain`）：加入集群 `capture` 角色，按 `captureId` 分片承载单源共享 `SharedMySQLCapture`（推荐部署 `2` 副本，1 主激活 + 1 热备毫秒级切换）。
-- **`pekko-cdc-worker`**（模块 `worker/`，入口 `cn.xuyinyin.magic.cdc.worker.WorkerMain`）：加入集群 `worker` 角色，暴露 `8080` 管控 API，按 `taskId` 分片调度 `TableActor` 并通过 `SnapshotChunkWorker` 并行执行无锁全量切片（推荐部署 `>= 2` 副本并挂载 HPA）。
+In production, Pekko CDC runs as two decoupled container deployments sharing a single Pekko Cluster:
+- **`pekko-cdc-capture`** (`capture/` module, main class `cn.xuyinyin.magic.cdc.capture.CaptureMain`): joins with cluster role `capture` and hosts sharded `SharedMySQLCapture` entities via `CaptureDomainSharding` (deploy `2` replicas for active + warm-standby sub-second failover).
+- **`pekko-cdc-worker`** (`worker/` module, main class `cn.xuyinyin.magic.cdc.worker.WorkerMain`): joins with cluster role `worker`, exposes the REST API on port `8080`, shards `TableActor` state machines by `taskId`, and executes distributed lockless snapshot chunks via `SnapshotChunkWorker` (deploy `>= 2` replicas with HPA).
 
 ---
 
-## 1. 构建发布包与容器镜像
+## 1. Building Artifacts & Container Images
 
 ```bash
-# 生成 capture 与 worker 两个模块的可执行 Stage 目录
+# Stage standalone distributions for both roles
 ./support/scripts/package.sh
 
-# 构建本地 Docker 镜像 (pekko-cdc-capture:0.1 与 pekko-cdc-worker:0.1)
+# Publish local Docker images (pekko-cdc-capture:0.1 and pekko-cdc-worker:0.1)
 sbt dockerBuild
 ```
 
-两个镜像均基于 `eclipse-temurin:17-jre`（支持 `amd64` / `arm64`）：
-- `pekko-cdc-capture` 仅打包 `common + capture + io.debezium`，暴露 `2551`（Artery TCP）与 `8558`（Pekko Management）；
-- `pekko-cdc-worker` 仅打包 `common + worker + pekko-http`（不含 Debezium 引擎），暴露 `8080`（HTTP API）、`2551`（Artery TCP）与 `8558`（Pekko Management）。
+Both images use `eclipse-temurin:17-jre` (`amd64` / `arm64`):
+- `pekko-cdc-capture` bundles only `common + capture + io.debezium` and exposes ports `2551` (Artery TCP) and `8558` (Pekko Management).
+- `pekko-cdc-worker` bundles only `common + worker + pekko-http` (zero Debezium/Kafka Connect JARs) and exposes ports `8080` (HTTP API), `2551` (Artery TCP), and `8558` (Pekko Management).
 
 ---
 
-## 2. 本地开发与 Docker Compose 演练
+## 2. Local Development & Docker Compose
 
-### 2.1 SBT 直接启动双角色进程
-准备好源库与状态库（按 [配置与账号规范](configuration.md) 执行初始化 SQL）后，可在两个终端分别拉起捕获节点与工作节点：
+### 2.1 Running Dual Roles via SBT
+After provisioning your source and state MySQL schemas (see [Configuration Reference](configuration.md)), start each role in its own terminal:
 
 ```bash
-# 终端 1：启动捕获节点
+# Terminal 1: Start Capture role
 ./support/scripts/run.sh capture -Dconfig.file=/path/to/capture.conf
 
-# 终端 2：启动工作节点
+# Terminal 2: Start Worker role
 ./support/scripts/run.sh worker -Dconfig.file=/path/to/worker.conf
 ```
 
-### 2.2 本地容器编排
-[`support/deploy/local/docker-compose.yml`](../../support/deploy/local/docker-compose.yml) 提供了完整的本地拓扑模板（1 个开启 GTID/ROW/FULL 的 `source-mysql`、1 个自动挂载初始化脚本的 `state-mysql`、1 个 `cdc-capture` 与 2 个 `cdc-worker`）：
+### 2.2 Local Docker Compose Topology
+[`support/deploy/local/docker-compose.yml`](../../support/deploy/local/docker-compose.yml) spins up a GTID/ROW/FULL `source-mysql`, an auto-initialized `state-mysql`, one `cdc-capture` container, and two `cdc-worker` containers:
 
 ```bash
 sbt dockerBuild
@@ -48,13 +48,13 @@ docker compose -f support/deploy/local/docker-compose.yml up -d
 
 ---
 
-## 3. Kubernetes 生产部署（Kustomize）
+## 3. Kubernetes Production Deployment (Kustomize)
 
-生产级清单位于 [`support/deploy/kubernetes/cdc-runtime/`](../../support/deploy/kubernetes/cdc-runtime)，包含：
-- `capture-deployment.yaml`：双副本 `RollingUpdate`（`maxUnavailable: 0`），通过 `CaptureDomainSharding` + MySQL 会话级 `GET_LOCK` 实现无脑裂平滑滚动升级。
-- `worker-deployment.yaml` + `worker-service.yaml` + `worker-hpa.yaml`：多副本工作集群、Headless DNS 服务发现（供 Pekko Cluster Bootstrap 组网）与基于 CPU 利用率的 `2..8` 副本自动弹性扩缩容。
+Kubernetes manifests live under [`support/deploy/kubernetes/cdc-runtime/`](../../support/deploy/kubernetes/cdc-runtime):
+- `capture-deployment.yaml`: 2-replica `RollingUpdate` (`maxUnavailable: 0`) guarded by `CaptureDomainSharding` + session-scoped MySQL `GET_LOCK` for zero-split-brain rolling upgrades.
+- `worker-deployment.yaml`, `worker-service.yaml`, `worker-hpa.yaml`: multi-replica Worker cluster, headless DNS discovery service for Pekko Cluster Bootstrap, and CPU-driven `2..8` replica HorizontalPodAutoscaler.
 
-### 3.1 创建凭据 Secret 并应用清单
+### 3.1 Provision Secret & Apply Kustomization
 
 ```bash
 kubectl create namespace bigdata-lab
@@ -80,16 +80,16 @@ kubectl apply -k support/deploy/kubernetes/cdc-runtime
 
 ---
 
-## 4. 日常任务提交与运维巡检
+## 4. Day-2 Operations & Troubleshooting
 
-### 4.1 检查捕获域准入就绪度
-即使源库处于零业务写入的静默期，`CdcCaptureRuntime` 也会通过有界 `WAKE` 脉冲在数秒内推进首个 `ACK` 并解锁 `ADMISSION_READY`：
+### 4.1 Verify Capture Admission Readiness
+Even when the upstream MySQL database receives zero user writes at boot, `CdcCaptureRuntime` emits bounded `WAKE` markers to advance the first post-startup `ACK` and reach `ADMISSION_READY` within seconds:
 
 ```bash
 curl -s http://127.0.0.1:8080/api/v1/cdc-captures | jq .
 ```
 
-### 4.2 动态提交新表常驻同步（不影响已有表）
+### 4.2 Dynamic Table Onboarding (Zero Disruption to Sibling Tables)
 
 ```bash
 curl -s -X POST http://127.0.0.1:8080/api/v1/cdc-tasks \
@@ -102,9 +102,9 @@ curl -s -X POST http://127.0.0.1:8080/api/v1/cdc-tasks \
   }' | jq .
 ```
 
-返回 `202 Accepted` 代表控制面已持久化受理；随后任务自动经历 `B_PENDING -> SCANNING -> REPLAYING -> ACTIVATING -> STREAMING`。
+`202 Accepted` confirms durable registration; the sharded `TableActor` then drives `B_PENDING -> SCANNING -> REPLAYING -> ACTIVATING -> STREAMING` autonomously.
 
-### 4.3 常见运维状态排查
-- **`phase = PAUSED, failureCode = subscription_log_quota_exceeded`**：单表下游长期停滞导致其在 `pekko_capture_log` 中的未消费积压超过 `per-table-max-log-bytes`；系统已自动摘除该订阅以保护同源其他表，排查目标表阻塞后以新 `generation` 重新初始化该表即可。
-- **`phase = PAUSED, failureCode = schema_incompatible`**：源表发生了删列、改主键或缩窄类型等非兼容 DDL；仅该表原地安全暂停，同集群其余表不受影响。
-- **优雅停机与扩缩容**：`worker` 扩容时，`LeastShardAllocationStrategy` 自动将部分活跃 `TableActor` 迁移至新 Pod，新实例从 `event_journal`（`J`）与目标账本（`T`）无缝续跑；长期无变更的冷表在空闲 30 分钟后自动 `Passivate` 释放内存，有新变更推送时毫秒级透明唤醒。
+### 4.3 Common Operational States
+- **`phase = PAUSED, failureCode = subscription_log_quota_exceeded`**: A stalled downstream table exceeded `per-table-max-log-bytes` in `pekko_capture_log`. `CdcCaptureRuntime` automatically sealed `STOP` (`K`) on that single subscription to protect the shared capture pool. Resolve the target bottleneck and re-onboard the table under a new `generation`.
+- **`phase = PAUSED, failureCode = schema_incompatible`**: Upstream executed a destructive or narrowing DDL change (e.g., `DROP COLUMN` or primary-key alteration). Only the affected `TableActor` pauses; all sibling tables continue streaming unaffected.
+- **Scale-Out & Cold-Table Passivation**: When HPA adds Worker pods, `LeastShardAllocationStrategy` rebalances active `TableActor` entities seamlessly from `event_journal` (`J`) and `pekko_sync_cdc_group_ledger` (`T`). Tables idle for 30 minutes automatically passivate out of JVM heap and wake transparently on the next Artery push or reconciliation tick.

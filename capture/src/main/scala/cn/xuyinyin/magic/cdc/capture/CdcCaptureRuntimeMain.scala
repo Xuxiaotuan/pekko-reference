@@ -1,9 +1,14 @@
 package cn.xuyinyin.magic.cdc.capture
 
+import cn.xuyinyin.magic.cdc.capture.runtime.{CaptureDomainSharding, CdcCaptureRuntime}
+import cn.xuyinyin.magic.cdc.cluster.{CdcRuntimeLeaseStore, TablePushProtocol}
+import cn.xuyinyin.magic.cdc.config.CdcPlatformSettings
+import cn.xuyinyin.magic.cdc.jdbc.{CdcConnectionPool, CdcPoolSettings}
+import cn.xuyinyin.magic.cdc.model.{CompressedPushBatch, PushedCaptureGroup}
+import cn.xuyinyin.magic.cdc.sharedlog.codec.CapturePayloadCodec
+
 import scala.util.control.NonFatal
 
-import cn.xuyinyin.magic.cdc.model.TablePushProtocol
-import cn.xuyinyin.magic.cdc.platform.{CdcConnectionPool, CdcPlatformSettings, CdcPoolSettings}
 import com.typesafe.config.ConfigFactory
 import org.apache.pekko.actor.typed.ActorSystem
 import org.apache.pekko.actor.typed.scaladsl.Behaviors
