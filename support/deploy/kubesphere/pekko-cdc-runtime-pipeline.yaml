@@ -75,8 +75,7 @@ spec:
                   export JAVA_TOOL_OPTIONS="-Dhttp.proxyHost=100.95.135.45 -Dhttp.proxyPort=7890 -Dhttps.proxyHost=100.95.135.45 -Dhttps.proxyPort=7890 -Djava.net.useSystemProxies=false"
                   export SBT_OPTS="-Dhttp.proxyHost=100.95.135.45 -Dhttp.proxyPort=7890 -Dhttps.proxyHost=100.95.135.45 -Dhttps.proxyPort=7890 -Dsbt.boot.directory=/root/.m2/sbt/boot -Dsbt.global.base=/root/.m2/sbt"
                   export COURSIER_CACHE="/root/.m2/coursier"
-                  sbt -batch 'project pekko-server' Compile/compile \
-                    'testOnly cn.xuyinyin.magic.cdc.platform.CdcJdbcSpec cn.xuyinyin.magic.cdc.platform.CdcPlatformRuntimeSpec cn.xuyinyin.magic.cdc.runtime.CdcRuntimeLeaseStoreSpec cn.xuyinyin.magic.connectors.mysql.sink.MySQLCdcApplySinkNodeSpec'
+                  sbt -batch 'Test / compile' testAll
                   sbt -batch 'pekko-cdc-capture/Docker/publishLocal' 'pekko-cdc-worker/Docker/publishLocal'
                 '''
               }

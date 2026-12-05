@@ -1,7 +1,5 @@
 name: cdc-runtime
 
-# The feature branch uses an explicit deploy marker so verification pushes do not alter the cluster.
-
 on:
   push:
     branches: [main]
@@ -9,15 +7,19 @@ on:
       - 'common/**'
       - 'capture/**'
       - 'worker/**'
+      - 'docs/**'
       - 'support/scripts/**'
       - 'build.sbt'
+      - '.scalafmt.conf'
       - 'project/**'
       - 'support/deploy/kubernetes/cdc-runtime/**'
       - '.github/workflows/cdc-runtime.yml'
+  pull_request:
+    branches: [main]
   workflow_dispatch:
     inputs:
       deploy:
-        description: 'Apply the isolated cdc-runtime kustomization (never the legacy Workflow StatefulSet)'
+        description: 'Apply the isolated cdc-runtime kustomization'
         required: true
         default: false
         type: boolean
@@ -37,25 +39,13 @@ jobs:
           java-version: '17'
           cache: sbt
       - uses: sbt/setup-sbt@v1
-      # The isolated runtime pipeline verifies the v2 Pekko-native CDC core.
-      - run: >-
-          sbt 'project pekko-server' Compile/compile
-          'testOnly
-          cn.xuyinyin.magic.cdc.bootstrap.BootstrapSchemaCompatibilitySpec
-          cn.xuyinyin.magic.cdc.bootstrap.BootstrapProtocolSpec
-          cn.xuyinyin.magic.cdc.bootstrap.BootstrapSnapshotSpec
-          cn.xuyinyin.magic.cdc.bootstrap.BootstrapStepSpec
-          cn.xuyinyin.magic.cdc.bootstrap.BootstrapTargetSpec
-          cn.xuyinyin.magic.cdc.platform.CdcJdbcSpec
-          cn.xuyinyin.magic.cdc.platform.CdcConnectionPoolSpec
-          cn.xuyinyin.magic.cdc.platform.PekkoCdcE2EComparisonSpec
-          cn.xuyinyin.magic.cdc.bootstrap.CdcSchemaEvolutionSpec
-          cn.xuyinyin.magic.cdc.stream.PekkoNativeCdcSpec
-          cn.xuyinyin.magic.cdc.stream.TableCdcGraphSpec
-          cn.xuyinyin.magic.cdc.capture.MySQLCdcGroupAssemblerSpec
-          cn.xuyinyin.magic.cdc.capture.SharedCaptureStoreSpec'
+      - name: Verify canonical 3-module layout & English docs
+        run: python3 support/scripts/check-layout.py
+      - name: Compile and run all test suites across common, capture, and worker
+        run: sbt -batch 'Test / compile' testAll
 
   image:
+    if: github.event_name != 'pull_request'
     needs: verify
     runs-on: ubuntu-24.04
     steps:
@@ -71,7 +61,7 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - run: sbt 'pekko-cdc-capture/Docker/publishLocal' 'pekko-cdc-worker/Docker/publishLocal'
+      - run: sbt -batch 'pekko-cdc-capture/Docker/publishLocal' 'pekko-cdc-worker/Docker/publishLocal'
       - run: |
           capture_image="ghcr.io/${GITHUB_REPOSITORY,,}/cdc-capture:${GITHUB_SHA}"
           worker_image="ghcr.io/${GITHUB_REPOSITORY,,}/cdc-worker:${GITHUB_SHA}"
@@ -81,7 +71,6 @@ jobs:
           docker push "$worker_image"
 
   deploy:
-    # Deployment is explicit on the CDC master baseline.
     if: ${{ (github.event_name == 'workflow_dispatch' && inputs.deploy) || (github.event_name == 'push' && github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[deploy-cdc-runtime]')) }}
     needs: image
     runs-on: ubuntu-24.04
@@ -106,7 +95,7 @@ jobs:
             | sed -e "s#ghcr.io/xuxiaotuan/pekko-reference/cdc-capture:dev#$capture_image#g" \
                   -e "s#ghcr.io/xuxiaotuan/pekko-reference/cdc-worker:dev#$worker_image#g" \
             | kubectl apply --dry-run=server -f -
-      - name: Apply isolated CDC Runtime only
+      - name: Apply isolated CDC Runtime
         run: |
           capture_image="ghcr.io/${GITHUB_REPOSITORY,,}/cdc-capture:${GITHUB_SHA}"
           worker_image="ghcr.io/${GITHUB_REPOSITORY,,}/cdc-worker:${GITHUB_SHA}"

@@ -7,6 +7,7 @@ import java.sql.{DriverManager, Types}
 import java.util.UUID
 
 class CdcSchemaEvolutionSpec extends AnyFlatSpec with Matchers {
+  Class.forName("org.h2.Driver")
 
   private def schemaJson(columns: Vector[String], pk: Vector[String] = Vector("id")): String =
     s"""{"primaryKeyColumnNames":[${pk.map(k => s""""$k"""").mkString(",")}],"columns":[${columns.mkString(",")}]}"""

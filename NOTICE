@@ -1,0 +1,6 @@
+Pekko CDC
+Copyright 2025-2026 Xuxiaotuan (xuyinyin)
+
+This product includes software developed on top of:
+- Apache Pekko (https://pekko.apache.org/), licensed under the Apache License, Version 2.0.
+- Debezium (https://debezium.io/), licensed under the Apache License, Version 2.0.

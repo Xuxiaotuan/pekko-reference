@@ -6,43 +6,107 @@ services:
       - --log-bin=mysql-bin
       - --binlog-format=ROW
       - --binlog-row-image=FULL
+      - --binlog-order-commits=ON
       - --gtid-mode=ON
       - --enforce-gtid-consistency=ON
     environment:
       MYSQL_DATABASE: shop
       MYSQL_USER: cdc_source
-      MYSQL_PASSWORD: ${CDC_SOURCE_PASSWORD:?set CDC_SOURCE_PASSWORD}
-      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?set MYSQL_ROOT_PASSWORD}
+      MYSQL_PASSWORD: ${CDC_SOURCE_PASSWORD:-source_local_pass}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-root_local_pass}
     ports:
       - "3306:3306"
+    volumes:
+      - ./init-source.sql:/docker-entrypoint-initdb.d/001-init-source.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p$$MYSQL_ROOT_PASSWORD --silent"]
       interval: 5s
       timeout: 3s
-      retries: 20
+      retries: 25
 
   state-mysql:
     image: mysql:8.0
     environment:
       MYSQL_DATABASE: cdc_state
       MYSQL_USER: cdc_state
-      MYSQL_PASSWORD: ${CDC_STATE_PASSWORD:?set CDC_STATE_PASSWORD}
-      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?set MYSQL_ROOT_PASSWORD}
+      MYSQL_PASSWORD: ${CDC_STATE_PASSWORD:-state_local_pass}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-root_local_pass}
     ports:
       - "3307:3306"
     volumes:
       - state-mysql-data:/var/lib/mysql
       - ../../../common/src/main/resources/db/mysql/pekko-persistence-schema.sql:/docker-entrypoint-initdb.d/001-pekko-persistence.sql:ro
       - ../../../common/src/main/resources/db/mysql/pekko-sync-cdc-group-ledger-schema.sql:/docker-entrypoint-initdb.d/002-group-ledger.sql:ro
+      - ./init-state.sql:/docker-entrypoint-initdb.d/003-init-state.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p$$MYSQL_ROOT_PASSWORD --silent"]
       interval: 5s
       timeout: 3s
-      retries: 20
+      retries: 25
+
+  cdc-worker-1:
+    image: ${WORKER_IMAGE:-pekko-cdc-worker:0.1}
+    command: ["/opt/docker/bin/pekko-cdc-worker"]
+    environment:
+      JAVA_OPTS: "-Dconfig.file=/opt/docker/conf/worker-local.conf"
+      PEKKO_HOSTNAME: cdc-worker-1
+      DB_HOST: state-mysql
+      DB_PORT: "3306"
+      DB_NAME: cdc_state
+      DB_USER: cdc_state
+      DB_PASSWORD: ${CDC_STATE_PASSWORD:-state_local_pass}
+      CDC_SOURCE_PASSWORD: ${CDC_SOURCE_PASSWORD:-source_local_pass}
+      CDC_STATE_PASSWORD: ${CDC_STATE_PASSWORD:-state_local_pass}
+      CDC_SDK_PASSWORD: ${CDC_SDK_PASSWORD:-sdk_local_pass}
+      CDC_SOURCE_LINEAGE: ${CDC_SOURCE_LINEAGE:?run ./support/deploy/local/quickstart.sh or set CDC_SOURCE_LINEAGE}
+      CDC_STATE_LINEAGE: ${CDC_STATE_LINEAGE:?run ./support/deploy/local/quickstart.sh or set CDC_STATE_LINEAGE}
+    volumes:
+      - ./worker-local.conf:/opt/docker/conf/worker-local.conf:ro
+    ports:
+      - "8080:8080"
+      - "2552:2551"
+    depends_on:
+      state-mysql:
+        condition: service_healthy
+
+  cdc-worker-2:
+    image: ${WORKER_IMAGE:-pekko-cdc-worker:0.1}
+    command: ["/opt/docker/bin/pekko-cdc-worker"]
+    environment:
+      JAVA_OPTS: "-Dconfig.file=/opt/docker/conf/worker-local.conf"
+      PEKKO_HOSTNAME: cdc-worker-2
+      DB_HOST: state-mysql
+      DB_PORT: "3306"
+      DB_NAME: cdc_state
+      DB_USER: cdc_state
+      DB_PASSWORD: ${CDC_STATE_PASSWORD:-state_local_pass}
+      CDC_SOURCE_PASSWORD: ${CDC_SOURCE_PASSWORD:-source_local_pass}
+      CDC_STATE_PASSWORD: ${CDC_STATE_PASSWORD:-state_local_pass}
+      CDC_SDK_PASSWORD: ${CDC_SDK_PASSWORD:-sdk_local_pass}
+      CDC_SOURCE_LINEAGE: ${CDC_SOURCE_LINEAGE:?run ./support/deploy/local/quickstart.sh or set CDC_SOURCE_LINEAGE}
+      CDC_STATE_LINEAGE: ${CDC_STATE_LINEAGE:?run ./support/deploy/local/quickstart.sh or set CDC_STATE_LINEAGE}
+    volumes:
+      - ./worker-local.conf:/opt/docker/conf/worker-local.conf:ro
+    ports:
+      - "8081:8080"
+      - "2553:2551"
+    depends_on:
+      state-mysql:
+        condition: service_healthy
 
   cdc-capture:
     image: ${CAPTURE_IMAGE:-pekko-cdc-capture:0.1}
     command: ["/opt/docker/bin/pekko-cdc-capture"]
+    environment:
+      JAVA_OPTS: "-Dconfig.file=/opt/docker/conf/capture-local.conf"
+      PEKKO_HOSTNAME: cdc-capture
+      CDC_SOURCE_PASSWORD: ${CDC_SOURCE_PASSWORD:-source_local_pass}
+      CDC_STATE_PASSWORD: ${CDC_STATE_PASSWORD:-state_local_pass}
+      CDC_SDK_PASSWORD: ${CDC_SDK_PASSWORD:-sdk_local_pass}
+      CDC_SOURCE_LINEAGE: ${CDC_SOURCE_LINEAGE:?run ./support/deploy/local/quickstart.sh or set CDC_SOURCE_LINEAGE}
+      CDC_STATE_LINEAGE: ${CDC_STATE_LINEAGE:?run ./support/deploy/local/quickstart.sh or set CDC_STATE_LINEAGE}
+    volumes:
+      - ./capture-local.conf:/opt/docker/conf/capture-local.conf:ro
     ports:
       - "2551:2551"
       - "8558:8558"
@@ -51,26 +115,8 @@ services:
         condition: service_healthy
       state-mysql:
         condition: service_healthy
-
-  cdc-worker-1:
-    image: ${WORKER_IMAGE:-pekko-cdc-worker:0.1}
-    command: ["/opt/docker/bin/pekko-cdc-worker"]
-    ports:
-      - "2552:2551"
-      - "8080:8080"
-    depends_on:
-      state-mysql:
-        condition: service_healthy
-
-  cdc-worker-2:
-    image: ${WORKER_IMAGE:-pekko-cdc-worker:0.1}
-    command: ["/opt/docker/bin/pekko-cdc-worker"]
-    ports:
-      - "2553:2551"
-      - "8081:8080"
-    depends_on:
-      state-mysql:
-        condition: service_healthy
+      cdc-worker-1:
+        condition: service_started
 
 volumes:
   state-mysql-data:

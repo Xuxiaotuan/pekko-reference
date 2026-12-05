@@ -1,7 +1,7 @@
 # Pekko CDC
 
 **Distributed, Actor-Sharded Resident Change Data Capture Engine for Multi-Table OLTP Replication**
-Built on **Scala 2.13 · Java 17 · Apache Pekko 1.1.3 · Debezium 3.6**
+Built on **Scala 2.13 · Java 17 · Apache Pekko 1.1.3 · Debezium 3.6** · Licensed under **[Apache-2.0](LICENSE)**
 
 [Architecture & SPI Guide](docs/guide/architecture.md) · [Configuration Reference](docs/guide/configuration.md) · [Deployment Guide](docs/guide/deployment.md) · [Design Deep-Dive Series (EN)](docs/articles/README.md) · [内核设计系列 (中文)](docs/zh/articles/README.md)
 
@@ -73,13 +73,23 @@ The repository is split into three compiler-isolated SBT modules with cohesive, 
 | :--- | :--- | :--- | :--- |
 | [`common/`](common/src/main/scala/cn/xuyinyin/magic/cdc) | `pekko-cdc-common` | Shared Kernel Library | Core domain algebra (`model`), pluggable dialect traits (`spi`), fenced JDBC & pools (`jdbc`), shared log `L` store/ACK/codec (`sharedlog.*`), table journal (`journal`), schema AST (`schema`), config (`config`), and cluster wire protocol (`cluster`). **Zero `io.debezium` or `pekko-http` dependencies.** |
 | [`capture/`](capture/src/main/scala/cn/xuyinyin/magic/cdc/capture) | `pekko-cdc-capture` | Container `pekko-cdc-capture`<br/>(`CaptureMain`) | Exclusive owner of `io.debezium` dependencies. Hosts sharded HA runtime (`capture.runtime`), startup/release guards (`capture.guard`), tablespace GC (`capture.gc`), and the MySQL Debezium capture implementation (`capture.mysql`). |
-| [`worker/`](worker/src/main/scala/cn/xuyinyin/magic/cdc/worker) | `pekko-cdc-worker` | Container `pekko-cdc-worker`<br/>(`WorkerMain`) | Exclusive owner of `pekko-http` and table execution pipelines. Hosts REST control plane (`worker.api`), session kernel (`worker.kernel`), sharded actors & stream graphs (`worker.stream`), lockless bootstrap coordinator (`worker.bootstrap`), and MySQL snapshot/sink dialects (`worker.bootstrap.mysql`, `worker.sink.mysql`). **Zero `io.debezium` JARs at runtime.** |
+| [`worker/`](worker/src/main/scala/cn/xuyinyin/magic/cdc/worker) | `pekko-cdc-worker` | Container `pekko-cdc-worker`<br/>(`WorkerMain`) | Exclusive owner of `pekko-http` and table execution pipelines. Hosts REST control plane (`worker.api`), session kernel (`worker.kernel`), sharded actors & stream graphs (`worker.stream`), lockless bootstrap coordinator (`worker.bootstrap`), MySQL snapshot/sink dialects (`worker.bootstrap.mysql`, `worker.sink.mysql`), and PostgreSQL sink dialect (`worker.sink.postgres`). **Zero `io.debezium` JARs at runtime.** |
 
 ---
 
 ## Quick Start & Build Verification
 
-Prerequisites: **JDK 17+**, **SBT 1.9.x**.
+### 1. End-to-End Local Demo (1 Command)
+
+Prerequisites: **JDK 17+**, **SBT 1.9.x**, **Docker**, **jq**.
+
+Spin up a complete local cluster (`source-mysql`, `state-mysql`, `1` Capture container, and `2` Worker containers), onboard a seeded `orders -> orders_mirror` table task, verify snapshot convergence, and replicate live `INSERT / UPDATE / DELETE` transactions end-to-end:
+
+```bash
+./support/deploy/local/quickstart.sh
+```
+
+### 2. Build, Lint & Test Suite
 
 ```bash
 # 1. Compile all 3 modules (main + test) with strict scalac lint checks
@@ -95,7 +105,7 @@ cs launch org.scalameta:scalafmt-cli_2.13:3.5.9 -- --check --config .scalafmt.co
 # 4. Build both production container images locally (pekko-cdc-capture & pekko-cdc-worker)
 sbt dockerBuild
 
-# 5. Verify canonical 3-module package layout and documentation tree
+# 5. Verify canonical 3-module package layout, license files, and documentation tree
 python3 support/scripts/check-layout.py
 ```
 
@@ -112,3 +122,9 @@ python3 support/scripts/check-layout.py
  Five in-depth systems engineering articles dissecting the core protocols, failure matrices, and empirical benchmarks against Apache Flink CDC 3.6:
 - **English Edition**: [`docs/articles/README.md`](docs/articles/README.md) ([01](docs/articles/01-why-pekko-for-resident-cdc.md) · [02](docs/articles/02-source-and-recovery-contract.md) · [03](docs/articles/03-real-mysql-journal-failure.md) · [04](docs/articles/04-batch-to-stream-low-high.md) · [05](docs/articles/05-pekko-vs-flink-cdc.md))
 - **Chinese Edition (中文版)**: [`docs/zh/articles/README.md`](docs/zh/articles/README.md) ([01](docs/zh/articles/01-why-pekko-for-resident-cdc.md) · [02](docs/zh/articles/02-source-and-recovery-contract.md) · [03](docs/zh/articles/03-real-mysql-journal-failure.md) · [04](docs/zh/articles/04-batch-to-stream-low-high.md) · [05](docs/zh/articles/05-pekko-vs-flink-cdc.md))
+
+---
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE) (same license as [Apache Pekko](https://pekko.apache.org/)). See [`NOTICE`](NOTICE) for attribution details.

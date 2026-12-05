@@ -60,8 +60,10 @@ for pat in english_only_globs:
             m = cjk_re.search(txt)
             assert not m, f"unexpected CJK character '{m.group(0)}' in {path.relative_to(root)}"
 
-# 3. Verify canonical documentation files exist
+# 3. Verify canonical license and documentation files exist, and validate relative Markdown links
 required_docs = [
+    "LICENSE",
+    "NOTICE",
     "README.md",
     "docs/guide/architecture.md",
     "docs/guide/configuration.md",
@@ -77,4 +79,17 @@ required_docs = [
 for rel in required_docs:
     assert (root / rel).is_file(), f"missing canonical document: {rel}"
 
-print("3-module isolation (0 split packages), SPI structure, English purity, and docs: PASS")
+fenced_re = re.compile(r"```.*?```", re.S)
+inline_code_re = re.compile(r"`[^`]*`")
+link_re = re.compile(r"\[[^\]]+\]\(([^)#\s]+)(?:#[^)]+)?\)")
+for md in root.rglob("*.md"):
+    if ".git" in md.parts or "target" in md.parts:
+        continue
+    prose = inline_code_re.sub("", fenced_re.sub("", md.read_text()))
+    for target in link_re.findall(prose):
+        if target.startswith(("http://", "https://", "mailto:")):
+            continue
+        resolved = (md.parent / target).resolve()
+        assert resolved.exists(), f"broken relative link '{target}' in {md.relative_to(root)}"
+
+print("3-module isolation (0 split packages), SPI structure, Apache-2.0 license, English purity, and docs: PASS")

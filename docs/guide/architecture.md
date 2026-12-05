@@ -12,7 +12,7 @@ This guide documents Pekko CDC's three-module compile boundary, cohesive sub-pac
 flowchart BT
   common["common (pekko-cdc-common)<br/>cdc.{spi, model, config, jdbc, sharedlog.*, journal, schema, cluster}"]
   capture["capture (pekko-cdc-capture)<br/>cdc.capture.{., runtime, guard, gc, mysql}"]
-  worker["worker (pekko-cdc-worker)<br/>cdc.worker.{., api, kernel, stream, bootstrap, bootstrap.mysql, sink.mysql}"]
+  worker["worker (pekko-cdc-worker)<br/>cdc.worker.{., api, kernel, stream, bootstrap, bootstrap.mysql, sink.mysql, sink.postgres}"]
 
   capture -->|"Compile"| common
   worker -->|"Compile"| common
@@ -31,7 +31,7 @@ flowchart BT
 | Package | Key Classes | Responsibility |
 | :--- | :--- | :--- |
 | `cdc.spi` | [`SourceCaptureEngine.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/spi/SourceCaptureEngine.scala), [`SnapshotSourceReader.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/spi/SnapshotSourceReader.scala), [`SinkApplyEngine.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/spi/SinkApplyEngine.scala), [`TargetSchemaEvolver.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/spi/TargetSchemaEvolver.scala) | Pluggable Service Provider Interfaces decoupling the scheduling kernel from MySQL-specific dialects |
-| `cdc.model` | [`MySQLCdcEnvelope.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/model/MySQLCdcEnvelope.scala), [`MySQLCdcGroup.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/model/MySQLCdcGroup.scala), [`CdcCapturedBatch.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/model/CdcCapturedBatch.scala), [`ExecutionFailure.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/model/ExecutionFailure.scala), [`CdcMetrics.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/model/CdcMetrics.scala) | Normalized JSON row envelopes, atomic transaction groups (`I_g`), batch cursors, failure classification algebra, and metrics |
+| `cdc.model` | [`CdcDomainAliases.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/model/CdcDomainAliases.scala), [`MySQLCdcEnvelope.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/model/MySQLCdcEnvelope.scala), [`MySQLCdcGroup.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/model/MySQLCdcGroup.scala), [`CdcCapturedBatch.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/model/CdcCapturedBatch.scala), [`ExecutionFailure.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/model/ExecutionFailure.scala), [`CdcMetrics.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/model/CdcMetrics.scala) | Dialect-neutral domain aliases (`CdcEnvelope`, `CdcGroup`), normalized JSON row envelopes, atomic transaction groups (`I_g`), batch cursors, failure classification algebra, and metrics |
 | `cdc.config` | [`CdcPlatformSettings.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/config/CdcPlatformSettings.scala), [`BootstrapAdmission.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/config/BootstrapAdmission.scala), [`CdcTaskModels.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/config/CdcTaskModels.scala) | Typed HOCON configuration parsing, UUID lineage validation, concurrency semaphores, and API payload models |
 | `cdc.jdbc` | [`FencedJdbc.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/jdbc/FencedJdbc.scala), [`CdcConnectionPool.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/jdbc/CdcConnectionPool.scala), [`JdbcUrlNormalizer.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/jdbc/JdbcUrlNormalizer.scala) | Pre/post-commit epoch-fenced JDBC transactions and role-isolated HikariCP connection pools |
 | `cdc.sharedlog.store` | [`MySQLCaptureStore.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/store/MySQLCaptureStore.scala), [`CaptureStoreSchema.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/store/CaptureStoreSchema.scala), [`CaptureSubscriptionStore.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/store/CaptureSubscriptionStore.scala) | Durable append-only shared log (`pekko_capture_log`), `[B, K]` subscription routing intervals, and fence binding |
@@ -63,6 +63,7 @@ flowchart BT
 | `cdc.worker.bootstrap` | [`BootstrapRunner.scala`](../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/bootstrap/BootstrapRunner.scala), [`BootstrapAuditor.scala`](../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/bootstrap/BootstrapAuditor.scala) | Dialect-agnostic `B -> Snapshot -> F -> Replay(B, F]` state machine and cryptographic window auditor |
 | `cdc.worker.bootstrap.mysql` | [`BootstrapSnapshot.scala`](../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/bootstrap/mysql/BootstrapSnapshot.scala), [`BootstrapSnapshotStrategy.scala`](../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/bootstrap/mysql/BootstrapSnapshotStrategy.scala), [`OnlineDdlTableGraphEvolver.scala`](../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/bootstrap/mysql/OnlineDdlTableGraphEvolver.scala) | MySQL implementation of `SnapshotSourceReader` (SQL row-constructor PK splitting) and `TargetSchemaEvolver` |
 | `cdc.worker.sink.mysql` | [`MySQLCdcApplyEngine.scala`](../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/sink/mysql/MySQLCdcApplyEngine.scala), [`GroupLedgerStore.scala`](../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/sink/mysql/GroupLedgerStore.scala), [`MySQLRowValueBinder.scala`](../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/sink/mysql/MySQLRowValueBinder.scala) | MySQL implementation of `SinkApplyEngine`: PK-hash bucketed batch upserts and atomic `pekko_sync_cdc_group_ledger` |
+| `cdc.worker.sink.postgres` | [`PostgresSinkApplyEngine.scala`](../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/sink/postgres/PostgresSinkApplyEngine.scala) | PostgreSQL implementation of `SinkApplyEngine`: `INSERT ... ON CONFLICT (pk) DO UPDATE` upserts, PK-mutation `DELETE + UPSERT`, and single-transaction ledger deduplication |
 
 ---
 
@@ -70,12 +71,12 @@ flowchart BT
 
 To add a new upstream source or downstream target dialect without modifying the Pekko Cluster Sharding or stream-execution kernel:
 
-1. **Adding a New Target Sink (e.g., `cdc.worker.sink.clickhouse` or `cdc.worker.sink.postgres`)**:
+1. **Adding a New Target Sink (e.g., `cdc.worker.sink.clickhouse`; see [`PostgresSinkApplyEngine.scala`](../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/sink/postgres/PostgresSinkApplyEngine.scala) as a reference dialect)**:
    - Implement [`SinkApplyEngine`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/spi/SinkApplyEngine.scala) (`commit(subscriptionId, executionId, batch): Future[BatchCommitResult]`), ensuring deterministic deduplication by `batchId` / `groupId` on recovery.
    - Optionally implement [`TargetSchemaEvolver`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/spi/TargetSchemaEvolver.scala) (`ensureSchema`) or pass `TargetSchemaEvolver.NoOp`.
    - Wire the new sink in `CdcTableSessionFactory`—`TableActor` and `TableCdcGraph` require zero changes.
 2. **Adding a New Upstream Source Dialect (e.g., `cdc.capture.postgres` + `cdc.worker.bootstrap.postgres`)**:
-   - Implement [`SourceCaptureEngine`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/spi/SourceCaptureEngine.scala) in `capture/` to decode WAL/redo records into canonical `MySQLCdcGroup` frames in `L` and advance `D` along contiguous covered callback prefixes.
+   - Implement [`SourceCaptureEngine`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/spi/SourceCaptureEngine.scala) in `capture/` to decode WAL/redo records into canonical `CdcGroup` frames in `L` and advance `D` along contiguous covered callback prefixes.
    - Implement [`SnapshotSourceReader`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/spi/SnapshotSourceReader.scala) in `worker/` to perform repeatable-read primary-key chunk scans (`maximum`, `nextUpper`, `scanDirect`).
 
 ---

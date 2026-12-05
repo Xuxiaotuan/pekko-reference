@@ -36,6 +36,8 @@ val scalatestPlusVersion = "3.2.17.0"
 ThisBuild / scalaVersion := scalaVersion213
 ThisBuild / version      := projectVersion
 ThisBuild / organization := projectOrg
+ThisBuild / licenses     := Seq("Apache-2.0" -> url("https://www.apache.org/licenses/LICENSE-2.0"))
+ThisBuild / homepage     := Some(url("https://github.com/Xuxiaotuan/pekko-reference"))
 ThisBuild / fork         := false
 
 Global / concurrentRestrictions += Tags.limit(Tags.Test, 1)

@@ -35,15 +35,17 @@ After provisioning your source and state MySQL schemas (see [Configuration Refer
 ./support/scripts/run.sh worker -Dconfig.file=/path/to/worker.conf
 ```
 
-### 2.2 Local Docker Compose Topology
-[`support/deploy/local/docker-compose.yml`](../../support/deploy/local/docker-compose.yml) spins up a GTID/ROW/FULL `source-mysql`, an auto-initialized `state-mysql`, one `cdc-capture` container, and two `cdc-worker` containers:
+### 2.2 Local Docker Compose Topology (Zero-Config Quickstart)
+[`support/deploy/local/quickstart.sh`](../../support/deploy/local/quickstart.sh) automates the full local workflow on top of [`support/deploy/local/docker-compose.yml`](../../support/deploy/local/docker-compose.yml): it builds `pekko-cdc-capture:0.1` and `pekko-cdc-worker:0.1`, boots `source-mysql` (`GTID + ROW/FULL`, seeded `orders` table) and `state-mysql` (pre-initialized `J` and `T` schemas), extracts live `@@server_uuid` lineages automatically, launches `1` Capture + `2` Worker containers, waits for `ADMISSION_READY`, submits an `orders -> orders_mirror` task, and verifies live `INSERT / UPDATE / DELETE` replication:
 
 ```bash
-sbt dockerBuild
-export MYSQL_ROOT_PASSWORD='root-local-password'
-export CDC_SOURCE_PASSWORD='source-local-password'
-export CDC_STATE_PASSWORD='state-local-password'
-docker compose -f support/deploy/local/docker-compose.yml up -d
+# Run the complete end-to-end local verification
+./support/deploy/local/quickstart.sh
+
+# Tear down containers and volumes when finished
+CLEANUP=1 ./support/deploy/local/quickstart.sh
+# or manually:
+docker compose -f support/deploy/local/docker-compose.yml down -v
 ```
 
 ---
