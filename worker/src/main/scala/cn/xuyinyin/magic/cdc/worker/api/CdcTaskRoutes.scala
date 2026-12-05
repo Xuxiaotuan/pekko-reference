@@ -16,10 +16,21 @@ import cn.xuyinyin.magic.cdc.config.{
 import scala.util.control.NonFatal
 
 import org.apache.pekko.http.scaladsl.marshallers.sprayjson.SprayJsonSupport._
-import org.apache.pekko.http.scaladsl.model.{ContentTypes, HttpEntity, StatusCode, StatusCodes}
+import org.apache.pekko.http.scaladsl.model.{ContentTypes, HttpEntity, StatusCode, StatusCodes, Uri}
 import org.apache.pekko.http.scaladsl.server.{Directives, ExceptionHandler, Route}
 import scala.concurrent.{ExecutionContext, Future}
+import scala.io.Source
 import spray.json._
+
+private object CdcTaskRoutes {
+  lazy val uiHtml: String = {
+    val stream = Option(getClass.getClassLoader.getResourceAsStream("web/cdc-ui.html"))
+      .getOrElse(throw new IllegalStateException("Missing classpath resource web/cdc-ui.html"))
+    val src = Source.fromInputStream(stream, "UTF-8")
+    try src.mkString
+    finally src.close()
+  }
+}
 
 /** Metadata commands/queries only. The service owns persistence, bounded work and cancellation. */
 final class CdcTaskRoutes(service: Option[CdcTaskService])(implicit ec: ExecutionContext) extends Directives {
@@ -231,6 +242,18 @@ final class CdcTaskRoutes(service: Option[CdcTaskService])(implicit ec: Executio
 
   val routes: Route = handleExceptions(ExceptionHandler { case NonFatal(error) => complete(failure(error)) }) {
     concat(
+      pathSingleSlash {
+        get {
+          redirect(Uri("/ui"), StatusCodes.Found)
+        }
+      },
+      pathPrefix("ui") {
+        pathEndOrSingleSlash {
+          get {
+            complete(HttpEntity(ContentTypes.`text/html(UTF-8)`, CdcTaskRoutes.uiHtml))
+          }
+        }
+      },
       path("metrics") {
         get {
           service match {

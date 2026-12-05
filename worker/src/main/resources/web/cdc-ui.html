@@ -1,0 +1,977 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Pekko CDC — Distributed Runtime UI</title>
+  <style>
+    :root {
+      --bg-app: #0f1419;
+      --bg-surface: #161d26;
+      --bg-elevated: #1d2632;
+      --bg-hover: #243040;
+      --border: #2a3647;
+      --border-subtle: #202a38;
+      --text-primary: #e6edf3;
+      --text-secondary: #94a3b8;
+      --text-muted: #64748b;
+      --accent: #38bdf8;
+      --accent-hover: #0ea5e9;
+      --green: #22c55e;
+      --green-bg: rgba(34, 197, 94, 0.14);
+      --amber: #f59e0b;
+      --amber-bg: rgba(245, 158, 11, 0.15);
+      --red: #ef4444;
+      --red-bg: rgba(239, 68, 68, 0.15);
+      --blue: #3b82f6;
+      --blue-bg: rgba(59, 130, 246, 0.15);
+      --slate-bg: rgba(148, 163, 184, 0.14);
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: var(--bg-app);
+      color: var(--text-primary);
+      font-family: var(--sans);
+      font-size: 13px;
+      line-height: 1.45;
+      min-height: 100vh;
+    }
+
+    /* Top Navigation Bar (Flink/Spark Web UI header style) */
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 20px;
+      height: 52px;
+      background: #0b0f14;
+      border-bottom: 1px solid var(--border);
+      position: sticky;
+      top: 0;
+      z-index: 30;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 15px;
+      letter-spacing: 0.2px;
+    }
+    .brand-mark {
+      width: 26px;
+      height: 26px;
+      border-radius: 5px;
+      background: var(--accent);
+      color: #081018;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-family: var(--mono);
+      font-weight: 800;
+      font-size: 12px;
+    }
+    .brand-sub {
+      font-weight: 500;
+      font-size: 11px;
+      color: var(--text-secondary);
+      padding: 2px 7px;
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      font-family: var(--mono);
+    }
+    .topbar-controls {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .status-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--green);
+      display: inline-block;
+      margin-right: 5px;
+    }
+    .status-dot.err { background: var(--red); }
+    .meta-text {
+      color: var(--text-secondary);
+      font-family: var(--mono);
+      font-size: 11px;
+    }
+
+    /* Layout Container */
+    .container {
+      max-width: 1560px;
+      margin: 0 auto;
+      padding: 16px 20px 36px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    /* Buttons & Inputs */
+    button, select, input {
+      font-family: inherit;
+      font-size: 12px;
+      color: var(--text-primary);
+    }
+    .btn {
+      background: var(--bg-elevated);
+      border: 1px solid var(--border);
+      padding: 5px 11px;
+      border-radius: 5px;
+      cursor: pointer;
+      font-weight: 500;
+      transition: background 0.12s, border-color 0.12s;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+    .btn:hover { background: var(--bg-hover); border-color: #3b4b61; }
+    .btn-primary {
+      background: #0284c7;
+      border-color: #0369a1;
+      color: #fff;
+    }
+    .btn-primary:hover { background: #0ea5e9; }
+    .btn-xs {
+      padding: 2px 7px;
+      font-size: 11px;
+      border-radius: 4px;
+      font-family: var(--mono);
+    }
+    .btn-danger { color: #fca5a5; border-color: rgba(239,68,68,0.35); }
+    .btn-danger:hover { background: var(--red-bg); }
+    .btn-warn { color: #fcd34d; border-color: rgba(245,158,11,0.35); }
+    .btn-warn:hover { background: var(--amber-bg); }
+    .btn-ok { color: #86efac; border-color: rgba(34,197,94,0.35); }
+    .btn-ok:hover { background: var(--green-bg); }
+
+    select, input[type="text"] {
+      background: #0c1117;
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 5px 9px;
+      outline: none;
+    }
+    select:focus, input[type="text"]:focus { border-color: var(--accent); }
+
+    /* KPI Strip */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(6, minmax(0, 1fr));
+      gap: 10px;
+    }
+    @media (max-width: 1100px) { .kpi-grid { grid-template-columns: repeat(3, 1fr); } }
+    .kpi-card {
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 11px 13px;
+    }
+    .kpi-label {
+      color: var(--text-secondary);
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.4px;
+      margin-bottom: 4px;
+    }
+    .kpi-val {
+      font-family: var(--mono);
+      font-size: 20px;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+    }
+    .kpi-sub {
+      color: var(--text-muted);
+      font-size: 11px;
+      font-family: var(--mono);
+      margin-top: 3px;
+    }
+
+    /* Two-column Topology + Live Sparkline Row */
+    .mid-grid {
+      display: grid;
+      grid-template-columns: 1.55fr 1fr;
+      gap: 12px;
+    }
+    @media (max-width: 1100px) { .mid-grid { grid-template-columns: 1fr; } }
+    .panel {
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      overflow: hidden;
+    }
+    .panel-header {
+      padding: 9px 14px;
+      border-bottom: 1px solid var(--border-subtle);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      background: rgba(255,255,255,0.015);
+    }
+    .panel-title {
+      font-weight: 600;
+      font-size: 12px;
+      text-transform: uppercase;
+      letter-spacing: 0.4px;
+      color: var(--text-secondary);
+    }
+    .panel-body { padding: 12px 14px; }
+
+    /* D -> L -> J -> T Pipeline Topology */
+    .pipeline {
+      display: grid;
+      grid-template-columns: 1fr auto 1fr auto 1fr auto 1fr;
+      align-items: stretch;
+      gap: 6px;
+    }
+    .stage-box {
+      background: #10161e;
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 9px 10px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+    }
+    .stage-tag {
+      font-family: var(--mono);
+      font-size: 10px;
+      font-weight: 700;
+      color: var(--accent);
+      margin-bottom: 3px;
+    }
+    .stage-name { font-weight: 600; font-size: 12px; margin-bottom: 4px; }
+    .stage-metric { font-family: var(--mono); font-size: 11px; color: var(--text-secondary); }
+    .stage-arrow {
+      display: flex;
+      align-items: center;
+      color: var(--text-muted);
+      font-family: var(--mono);
+      font-weight: 700;
+    }
+
+    /* Capture Domain Mini Table */
+    .captures-strip {
+      margin-top: 10px;
+      padding-top: 10px;
+      border-top: 1px solid var(--border-subtle);
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .capture-chip {
+      background: #10161e;
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 5px 10px;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-family: var(--mono);
+      font-size: 11px;
+    }
+
+    /* Badges */
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 7px;
+      border-radius: 4px;
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 600;
+    }
+    .badge-green { background: var(--green-bg); color: #4ade80; }
+    .badge-blue { background: var(--blue-bg); color: #60a5fa; }
+    .badge-amber { background: var(--amber-bg); color: #fbbf24; }
+    .badge-red { background: var(--red-bg); color: #f87171; }
+    .badge-slate { background: var(--slate-bg); color: #cbd5e1; }
+
+    /* Filter Tabs & Search Toolbar */
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--border-subtle);
+    }
+    .phase-tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+    }
+    .tab {
+      background: transparent;
+      border: 1px solid var(--border);
+      color: var(--text-secondary);
+      padding: 4px 9px;
+      border-radius: 4px;
+      cursor: pointer;
+      font-family: var(--mono);
+      font-size: 11px;
+    }
+    .tab.active {
+      background: var(--blue-bg);
+      border-color: var(--accent);
+      color: var(--text-primary);
+      font-weight: 600;
+    }
+
+    /* Tasks Data Table */
+    .table-wrap { overflow-x: auto; }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-variant-numeric: tabular-nums;
+    }
+    th {
+      text-align: left;
+      padding: 8px 12px;
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.35px;
+      color: var(--text-secondary);
+      background: #121820;
+      border-bottom: 1px solid var(--border);
+      white-space: nowrap;
+    }
+    td {
+      padding: 8px 12px;
+      border-bottom: 1px solid var(--border-subtle);
+      vertical-align: middle;
+    }
+    tr:hover td { background: rgba(255,255,255,0.02); }
+    .mono { font-family: var(--mono); font-size: 12px; }
+    .muted { color: var(--text-muted); font-size: 11px; }
+    .err-cell {
+      max-width: 280px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      color: #fca5a5;
+      font-family: var(--mono);
+      font-size: 11px;
+    }
+    .actions-cell {
+      display: flex;
+      gap: 5px;
+      white-space: nowrap;
+    }
+
+    /* Modal / Drawer */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.68);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 60;
+      padding: 20px;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal {
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      width: 100%;
+      max-width: 760px;
+      max-height: 86vh;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      box-shadow: 0 20px 50px rgba(0,0,0,0.5);
+    }
+    .modal-body {
+      padding: 16px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .form-row {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 10px;
+    }
+    .field { display: flex; flex-direction: column; gap: 4px; }
+    .field label { font-size: 11px; color: var(--text-secondary); font-weight: 600; }
+    .code-box {
+      background: #0b0f14;
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 10px;
+      font-family: var(--mono);
+      font-size: 11px;
+      white-space: pre-wrap;
+      word-break: break-all;
+      max-height: 360px;
+      overflow-y: auto;
+      color: #cbd5e1;
+    }
+    .toast {
+      position: fixed;
+      bottom: 18px;
+      right: 18px;
+      background: var(--bg-elevated);
+      border: 1px solid var(--accent);
+      padding: 9px 14px;
+      border-radius: 6px;
+      font-family: var(--mono);
+      font-size: 12px;
+      display: none;
+      z-index: 90;
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark">CDC</span>
+      <span>Apache Pekko CDC Runtime</span>
+      <span class="brand-sub" id="ownerBadge">CONNECTING</span>
+    </div>
+    <div class="topbar-controls">
+      <span class="meta-text"><span class="status-dot" id="liveDot"></span><span id="lastUpdated">Polling...</span></span>
+      <select id="refreshInterval" title="Auto-refresh interval">
+        <option value="2000" selected>Refresh: 2s</option>
+        <option value="5000">Refresh: 5s</option>
+        <option value="10000">Refresh: 10s</option>
+        <option value="0">Paused</option>
+      </select>
+      <button class="btn" onclick="refreshAll()">Refresh Now</button>
+      <button class="btn btn-primary" onclick="openOnboardModal()">+ Submit / Batch Onboard</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- 1. KPI Summary Strip -->
+    <section class="kpi-grid">
+      <div class="kpi-card">
+        <div class="kpi-label">Subscribed Tables</div>
+        <div class="kpi-val" id="kpiTotalTables">0</div>
+        <div class="kpi-sub" id="kpiStreamingSub">0 STREAMING</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Hot JVM TableActors</div>
+        <div class="kpi-val" id="kpiActiveActors">0</div>
+        <div class="kpi-sub" id="kpiPassivatedSub">0 cold passivated</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Live Apply Rate</div>
+        <div class="kpi-val" id="kpiApplyRate">0 /s</div>
+        <div class="kpi-sub" id="kpiTotalRows">0 groups total</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Artery Direct Push</div>
+        <div class="kpi-val" id="kpiPushRatio">0.0%</div>
+        <div class="kpi-sub" id="kpiPushCounts">0 push / 0 poll</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">O(1) Dropped L Partitions</div>
+        <div class="kpi-val" id="kpiDroppedParts">0</div>
+        <div class="kpi-sub" id="kpiCoalesced">0 J writes coalesced</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Paused / Retrying</div>
+        <div class="kpi-val" id="kpiPaused">0</div>
+        <div class="kpi-sub" id="kpiRetries">0 transient retries</div>
+      </div>
+    </section>
+
+    <!-- 2. Pipeline State Domains (D/L/J/T) + Throughput Trend -->
+    <section class="mid-grid">
+      <div class="panel">
+        <div class="panel-header">
+          <span class="panel-title">Four-Domain Execution Pipeline (D &rarr; L &rarr; J &rarr; T)</span>
+          <a href="/metrics" target="_blank" class="meta-text" style="color:var(--accent);text-decoration:none;">Prometheus /metrics &nearr;</a>
+        </div>
+        <div class="panel-body">
+          <div class="pipeline">
+            <div class="stage-box">
+              <div>
+                <div class="stage-tag">DOMAIN D</div>
+                <div class="stage-name">Binlog Capture</div>
+              </div>
+              <div class="stage-metric" id="domD">1 conn / upstream</div>
+            </div>
+            <div class="stage-arrow">&rarr;</div>
+            <div class="stage-box">
+              <div>
+                <div class="stage-tag">DOMAIN L</div>
+                <div class="stage-name">Range-Partitioned Log</div>
+              </div>
+              <div class="stage-metric" id="domL">Z1 + Artery Push</div>
+            </div>
+            <div class="stage-arrow">&rarr;</div>
+            <div class="stage-box">
+              <div>
+                <div class="stage-tag">DOMAIN J</div>
+                <div class="stage-name">Sharded TableActor</div>
+              </div>
+              <div class="stage-metric" id="domJ">EventSourced + Passivate</div>
+            </div>
+            <div class="stage-arrow">&rarr;</div>
+            <div class="stage-box">
+              <div>
+                <div class="stage-tag">DOMAIN T</div>
+                <div class="stage-name">Atomic Sink + Ledger</div>
+              </div>
+              <div class="stage-metric" id="domT">MySQL / PostgreSQL SPI</div>
+            </div>
+          </div>
+          <div class="captures-strip" id="capturesStrip">
+            <span class="muted">Loading capture domains...</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-header">
+          <span class="panel-title">Real-Time Throughput Sparkline (Groups / sec)</span>
+          <span class="meta-text" id="sparkPeak">Peak: 0 /s</span>
+        </div>
+        <div class="panel-body">
+          <svg id="sparkSvg" width="100%" height="96" viewBox="0 0 400 96" preserveAspectRatio="none" style="background:#0c1117;border:1px solid var(--border-subtle);border-radius:4px;">
+            <polyline id="sparkLine" fill="none" stroke="#38bdf8" stroke-width="2" points="0,90 400,90" />
+          </svg>
+          <div style="display:flex;justify-content:space-between;margin-top:6px;" class="muted mono">
+            <span id="sparkSnap">Snapshot Rows: 0</span>
+            <span id="sparkDdl">Online DDL Evolutions: 0</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3. Sharded Table Tasks Explorer (Flink Jobs-style) -->
+    <section class="panel">
+      <div class="toolbar">
+        <div class="phase-tabs" id="phaseTabs">
+          <button class="tab active" data-phase="ALL" onclick="setPhaseFilter('ALL')">ALL (0)</button>
+          <button class="tab" data-phase="STREAMING" onclick="setPhaseFilter('STREAMING')">STREAMING (0)</button>
+          <button class="tab" data-phase="SCANNING" onclick="setPhaseFilter('SCANNING')">SCANNING (0)</button>
+          <button class="tab" data-phase="REPLAYING" onclick="setPhaseFilter('REPLAYING')">REPLAYING (0)</button>
+          <button class="tab" data-phase="QUEUED" onclick="setPhaseFilter('QUEUED')">QUEUED (0)</button>
+          <button class="tab" data-phase="PAUSED" onclick="setPhaseFilter('PAUSED')">PAUSED (0)</button>
+          <button class="tab" data-phase="CANCELED" onclick="setPhaseFilter('CANCELED')">CANCELED (0)</button>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <input type="text" id="searchBox" placeholder="Filter by table, target, targetId, or taskId..." style="width:290px;" oninput="renderTasks()" />
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Task ID</th>
+              <th>Capture</th>
+              <th>Source &rarr; Target</th>
+              <th>Target Endpoint</th>
+              <th>Gen</th>
+              <th>Phase</th>
+              <th>Readiness / Health</th>
+              <th>Journal Rev</th>
+              <th>Retries</th>
+              <th>Diagnostic</th>
+              <th>Lifecycle Actions</th>
+            </tr>
+          </thead>
+          <tbody id="tasksBody">
+            <tr><td colspan="11" class="muted" style="text-align:center;padding:24px;">Loading tasks...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <!-- Batch / Single Task Onboarding Modal -->
+  <div class="modal-backdrop" id="onboardModal">
+    <div class="modal">
+      <div class="panel-header">
+        <span class="panel-title">Onboard Replication Tasks (Batch Regex or Explicit Table)</span>
+        <button class="btn btn-xs" onclick="closeModals()">Close</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-row">
+          <div class="field">
+            <label>Capture Domain ID</label>
+            <input type="text" id="obCaptureId" value="primary" />
+          </div>
+          <div class="field">
+            <label>Generation</label>
+            <input type="text" id="obGeneration" value="gen-1" />
+          </div>
+        </div>
+        <div class="form-row">
+          <div class="field">
+            <label>Source Table Regex Pattern (e.g. ^order.* or .* for all PK tables)</label>
+            <div style="display:flex;gap:6px;">
+              <input type="text" id="obPattern" value=".*" style="flex:1;" />
+              <button class="btn" onclick="previewSourceTables()">Discover Upstream</button>
+            </div>
+          </div>
+          <div class="field">
+            <label>Optional Named Target Endpoint ID (blank = default MySQL)</label>
+            <input type="text" id="obTargetId" placeholder="e.g. pg-warehouse" />
+          </div>
+        </div>
+        <div class="form-row">
+          <div class="field">
+            <label>Target Table Prefix (optional)</label>
+            <input type="text" id="obPrefix" placeholder="" />
+          </div>
+          <div class="field">
+            <label>Target Table Suffix (optional)</label>
+            <input type="text" id="obSuffix" placeholder="_mirror" />
+          </div>
+        </div>
+        <div>
+          <button class="btn btn-primary" onclick="submitBatchTasks()">Submit Matching PK Tables</button>
+        </div>
+        <div class="code-box" id="discoverPreview" style="display:none;"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Task JSON Inspector Modal -->
+  <div class="modal-backdrop" id="detailModal">
+    <div class="modal">
+      <div class="panel-header">
+        <span class="panel-title" id="detailTitle">Task Detail</span>
+        <button class="btn btn-xs" onclick="closeModals()">Close</button>
+      </div>
+      <div class="modal-body">
+        <div class="code-box" id="detailJson"></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+  <script>
+    let allTasks = [];
+    let currentPhase = 'ALL';
+    let timerHandle = null;
+    let lastRowsTotal = null;
+    let lastSampleTime = null;
+    const rateHistory = new Array(32).fill(0);
+    let peakRate = 0;
+
+    function showToast(msg) {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.style.display = 'block';
+      setTimeout(() => { el.style.display = 'none'; }, 3200);
+    }
+
+    function phaseBadgeClass(phase) {
+      switch ((phase || '').toUpperCase()) {
+        case 'STREAMING': return 'badge-green';
+        case 'SCANNING':
+        case 'REPLAYING':
+        case 'ACTIVATING': return 'badge-blue';
+        case 'PAUSED': return 'badge-red';
+        case 'QUEUED': return 'badge-amber';
+        default: return 'badge-slate';
+      }
+    }
+
+    async function fetchAllTasksPaginated() {
+      const items = [];
+      let after = null;
+      for (let page = 0; page < 10; page++) {
+        const url = after
+          ? `/api/v1/cdc-tasks?pageSize=100&after=${encodeURIComponent(after)}`
+          : `/api/v1/cdc-tasks?pageSize=100`;
+        const resp = await fetch(url);
+        if (!resp.ok) break;
+        const data = await resp.json();
+        if (Array.isArray(data.items)) items.push(...data.items);
+        if (!data.nextAfter) break;
+        after = data.nextAfter;
+      }
+      return items;
+    }
+
+    async function refreshAll() {
+      try {
+        const [statusResp, metricsResp, capResp, tasks] = await Promise.all([
+          fetch('/api/v1/cdc-status'),
+          fetch('/api/v1/cdc-metrics'),
+          fetch('/api/v1/cdc-captures'),
+          fetchAllTasksPaginated()
+        ]);
+
+        const st = statusResp.ok ? await statusResp.json() : {};
+        const mt = metricsResp.ok ? await metricsResp.json() : {};
+        const cp = capResp.ok ? await capResp.json() : { items: [] };
+        allTasks = tasks;
+
+        document.getElementById('liveDot').className = 'status-dot';
+        document.getElementById('ownerBadge').textContent = `${st.ownerState || 'UNKNOWN'} (${st.activeSteps || 0}/${st.maxActiveSteps || 0} slots)`;
+        document.getElementById('lastUpdated').textContent = 'Updated ' + new Date().toLocaleTimeString();
+
+        // Phase counts
+        const counts = {};
+        allTasks.forEach(t => { counts[t.phase] = (counts[t.phase] || 0) + 1; });
+        const streamingCount = counts['STREAMING'] || 0;
+        const pausedCount = counts['PAUSED'] || 0;
+        const activeActors = mt.workerActiveEntities != null ? mt.workerActiveEntities : (st.activeSteps || 0);
+        const coldPassivated = Math.max(0, streamingCount - activeActors);
+
+        document.getElementById('kpiTotalTables').textContent = allTasks.length;
+        document.getElementById('kpiStreamingSub').textContent = `${streamingCount} STREAMING`;
+        document.getElementById('kpiActiveActors').textContent = activeActors;
+        document.getElementById('kpiPassivatedSub').textContent = `${coldPassivated} cold passivated`;
+
+        // Live rate delta
+        const now = Date.now();
+        const rowsTotal = mt.rowsAppliedTotal || 0;
+        let rate = 0;
+        if (lastRowsTotal !== null && lastSampleTime !== null && now > lastSampleTime) {
+          rate = Math.max(0, Math.round(((rowsTotal - lastRowsTotal) * 1000) / (now - lastSampleTime)));
+        }
+        lastRowsTotal = rowsTotal;
+        lastSampleTime = now;
+        rateHistory.push(rate);
+        if (rateHistory.length > 32) rateHistory.shift();
+        if (rate > peakRate) peakRate = rate;
+
+        document.getElementById('kpiApplyRate').textContent = `${rate} /s`;
+        document.getElementById('kpiTotalRows').textContent = `${rowsTotal.toLocaleString()} groups total`;
+
+        const pushBatches = mt.directPushBatchesTotal || 0;
+        const pollBatches = mt.logPollBatchesTotal || 0;
+        const ratioPct = ((mt.directPushHitRatio || 0) * 100).toFixed(1);
+        document.getElementById('kpiPushRatio').textContent = `${ratioPct}%`;
+        document.getElementById('kpiPushCounts').textContent = `${pushBatches} push / ${pollBatches} poll`;
+
+        document.getElementById('kpiDroppedParts').textContent = mt.partitionsDroppedTotal || 0;
+        document.getElementById('kpiCoalesced').textContent = `${(mt.journalWritesCoalesced || 0).toLocaleString()} J writes saved`;
+        document.getElementById('kpiPaused').textContent = pausedCount;
+        document.getElementById('kpiRetries').textContent = `${mt.transientRetriesTotal || 0} transient retries`;
+
+        // Pipeline domain labels
+        document.getElementById('domD').textContent = `${(cp.items || []).length} capture domain(s)`;
+        document.getElementById('domL').textContent = `${mt.partitionsDroppedTotal || 0} dropped / ${ratioPct}% push`;
+        document.getElementById('domJ').textContent = `${activeActors} hot / ${coldPassivated} passivated`;
+        document.getElementById('domT').textContent = `${(mt.sinkCommitCount || 0).toLocaleString()} commits`;
+
+        // Sparkline SVG
+        renderSparkline();
+        document.getElementById('sparkPeak').textContent = `Peak: ${peakRate} /s`;
+        document.getElementById('sparkSnap').textContent = `Snapshot Rows: ${(mt.snapshotRowsTotal || 0).toLocaleString()}`;
+        document.getElementById('sparkDdl').textContent = `Online DDL Evolutions: ${mt.onlineDdlEvolutionsTotal || 0}`;
+
+        // Captures strip
+        const strip = document.getElementById('capturesStrip');
+        const caps = cp.items || [];
+        if (caps.length === 0) {
+          strip.innerHTML = '<span class="muted">No capture domains configured</span>';
+        } else {
+          strip.innerHTML = caps.map(c => {
+            const ok = c.readiness === 'ADMISSION_READY' || c.runtimeHealth === 'HEALTHY';
+            return `<div class="capture-chip">
+              <strong>${escapeHtml(c.captureId)}</strong>
+              <span class="muted">db=${escapeHtml(c.database)}</span>
+              <span class="badge ${ok ? 'badge-green' : 'badge-amber'}">${escapeHtml(c.readiness)}</span>
+              <span class="muted">${escapeHtml(c.runtimeHealth)}</span>
+            </div>`;
+          }).join('');
+        }
+
+        // Update phase filter tabs
+        document.querySelectorAll('#phaseTabs .tab').forEach(btn => {
+          const ph = btn.getAttribute('data-phase');
+          const n = ph === 'ALL' ? allTasks.length : (counts[ph] || 0);
+          btn.textContent = `${ph} (${n})`;
+          btn.classList.toggle('active', ph === currentPhase);
+        });
+
+        renderTasks();
+      } catch (e) {
+        document.getElementById('liveDot').className = 'status-dot err';
+        document.getElementById('lastUpdated').textContent = 'Connection lost';
+      }
+    }
+
+    function renderSparkline() {
+      const maxVal = Math.max(10, ...rateHistory);
+      const pts = rateHistory.map((v, idx) => {
+        const x = (idx / (rateHistory.length - 1)) * 400;
+        const y = 88 - (v / maxVal) * 76;
+        return `${x.toFixed(1)},${y.toFixed(1)}`;
+      }).join(' ');
+      document.getElementById('sparkLine').setAttribute('points', pts);
+    }
+
+    function setPhaseFilter(phase) {
+      currentPhase = phase;
+      document.querySelectorAll('#phaseTabs .tab').forEach(btn => {
+        btn.classList.toggle('active', btn.getAttribute('data-phase') === phase);
+      });
+      renderTasks();
+    }
+
+    function escapeHtml(s) {
+      return String(s == null ? '' : s)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
+    function renderTasks() {
+      const q = (document.getElementById('searchBox').value || '').trim().toLowerCase();
+      const filtered = allTasks.filter(t => {
+        if (currentPhase !== 'ALL' && t.phase !== currentPhase) return false;
+        if (!q) return true;
+        return (
+          t.table.toLowerCase().includes(q) ||
+          t.targetTable.toLowerCase().includes(q) ||
+          t.taskId.toLowerCase().includes(q) ||
+          (t.targetId || '').toLowerCase().includes(q)
+        );
+      });
+
+      const tbody = document.getElementById('tasksBody');
+      if (filtered.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="11" class="muted" style="text-align:center;padding:24px;">No matching replication tasks</td></tr>';
+        return;
+      }
+
+      tbody.innerHTML = filtered.map(t => {
+        const shortId = t.taskId.slice(0, 12);
+        const diag = t.failureDetail || t.failureCode || '-';
+        const targetBadge = t.targetId
+          ? `<span class="badge badge-blue">${escapeHtml(t.targetId)}</span>`
+          : `<span class="muted mono">default (mysql)</span>`;
+        const canPause = t.phase !== 'PAUSED' && t.phase !== 'CANCELED' && t.desiredState !== 'CANCELED';
+        const canResume = t.phase === 'PAUSED';
+        const canResync = t.phase !== 'CANCELED';
+        const canCancel = t.cancelAllowed;
+
+        return `<tr>
+          <td class="mono" title="${escapeHtml(t.taskId)}">${escapeHtml(shortId)}&hellip;</td>
+          <td class="mono">${escapeHtml(t.captureId)}</td>
+          <td class="mono"><strong>${escapeHtml(t.table)}</strong> &rarr; ${escapeHtml(t.targetTable)}</td>
+          <td>${targetBadge}</td>
+          <td class="mono">${escapeHtml(t.generation)}</td>
+          <td><span class="badge ${phaseBadgeClass(t.phase)}">${escapeHtml(t.phase)}</span></td>
+          <td class="mono muted">${escapeHtml(t.captureReadiness)} / ${escapeHtml(t.runtimeHealth)}</td>
+          <td class="mono">${t.journalRevision}</td>
+          <td class="mono">${t.retryCount || 0}</td>
+          <td class="err-cell" title="${escapeHtml(diag)}">${escapeHtml(diag)}</td>
+          <td>
+            <div class="actions-cell">
+              ${canPause ? `<button class="btn btn-xs btn-warn" onclick="taskAction('${t.taskId}','pause')">Pause</button>` : ''}
+              ${canResume ? `<button class="btn btn-xs btn-ok" onclick="taskAction('${t.taskId}','resume')">Resume</button>` : ''}
+              ${canResync ? `<button class="btn btn-xs" onclick="taskAction('${t.taskId}','resync')">Resync</button>` : ''}
+              ${canCancel ? `<button class="btn btn-xs btn-danger" onclick="taskAction('${t.taskId}','cancel')">Cancel</button>` : ''}
+              <button class="btn btn-xs" onclick="inspectTask('${t.taskId}')">JSON</button>
+            </div>
+          </td>
+        </tr>`;
+      }).join('');
+    }
+
+    async function taskAction(taskId, action) {
+      let body = '';
+      const headers = {};
+      if (action === 'pause') {
+        const reason = prompt('Optional pause reason:', 'Operator maintenance via Web UI');
+        if (reason === null) return;
+        headers['Content-Type'] = 'application/json';
+        body = JSON.stringify({ reason });
+      } else if (action === 'cancel') {
+        if (!confirm(`Cancel replication task ${taskId.slice(0, 12)}...?`)) return;
+      } else if (action === 'resync') {
+        if (!confirm(`Cancel current generation and start clean lockless resync for ${taskId.slice(0, 12)}...?`)) return;
+      }
+      const resp = await fetch(`/api/v1/cdc-tasks/${taskId}/${action}`, { method: 'POST', headers, body });
+      const data = await resp.json().catch(() => ({}));
+      if (resp.ok) {
+        showToast(`${action.toUpperCase()} accepted for ${taskId.slice(0, 12)}`);
+        refreshAll();
+      } else {
+        showToast(`Error: ${(data.error && data.error.code) || resp.status}`);
+      }
+    }
+
+    async function inspectTask(taskId) {
+      const resp = await fetch(`/api/v1/cdc-tasks/${taskId}`);
+      const data = await resp.json();
+      document.getElementById('detailTitle').textContent = `Task ${taskId.slice(0, 16)}...`;
+      document.getElementById('detailJson').textContent = JSON.stringify(data, null, 2);
+      document.getElementById('detailModal').classList.add('open');
+    }
+
+    function openOnboardModal() {
+      document.getElementById('discoverPreview').style.display = 'none';
+      document.getElementById('onboardModal').classList.add('open');
+    }
+
+    function closeModals() {
+      document.getElementById('onboardModal').classList.remove('open');
+      document.getElementById('detailModal').classList.remove('open');
+    }
+
+    async function previewSourceTables() {
+      const cap = document.getElementById('obCaptureId').value.trim();
+      const pat = document.getElementById('obPattern').value.trim();
+      const box = document.getElementById('discoverPreview');
+      box.style.display = 'block';
+      box.textContent = 'Querying upstream source catalog...';
+      const url = `/api/v1/cdc-captures/${encodeURIComponent(cap)}/tables?pattern=${encodeURIComponent(pat)}`;
+      const resp = await fetch(url);
+      const data = await resp.json();
+      box.textContent = JSON.stringify(data, null, 2);
+    }
+
+    async function submitBatchTasks() {
+      const payload = {
+        captureId: document.getElementById('obCaptureId').value.trim(),
+        generation: document.getElementById('obGeneration').value.trim(),
+        tablePattern: document.getElementById('obPattern').value.trim(),
+        targetPrefix: document.getElementById('obPrefix').value.trim(),
+        targetSuffix: document.getElementById('obSuffix').value.trim()
+      };
+      const tid = document.getElementById('obTargetId').value.trim();
+      if (tid) payload.targetId = tid;
+
+      const resp = await fetch('/api/v1/cdc-tasks/batch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      const data = await resp.json();
+      const box = document.getElementById('discoverPreview');
+      box.style.display = 'block';
+      box.textContent = JSON.stringify(data, null, 2);
+      if (resp.ok) {
+        showToast(`Batch submitted: ${data.submitted} tables (${data.created} new)`);
+        refreshAll();
+      }
+    }
+
+    function resetTimer() {
+      if (timerHandle) clearInterval(timerHandle);
+      const ms = parseInt(document.getElementById('refreshInterval').value, 10);
+      if (ms > 0) timerHandle = setInterval(refreshAll, ms);
+    }
+
+    document.getElementById('refreshInterval').addEventListener('change', resetTimer);
+    refreshAll();
+    resetTimer();
+  </script>
+</body>
+</html>

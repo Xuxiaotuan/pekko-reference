@@ -98,6 +98,7 @@ To add a new upstream source or downstream target dialect without modifying the 
 
 | Endpoint | Description |
 | :--- | :--- |
+| `GET /` &rarr; `GET /ui` | Built-in Flink/Spark-style real-time Runtime Web UI (live `D/L/J/T` pipeline view, throughput sparkline, batch onboarding, and task lifecycle actions) |
 | `GET /metrics` | Prometheus text exposition endpoint (task phase gauges, fast-path vs fallback counters, snapshot/sink metrics) |
 | `GET /api/v1/cdc-status` | Overall platform health, active sharded entity count, and concurrency capacity |
 | `GET /api/v1/cdc-metrics` | JSON telemetry summary and per-phase task distribution |

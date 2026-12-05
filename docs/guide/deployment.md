@@ -18,7 +18,7 @@ sbt dockerBuild
 
 Both images use `eclipse-temurin:17-jre` (`amd64` / `arm64`):
 - `pekko-cdc-capture` bundles only `common + capture + io.debezium` and exposes ports `2551` (Artery TCP), `8558` (Pekko Management `/ready` & `/alive`), and `9090` (`/metrics` Prometheus exporter).
-- `pekko-cdc-worker` bundles only `common + worker + pekko-http + postgresql` (zero Debezium/Kafka Connect JARs) and exposes ports `8080` (HTTP API & `/metrics` Prometheus exporter), `2551` (Artery TCP), and `8558` (Pekko Management `/ready` & `/alive`).
+- `pekko-cdc-worker` bundles only `common + worker + pekko-http + postgresql` (zero Debezium/Kafka Connect JARs) and exposes ports `8080` (Runtime Web UI `/ui`, REST API, & `/metrics` Prometheus exporter), `2551` (Artery TCP), and `8558` (Pekko Management `/ready` & `/alive`).
 
 ---
 
@@ -91,9 +91,11 @@ Even when the upstream MySQL database receives zero user writes at boot, `CdcCap
 curl -s http://127.0.0.1:8080/api/v1/cdc-captures | jq .
 ```
 
-### 4.2 Dynamic Single & Batch Table Onboarding (`cdc-ctl.sh`)
+### 4.2 Live Runtime Web UI (`/ui`) & CLI (`cdc-ctl.sh`)
 
-Use [`support/scripts/cdc-ctl.sh`](../../support/scripts/cdc-ctl.sh) (set `CDC_API_URL=http://<worker-host>:8080` for remote clusters) or `curl` directly:
+Open **`http://<worker-host>:8080/ui`** (or `http://127.0.0.1:8080/`) in any browser to access the built-in real-time Runtime Web UI (live `D -> L -> J -> T` domain counters, throughput sparkline, active vs passivated `TableActor` shards, upstream table discovery, batch onboarding, and one-click `Pause / Resume / Resync / Cancel` controls).
+
+For terminal scripting, use [`support/scripts/cdc-ctl.sh`](../../support/scripts/cdc-ctl.sh) (set `CDC_API_URL=http://<worker-host>:8080` for remote clusters) or `curl` directly:
 
 ```bash
 # Discover upstream primary-key tables matching a regex pattern

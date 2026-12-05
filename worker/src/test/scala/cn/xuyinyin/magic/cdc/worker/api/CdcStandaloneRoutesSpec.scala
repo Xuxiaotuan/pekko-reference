@@ -67,7 +67,7 @@ class CdcStandaloneRoutesSpec extends AnyWordSpecLike with Matchers with Scalate
         CdcRuntime.httpAddress(ConfigFactory.parseString("pekko.cdc-standalone.http { host=0.0.0.0, port=8080 }")))
     }
 
-    "expose CDC operations and no workflow, schedule, or front-end routes" in {
+    "expose CDC operations and runtime Web UI (/ui) while omitting legacy workflow/schedule routes" in {
       val service = new Service
       val route   = CdcRuntime.routes(service)(system.dispatcher)
       val body = JsObject(
@@ -84,7 +84,14 @@ class CdcStandaloneRoutesSpec extends AnyWordSpecLike with Matchers with Scalate
       Post("/api/v1/cdc-tasks/task-1/cancel") ~> route ~> check { status shouldBe StatusCodes.Accepted }
       service.submitted shouldBe Vector(request)
       service.canceled shouldBe Vector("task-1")
-      for (path <- Vector("/", "/api/v1/workflows", "/api/v1/schedules")) {
+      Get("/") ~> route ~> check {
+        status shouldBe StatusCodes.Found
+      }
+      Get("/ui") ~> route ~> check {
+        status shouldBe StatusCodes.OK
+        responseAs[String] should include("Apache Pekko CDC Runtime")
+      }
+      for (path <- Vector("/api/v1/workflows", "/api/v1/schedules")) {
         Get(path) ~> route ~> check { handled shouldBe false }
       }
     }
