@@ -92,7 +92,8 @@ final class ShardedCdcWorkerService(
 
   private def buildTableGraph(taskId: String): TableCdcGraph = {
     val record = store.getRecord(taskId).getOrElse(throw new CdcPlatformException("NOT_FOUND"))
-    activeLocalEntities.incrementAndGet()
+    val active = activeLocalEntities.incrementAndGet()
+    cn.xuyinyin.magic.cdc.model.CdcMetrics.updateWorkerActiveEntities(active)
     logger.info(
       "Sharded TableActor activating on this Worker node taskId={} table={} target={}",
       taskId,
@@ -103,12 +104,14 @@ final class ShardedCdcWorkerService(
         record.definition,
         taskId,
         onClosed = () => {
-          activeLocalEntities.updateAndGet(v => math.max(0, v - 1))
+          val remaining = activeLocalEntities.updateAndGet(v => math.max(0, v - 1))
+          cn.xuyinyin.magic.cdc.model.CdcMetrics.updateWorkerActiveEntities(remaining)
           ()
         })
     } catch {
       case e: Throwable =>
-        activeLocalEntities.updateAndGet(v => math.max(0, v - 1))
+        val remaining = activeLocalEntities.updateAndGet(v => math.max(0, v - 1))
+        cn.xuyinyin.magic.cdc.model.CdcMetrics.updateWorkerActiveEntities(remaining)
         throw e
     }
   }
@@ -253,14 +256,17 @@ final class ShardedCdcWorkerService(
     }
 
   override def submit(request: CdcTaskRequest): Future[CdcTaskAcceptance] = Future {
+    request.targetId.foreach(settings.target)
     val acceptance = store.submit(request, System.currentTimeMillis())
     dispatchWhenCaptureReady(acceptance.task.taskId, 0)
     acceptance
   }
 
   override def submitBatch(request: CdcBatchTaskRequest): Future[CdcBatchTaskResult] = {
-    try request.validate()
-    catch { case e: Throwable => return Future.failed(e) }
+    try {
+      request.validate()
+      request.targetId.foreach(settings.target)
+    } catch { case e: Throwable => return Future.failed(e) }
 
     kernel.discoverTables(request.captureId, None).map { catalogTables =>
       val byName        = catalogTables.map(t => t.table -> t).toMap
@@ -283,7 +289,8 @@ final class ShardedCdcWorkerService(
           captureId = request.captureId,
           table = srcTable,
           generation = request.generation,
-          targetTable = request.targetTableFor(srcTable)
+          targetTable = request.targetTableFor(srcTable),
+          targetId = request.targetId
         )
         val acc = store.submit(singleReq, now)
         dispatchWhenCaptureReady(acc.task.taskId, 0)

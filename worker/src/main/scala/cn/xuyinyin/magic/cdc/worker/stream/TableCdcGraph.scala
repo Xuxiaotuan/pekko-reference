@@ -160,7 +160,9 @@ final class TableCdcGraph(
       .viaMat(KillSwitches.single)(Keep.right)
       .mapAsync(1) { batch =>
         schemaEvolver.ensureSchema(activeSettings.subscriptionId, batch)(blockingEc).flatMap { _ =>
+          val commitStartNanos = System.nanoTime()
           sink.commit(activeSettings.subscriptionId, activeSettings.executionId, batch)(blockingEc).flatMap { result =>
+            CdcMetrics.recordSinkCommitDurationNanos(System.nanoTime() - commitStartNanos)
             val checkpoint = result match {
               case Committed(value)        => value
               case AlreadyCommitted(value) => value

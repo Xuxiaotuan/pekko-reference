@@ -12,22 +12,28 @@ final case class CdcTaskRequest(
     captureId: String,
     table: String,
     generation: String,
-    targetTable: String) {
+    targetTable: String,
+    targetId: Option[String] = None) {
   def validate(): Unit = {
     def valid(value: String, pattern: String) = value != null && value.matches(pattern)
     if (!valid(requestId, "[A-Za-z0-9_-]{1,128}") || !valid(captureId, "[A-Za-z0-9_-]{1,64}") ||
       !valid(generation, "[A-Za-z0-9_-]{1,128}") || !valid(table, "[A-Za-z_][A-Za-z0-9_]{0,127}") ||
-      !valid(targetTable, "[A-Za-z_][A-Za-z0-9_]{0,127}")) throw new CdcPlatformException("INVALID_DEFINITION")
+      !valid(targetTable, "[A-Za-z_][A-Za-z0-9_]{0,127}") ||
+      targetId.exists(tid => !valid(tid, "[A-Za-z0-9_-]{1,64}"))) throw new CdcPlatformException("INVALID_DEFINITION")
   }
 
-  def canonical: String = MySQLCdcGroup.canonical(
-    JsObject(
+  def canonical: String = {
+    val base = Map[String, JsValue](
       "version"     -> JsNumber(1),
       "requestId"   -> JsString(requestId),
       "captureId"   -> JsString(captureId),
       "table"       -> JsString(table),
       "generation"  -> JsString(generation),
-      "targetTable" -> JsString(targetTable)))
+      "targetTable" -> JsString(targetTable)
+    )
+    val allFields = targetId.fold(base)(tid => base.updated("targetId", JsString(tid)))
+    MySQLCdcGroup.canonical(JsObject(allFields))
+  }
 
   def fingerprint: String = MySQLCdcGroup.hash(canonical)
 
@@ -56,7 +62,8 @@ final case class CdcTaskView(
     cancelAllowed: Boolean,
     cancellationEvidence: Option[String] = None,
     failureDetail: Option[String] = None,
-    retryCount: Int = 0)
+    retryCount: Int = 0,
+    targetId: Option[String] = None)
 final case class CdcTaskAcceptance(task: CdcTaskView, created: Boolean)
 final case class CdcTaskPage(items: Vector[CdcTaskView], nextAfter: Option[String])
 final case class CdcPlatformStatus(
@@ -88,11 +95,14 @@ final case class CdcBatchTaskRequest(
     tables: Vector[String] = Vector.empty,
     targetPrefix: String = "",
     targetSuffix: String = "",
-    requestPrefix: Option[String] = None) {
+    requestPrefix: Option[String] = None,
+    targetId: Option[String] = None) {
 
   def validate(): Unit = {
     def valid(value: String, pattern: String) = value != null && value.matches(pattern)
     if (!valid(captureId, "[A-Za-z0-9_-]{1,64}") || !valid(generation, "[A-Za-z0-9_-]{1,96}"))
+      throw new CdcPlatformException("INVALID_DEFINITION")
+    if (targetId.exists(tid => !valid(tid, "[A-Za-z0-9_-]{1,64}")))
       throw new CdcPlatformException("INVALID_DEFINITION")
     if (!targetPrefix.matches("[A-Za-z0-9_]{0,32}") || !targetSuffix.matches("[A-Za-z0-9_]{0,32}"))
       throw new CdcPlatformException("INVALID_DEFINITION")

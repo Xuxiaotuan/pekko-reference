@@ -45,12 +45,35 @@ final case class CdcCaptureSettings(
   val targetDatabase: String = Option(stateUri.getPath).getOrElse("").stripPrefix("/")
   if (!targetDatabase.matches("[A-Za-z_][A-Za-z0-9_]*")) throw new CdcPlatformException("INVALID_STATE_JDBC")
 }
+
+/**
+ * Named target database endpoint configured under `pekko.cdc.cdc-platform.targets`, allowing
+ * per-task routing to external `mysql` or `postgres` target sinks via `cdc.spi`.
+ */
+final case class CdcTargetEndpointSettings(
+    id: String,
+    dialect: String,
+    jdbcUrl: String,
+    username: String,
+    password: String) {
+  require(id != null && id.matches("[A-Za-z0-9_-]{1,64}"), s"invalid target id: $id")
+  require(Set("mysql", "postgres").contains(dialect), s"unsupported target dialect '$dialect' for target '$id'")
+  require(jdbcUrl != null && jdbcUrl.nonEmpty && username != null && username.nonEmpty, s"invalid JDBC target '$id'")
+
+  override def toString: String = s"CdcTargetEndpointSettings($id,$dialect,<credentials-redacted>)"
+}
+
 final case class CdcPlatformSettings(
     captures: Vector[CdcCaptureSettings],
     limits: CdcPlatformLimits,
     pollIntervalMillis: Long = 100L,
-    runtimeRole: String = "combined") {
+    runtimeRole: String = "combined",
+    targets: Vector[CdcTargetEndpointSettings] = Vector.empty) {
   require(Set("combined", "capture", "worker").contains(runtimeRole), "invalid CDC runtime role")
+  require(targets.map(_.id).distinct.size == targets.size, "duplicate CDC target endpoint id")
+
+  def target(targetId: String): CdcTargetEndpointSettings =
+    targets.find(_.id == targetId).getOrElse(throw new CdcPlatformException("TARGET_NOT_CONFIGURED"))
   require(
     captures.nonEmpty && captures.size <= 32 && captures.map(_.id).distinct.size == captures.size &&
       captures.map(_.controlState.jdbcUrl).distinct.size == 1 && pollIntervalMillis > 0)
@@ -162,6 +185,18 @@ object CdcPlatformSettings {
           material,
           long(c, "per-table-max-log-bytes", 128L * 1024 * 1024))
       }
+      val targets: Vector[CdcTargetEndpointSettings] =
+        if (!cfg.hasPath("targets")) Vector.empty
+        else
+          cfg.getConfigList("targets").asScala.toVector.map { tc =>
+            CdcTargetEndpointSettings(
+              id = tc.getString("id"),
+              dialect = tc.getString("dialect").trim.toLowerCase(Locale.ROOT),
+              jdbcUrl = tc.getString("url"),
+              username = tc.getString("username"),
+              password = tc.getString("password")
+            )
+          }
       val runtimeRole = if (cfg.hasPath("runtime-role")) cfg.getString("runtime-role") else "combined"
       Some(
         CdcPlatformSettings(
@@ -173,7 +208,8 @@ object CdcPlatformSettings {
             maxPendingOperations = number(cfg, "max-pending-operations", 64),
             tailDelayMillis = long(cfg, "tail-delay-ms", 500L)),
           long(cfg, "poll-interval-ms", 100L),
-          runtimeRole))
+          runtimeRole,
+          targets))
     }
   }
 }

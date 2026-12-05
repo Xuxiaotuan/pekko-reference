@@ -76,8 +76,10 @@ final class CdcTaskStore(
   }
 
   private def record(r: Map[String, String]): CdcTaskRecord = {
-    val request = CdcTaskRequest(r("request_id"), r("capture_id"), r("table_name"), r("generation"), r("target_table"))
-    val phase   = r("phase")
+    val targetIdOpt = Option(r.getOrElse("target_id", null)).map(_.trim).filter(_.nonEmpty)
+    val request =
+      CdcTaskRequest(r("request_id"), r("capture_id"), r("table_name"), r("generation"), r("target_table"), targetIdOpt)
+    val phase = r("phase")
     val view = CdcTaskView(
       r("task_id"),
       request.requestId,
@@ -101,7 +103,8 @@ final class CdcTaskStore(
       r("phase") != "CANCELED" && r("release_status") != "UNKNOWN",
       Option(r.getOrElse("cancel_evidence", null)),
       Option(r.getOrElse("failure_detail", null)),
-      Option(r.getOrElse("retry_count", null)).flatMap(s => scala.util.Try(s.toInt).toOption).getOrElse(0))
+      Option(r.getOrElse("retry_count", null)).flatMap(s => scala.util.Try(s.toInt).toOption).getOrElse(0),
+      targetIdOpt)
     CdcTaskRecord(
       view,
       request,
@@ -138,10 +141,10 @@ final class CdcTaskStore(
               throw new CdcPlatformException("CONFLICT")
             val insertTaskSql =
               """INSERT INTO pekko_cdc_tasks_v1(
-                |  task_id, capture_id, request_id, table_name, generation, target_table, definition_hash,
+                |  task_id, capture_id, request_id, table_name, generation, target_table, target_id, definition_hash,
                 |  desired_state, control_revision, phase, journal_revision, capture_readiness,
                 |  runtime_health, release_status, observed_at, due_at, work_pool, schedulable
-                |) VALUES(?, ?, ?, ?, ?, ?, ?, 'RUNNING', 1, 'QUEUED', 0, 'UNKNOWN', 'WAITING', 'RELEASED', ?, ?, 'SNAPSHOT', TRUE)""".stripMargin
+                |) VALUES(?, ?, ?, ?, ?, ?, ?, ?, 'RUNNING', 1, 'QUEUED', 0, 'UNKNOWN', 'WAITING', 'RELEASED', ?, ?, 'SNAPSHOT', TRUE)""".stripMargin
             update(
               c,
               insertTaskSql,
@@ -151,6 +154,7 @@ final class CdcTaskStore(
               request.table,
               request.generation,
               request.targetTable,
+              request.targetId.orNull,
               request.fingerprint,
               now,
               now)
@@ -374,7 +378,8 @@ final class CdcTaskStore(
       captureId = canceledView.captureId,
       table = canceledView.table,
       generation = newGen,
-      targetTable = canceledView.targetTable
+      targetTable = canceledView.targetTable,
+      targetId = canceledView.targetId
     )
     val acceptance = submit(nextRequest, now)
     (canceledView, acceptance)

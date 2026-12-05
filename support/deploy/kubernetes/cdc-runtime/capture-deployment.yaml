@@ -11,7 +11,12 @@ spec:
     rollingUpdate: {maxUnavailable: 0, maxSurge: 1}
   selector: {matchLabels: {app: pekko-cdc-capture}}
   template:
-    metadata: {labels: {app: pekko-cdc-capture}}
+    metadata:
+      labels: {app: pekko-cdc-capture}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9090"
+        prometheus.io/path: "/metrics"
     spec:
       terminationGracePeriodSeconds: 60
       nodeSelector: {kubernetes.io/hostname: xjw}
@@ -32,6 +37,7 @@ spec:
           ports:
             - {name: artery, containerPort: 2551}
             - {name: management, containerPort: 8558}
+            - {name: metrics, containerPort: 9090}
           volumeMounts:
             - {name: config, mountPath: /opt/docker/conf/application-cdc-runtime.conf, subPath: application-cdc-runtime.conf, readOnly: true}
           resources:

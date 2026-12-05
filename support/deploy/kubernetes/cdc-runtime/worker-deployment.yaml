@@ -11,7 +11,12 @@ spec:
     rollingUpdate: {maxUnavailable: 0, maxSurge: 1}
   selector: {matchLabels: {app: pekko-cdc-worker}}
   template:
-    metadata: {labels: {app: pekko-cdc-worker}}
+    metadata:
+      labels: {app: pekko-cdc-worker}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+        prometheus.io/path: "/metrics"
     spec:
       terminationGracePeriodSeconds: 60
       nodeSelector: {kubernetes.io/hostname: xjw}

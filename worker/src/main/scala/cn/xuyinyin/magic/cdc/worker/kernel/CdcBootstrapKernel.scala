@@ -60,7 +60,13 @@ final class CdcBootstrapKernel(
     settings.limits.snapshotSteps + settings.limits.tailSteps,
     settings.limits.snapshotSteps + settings.limits.tailSteps)
   private val tableSessionFactory =
-    new CdcTableSessionFactory(system, jdbcConnections, admission, graphBlockingEc, observe)
+    new CdcTableSessionFactory(
+      system,
+      jdbcConnections,
+      admission,
+      graphBlockingEc,
+      observe,
+      targetId => settings.target(targetId))
   private val captureRegistry =
     new CdcCaptureRegistry(settings, jdbcConnections, observe, captureEnabled, stopping, captureClientFactory)
 
@@ -178,7 +184,13 @@ final class CdcBootstrapKernel(
       codec,
       handle.settings.bootstrapLimits.windowRows,
       handle.settings.bootstrapLimits.windowBytes)
-    val target = new BootstrapTarget(() => jdbcConnections.state(handle.settings), task.targetTable, codec, taskId)
+    val targetEndpoint = task.targetId.map(settings.target)
+    val openTargetConn: () => java.sql.Connection = targetEndpoint match {
+      case Some(ep) => () => jdbcConnections.target(ep)
+      case None     => () => jdbcConnections.state(handle.settings)
+    }
+    val targetDialect = targetEndpoint.map(_.dialect).getOrElse("mysql")
+    val target        = new BootstrapTarget(openTargetConn, task.targetTable, codec, taskId, dialect = targetDialect)
     val scanned = target.withDirectWriter { writePage =>
       source.scanDirect(windowId, lower, upper, pageRows, () => stopping.get()) { (_, rows) =>
         writePage(rows)

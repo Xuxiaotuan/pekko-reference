@@ -32,6 +32,7 @@ final class CdcTaskRoutes(service: Option[CdcTaskService])(implicit ec: Executio
     "table"                  -> JsString(task.table),
     "generation"             -> JsString(task.generation),
     "targetTable"            -> JsString(task.targetTable),
+    "targetId"               -> optional(task.targetId),
     "definitionFingerprint"  -> JsString(task.definitionFingerprint),
     "desiredState"           -> JsString(task.desiredState),
     "controlRevision"        -> JsNumber(task.controlRevision),
@@ -83,7 +84,8 @@ final class CdcTaskRoutes(service: Option[CdcTaskService])(implicit ec: Executio
     "tasks"               -> JsArray(result.tasks.map(acceptanceJson))
   )
 
-  private val invalid   = Set("INVALID_DEFINITION", "INVALID_PAGE", "INVALID_TASK_ID", "CAPTURE_NOT_CONFIGURED")
+  private val invalid =
+    Set("INVALID_DEFINITION", "INVALID_PAGE", "INVALID_TASK_ID", "CAPTURE_NOT_CONFIGURED", "TARGET_NOT_CONFIGURED")
   private val conflicts = Set("CONFLICT", "CANCEL_NOT_PERMITTED")
   private val unavailable = Set(
     "OWNER_RELEASE_UNPROVEN",
@@ -132,16 +134,26 @@ final class CdcTaskRoutes(service: Option[CdcTaskService])(implicit ec: Executio
     val fields = value match {
       case o: JsObject => o.fields; case _ => throw new CdcPlatformException("INVALID_DEFINITION")
     }
-    val names = Set("requestId", "captureId", "table", "generation", "targetTable")
-    if (fields.keySet != names || fields.values.exists { case JsString(_) => false; case _ => true })
+    val required = Set("requestId", "captureId", "table", "generation", "targetTable")
+    val allowed  = required + "targetId"
+    if (!required.subsetOf(fields.keySet) || !fields.keySet.subsetOf(allowed))
       throw new CdcPlatformException("INVALID_DEFINITION")
-    def string(name: String) = fields(name).asInstanceOf[JsString].value
+    def string(name: String): String = fields(name) match {
+      case JsString(v) => v
+      case _           => throw new CdcPlatformException("INVALID_DEFINITION")
+    }
+    val targetIdOpt: Option[String] = fields.get("targetId") match {
+      case None | Some(JsNull) => None
+      case Some(JsString(v))   => Some(v)
+      case _                   => throw new CdcPlatformException("INVALID_DEFINITION")
+    }
     val request = CdcTaskRequest(
       string("requestId"),
       string("captureId"),
       string("table"),
       string("generation"),
-      string("targetTable"))
+      string("targetTable"),
+      targetIdOpt)
     request.validate()
     request
   }
@@ -151,8 +163,15 @@ final class CdcTaskRoutes(service: Option[CdcTaskService])(implicit ec: Executio
       case o: JsObject => o.fields
       case _           => throw new CdcPlatformException("INVALID_DEFINITION")
     }
-    val allowed =
-      Set("captureId", "generation", "tablePattern", "tables", "targetPrefix", "targetSuffix", "requestPrefix")
+    val allowed = Set(
+      "captureId",
+      "generation",
+      "tablePattern",
+      "tables",
+      "targetPrefix",
+      "targetSuffix",
+      "requestPrefix",
+      "targetId")
     if (!fields.keySet.subsetOf(allowed))
       throw new CdcPlatformException("INVALID_DEFINITION")
 
@@ -186,7 +205,8 @@ final class CdcTaskRoutes(service: Option[CdcTaskService])(implicit ec: Executio
       tables = tables,
       targetPrefix = optionalString("targetPrefix").getOrElse(""),
       targetSuffix = optionalString("targetSuffix").getOrElse(""),
-      requestPrefix = optionalString("requestPrefix")
+      requestPrefix = optionalString("requestPrefix"),
+      targetId = optionalString("targetId")
     )
     req.validate()
     req

@@ -2,7 +2,7 @@ package cn.xuyinyin.magic.cdc.sharedlog.store
 
 import cn.xuyinyin.magic.cdc.jdbc.FencedJdbc
 import cn.xuyinyin.magic.cdc.journal.{BootstrapJournal, BootstrapJournalProgressVerifier}
-import cn.xuyinyin.magic.cdc.model.{CdcFastJson, MySQLCdcGroup, MySQLCdcGroupProtocol, PushedCaptureGroup}
+import cn.xuyinyin.magic.cdc.model.{CdcFastJson, CdcMetrics, MySQLCdcGroup, MySQLCdcGroupProtocol, PushedCaptureGroup}
 import cn.xuyinyin.magic.cdc.schema.{CdcSchemaEvolution, CdcTableSchema, SchemaEvolutionResult}
 import cn.xuyinyin.magic.cdc.sharedlog.ack.{CaptureAckChainStore, CaptureConsumerStore, CaptureWake}
 import cn.xuyinyin.magic.cdc.sharedlog.codec.CapturePayloadCodec
@@ -562,6 +562,14 @@ final class MySQLCaptureStore(
               nextSeq,
               addedBytes,
               captureId)
+            val nowMs = System.currentTimeMillis()
+            val latestTsOpt = groups.iterator
+              .flatMap(_.members.headOption.flatMap(_._2.source.eventTimestampMillis))
+              .toVector
+              .lastOption
+            val lagMs = latestTsOpt.map(ts => math.max(0L, nowMs - ts)).getOrElse(-1L)
+            CdcMetrics.recordCaptureAppended(captureId, newRows.size, lagMs)
+            CdcMetrics.updateCaptureLogUsage(captureId, usedBytes + addedBytes, maxBytes)
           }
 
           resolved.map { case (gid, opt) =>

@@ -4,22 +4,77 @@ import cn.xuyinyin.magic.cdc.jdbc.BootstrapJdbc
 import cn.xuyinyin.magic.cdc.model.MySQLCdcGroup
 import cn.xuyinyin.magic.cdc.schema.BootstrapSchemaCompatibility
 import cn.xuyinyin.magic.cdc.worker.bootstrap.mysql.BootstrapRowCodec
+import cn.xuyinyin.magic.cdc.worker.sink.postgres.PostgresSinkApplyEngine
 
 import java.sql.Connection
+import java.util.Locale
 import spray.json._
 
 /** Initialization receipts have a separate namespace from original CDC complete groups. */
-final class BootstrapTarget(open: () => Connection, val table: String, codec: BootstrapRowCodec, val id: String) {
+final class BootstrapTarget(
+    open: () => Connection,
+    val table: String,
+    codec: BootstrapRowCodec,
+    val id: String,
+    val dialect: String = "mysql") {
   require(table.matches("[A-Za-z_][A-Za-z0-9_]*"))
+  require(Set("mysql", "postgres").contains(dialect), s"unsupported bootstrap target dialect: $dialect")
   private val jdbc = new BootstrapJdbc(open)
   import jdbc._
+
+  private val isPostgres: Boolean = dialect == "postgres"
 
   private def canonical(v: JsValue) = MySQLCdcGroup.canonical(v)
 
   private def hash(s: String) = MySQLCdcGroup.hash(s)
   private val targetKey       = hash(table)
 
-  def claim(): Unit = {
+  def claim(): Unit =
+    if (isPostgres) claimPostgres()
+    else claimMySql()
+
+  private def claimPostgres(): Unit = {
+    connection { c =>
+      PostgresSinkApplyEngine.ensureLedgerSchema(c)
+      Vector(
+        "CREATE TABLE IF NOT EXISTS pekko_bootstrap_targets(target_key CHAR(64) PRIMARY KEY,bootstrap_id VARCHAR(128) NOT NULL,table_name VARCHAR(128) NOT NULL,schema_id CHAR(64) NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS pekko_bootstrap_receipts(bootstrap_id VARCHAR(128),operation_id VARCHAR(160),payload TEXT NOT NULL,digest CHAR(64) NOT NULL,PRIMARY KEY(bootstrap_id,operation_id))"
+      ).foreach(q => update(c, q))
+
+      val schemaName   = Option(c.getSchema).filter(_.nonEmpty).orNull
+      val rs           = c.getMetaData.getPrimaryKeys(c.getCatalog, schemaName, table)
+      val pkSeqAndName = Vector.newBuilder[(Int, String)]
+      try { while (rs.next()) pkSeqAndName += (rs.getInt("KEY_SEQ") -> rs.getString("COLUMN_NAME")) }
+      finally rs.close()
+      val orderedTargetPks = pkSeqAndName.result().sortBy(_._1).map(_._2)
+      require(orderedTargetPks.nonEmpty, s"bootstrap PostgreSQL target table not found or missing PK: $table")
+      require(
+        orderedTargetPks.map(_.toLowerCase(Locale.ROOT)) == codec.primaryKeyColumns.map(_.toLowerCase(Locale.ROOT)),
+        "bootstrap target key mismatch")
+    }
+    transaction { c =>
+      val isH2 = Option(c.getMetaData.getDatabaseProductName).exists(_.equalsIgnoreCase("H2"))
+      val existingBefore =
+        query(c, "SELECT bootstrap_id FROM pekko_bootstrap_targets WHERE target_key=?", targetKey).nonEmpty
+      if (!existingBefore) {
+        val insertClaimSql =
+          if (isH2) "MERGE INTO pekko_bootstrap_targets KEY(target_key) VALUES(?,?,?,?)"
+          else "INSERT INTO pekko_bootstrap_targets VALUES(?,?,?,?) ON CONFLICT (target_key) DO NOTHING"
+        update(c, insertClaimSql, targetKey, id, table, codec.schemaId)
+      }
+      val r = query(c, "SELECT * FROM pekko_bootstrap_targets WHERE target_key=? FOR UPDATE", targetKey).head
+      require(
+        r("bootstrap_id") == id && r("table_name") == table && r("schema_id") == codec.schemaId,
+        "target already belongs to another initialization")
+      if (!existingBefore) {
+        require(
+          query(c, s"""SELECT COUNT(*) AS n FROM "$table"""").head("n") == "0",
+          "bootstrap requires an initially empty target")
+      }
+    }
+  }
+
+  private def claimMySql(): Unit = {
     connection { c =>
       Vector(
         "CREATE TABLE IF NOT EXISTS pekko_bootstrap_targets(target_key CHAR(64) PRIMARY KEY,bootstrap_id VARCHAR(128) NOT NULL,table_name VARCHAR(128) NOT NULL,schema_id CHAR(64) NOT NULL)",
@@ -133,12 +188,23 @@ final class BootstrapTarget(open: () => Connection, val table: String, codec: Bo
     }
   }
 
+  private def buildBatchUpsertSql(c: Connection): String =
+    if (isPostgres) {
+      val colNames = codec.columns.map(_._1)
+      val isH2     = Option(c.getMetaData.getDatabaseProductName).exists(_.equalsIgnoreCase("H2"))
+      if (isH2) PostgresSinkApplyEngine.buildH2MergeSql(table, colNames, codec.primaryKeyColumns)
+      else PostgresSinkApplyEngine.buildOnConflictUpsertSql(table, colNames, codec.primaryKeyColumns)
+    } else {
+      val names = codec.columns.map(x => s"`${x._1}`")
+      s"INSERT INTO `$table` (${names.mkString(",")}) VALUES (${names
+          .map(_ => "?")
+          .mkString(",")}) ON DUPLICATE KEY UPDATE ${names.map(n => s"$n=VALUES($n)").mkString(",")}"
+    }
+
   def applyPage(window: String, index: Int, manifest: String, rows: Vector[JsObject]): Boolean = transaction { c =>
-    val names = codec.columns.map(x => s"`${x._1}`")
     receipt(c, window + ":" + index, payload(window, index, manifest, rows)) {
-      val sql = s"INSERT INTO `$table` (${names
-          .mkString(",")}) VALUES (${names.map(_ => "?").mkString(",")}) ON DUPLICATE KEY UPDATE ${names.map(n => s"$n=VALUES($n)").mkString(",")}"
-      val q = c.prepareStatement(sql)
+      val sql = buildBatchUpsertSql(c)
+      val q   = c.prepareStatement(sql)
       q.setQueryTimeout(30)
       try {
         rows.foreach { row => codec.bind(q, row); q.addBatch() }
@@ -153,10 +219,8 @@ final class BootstrapTarget(open: () => Connection, val table: String, codec: Bo
    * contending on the single `pekko_bootstrap_targets` row lock or writing per-page JSON receipts.
    */
   def applyPageDirect(rows: Vector[JsObject]): Unit = if (rows.nonEmpty) transaction { c =>
-    val names = codec.columns.map(x => s"`${x._1}`")
-    val sql = s"INSERT INTO `$table` (${names
-        .mkString(",")}) VALUES (${names.map(_ => "?").mkString(",")}) ON DUPLICATE KEY UPDATE ${names.map(n => s"$n=VALUES($n)").mkString(",")}"
-    val q = c.prepareStatement(sql)
+    val sql = buildBatchUpsertSql(c)
+    val q   = c.prepareStatement(sql)
     q.setQueryTimeout(30)
     try {
       rows.foreach { row => codec.bind(q, row); q.addBatch() }
@@ -170,10 +234,8 @@ final class BootstrapTarget(open: () => Connection, val table: String, codec: Bo
    * reducing target commits from N pages to 1 commit per chunk.
    */
   def withDirectWriter[A](f: (Vector[JsObject] => Unit) => A): A = transaction { c =>
-    val names = codec.columns.map(x => s"`${x._1}`")
-    val sql = s"INSERT INTO `$table` (${names
-        .mkString(",")}) VALUES (${names.map(_ => "?").mkString(",")}) ON DUPLICATE KEY UPDATE ${names.map(n => s"$n=VALUES($n)").mkString(",")}"
-    val q = c.prepareStatement(sql)
+    val sql = buildBatchUpsertSql(c)
+    val q   = c.prepareStatement(sql)
     q.setQueryTimeout(60)
     try {
       f { rows =>
@@ -194,7 +256,8 @@ final class BootstrapTarget(open: () => Connection, val table: String, codec: Bo
         "bootstrap" -> JsString(id),
         "table"     -> JsString(table),
         "epoch"     -> JsNumber(epoch)))
-    receipt(c, "RESET:" + epoch, proof) { update(c, s"DELETE FROM `$table`") }
+    val delSql = if (isPostgres) s"""DELETE FROM "$table"""" else s"DELETE FROM `$table`"
+    receipt(c, "RESET:" + epoch, proof) { update(c, delSql) }
     ()
   }
 

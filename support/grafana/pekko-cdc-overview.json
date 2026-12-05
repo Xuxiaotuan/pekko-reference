@@ -1,0 +1,171 @@
+{
+  "annotations": {
+    "list": []
+  },
+  "description": "Pekko CDC Distributed Runtime Overview — Four State Domains (D / L / J / T), Sharded TableActor Passivation, Artery Fast-Path Push Ratio, and Sink Commit P50/P95/P99 Latency",
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "panels": [
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": { "color": { "mode": "thresholds" }, "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }] } }
+      },
+      "gridPos": { "h": 4, "w": 4, "x": 0, "y": 0 },
+      "id": 1,
+      "options": { "colorMode": "value", "graphMode": "area", "reduceOptions": { "calcs": ["lastNotNull"] } },
+      "targets": [{ "expr": "sum(cdc_tasks_by_phase{phase=\"STREAMING\"}) or vector(0)", "refId": "A" }],
+      "title": "Streaming Tables",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": { "color": { "mode": "thresholds" }, "thresholds": { "mode": "absolute", "steps": [{ "color": "blue", "value": null }] } }
+      },
+      "gridPos": { "h": 4, "w": 4, "x": 4, "y": 0 },
+      "id": 2,
+      "options": { "colorMode": "value", "graphMode": "area", "reduceOptions": { "calcs": ["lastNotNull"] } },
+      "targets": [{ "expr": "sum(cdc_worker_active_entities) or vector(0)", "refId": "A" }],
+      "title": "Active JVM TableActors (Hot)",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "orange", "value": null }, { "color": "green", "value": 0.9 }] }
+        }
+      },
+      "gridPos": { "h": 4, "w": 4, "x": 8, "y": 0 },
+      "id": 3,
+      "options": { "colorMode": "value", "graphMode": "area", "reduceOptions": { "calcs": ["lastNotNull"] } },
+      "targets": [
+        {
+          "expr": "sum(rate(cdc_batches_received_total{source=\"direct_push\"}[5m])) / clamp_min(sum(rate(cdc_batches_received_total[5m])), 0.0001)",
+          "refId": "A"
+        }
+      ],
+      "title": "Artery Fast-Path Push Ratio",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "yellow", "value": 500 }, { "color": "red", "value": 2000 }] }
+        }
+      },
+      "gridPos": { "h": 4, "w": 4, "x": 12, "y": 0 },
+      "id": 4,
+      "options": { "colorMode": "value", "graphMode": "area", "reduceOptions": { "calcs": ["lastNotNull"] } },
+      "targets": [{ "expr": "max(cdc_capture_binlog_lag_ms) or vector(0)", "refId": "A" }],
+      "title": "Max Capture Binlog Lag",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": { "color": { "mode": "thresholds" }, "thresholds": { "mode": "absolute", "steps": [{ "color": "purple", "value": null }] } }
+      },
+      "gridPos": { "h": 4, "w": 4, "x": 16, "y": 0 },
+      "id": 5,
+      "options": { "colorMode": "value", "graphMode": "area", "reduceOptions": { "calcs": ["lastNotNull"] } },
+      "targets": [{ "expr": "sum(cdc_capture_log_partitions_dropped_total) or vector(0)", "refId": "A" }],
+      "title": "O(1) Dropped L Partitions",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "red", "value": 1 }] }
+        }
+      },
+      "gridPos": { "h": 4, "w": 4, "x": 20, "y": 0 },
+      "id": 6,
+      "options": { "colorMode": "value", "graphMode": "none", "reduceOptions": { "calcs": ["lastNotNull"] } },
+      "targets": [{ "expr": "sum(cdc_tasks_by_phase{phase=\"PAUSED\"}) or vector(0)", "refId": "A" }],
+      "title": "Paused / Isolated Tables",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "ops" } },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+      "id": 7,
+      "targets": [
+        { "expr": "sum(rate(cdc_capture_groups_appended_total[1m]))", "legendFormat": "Capture Appended Groups/s (L)", "refId": "A" },
+        { "expr": "sum(rate(cdc_rows_applied_total[1m]))", "legendFormat": "Worker Applied Groups/s (T)", "refId": "B" },
+        { "expr": "sum(rate(cdc_snapshot_rows_total[1m]))", "legendFormat": "Lockless Snapshot Rows/s", "refId": "C" }
+      ],
+      "title": "End-to-End Replication & Snapshot Throughput",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "s" } },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+      "id": 8,
+      "targets": [
+        { "expr": "histogram_quantile(0.50, sum(rate(cdc_sink_commit_duration_seconds_bucket[5m])) by (le))", "legendFormat": "P50 Commit Latency", "refId": "A" },
+        { "expr": "histogram_quantile(0.95, sum(rate(cdc_sink_commit_duration_seconds_bucket[5m])) by (le))", "legendFormat": "P95 Commit Latency", "refId": "B" },
+        { "expr": "histogram_quantile(0.99, sum(rate(cdc_sink_commit_duration_seconds_bucket[5m])) by (le))", "legendFormat": "P99 Commit Latency", "refId": "C" }
+      ],
+      "title": "Target Sink Batch Commit Latency (P50 / P95 / P99)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "bytes" } },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 12 },
+      "id": 9,
+      "targets": [
+        { "expr": "max by (capture) (cdc_capture_log_used_bytes)", "legendFormat": "Used Bytes ({{capture}})", "refId": "A" },
+        { "expr": "max by (capture) (cdc_capture_log_max_bytes)", "legendFormat": "Capacity Limit ({{capture}})", "refId": "B" }
+      ],
+      "title": "Shared Log (L) Retained Footprint vs Ceiling",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "short" } },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 12 },
+      "id": 10,
+      "targets": [
+        { "expr": "sum(cdc_tasks_by_phase{phase=\"STREAMING\"})", "legendFormat": "Total Subscribed STREAMING Tables", "refId": "A" },
+        { "expr": "sum(cdc_worker_active_entities)", "legendFormat": "In-Heap Active TableActors (Cold Tables Passivated)", "refId": "B" },
+        { "expr": "sum(rate(cdc_journal_writes_coalesced_total[1m]))", "legendFormat": "Journal Writes Saved/s (Coalescing)", "refId": "C" }
+      ],
+      "title": "Cold-Table Passivation & Journal Write Coalescing Efficiency",
+      "type": "timeseries"
+    }
+  ],
+  "refresh": "5s",
+  "schemaVersion": 39,
+  "tags": ["pekko-cdc", "cdc", "mysql", "postgresql"],
+  "templating": {
+    "list": [
+      {
+        "current": {},
+        "hide": 0,
+        "includeAll": false,
+        "label": "Prometheus",
+        "name": "DS_PROMETHEUS",
+        "options": [],
+        "query": "prometheus",
+        "refresh": 1,
+        "type": "datasource"
+      }
+    ]
+  },
+  "time": { "from": "now-30m", "to": "now" },
+  "title": "Pekko CDC — Distributed Runtime Overview",
+  "uid": "pekko-cdc-overview-v1",
+  "version": 1
+}

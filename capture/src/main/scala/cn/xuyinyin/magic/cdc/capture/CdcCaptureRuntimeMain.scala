@@ -4,9 +4,12 @@ import cn.xuyinyin.magic.cdc.capture.runtime.{CaptureDomainSharding, CdcCaptureR
 import cn.xuyinyin.magic.cdc.cluster.{CdcRuntimeLeaseStore, TablePushProtocol}
 import cn.xuyinyin.magic.cdc.config.CdcPlatformSettings
 import cn.xuyinyin.magic.cdc.jdbc.{CdcConnectionPool, CdcPoolSettings}
-import cn.xuyinyin.magic.cdc.model.{CompressedPushBatch, PushedCaptureGroup}
+import cn.xuyinyin.magic.cdc.model.{CdcMetrics, CompressedPushBatch, PushedCaptureGroup}
 import cn.xuyinyin.magic.cdc.sharedlog.codec.CapturePayloadCodec
 
+import com.sun.net.httpserver.{HttpExchange, HttpServer}
+import java.net.InetSocketAddress
+import java.nio.charset.StandardCharsets
 import scala.util.control.NonFatal
 
 import com.typesafe.config.ConfigFactory
@@ -21,6 +24,29 @@ import scala.concurrent.duration.Duration
 
 /** Capture-only entry point. Worker scheduling remains in CdcRuntimeMain. */
 object CdcCaptureRuntimeMain {
+
+  /** Starts a zero-dependency JDK HTTP `/metrics` exporter for Prometheus scraping on the Capture role. */
+  private def startCaptureMetricsServer(port: Int, logger: org.slf4j.Logger): Option[HttpServer] =
+    if (port <= 0) None
+    else {
+      val server = HttpServer.create(new InetSocketAddress("0.0.0.0", port), 0)
+      server.createContext(
+        "/metrics",
+        (exchange: HttpExchange) => {
+          val body = CdcMetrics.renderPrometheus().getBytes(StandardCharsets.UTF_8)
+          exchange.getResponseHeaders.set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+          exchange.sendResponseHeaders(200, body.length.toLong)
+          val out = exchange.getResponseBody
+          try out.write(body)
+          finally out.close()
+        }
+      )
+      server.setExecutor(null)
+      server.start()
+      logger.info("Capture Prometheus metrics server bound at 0.0.0.0:{}/metrics", Int.box(port))
+      Some(server)
+    }
+
   def main(args: Array[String]): Unit = {
     require(args.isEmpty, "configure CaptureRuntime through the application configuration")
     val logger = org.slf4j.LoggerFactory.getLogger(getClass)
@@ -69,6 +95,10 @@ object CdcCaptureRuntimeMain {
           }
     }
 
+    val metricsPort =
+      if (config.hasPath("pekko.cdc.metrics.port")) config.getInt("pekko.cdc.metrics.port") else 9090
+    val metricsServerOpt = startCaptureMetricsServer(metricsPort, logger)
+
     implicit val ec: ExecutionContext = ExecutionContext.global
     val runtime                       = new CdcCaptureRuntime(settings, leases, onGroupsAppended = onGroupsAppended)
     pushSystemOpt match {
@@ -82,6 +112,7 @@ object CdcCaptureRuntimeMain {
     sys.addShutdownHook {
       try Await.result(runtime.stop(), Duration.Inf)
       finally {
+        metricsServerOpt.foreach(_.stop(0))
         pushSystemOpt.foreach(_.terminate())
         leasePool.close()
       }

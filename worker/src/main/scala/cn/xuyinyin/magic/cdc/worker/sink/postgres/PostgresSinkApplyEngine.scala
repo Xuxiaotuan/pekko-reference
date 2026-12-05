@@ -50,6 +50,7 @@ object PostgresSinkApplyEngine {
          |  subscription_id VARCHAR(128) NOT NULL,
          |  group_id        VARCHAR(128) NOT NULL,
          |  evidence_sha256 CHAR(64)     NOT NULL,
+         |  evidence        TEXT         NOT NULL,
          |  committed_at    BIGINT       NOT NULL,
          |  PRIMARY KEY (subscription_id, group_id)
          |)""".stripMargin
@@ -80,7 +81,7 @@ object PostgresSinkApplyEngine {
     s"""INSERT INTO "$targetTable" ($quotedCols) VALUES ($placeholders) $conflictClause"""
   }
 
-  private[postgres] def buildH2MergeSql(
+  private[cdc] def buildH2MergeSql(
       targetTable: String,
       columns: Vector[String],
       primaryKeyColumns: Vector[String]): String = {
@@ -107,10 +108,11 @@ final class PostgresSinkApplyEngine(
   private def resolveProtocol(batch: CdcCapturedBatch): CdcGroupProtocol =
     protocol.getOrElse {
       val fields = batch.cursor.upperBound.parseJson.asJsObject.fields
-      val protoVal = fields.getOrElse(
-        "protocol",
-        throw new IllegalArgumentException(
-          "PostgresSinkApplyEngine requires explicit protocol or batch cursor protocol"))
+      val protoVal = fields
+        .get("groupProtocol")
+        .orElse(fields.get("protocol"))
+        .getOrElse(throw new IllegalArgumentException(
+          "PostgresSinkApplyEngine requires explicit protocol or batch cursor groupProtocol"))
       CdcGroupProtocol.parse(protoVal)
     }
 
@@ -138,11 +140,13 @@ final class PostgresSinkApplyEngine(
       var stage = "APPLYING"
       try {
         conn.setAutoCommit(false)
-        val existing = loadExistingLedgerHashes(conn, subscriptionId, groups.map(_.groupId))
-        val pending  = Vector.newBuilder[(CdcGroup, String)]
+        val identityCanonical = CdcGroup.canonical(batch.cursor.upperBound.parseJson)
+        val existing          = loadExistingLedgerHashes(conn, subscriptionId, groups.map(_.groupId))
+        val pending           = Vector.newBuilder[(CdcGroup, String, String)]
 
         groups.foreach { group =>
-          val evidenceHash = computeEvidenceHash(subscriptionId, group)
+          val evidenceJson = computeEvidenceCanonical(identityCanonical, group)
+          val evidenceHash = CdcGroup.hash(evidenceJson)
           existing.get(group.groupId) match {
             case Some(recordedHash) =>
               if (recordedHash != evidenceHash) {
@@ -156,7 +160,7 @@ final class PostgresSinkApplyEngine(
                 )
               }
             case None =>
-              pending += (group -> evidenceHash)
+              pending += ((group, evidenceHash, evidenceJson))
           }
         }
 
@@ -166,7 +170,7 @@ final class PostgresSinkApplyEngine(
           AlreadyCommitted(checkpoint)
         } else {
           insertLedgerBatch(conn, subscriptionId, toApply)
-          toApply.foreach { case (group, _) =>
+          toApply.foreach { case (group, _, _) =>
             group.members.foreach { case (_, envelope) =>
               applyEnvelope(conn, envelope)
             }
@@ -198,14 +202,13 @@ final class PostgresSinkApplyEngine(
     }
   }
 
-  private def computeEvidenceHash(subscriptionId: String, group: CdcGroup): String =
-    CdcGroup.hash(
-      CdcGroup.canonical(
-        JsObject(
-          "group"          -> group.canonicalJson.parseJson,
-          "subscriptionId" -> JsString(subscriptionId),
-          "targetTable"    -> JsString(config.targetTable)
-        )))
+  private def computeEvidenceCanonical(identityCanonical: String, group: CdcGroup): String =
+    CdcGroup.canonical(
+      JsObject(
+        "group"       -> group.canonicalJson.parseJson,
+        "identity"    -> identityCanonical.parseJson,
+        "targetTable" -> JsString(config.targetTable)
+      ))
 
   private def loadExistingLedgerHashes(
       conn: Connection,
@@ -236,18 +239,19 @@ final class PostgresSinkApplyEngine(
   private def insertLedgerBatch(
       conn: Connection,
       subscriptionId: String,
-      entries: Vector[(CdcGroup, String)]): Unit = {
+      entries: Vector[(CdcGroup, String, String)]): Unit = {
     val sql =
-      s"""INSERT INTO "${config.ledgerTable}" (subscription_id, group_id, evidence_sha256, committed_at)
-         |VALUES (?, ?, ?, ?)""".stripMargin
+      s"""INSERT INTO "${config.ledgerTable}" (subscription_id, group_id, evidence_sha256, evidence, committed_at)
+         |VALUES (?, ?, ?, ?, ?)""".stripMargin
     val ps  = conn.prepareStatement(sql)
     val now = System.currentTimeMillis()
     try {
-      entries.foreach { case (group, hash) =>
+      entries.foreach { case (group, hash, evJson) =>
         ps.setString(1, subscriptionId)
         ps.setString(2, group.groupId)
         ps.setString(3, hash)
-        ps.setLong(4, now)
+        ps.setString(4, evJson)
+        ps.setLong(5, now)
         ps.addBatch()
       }
       ps.executeBatch()

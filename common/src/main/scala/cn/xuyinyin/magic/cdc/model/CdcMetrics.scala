@@ -4,7 +4,7 @@ import java.util.concurrent.ConcurrentHashMap
 
 import spray.json._
 
-import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.{AtomicInteger, AtomicLong, AtomicLongArray}
 import scala.jdk.CollectionConverters._
 
 /**
@@ -23,12 +23,22 @@ object CdcMetrics {
   private val quotaEvictionsTotal        = new AtomicLong(0L)
   private val partitionsDroppedTotal     = new AtomicLong(0L)
   private val controlFramesArchivedTotal = new AtomicLong(0L)
+  private val workerActiveEntities       = new AtomicInteger(0)
+
+  // Sink commit latency histogram buckets in milliseconds: 5, 10, 25, 50, 100, 250, 500, 1000, 2500, +Inf
+  private val HistogramBoundsMs    = Array[Long](5L, 10L, 25L, 50L, 100L, 250L, 500L, 1000L, 2500L)
+  private val HistogramBoundLabels = Array("0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1.0", "2.5")
+  private val sinkCommitBuckets    = new AtomicLongArray(HistogramBoundsMs.length + 1)
+  private val sinkCommitCount      = new AtomicLong(0L)
+  private val sinkCommitSumNanos   = new AtomicLong(0L)
 
   private val tableRowsApplied    = new ConcurrentHashMap[String, AtomicLong]()
   private val tableLastLagMs      = new ConcurrentHashMap[String, AtomicLong]()
   private val captureLogUsedBytes = new ConcurrentHashMap[String, AtomicLong]()
   private val captureLogMaxBytes  = new ConcurrentHashMap[String, AtomicLong]()
   private val captureGcFreedBytes = new ConcurrentHashMap[String, AtomicLong]()
+  private val captureGroupsTotal  = new ConcurrentHashMap[String, AtomicLong]()
+  private val captureBinlogLagMs  = new ConcurrentHashMap[String, AtomicLong]()
 
   def recordRowsApplied(subscriptionId: String, rows: Int, lagMs: Long = -1L): Unit = {
     if (rows > 0) {
@@ -72,6 +82,34 @@ object CdcMetrics {
   def recordPartitionMaintenance(droppedPartitions: Int, archivedControls: Int): Unit = {
     if (droppedPartitions > 0) partitionsDroppedTotal.addAndGet(droppedPartitions.toLong)
     if (archivedControls > 0) controlFramesArchivedTotal.addAndGet(archivedControls.toLong)
+  }
+
+  def updateWorkerActiveEntities(activeCount: Int): Unit =
+    workerActiveEntities.set(math.max(0, activeCount))
+
+  def recordSinkCommitDurationNanos(durationNanos: Long): Unit = {
+    val safeNanos = math.max(0L, durationNanos)
+    val ms        = safeNanos / 1000000L
+    sinkCommitCount.incrementAndGet()
+    sinkCommitSumNanos.addAndGet(safeNanos)
+    var i = 0
+    while (i < HistogramBoundsMs.length) {
+      if (ms <= HistogramBoundsMs(i)) {
+        sinkCommitBuckets.incrementAndGet(i)
+      }
+      i += 1
+    }
+    sinkCommitBuckets.incrementAndGet(HistogramBoundsMs.length)
+    ()
+  }
+
+  def recordCaptureAppended(captureId: String, groups: Int, binlogLagMs: Long = -1L): Unit = {
+    if (groups > 0) {
+      captureGroupsTotal.computeIfAbsent(captureId, _ => new AtomicLong(0L)).addAndGet(groups.toLong)
+    }
+    if (binlogLagMs >= 0L) {
+      captureBinlogLagMs.computeIfAbsent(captureId, _ => new AtomicLong(0L)).set(binlogLagMs)
+    }
   }
 
   def updateCaptureLogUsage(captureId: String, usedBytes: Long, maxBytes: Long, newlyFreedBytes: Long = 0L): Unit = {
@@ -125,6 +163,49 @@ object CdcMetrics {
       "# HELP cdc_capture_log_control_archived_total Long-lived control/anchor frames archived prior to partition drop.\n")
     sb.append("# TYPE cdc_capture_log_control_archived_total counter\n")
     sb.append(s"cdc_capture_log_control_archived_total ${controlFramesArchivedTotal.get()}\n")
+
+    sb.append(
+      "# HELP cdc_worker_active_entities Sharded TableActor entities currently materialized in JVM heap (excludes passivated cold tables).\n")
+    sb.append("# TYPE cdc_worker_active_entities gauge\n")
+    sb.append(s"cdc_worker_active_entities ${workerActiveEntities.get()}\n")
+
+    sb.append("# HELP cdc_sink_commit_duration_seconds Target sink batch commit latency histogram in seconds.\n")
+    sb.append("# TYPE cdc_sink_commit_duration_seconds histogram\n")
+    var bIdx = 0
+    while (bIdx < HistogramBoundLabels.length) {
+      sb.append(s"""cdc_sink_commit_duration_seconds_bucket{le="${HistogramBoundLabels(bIdx)}"} ${sinkCommitBuckets.get(
+          bIdx)}\n""")
+      bIdx += 1
+    }
+    sb.append(
+      s"""cdc_sink_commit_duration_seconds_bucket{le="+Inf"} ${sinkCommitBuckets.get(HistogramBoundLabels.length)}\n""")
+    val sumSeconds = BigDecimal(sinkCommitSumNanos.get()) / BigDecimal(1000000000L)
+    sb.append(s"cdc_sink_commit_duration_seconds_sum $sumSeconds\n")
+    sb.append(s"cdc_sink_commit_duration_seconds_count ${sinkCommitCount.get()}\n")
+
+    if (!captureGroupsTotal.isEmpty) {
+      sb.append("# HELP cdc_capture_groups_appended_total Total CDC transaction groups appended to shared log L.\n")
+      sb.append("# TYPE cdc_capture_groups_appended_total counter\n")
+      captureGroupsTotal.entrySet().asScala.toVector.sortBy(_.getKey).foreach { e =>
+        sb.append(s"""cdc_capture_groups_appended_total{capture="${esc(e.getKey)}"} ${e.getValue.get()}\n""")
+      }
+    }
+
+    if (!captureBinlogLagMs.isEmpty) {
+      sb.append("# HELP cdc_capture_binlog_lag_ms Latest upstream binlog-to-capture-log append lag in milliseconds.\n")
+      sb.append("# TYPE cdc_capture_binlog_lag_ms gauge\n")
+      captureBinlogLagMs.entrySet().asScala.toVector.sortBy(_.getKey).foreach { e =>
+        sb.append(s"""cdc_capture_binlog_lag_ms{capture="${esc(e.getKey)}"} ${e.getValue.get()}\n""")
+      }
+    }
+
+    if (!captureGcFreedBytes.isEmpty) {
+      sb.append("# HELP cdc_capture_log_freed_bytes_total Cumulative shared-log bytes reclaimed by GC.\n")
+      sb.append("# TYPE cdc_capture_log_freed_bytes_total counter\n")
+      captureGcFreedBytes.entrySet().asScala.toVector.sortBy(_.getKey).foreach { e =>
+        sb.append(s"""cdc_capture_log_freed_bytes_total{capture="${esc(e.getKey)}"} ${e.getValue.get()}\n""")
+      }
+    }
 
     if (!tableRowsApplied.isEmpty) {
       sb.append("# HELP cdc_subscription_rows_applied_total Per-subscription incremental groups applied.\n")
@@ -191,6 +272,8 @@ object CdcMetrics {
       "quotaEvictionsTotal"        -> JsNumber(quotaEvictionsTotal.get()),
       "partitionsDroppedTotal"     -> JsNumber(partitionsDroppedTotal.get()),
       "controlFramesArchivedTotal" -> JsNumber(controlFramesArchivedTotal.get()),
+      "workerActiveEntities"       -> JsNumber(workerActiveEntities.get()),
+      "sinkCommitCount"            -> JsNumber(sinkCommitCount.get()),
       "captureLogUsedBytes" -> JsObject(
         captureLogUsedBytes.entrySet().asScala.map(e => e.getKey -> JsNumber(e.getValue.get())).toMap),
       "tasksByPhase" -> JsObject(phaseCounts.map { case (k, v) => k -> JsNumber(v) })

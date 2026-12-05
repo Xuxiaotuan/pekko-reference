@@ -116,7 +116,7 @@ python3 support/scripts/check-layout.py
 ### Engineering Reference Guides ([`docs/guide/`](docs/guide))
 - **[Architecture & SPI Extension Guide](docs/guide/architecture.md)** — Sub-package map, `cdc.spi` extension contracts for custom sources/sinks, `D / L / J / T` database schema inventory, and REST API endpoints.
 - **[Configuration & Account Isolation](docs/guide/configuration.md)** — Complete `pekko.cdc.*` HOCON reference, MySQL binlog prerequisites, and least-privilege account isolation rules.
-- **[Deployment & Operations](docs/guide/deployment.md)** — Local dual-role execution, Docker Compose topology, and production Kubernetes Kustomize deployment (`CaptureDomainSharding` + `Worker HPA`).
+- **[Deployment & Operations](docs/guide/deployment.md)** — Local dual-role execution, Docker Compose topology, `cdc-ctl.sh` lifecycle ops, [Grafana Dashboard](support/grafana/pekko-cdc-overview.json), and production Kubernetes Kustomize deployment (`CaptureDomainSharding` + `Worker HPA`).
 
 ### Technical Design Deep-Dive Series
  Five in-depth systems engineering articles dissecting the core protocols, failure matrices, and empirical benchmarks against Apache Flink CDC 3.6:

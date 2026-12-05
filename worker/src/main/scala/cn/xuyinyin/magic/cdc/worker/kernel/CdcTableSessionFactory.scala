@@ -1,12 +1,19 @@
 package cn.xuyinyin.magic.cdc.worker.kernel
 
-import cn.xuyinyin.magic.cdc.config.{BootstrapAdmission, CdcCaptureSettings, CdcPlatformException, CdcTaskRequest}
+import cn.xuyinyin.magic.cdc.config.{
+  BootstrapAdmission,
+  CdcCaptureSettings,
+  CdcPlatformException,
+  CdcTargetEndpointSettings,
+  CdcTaskRequest
+}
 import cn.xuyinyin.magic.cdc.journal.{BootstrapJournal, BootstrapJournalAccess, BootstrapJournalProgressVerifier}
-import cn.xuyinyin.magic.cdc.model.{BatchCheckpoint, CdcCapturedBatch, Committed, SourceCursor}
+import cn.xuyinyin.magic.cdc.model.{BatchCheckpoint, CdcCapturedBatch, CdcReplaySink, Committed, SourceCursor}
 import cn.xuyinyin.magic.cdc.schema.{CdcSchemaEvolutionExecutor, CdcTableSchema}
 import cn.xuyinyin.magic.cdc.sharedlog.ack.CaptureConsumerIdentity
 import cn.xuyinyin.magic.cdc.sharedlog.client.CaptureControlClient
 import cn.xuyinyin.magic.cdc.sharedlog.store.MySQLCaptureStore
+import cn.xuyinyin.magic.cdc.spi.{SinkApplyEngine, TargetSchemaEvolver}
 import cn.xuyinyin.magic.cdc.worker.api.CdcMetricsRegistry
 import cn.xuyinyin.magic.cdc.worker.bootstrap.{BootstrapRunner, BootstrapStore, BootstrapTarget}
 import cn.xuyinyin.magic.cdc.worker.bootstrap.mysql.{
@@ -17,6 +24,7 @@ import cn.xuyinyin.magic.cdc.worker.bootstrap.mysql.{
   OnlineDdlTableGraphEvolver
 }
 import cn.xuyinyin.magic.cdc.worker.sink.mysql.{BootstrapReplaySink, CdcTargetConfig}
+import cn.xuyinyin.magic.cdc.worker.sink.postgres.{PostgresSinkApplyEngine, PostgresSinkConfig}
 import cn.xuyinyin.magic.cdc.worker.stream.{
   BootstrapJournalTableGraph,
   SnapshotChunkWorker,
@@ -52,7 +60,9 @@ final private[cdc] class CdcTableSessionFactory(
     jdbc: CdcJdbcConnections,
     admission: BootstrapAdmission,
     graphBlockingEc: ExecutionContext,
-    observe: (String, JsObject) => Unit) {
+    observe: (String, JsObject) => Unit,
+    resolveTargetEndpoint: String => CdcTargetEndpointSettings = id =>
+      throw new CdcPlatformException(s"TARGET_NOT_CONFIGURED:$id")) {
 
   implicit private val actorEc: ExecutionContext = system.executionContext
   implicit private val scheduler: Scheduler      = system.scheduler
@@ -71,9 +81,15 @@ final private[cdc] class CdcTableSessionFactory(
       system.systemActorOf(BootstrapJournal(task.captureId + "-" + id), "cdc-journal-" + UUID.randomUUID().toString)
 
     try {
-      val access = new BootstrapJournalAccess(journal)
-      val spool  = new BootstrapStore(() => jdbc.material(capture.settings), id, capture.settings.maxSpoolBytes)
-      val target = new BootstrapTarget(() => jdbc.state(capture.settings), task.targetTable, codec, id)
+      val access         = new BootstrapJournalAccess(journal)
+      val spool          = new BootstrapStore(() => jdbc.material(capture.settings), id, capture.settings.maxSpoolBytes)
+      val targetEndpoint = task.targetId.map(resolveTargetEndpoint)
+      val targetDialect  = targetEndpoint.map(_.dialect).getOrElse("mysql")
+      val openTargetConn: () => java.sql.Connection = targetEndpoint match {
+        case Some(ep) => () => jdbc.target(ep)
+        case None     => () => jdbc.state(capture.settings)
+      }
+      val target = new BootstrapTarget(openTargetConn, task.targetTable, codec, id, dialect = targetDialect)
       val onEvent: (String, JsObject) => Unit = (kind, data) => {
         val enriched = JsObject(data.fields + ("taskId" -> JsString(id)))
         observe(kind, enriched)
@@ -86,9 +102,54 @@ final private[cdc] class CdcTableSessionFactory(
         capture.settings.bootstrapLimits.windowRows,
         capture.settings.bootstrapLimits.windowBytes,
         onEvent)
-      val sink = new BootstrapReplaySink(_ => jdbc.state(capture.settings))
-        .bind(CdcTargetConfig.forTarget(capture.settings, task.targetTable))
-      val progressVerifier = createProgressVerifier(capture)
+
+      val (replaySink, graphSink): (CdcReplaySink, SinkApplyEngine) =
+        if (targetDialect == "postgres") {
+          val pgEngine = new PostgresSinkApplyEngine(
+            openTargetConn,
+            PostgresSinkConfig(task.targetTable, codec.primaryKeyColumns)
+          )
+          val pgReplay = new CdcReplaySink {
+            override def commitBatch(
+                subscriptionId: String,
+                executionId: String,
+                batch: CdcCapturedBatch,
+                log: String => Unit
+              )(implicit ec: ExecutionContext) =
+              pgEngine.commit(subscriptionId, executionId, batch)(ec).map(_ => ())(ExecutionContext.parasitic)
+          }
+          (pgReplay, pgEngine)
+        } else {
+          val mysqlTargetCfg = targetEndpoint match {
+            case Some(ep) => CdcTargetConfig.forEndpoint(ep, capture.settings, task.targetTable)
+            case None     => CdcTargetConfig.forTarget(capture.settings, task.targetTable)
+          }
+          val mysqlReplay = new BootstrapReplaySink(_ => openTargetConn()).bind(mysqlTargetCfg)
+          val wrappedGraphSink = new TableGraphSink {
+            override def commit(
+                subscriptionId: String,
+                executionId: String,
+                batch: CdcCapturedBatch
+              )(implicit ec: ExecutionContext) =
+              mysqlReplay
+                .commitBatch(subscriptionId, executionId, batch, _ => ())(ec)
+                .map { _ =>
+                  val cursor = SourceCursor(batch.cursor.kind, batch.cursor.value, batch.cursor.upperBound)
+                  Committed(
+                    BatchCheckpoint(
+                      batch.sourceNodeId,
+                      batch.partitionId,
+                      batch.batchSequence,
+                      batch.batchId,
+                      cursor,
+                      batch.rows.size,
+                      batch.rows.size))
+                }(ExecutionContext.parasitic)
+          }
+          (mysqlReplay, wrappedGraphSink)
+        }
+
+      val progressVerifier = if (targetEndpoint.isDefined) None else createProgressVerifier(capture)
       val isCluster =
         system.settings.config.hasPath("pekko.actor.provider") &&
           system.settings.config.getString("pekko.actor.provider") == "cluster"
@@ -117,36 +178,15 @@ final private[cdc] class CdcTableSessionFactory(
         target,
         access,
         source,
-        sink,
+        replaySink,
         capture.settings.source.database,
-        () => jdbc.state(capture.settings),
+        openTargetConn,
         admission,
         capture.settings.bootstrapLimits,
         onEvent,
         progressVerifier,
         distExecutor)(ExecutionContext.parasitic)
       val consumerId = CaptureConsumerIdentity.bootstrap(capture.store.captureId, id, task.generation)
-      val graphSink = new TableGraphSink {
-        override def commit(
-            subscriptionId: String,
-            executionId: String,
-            batch: CdcCapturedBatch
-          )(implicit ec: ExecutionContext) =
-          sink
-            .commitBatch(subscriptionId, executionId, batch, _ => ())(ec)
-            .map { _ =>
-              val cursor = SourceCursor(batch.cursor.kind, batch.cursor.value, batch.cursor.upperBound)
-              Committed(
-                BatchCheckpoint(
-                  batch.sourceNodeId,
-                  batch.partitionId,
-                  batch.batchSequence,
-                  batch.batchId,
-                  cursor,
-                  batch.rows.size,
-                  batch.rows.size))
-            }(ExecutionContext.parasitic)
-      }
       val graphJournal = new BootstrapJournalTableGraph(
         access,
         receipt =>
@@ -163,34 +203,38 @@ final private[cdc] class CdcTableSessionFactory(
         .flatMap(sub => Try(capture.store.schemaVersion(task.table, sub.schemaId).definition).toOption)
         .orElse(capture.store.schema(task.table).map(_.definition))
         .getOrElse(codec.schema)
-      val ddlExecutor = new CdcSchemaEvolutionExecutor(() => jdbc.state(capture.settings))
-      ddlExecutor.initialize()
-      val onlineEvolver = new OnlineDdlTableGraphEvolver(
-        captureId = task.captureId,
-        targetTable = task.targetTable,
-        initialSchema = CdcTableSchema.parse(initialSubSchemaJson),
-        resolveLatestSchema = () => capture.store.schema(task.table).map(s => CdcTableSchema.parse(s.definition)),
-        executor = ddlExecutor,
-        onEvolved = (from, to, audit) => {
-          CdcMetricsRegistry.recordOnlineDdlEvolution()
-          val c = jdbc.state(capture.settings)
-          try {
-            val q = c.prepareStatement("UPDATE pekko_bootstrap_targets SET schema_id=? WHERE bootstrap_id=?")
-            try {
-              q.setString(1, to.schemaId)
-              q.setString(2, id)
-              q.executeUpdate()
-            } finally q.close()
-          } finally c.close()
-          onEvent(
-            "ONLINE_DDL_EVOLVED",
-            JsObject(
-              "fromSchema" -> JsString(from.schemaId),
-              "toSchema"   -> JsString(to.schemaId),
-              "ddls"       -> JsArray(audit.ddlStatements.map(JsString(_)))))
-        },
-        resolveSchemaById = sid =>
-          Try(CdcTableSchema.parse(capture.store.schemaVersion(task.table, sid).definition)).toOption)
+      val schemaEvolver: TargetSchemaEvolver =
+        if (targetDialect == "postgres") TargetSchemaEvolver.NoOp
+        else {
+          val ddlExecutor = new CdcSchemaEvolutionExecutor(openTargetConn)
+          ddlExecutor.initialize()
+          new OnlineDdlTableGraphEvolver(
+            captureId = task.captureId,
+            targetTable = task.targetTable,
+            initialSchema = CdcTableSchema.parse(initialSubSchemaJson),
+            resolveLatestSchema = () => capture.store.schema(task.table).map(s => CdcTableSchema.parse(s.definition)),
+            executor = ddlExecutor,
+            onEvolved = (from, to, audit) => {
+              CdcMetricsRegistry.recordOnlineDdlEvolution()
+              val c = openTargetConn()
+              try {
+                val q = c.prepareStatement("UPDATE pekko_bootstrap_targets SET schema_id=? WHERE bootstrap_id=?")
+                try {
+                  q.setString(1, to.schemaId)
+                  q.setString(2, id)
+                  q.executeUpdate()
+                } finally q.close()
+              } finally c.close()
+              onEvent(
+                "ONLINE_DDL_EVOLVED",
+                JsObject(
+                  "fromSchema" -> JsString(from.schemaId),
+                  "toSchema"   -> JsString(to.schemaId),
+                  "ddls"       -> JsArray(audit.ddlStatements.map(JsString(_)))))
+            },
+            resolveSchemaById = sid =>
+              Try(CdcTableSchema.parse(capture.store.schemaVersion(task.table, sid).definition)).toOption)
+        }
 
       val graph = new TableCdcGraph(
         capture.reader,
@@ -206,7 +250,7 @@ final private[cdc] class CdcTableSessionFactory(
         graphSink,
         graphJournal,
         graphBlockingEc,
-        onlineEvolver,
+        schemaEvolver,
         onClosed = () => {
           stopJournal(journal)
           onGraphClosed()

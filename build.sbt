@@ -19,6 +19,7 @@ val pekkoPersistenceJdbcVersion = "1.1.1"
 // Storage, CDC & Serialization
 val debeziumVersion           = "3.6.1.Final"
 val mysqlConnectorVersion     = "8.0.33"
+val postgresJdbcVersion       = "42.7.4"
 val hikariVersion             = "5.0.1"
 val protobufVersion           = "4.33.4"
 val h2Version                 = "2.3.232"
@@ -163,7 +164,7 @@ lazy val cdcCapture = Project(id = "pekko-cdc-capture", base = file("capture"))
   .dependsOn(cdcCommon % "compile->compile;test->test")
   .settings(
     commonSettings,
-    cdcDockerAppSettings("pekko-cdc-capture", "cn.xuyinyin.magic.cdc.capture.CaptureMain", Seq(2551, 8558)),
+    cdcDockerAppSettings("pekko-cdc-capture", "cn.xuyinyin.magic.cdc.capture.CaptureMain", Seq(2551, 8558, 9090)),
     libraryDependencies ++= pekkoManagementDeps ++ Seq(
       "io.debezium" % "debezium-api"             % debeziumVersion,
       "io.debezium" % "debezium-embedded"        % debeziumVersion,
@@ -188,6 +189,7 @@ lazy val cdcWorker = Project(id = "pekko-cdc-worker", base = file("worker"))
     libraryDependencies ++= pekkoManagementDeps ++ Seq(
       "org.apache.pekko" %% "pekko-http"            % pekkoHttpVersion,
       "org.apache.pekko" %% "pekko-http-spray-json" % pekkoHttpVersion,
+      "org.postgresql"    % "postgresql"            % postgresJdbcVersion,
       "org.apache.pekko" %% "pekko-http-testkit"    % pekkoHttpVersion % Test
     )
   )

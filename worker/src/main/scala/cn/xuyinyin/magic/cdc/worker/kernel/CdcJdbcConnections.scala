@@ -1,6 +1,6 @@
 package cn.xuyinyin.magic.cdc.worker.kernel
 
-import cn.xuyinyin.magic.cdc.config.CdcCaptureSettings
+import cn.xuyinyin.magic.cdc.config.{CdcCaptureSettings, CdcTargetEndpointSettings}
 import cn.xuyinyin.magic.cdc.jdbc.{BootstrapJdbc, CdcConnectionPool, CdcPoolSettings}
 
 import java.sql.Connection
@@ -44,6 +44,9 @@ final private[cdc] class CdcJdbcConnections(
 
   def journal(url: String, username: String, password: String): Connection =
     pool.open("journal", url, username, password)
+
+  def target(endpoint: CdcTargetEndpointSettings): Connection =
+    pool.open(s"target-${endpoint.id}", endpoint.jdbcUrl, endpoint.username, endpoint.password)
 
   def requireStateIdentity(capture: CdcCaptureSettings): Unit = {
     val jdbc = new BootstrapJdbc(() => state(capture), 1)

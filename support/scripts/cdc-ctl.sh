@@ -37,8 +37,9 @@ Commands:
   status                                           Show Worker runtime status and phase summary
   captures                                         List configured capture domains and readiness
   discover <captureId> [regexPattern]              Discover upstream tables and primary-key columns
-  submit <captureId> <table> [targetTable] [gen]   Submit a single table replication task
-  batch <captureId> <regexPattern> [--gen G] [--prefix P] [--suffix S]
+  submit <captureId> <table> [targetTable] [gen] [targetId]
+                                                   Submit a single table replication task
+  batch <captureId> <regexPattern> [--gen G] [--prefix P] [--suffix S] [--target T]
                                                    Batch-onboard matching upstream PK tables
   list [phase] [pageSize]                          List tasks (optional phase filter, 1..100 per page)
   get <taskId>                                     Inspect detailed task state and diagnostics
@@ -80,9 +81,15 @@ case "$cmd" in
     src_table="${2:?table is required}"
     tgt_table="${3:-$src_table}"
     gen="${4:-gen-1}"
+    target_id="${5:-}"
     req_id="cli-${src_table}-${gen}"
-    payload=$(printf '{"requestId":"%s","captureId":"%s","table":"%s","targetTable":"%s","generation":"%s"}' \
-      "$req_id" "$capture_id" "$src_table" "$tgt_table" "$gen")
+    if [[ -n "$target_id" ]]; then
+      payload=$(printf '{"requestId":"%s","captureId":"%s","table":"%s","targetTable":"%s","generation":"%s","targetId":"%s"}' \
+        "$req_id" "$capture_id" "$src_table" "$tgt_table" "$gen" "$target_id")
+    else
+      payload=$(printf '{"requestId":"%s","captureId":"%s","table":"%s","targetTable":"%s","generation":"%s"}' \
+        "$req_id" "$capture_id" "$src_table" "$tgt_table" "$gen")
+    fi
     curl -fsSL -X POST "$API_URL/api/v1/cdc-tasks" \
       -H 'Content-Type: application/json' \
       -d "$payload" | pretty_json
@@ -95,18 +102,25 @@ case "$cmd" in
     gen="gen-1"
     prefix=""
     suffix=""
+    target_id=""
     while [[ $# -gt 0 ]]; do
       case "$1" in
         --gen)    gen="${2:?}"; shift 2 ;;
         --prefix) prefix="${2:?}"; shift 2 ;;
         --suffix) suffix="${2:?}"; shift 2 ;;
+        --target) target_id="${2:?}"; shift 2 ;;
         *) echo "Unknown flag: $1" >&2; exit 1 ;;
       esac
     done
     escaped_pat="${pattern//\\/\\\\}"
     escaped_pat="${escaped_pat//\"/\\\"}"
-    payload=$(printf '{"captureId":"%s","generation":"%s","tablePattern":"%s","targetPrefix":"%s","targetSuffix":"%s"}' \
-      "$capture_id" "$gen" "$escaped_pat" "$prefix" "$suffix")
+    if [[ -n "$target_id" ]]; then
+      payload=$(printf '{"captureId":"%s","generation":"%s","tablePattern":"%s","targetPrefix":"%s","targetSuffix":"%s","targetId":"%s"}' \
+        "$capture_id" "$gen" "$escaped_pat" "$prefix" "$suffix" "$target_id")
+    else
+      payload=$(printf '{"captureId":"%s","generation":"%s","tablePattern":"%s","targetPrefix":"%s","targetSuffix":"%s"}' \
+        "$capture_id" "$gen" "$escaped_pat" "$prefix" "$suffix")
+    fi
     curl -fsSL -X POST "$API_URL/api/v1/cdc-tasks/batch" \
       -H 'Content-Type: application/json' \
       -d "$payload" | pretty_json

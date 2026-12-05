@@ -17,8 +17,8 @@ sbt dockerBuild
 ```
 
 Both images use `eclipse-temurin:17-jre` (`amd64` / `arm64`):
-- `pekko-cdc-capture` bundles only `common + capture + io.debezium` and exposes ports `2551` (Artery TCP) and `8558` (Pekko Management).
-- `pekko-cdc-worker` bundles only `common + worker + pekko-http` (zero Debezium/Kafka Connect JARs) and exposes ports `8080` (HTTP API), `2551` (Artery TCP), and `8558` (Pekko Management).
+- `pekko-cdc-capture` bundles only `common + capture + io.debezium` and exposes ports `2551` (Artery TCP), `8558` (Pekko Management `/ready` & `/alive`), and `9090` (`/metrics` Prometheus exporter).
+- `pekko-cdc-worker` bundles only `common + worker + pekko-http + postgresql` (zero Debezium/Kafka Connect JARs) and exposes ports `8080` (HTTP API & `/metrics` Prometheus exporter), `2551` (Artery TCP), and `8558` (Pekko Management `/ready` & `/alive`).
 
 ---
 
@@ -115,3 +115,6 @@ Use [`support/scripts/cdc-ctl.sh`](../../support/scripts/cdc-ctl.sh) (set `CDC_A
 - **`phase = PAUSED, failureCode = subscription_log_quota_exceeded`**: A stalled downstream table exceeded `per-table-max-log-bytes` in `pekko_capture_log`. `CdcCaptureRuntime` automatically sealed `STOP` (`K`) on that single subscription to protect the shared capture pool. Resolve the target bottleneck and re-onboard the table under a new `generation`.
 - **`phase = PAUSED, failureCode = schema_incompatible`**: Upstream executed a destructive or narrowing DDL change (e.g., `DROP COLUMN` or primary-key alteration). Only the affected `TableActor` pauses; all sibling tables continue streaming unaffected.
 - **Scale-Out & Cold-Table Passivation**: When HPA adds Worker pods, `LeastShardAllocationStrategy` rebalances active `TableActor` entities seamlessly from `event_journal` (`J`) and `pekko_sync_cdc_group_ledger` (`T`). Tables idle for 30 minutes automatically passivate out of JVM heap and wake transparently on the next Artery push or reconciliation tick.
+
+### 4.4 Prometheus & Grafana Observability
+Both Kubernetes deployments carry `prometheus.io/scrape: "true"` annotations (`:9090/metrics` on Capture pods and `:8080/metrics` on Worker pods). Import [`support/grafana/pekko-cdc-overview.json`](../../support/grafana/pekko-cdc-overview.json) into Grafana to monitor active vs passivated `TableActor` counts, Artery fast-path push ratios, $O(1)$ dropped `L` partitions, upstream binlog lag, and `P50 / P95 / P99` target sink commit latency.

@@ -45,10 +45,11 @@ pekko.cdc-standalone.http {
   port = 8080
 }
 
-# 2. Cluster Bootstrap & Direct Artery Fast-Path Push
+# 2. Cluster Bootstrap, Direct Artery Fast-Path Push & Capture Prometheus Exporter
 pekko.cdc {
   cluster-bootstrap.enabled = true
   cluster-push.enabled = true      # Push compressed group batches over Artery TCP after appending to L
+  metrics.port = 9090              # Capture-role Prometheus /metrics HTTP port (set 0 to disable)
 }
 
 # 3. State & Control Database JDBC Endpoint
@@ -105,6 +106,17 @@ pekko.cdc.cdc-platform {
       apply-parallelism = 4               # PK-hash bucketed target JDBC connections (1..16, default 1)
       coalesce-ack-batches = 8            # Coalesce J / L flushes across N batches under burst load (1..64, default 1)
       ledger-retention-minutes = 60       # Sliding-window retention for pekko_sync_cdc_group_ledger (default 0)
+    }
+  ]
+
+  # Optional named heterogeneous target sinks (routed per task via "targetId")
+  targets = [
+    {
+      id = "pg-warehouse"
+      dialect = "postgres"                # "mysql" | "postgres"
+      url = "jdbc:postgresql://10.0.0.30:5432/analytics"
+      username = "cdc_pg_writer"
+      password = "<replace>"
     }
   ]
 }
