@@ -503,7 +503,7 @@ final class CdcCaptureControlService(
         "workerNode"           -> ownerOpt.map(o => JsString(o._1)).getOrElse(JsNull),
         "workerAddress"        -> ownerOpt.map(o => JsString(o._2)).getOrElse(JsNull),
         "actorPath"            -> JsString(s"pekko://$sysName@$resolvedHostAddr/system/sharding/pekko-cdc-table/$shardId/${t.taskId}"),
-        "journalPersistenceId" -> JsString(s"cdc-bootstrap-${t.taskId}"),
+        "journalPersistenceId" -> JsString(s"bootstrap-v1-${t.taskId}"),
         "consumerAckSeq"       -> JsNumber(ackFloor),
         "captureHeadSeq"       -> JsNumber(headSeq),
         "seqLag"               -> JsNumber(seqLag),
@@ -567,7 +567,7 @@ final class CdcCaptureControlService(
               "residency"            -> JsString("HOT_IN_HEAP"),
               "workerNode"           -> JsString(node.nodeId),
               "actorPath"            -> JsString(s"pekko://$sysName@${node.address}/system/sharding/pekko-cdc-table/$shardId/$eid"),
-              "journalPersistenceId" -> JsString(s"cdc-bootstrap-$eid"),
+              "journalPersistenceId" -> JsString(s"bootstrap-v1-$eid"),
               "consumerAckSeq"       -> JsNumber(summary.consumerFloors.getOrElse(eid, 0L)),
               "seqLag"               -> JsNumber(0L)
             )

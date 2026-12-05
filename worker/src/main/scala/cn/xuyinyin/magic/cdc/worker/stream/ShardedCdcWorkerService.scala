@@ -97,11 +97,23 @@ final class ShardedCdcWorkerService(
     ()
   }
 
+  private def markEntityHot(taskId: String): Unit = {
+    activeLocalEntitySet.add(taskId)
+    val sz = activeLocalEntitySet.size()
+    activeLocalEntities.set(sz)
+    cn.xuyinyin.magic.cdc.model.CdcMetrics.updateWorkerActiveEntities(sz)
+  }
+
+  private def markEntityClosed(taskId: String): Unit = {
+    activeLocalEntitySet.remove(taskId)
+    val sz = activeLocalEntitySet.size()
+    activeLocalEntities.set(sz)
+    cn.xuyinyin.magic.cdc.model.CdcMetrics.updateWorkerActiveEntities(sz)
+  }
+
   private def buildTableGraph(taskId: String): TableCdcGraph = {
     val record = store.getRecord(taskId).getOrElse(throw new CdcPlatformException("NOT_FOUND"))
-    val active = activeLocalEntities.incrementAndGet()
-    activeLocalEntitySet.add(taskId)
-    cn.xuyinyin.magic.cdc.model.CdcMetrics.updateWorkerActiveEntities(active)
+    markEntityHot(taskId)
     logger.info(
       "Sharded TableActor activating on this Worker node taskId={} table={} target={}",
       taskId,
@@ -111,24 +123,18 @@ final class ShardedCdcWorkerService(
       kernel.tableGraphFor(
         record.definition,
         taskId,
-        onClosed = () => {
-          activeLocalEntitySet.remove(taskId)
-          val remaining = activeLocalEntities.updateAndGet(v => math.max(0, v - 1))
-          cn.xuyinyin.magic.cdc.model.CdcMetrics.updateWorkerActiveEntities(remaining)
-          ()
-        })
+        onClosed = () => markEntityClosed(taskId))
     } catch {
       case e: Throwable =>
-        activeLocalEntitySet.remove(taskId)
-        val remaining = activeLocalEntities.updateAndGet(v => math.max(0, v - 1))
-        cn.xuyinyin.magic.cdc.model.CdcMetrics.updateWorkerActiveEntities(remaining)
+        markEntityClosed(taskId)
         throw e
     }
   }
 
   private def runTableBootstrap(taskId: String): Future[Done] = {
     val record = store.getRecord(taskId).getOrElse(throw new CdcPlatformException("NOT_FOUND"))
-    kernel.runBootstrapUntilStreaming(
+    markEntityHot(taskId)
+    val fut = kernel.runBootstrapUntilStreaming(
       record.definition,
       taskId,
       onPhaseDetail = (phase, failureCode, failureDetail) => {
@@ -136,6 +142,8 @@ final class ShardedCdcWorkerService(
         val resetRetry = if (phase == "STREAMING") Some(0) else None
         store.updatePhase(taskId, phase, health, failureCode, System.currentTimeMillis(), failureDetail, resetRetry)
       })
+    fut.failed.foreach(_ => markEntityClosed(taskId))(ec)
+    fut
   }
 
   private def recordTransientRetry(taskId: String, attempt: Int, code: String, detail: String): Unit =

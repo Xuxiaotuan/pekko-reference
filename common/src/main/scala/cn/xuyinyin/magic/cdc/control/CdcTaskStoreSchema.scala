@@ -152,6 +152,15 @@ private[cdc] object CdcTaskStoreSchema {
       index("pekko_cdc_capture_subscription_v1", "idx_sub_capture_updated", "capture_id,updated_at")
 
       val projectionNow = System.currentTimeMillis()
+      // Migrate pre-3-module-split EventSourced manifests in colocated State DB if present.
+      try update(
+        c,
+        "UPDATE event_journal SET event_ser_manifest = REPLACE(event_ser_manifest, 'cn.xuyinyin.magic.cdc.bootstrap.', 'cn.xuyinyin.magic.cdc.journal.') WHERE event_ser_manifest LIKE 'cn.xuyinyin.magic.cdc.bootstrap.%'")
+      catch { case _: Throwable => () }
+      try update(
+        c,
+        "UPDATE snapshot SET snapshot_ser_manifest = REPLACE(snapshot_ser_manifest, 'cn.xuyinyin.magic.cdc.bootstrap.', 'cn.xuyinyin.magic.cdc.journal.') WHERE snapshot_ser_manifest LIKE 'cn.xuyinyin.magic.cdc.bootstrap.%'")
+      catch { case _: Throwable => () }
       // Finalize any tasks whose desired_state was already CANCELED before an in-flight worker paused/restarted.
       update(
         c,
