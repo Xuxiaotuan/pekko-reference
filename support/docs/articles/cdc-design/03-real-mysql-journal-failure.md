@@ -1,135 +1,206 @@
-# 设计说明（三）：`T / J / D` 恢复协调协议与三层有界状态回收
+# Pekko CDC 内核剖析（三）：跨存储域崩溃恢复与日志 Purge——`T / J / D` 如何对齐与回收
 
 作者：xuyinyin
-[系列总纲](README.md) · [01：资源与隔离域](01-why-pekko-for-resident-cdc.md) · [02：数据面契约](02-source-and-recovery-contract.md) · [03：T/J/D 恢复与回收](03-real-mysql-journal-failure.md) · [04：无锁批流汇合与 DDL](04-batch-to-stream-low-high.md) · [05：与 Flink CDC 架构对照](05-pekko-vs-flink-cdc.md)
+[系列导读](README.md) · [第一篇：执行模型与资源边界](01-why-pekko-for-resident-cdc.md) · [第二篇：行变更生命周期](02-source-and-recovery-contract.md) · [第三篇：崩溃恢复与 Purge](03-real-mysql-journal-failure.md) · [第四篇：无锁转流与多版本 Schema](04-batch-to-stream-low-high.md) · [第五篇：与 Flink CDC 的路线对照](05-pekko-vs-flink-cdc.md)
+
+在 MySQL 内部，InnoDB Redo Log 与 Server 层 Binlog 分属两个模块，为了防止宕机后主从不一致，内核不得不维护内部两阶段提交（2PC）或在崩溃恢复时扫描尾块按 XID 对齐。放到外部 CDC 系统里，这个问题被进一步放大：源端读取位点 **`D`**（Debezium Offset 表）、表级消费进度 **`J`**（Pekko Persistence `event_journal`）与目标业务数据 **`T`**（目标库业务表 + `group_ledger`）干脆落在三个完全独立的事务域甚至不同物理实例上。
+
+本文拆解两件事：一是进程死在任意两个存储域交接点时，恢复代码具体读哪张表、按什么规则对齐 `T / J / D`；二是为支撑恢复而写入的 `GROUP` 帧、`ACK` 帧和目标库 `group_ledger`，如何在不破坏证明链的前提下像 InnoDB Purge 一样持续在线回收。
+
+## 0 结论
+
+跨存储域恢复之所以不能写一句“重启后从上次保存的 Binlog Offset 继续扫”，是因为 `T`、`J`、`D` 记录的是三件维度不同的事，彼此既不能比大小，也不能互相顶替：
+
+- **`D` 只代表源端日志落盘进度**，且只有在 `pekko_capture_log` 中核验完 `ACK` 父子链无断层后才可采信；通过 `pekko_capture_ack_checkpoints_v1` 锚点折叠，启动回溯深度被锁死在最近 `256` 个 `ACK` 节点以内。
+- **`J` 只代表表级回扫起点与日志保留下界**。推进消费者水位 `observed_floor` 是不可逆操作（会触发日志物理删除），因此必须在同一状态库 `REPEATABLE READ` 事务内用 `SELECT ... LIMIT 2 FOR SHARE` 交叉核验 `event_journal` 最新事件未被删除且无后继抢占写者。
+- **`T` 是消解未决提交（`CommitUnknown`）的最终裁决者**。遇到 `COMMIT` 阶段网络闪断（`08S01`）或 `J` 合并刷盘前宕机，重启统一从旧 `J.deltaAfter` 重读，由目标库 `group_ledger` 决定跳过还是补写。
+- **常驻空间靠三层独立水位 Purge 收敛为常数**：订阅级 `observed_floor` 清理已消费 `GROUP` 帧，锚点下界（扣除活跃围栏 `pinned` 集合）清理历史 `ACK` 帧，60 分钟滑动时间窗清理目标库 `group_ledger`。
 
 ---
 
-## 1. 问题定义与约束条件
+## 1 三个真实崩溃切点的交错推演
 
-本节解决常驻 CDC 运行中的两个耦合问题：
-1. **跨存储域崩溃恢复问题**：源端 Debezium 位点 `D`、表级 EventSourced 进度 `J`、目标端事务账本 `T` 各自独立持久化。当进程崩溃、网络分区或提交响应丢失时，哪些持久证据组合允许系统自动恢复推进，哪些组合必须停在 `PAUSED / UNKNOWN`？
-2. **有界存储回收（GC）问题**：为支撑恢复验证，系统在状态库维护了追加日志 `pekko_capture_log`（含 `GROUP` 与 `ACK` 帧），在目标库维护了幂等账本 `pekko_sync_cdc_group_ledger`。如何在 7×24 小时常驻运行中持续清理这两类历史数据，同时**不破坏任何尚未完成的恢复证明与幂等判重边界**？
+与其罗列抽象公式，不如直接看线上最容易撞上的三个故障切点，追踪代码在重启那一刻看到的数据状态与分支走向。
 
----
+### 切点一：目标端发出 `COMMIT` 后连接断开（`08S01` 提交结果未知）
 
-## 2. 备选方案评估与否决依据（Alternatives Considered）
+这是数据库客户端最棘手的异常：`MySQLCdcApplyEngine` 执行到 `connection.commit()`（[`MySQLCdcApplyEngine.scala:196-200`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/sink/MySQLCdcApplyEngine.scala)），TCP 连接突然被对端重置或超时，JDBC 抛出 `SQLRecoverableException("Communications link failure", "08S01")`。
 
-### 2.1 崩溃恢复依据对比
-- **备选 A1：仅依赖 Debezium JDBC Offset 表（`D`）做启动恢复**
-  - *否决原因*：Debezium 的 Offset Flush 与捕获日志 `L` 写入并非同一个原子操作，且 `D` 只反映源端读取进度，完全不包含各张表在目标端 `T` 和进度 `J` 上的消费位置。若不核验 `D` 在 `L` 中对应的 `ACK` 链完整性，一旦 Offset 指向未闭合或跨谱系的位点，直接续读会产生静默漏数。
-- **备选 A2：启动时每次从最新 `ACK` 沿 `parent` 指针一路回溯到创世第 1 条 `ACK` 以验证全链完整性**
-  - *否决原因*：时间复杂度与空间保留量均为 $O(\text{总运行历史})$。早期实现曾设置单次 4,096 节点与 15 秒回溯预算，在真实集群运行积累至 7,110 条 `ACK` 后即触发 `ACK proof budget exceeded` 导致回收与验证阻塞；若改用多表分页状态机逐步回溯，又会引入大量额外的分页缓存表与维护复杂度。
-- **选定方案：检查点锚点折叠验证（Checkpoint Anchor Folding）+ 进程能力收据交叉核验**，利用已验证锚点的传递性将校验开销收敛至常数级增量区间，同时允许安全回收锚点之前的历史 `ACK` 帧。
-
-### 2.2 日志与账本清理策略对比
-- **备选 B1：按全局单一最小消费者位点整表清理 `pekko_capture_log`**
-  - *否决原因*：存在严重的木桶效应。只要任意一张订阅表暂停或消费缓慢，整个捕获域所有高速写入表的已消费 `GROUP` 帧都无法删除，迅速打满磁盘或触发全局停机。
-- **备选 B2：永久保留目标库 `pekko_sync_cdc_group_ledger` 以保证绝对幂等**
-  - *否决原因*：目标账本行数与历史累计同步总行数成正比，长期运行必然演变为亿级大表，拖慢每次批次提交时的 `IN` 校验与插入性能。
-- **选定方案：三层解耦在线回收**——（1）按订阅独立水位删除已消费 `GROUP` 帧（配合单表配额熔断隔离慢表）；（2）按折叠锚点删除历史 `ACK` 帧；（3）在与恢复窗口建立严格时间上界关系的前提下，按滑动时间窗在线裁剪目标库 `group_ledger`。
-
----
-
-## 3. 恢复协调与在线回收协议设计
-
-### 3.1 `T / J / D` 三坐标职责与恢复前置条件
-
-在恢复语义上，`T`、`J`、`D` 分别回答三个不可互换的问题：
-
-| 坐标 | 物理存储载体 | 证明的事实 | 不能单独替代的事实 |
-|---|---|---|---|
-| **`D`** | Debezium Offset 表 + `L` 中 `ACK` 帧链 | 源库 Binlog 截至某位点已无缺口地进入持久日志 `L` | 下游任何一张表是否已写入目标库 |
-| **`J`** | `event_journal`（`BootstrapJournal`）+ `pekko_capture_consumers_v1` | 指定表在当前 `executionId` 下已确认完成至 `deltaAfter` 序号 | `deltaAfter` 之后的在途目标事务是否已提交 |
-| **`T`** | 目标业务表 + `pekko_sync_cdc_group_ledger` + `pekko_bootstrap_targets` | 特定组标识 $I_g$ 在当前目标认领契约下已原子生效 | 状态库重启游标与源端位点是否已推进 |
-
-因此，系统在重启或分片迁移后恢复某张表的增量同步，必须依次满足以下验证顺序：
-
-```mermaid
-sequenceDiagram
-    participant CR as SharedMySQLCapture (捕获恢复)
-    participant L as pekko_capture_log
-    participant TA as TableActor / TableCdcGraph
-    participant J as BootstrapJournal & Verifier
-    participant T as Target & group_ledger
-
-    CR->>L: 1. 读取持久位点 D, 定位同 offset 的最新 ACK 帧
-    CR->>L: 2. 沿 parent 回溯至最近已验证 Checkpoint 锚点, 核验摘要与引用无缺口
-    L-->>CR: 验证通过, 确认源端连续性基线
-    TA->>J: 3. 读取最新持久化 BootstrapProgress (获取 executionId, deltaAfter, batchSequence)
-    TA->>L: 4. 从 after = deltaAfter 开始拉取未确认批次
-    TA->>T: 5. 在目标事务内锁检 bootstrap_targets 并核对 group_ledger
-    T-->>TA: 已存在组返回 AlreadyCommitted / 未存在组原子写入返回 Committed
-    TA->>J: 6. CAS 更新 revision 并签发 PersistedProgress 能力收据
-    J->>L: 7. 同库 RR 事务 FOR SHARE 反查 event_journal 无误后, 推进消费者 acked_seq
+```text
+Worker                          Target MySQL
+  │─── BEGIN; INSERT ledger; UPSERT rows ───►│
+  │─── COMMIT ──────────────────────────────►│ (服务端可能已落盘提交, 也可能断连回滚)
+  │◄─── ⚡ TCP Reset (08S01, 回复丢失) ───────X
+  ▼
+J 未更新 (仍停在旧 deltaAfter = 400)
 ```
 
-### 3.2 `D` 的增量锚点折叠校验（`MySQLCaptureStore`）
+此时客户端根本不知道目标库到底提交成功没有：如果直接放弃跳过，服务端万一回滚了就会永久丢数据；如果目标操作不是严格受账本保护的，盲目重跑就会重复叠加修改。
 
-源码落点：[`MySQLCaptureStore.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/capture/MySQLCaptureStore.scala)。
+代码的处理链条分三步：
+1. **异常包装**：`commit()` 捕获异常后显式包装为 `ExecutionFailure(ExecutionFailure.CommitUnknown, "target-commit", Some(batch.batchId))`；若提交虽返回但连接归还关闭阶段抛错，则由无反射跟踪器 `ConnectionCloseTracker`（[`BootstrapReplaySink.scala:55-64`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/bootstrap/BootstrapReplaySink.scala)）拦截包装为 `ReleaseUnknown`。
+2. **状态机退避**：`TableActor` 收到流失败信号，`ExecutionFailure.Retryable` 将 `commit_unknown` 与 `local_release_unconfirmed` 判定为可自动恢复类别（[`ExecutionFailure.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/model/ExecutionFailure.scala)），启动 1s 起步的指数退避定时器。
+3. **重放裁决**：退避到期后，新流从 `J` 读取到的仍是 `deltaAfter = 400`，于是从 `L` 重新拉出同一批事件组（计算出的确定性 `groupId` 与 `evidence` 分毫不差）再次进入 `MySQLCdcApplyEngine`：
+   - 若刚才服务端**其实已经提交了**：`fetchExistingGroupLedger` 查到所有 `groupId` 均已存在且 `evidence` 全等，`toApply` 为空，直接返回 `AlreadyCommitted` 并补刷 `J`；
+   - 若刚才服务端**其实回滚了**：`fetchExistingGroupLedger` 返回空集，本轮正常写入账本与业务行并推进 `J`。两种情况最终状态完全一致。
 
-每一条写入 `L` 的 `ACK` 帧都记录 `parent`（前一条 `ACK` 的序号）、本批覆盖的 `GROUP / BARRIER` 序号列表以及帧内容 SHA-256 `digest`。
-- 当捕获器推进持久检查点时，在校验完从上一次检查点锚点 $s_{\text{prev}}$ 到当前 `ACK` 头节点 $s_{\text{curr}}$ 的父子链连续性与摘要一致后，将 $(s_{\text{curr}}, \text{digest}_{\text{curr}})$ 封存为新的可信锚点；
-- 下一次重启调用 `verifiedOffsetSequence` 时，只需从当前 `D` 对应的 `ACK` 帧沿 `parent` 回溯至 $s_{\text{curr}}$ 并核对摘要吻合，即可由归纳传递性确认 $[0, s_{\text{curr}}]$ 区间未发生断链或篡改，无需再遍历早于 $s_{\text{curr}}$ 的历史 `ACK` 节点。
+### 切点二：分片重平衡期间，旧 Worker 延迟写入消费者水位
 
-### 3.3 `J` 的能力收据与同库事务交叉校验（`BootstrapJournalProgressVerifier`）
+在 K8s 滚动升级或节点负载波动时，Cluster Sharding 可能把某张表的 `TableActor` 从 Worker-1 迁移到 Worker-2。设想下面这种险情：
 
-源码落点：[`BootstrapJournal.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/bootstrap/BootstrapJournal.scala)、[`BootstrapJournalProgressVerifier.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/bootstrap/BootstrapJournalProgressVerifier.scala)。
+```text
+时刻 t1: Worker-1 正在跑表 A (已读到 seq = 500, 准备把消费者水位推到 500)
+时刻 t2: 分片漂移, Worker-2 接管表 A, 写入新的恢复事件 (sequence_number = 91)
+时刻 t3: Worker-1 刚才卡在网络上的水位更新事务终于缓过神来，试图改写 pekko_capture_consumers_v1!
+```
 
-消费者水位 `pekko_capture_consumers_v1.acked_seq` 一旦前移，对应的 `L` 日志帧就会被后台 GC 物理删除——这是一个**不可逆动作**。为防止过期 Actor 实例、并发重平衡残影或内存脏状态错误推高 `acked_seq` 导致未落盘日志被误删，代码在推进水位时施加了双层校验：
+如果任由过期实例改写消费者水位表（例如旧实例带着过期的恢复状态写覆盖，或者有人伪造收据推高水位触发 GC 误删日志），一致性就会被击穿。
 
-1. **进程内不可伪造能力令牌**：`PersistedProgress` 的构造函数为 `private[BootstrapJournal]`，仅在 `EventSourcedBehavior` 确认 `lastSequenceNumber(ctx) > 0` 时调用 `issueProgress` 创建，并登记到受同步锁保护的 `WeakHashMap` 中；外部无法自行实例化通过 `isActorIssuedProgress` 检查的对象。
-2. **状态库 `REPEATABLE READ` 事务内 `FOR SHARE` 反查**：
-   `BootstrapJournalProgressVerifier.verifyOn` 在更新消费者水位的同一个数据库事务中执行：
-   - 核验当前连接 `@@server_uuid` 与 `DATABASE()` 未发生漂移（该校验器按 `captureId` 在 `CdcTableSessionFactory` 中缓存复用，避免每次建表会话重复查询 `information_schema`）；
-   - 以 `SELECT ... FROM event_journal WHERE persistence_id = ? AND sequence_number >= ? ORDER BY sequence_number LIMIT 2 FOR SHARE` 锁定并反序列化最新日志事件，断言该事件未被标记删除、内容与收据一致，且**不存在 `sequence_number` 更大的后继事件（`!r.next()`）**。若另一个新分片实例已经接管并写入了更高序号的事件，旧实例的水位更新事务会立即在断言处回滚失败。
+为此，推进保留水位被收口在 `MySQLCaptureStore.projectBootstrapVerified` 中，强制调用 `BootstrapJournalProgressVerifier.verifyOn`（[`BootstrapJournalProgressVerifier.scala:11-48`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/bootstrap/BootstrapJournalProgressVerifier.scala)）。这段校验有两个硬卡点：
 
-### 3.4 异常分类与恢复决策矩阵（`ExecutionFailure`）
+第一，传入的收据对象 `PersistedProgress` 构造函数是 `private[BootstrapJournal]` 的，且只能由 `BootstrapJournal` Actor 亲手调用 `issueProgress` 登记进进程内的 `WeakHashMap`（`BootstrapJournal.scala:84-108`）；任何反序列化拼装或外部构造的对象在第一行 `require(BootstrapJournal.isActorIssuedProgress(receipt))` 就会被拦住。
 
-源码落点：[`ExecutionFailure.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/model/ExecutionFailure.scala)、[`TableActor.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/stream/TableActor.scala)。
+第二，在更新 `pekko_capture_consumers_v1` 的**同一个 `REPEATABLE READ` 数据库事务**内，直接去锁查底层事件溯源表 `event_journal`：
 
-当流式管线或快照阶段抛出异常时，恢复器不能一概重试或一概停机，而是依据副作用确定性做严格分流：
+```scala
+// BootstrapJournalProgressVerifier.scala:32-46
+val q = c.prepareStatement(
+  "SELECT sequence_number,deleted,event_payload,event_ser_id,event_ser_manifest " +
+  "FROM event_journal WHERE persistence_id=? AND sequence_number>=? " +
+  "ORDER BY sequence_number LIMIT 2 FOR SHARE")
+q.setString(1, receipt.persistenceId)
+q.setLong(2, receipt.sequenceNr)
+val r = q.executeQuery()
+require(r.next() && r.getLong(1) == receipt.sequenceNr && !r.getBoolean(2),
+  "latest bootstrap Journal event missing or deleted")
+val event = serialization.deserialize(r.getBytes(3), r.getInt(4), r.getString(5)).get match {
+  case x: BootstrapJournal.Advanced => x
+  case _ => throw new IllegalArgumentException("unexpected bootstrap Journal event")
+}
+require(event.state == receipt.state && !r.next(), "bootstrap Journal progress changed")
+```
 
-1. **自动指数退避恢复类（`ExecutionFailure.Retryable`）**：
-   包含 `transient_infrastructure`（连接池耗尽、网络超时、死锁回滚、Statement 关闭）、`commit_unknown`（目标事务 `COMMIT` 阶段连接中断）、`local_release_unconfirmed` 与 `capture_not_ready`。
-   - **处置**：`TableActor` 保留当前任务运行意图，按 $\min(30\text{s},\; 2^{\text{attempt}-1}\text{s})$ 退避（默认最多 8 次）后重建表级流，通过重读 `J` 并核对 `T` 的 `group_ledger` 消解未决状态。
-   - 若连续退避达到上限仍未恢复，错误码自动升级为 `retry_budget_exhausted` 并转入持久 `PAUSED`。
-2. **立即安全熔断类（Fail-Closed `PAUSED`）**：
-   包含 `protocol_conflict`（同一 $I_g$ 在目标账本中摘要不匹配）、`schema_incompatible`（检测到删列、列类型窄化等非安全 DDL）、`target_owner_conflict`（`pekko_bootstrap_targets` 归属权不匹配）及 `unclassified_failure`。
-   - **处置**：不消耗重试周期，立即将控制表任务状态置为 `PAUSED`，写入经过正则脱敏（自动抹除 `password=...` 等凭据）的 `failure_detail`，等待人工排查修复后通过 `POST /api/v1/cdc-tasks/{id}/resume` 显式恢复。
+注意 SQL 末尾的 **`LIMIT 2 FOR SHARE`** 和最后一行的 **`!r.next()`**：
+如果 Worker-2 已经接管该 `persistenceId` 并写入了 `sequence_number = 91` 的新事件，那么拿着 `sequenceNr = 90` 的旧 Worker-1 查出来就会有两行记录，`!r.next()` 立即为 `false`，整个水位更新事务当场抛异常回滚。
 
-### 3.5 三层有界状态在线回收（GC）设计及安全条件
+*(顺带提一处工程细节：`BootstrapJournalProgressVerifier.create` 启动时需要跑 4 条 SQL 核对状态库与 Journal 库的 `@@server_uuid`、`InnoDB` 引擎及主键列结构。早期每次创建单表会话都调一次 `create`，导致多表启动时重复查 `information_schema`；现已在 `CdcTableSessionFactory.scala:31, 176-194` 按 `captureId` 用 `ConcurrentHashMap` 缓存复用。)*
 
-常驻运行下，三类历史数据按各自的生命周期条件独立回收：
+### 切点三：不可自愈的契约破坏（何时必须原地停机？）
 
-| 回收对象 | 触发位置与频率 | 允许删除的精确前置条件 | 破坏边界的防护措施 |
-|---|---|---|---|
-| **1. `L` 中的 `GROUP` 数据帧** | `CdcCaptureRuntime` 周期性后台任务 | 帧所属 `subscription_id` 的已验证消费者水位 `acked_seq >= frame.seq`，且该帧不在任何未完成快照窗口围栏（`B / LOW / HIGH / F`）保护区间内 | 按订阅独立计算可删上界，单次小批量 `LIMIT` 删除避免长事务锁表；暂停表由 `per-table-max-log-bytes` 配额熔断兜底 |
-| **2. `L` 中的历史 `ACK` 帧与物理表空间** | `CdcCaptureRuntime` + [`CaptureLogPhysicalReclaimer`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/capture/CaptureLogPhysicalReclaimer.scala) | 新的检查点锚点已持久封存，且没有任何 `B_PENDING` 或活跃恢复锚点引用更早的 `ACK` 节点 | 始终保留最新锚点及之后的所有 `ACK` 帧；满足空间回收阈值时在低峰窗口执行受控表空间整理 |
-| **3. 目标库 `pekko_sync_cdc_group_ledger`** | [`MySQLCdcApplyEngine.maybeTrimGroupLedger`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/sink/MySQLCdcApplyEngine.scala)（按库每 60 秒节流触发一次） | `committed_at < UTC_TIMESTAMP(6) - INTERVAL retention MINUTE`（默认 `retention = 60` 分钟），单次 `LIMIT 5000`；首次运行自动以 `ALGORITHM=INPLACE, LOCK=NONE` 补齐 `committed_at` 索引 | 见下方时序安全性约束推导 |
+自动退避重连不能滥用。如果源端把 `amount BIGINT` 窄化成了 `SMALLINT`，或者目标表被人工清掉了 `pekko_bootstrap_targets` 认领行，重试一万次也是错。
 
-**目标账本滑动窗口裁剪的安全性推导**：
-设目标账本保留时长为 $T_{\text{retain}} = 60\text{ min}$，JDBC 套接字超时为 $T_{\text{socket}} = 30\text{ s}$，`TableCdcGraph` 最大进度合并延迟为 $T_{\text{coalesce}} = 500\text{ ms}$。
-某个已写入目标库 `T` 的事件组 $I_g$ 发生重放的唯一途径是：**`T` 提交成功，但对应的 `J.deltaAfter` 尚未推进**。
-- 若 Worker 正常存活，`J` 至多在 $T_{\text{coalesce}} = 500\text{ ms} \ll T_{\text{retain}}$ 内推进；一旦 `J.deltaAfter` 越过该帧，重启永远只从 `deltaAfter` 之后拉取 `L`，不再访问旧账本；
-- 若 Worker 在 `T` 提交途中发生网络僵死或进程崩溃，旧连接至多存活 $T_{\text{socket}} = 30\text{ s}$；
-- 唯一需要注意的运维边界是：**如果某张表在 `T` 提交成功、`J` 未更新的瞬间恰好崩溃进入 `PAUSED` 停机超过 60 分钟，人工恢复时该最后一批（至多 $K$ 个合并批次）的账本记录可能已被其他同库活跃表的滑动裁剪清理**。由于普通业务写入走幂等 `INSERT ... ON DUPLICATE KEY UPDATE`（基于 `FULL` 镜像全列覆盖）与幂等 `DELETE WHERE pk = ?`，重放这几个批次在单主键及无主键迁移场景下仍收敛到相同行状态；若业务对超长停机窗口后的跨主键迁移组重放有严格审计要求，可将 `ledger-retention-minutes` 调大至大于最大人工故障响应 SLA（例如 24–72 小时）。把这个隐含假设明确写出来，是配置该参数时的必要依据。
-
----
-
-## 4. 关键故障窗口分析（Failure Windows）
-
-| 故障切点 | 持久证据表现 | 恢复行为 |
-|---|---|---|
-| **`T` 提交的网络响应丢失（`08S01`），实际服务端已提交** | 抛出 `CommitUnknown`；`J` 未推进；`group_ledger` 中已存在该批次 $I_g$ | `TableActor` 1 秒后退避重试同一批次，账本命中返回 `AlreadyCommitted`，补齐 `J` 后继续正常流 |
-| **`T` 提交的网络响应丢失，实际服务端已回滚** | 抛出 `CommitUnknown`；`J` 未推进；`group_ledger` 与业务表均无该批次记录 | 退避重试同一批次，账本未命中，正常执行写入并推进 `J` |
-| **分片重平衡期间，旧 Worker 延迟尝试更新消费者水位** | 新 Worker 已向 `event_journal` 写入更高 `sequence_number` 的事件 | 旧 Worker 在 `BootstrapJournalProgressVerifier` 的 `FOR SHARE` 查询中发现 `r.next() == true`，断言失败回滚，不会用旧水位覆盖新进度 |
-| **状态库中 `L` 的历史帧被人为删除导致 `D` 锚点断链** | `verifiedOffsetSequence` 回溯 `parent` 失败或摘要不匹配 | Capture 启动阶段直接拒绝进入 `ADMISSION_READY` 并报错，防止在日志空洞上静默运行 |
+`ExecutionFailure.classifyMessage` 将错误严格划为两道分水岭：
+- **基础设施抖动**（连接池借用超时、死锁 `40001`、网络断连 `08S01`、`No operations allowed after statement closed`）$\to$ 走 `TableActor` 退避自愈（最多 8 次，耗尽升格为 `retry_budget_exhausted`）；
+- **语义与所有权冲突**（`protocol_conflict`、`schema_incompatible`、`target_owner_conflict`）$\to$ **0 次重试**，直接落入 `PAUSED`，把脱敏后的根因写入 `pekko_cdc_tasks_v1.failure_detail`，交由运维排查后调用 `/api/v1/cdc-tasks/{id}/resume` 恢复。
 
 ---
 
-## 5. 设计代价与未覆盖边界（Trade-offs & Open Limits）
+## 2 源端 `D` 的可信化：从 7,110 节点全链回溯爆预算到锚点折叠
 
-1. **状态表与校验查询复杂度**：相比只存单一 Offset 的方案，本协议额外维护了 `event_journal`、`pekko_capture_consumers_v1`、`pekko_bootstrap_targets` 与 `ACK` 锚点校验逻辑。每次消费者水位刷盘都包含一次同库 `event_journal` 的 `FOR SHARE` 读取校验（已通过第 2 节所述的批次合并刷盘将调用频率降低 80% 以上）。
-2. **管理员级篡改不在防护范围内**：`ACK` 摘要链与 `BootstrapJournalProgressVerifier` 用于防御分布式进程竞态、半提交故障与过期 Actor 残影，不属于密码学防篡改系统；拥有状态库写权限的外部人员若同时修改日志表与事件表，协议无法自行恢复。
-3. **长时 `PAUSED` 与账本保留窗口的耦合**：如 3.5 节所析，`group_ledger` 采用基于时间的滑动窗口而非基于全局最小 `J` 水位的引用计数（因为目标库不能反向跨库查询状态库所有任务的 `J`），因此生产配置 `ledger-retention-minutes` 应大于预期的人工排障恢复窗口。
+再看捕获侧：当 `SharedMySQLCapture` 重启时，它从状态库的 Debezium Offset 表读出上次刷盘的 Binlog 位点 `D`。为什么不能直接拿这个 `D` 启动引擎，而要先去 `pekko_capture_log` 里做一轮 `verifiedOffsetSequence(offset)` 核验？
+
+因为 Debezium 的 Offset 表刷盘与 `pekko_capture_log` 写入不在同一个事务路径里。捕获器必须确认：**`D` 所声称的那个位点，确实在 `L` 中有对应的 `ACK` 帧，且沿着 `ACK` 的 `parent` 指针往回找，中间没有任何断链或帧摘要损坏**。
+
+在早期版本里，校验函数（保留在 `CaptureAckProof.inspect`，`MySQLCaptureStore.scala:12-55`）采用最耿直的做法：从当前 `head` 一路顺着 `parent` 查到创世第 1 条 `ACK`，为了防止死循环设了 `count < 4096` 和 `15s` 的硬预算。结果在 K8s 真实常驻集群跑出 **7,110 条 `ACK`** 时，启动和回收直接撞上 `ACK proof budget exceeded` 停摆了——这暴露了一个典型的设计缺陷：**常驻系统的启动恢复复杂度绝不能是总运行时间 $O(\text{History})$ 的函数**。
+
+怎么把回溯复杂度砍成常数 $O(1)$？答案是引入一张只有一行的检查点锚点表 `pekko_capture_ack_checkpoints_v1(capture_id, checkpoint_seq, checkpoint_digest, updated_at)`：
+
+既然后台守护线程已经核验过序号 `ckptSeq` 及其之前整条链是完好无损的，并把 `(ckptSeq, ckptDigest)` 封存在锚点表里，那么下次 `verifyChain` 从最新 `head` 往回走时，**只要碰上 `seq == ckptSeq && digest == ckptDigest`，就无需再往创世方向多走一步**：
+
+```scala
+// MySQLCaptureStore.scala:1261-1277
+private def verifyChain(c: Connection, head: Long): Unit = {
+  val ckptOpt = rows(c,
+    "SELECT checkpoint_seq, checkpoint_digest FROM pekko_capture_ack_checkpoints_v1 WHERE capture_id=?",
+    captureId).headOption.map(r => r("checkpoint_seq").toLong -> r("checkpoint_digest"))
+
+  var next = Option(head)
+  while (next.nonEmpty) {
+    val seq     = next.get
+    val current = frame(c, seq)
+    require(current("kind") == "ACK", "invalid capture proof chain")
+    // 命中已验证锚点且摘要吻合：立即短路返回，回溯深度永远不超过 retainRecentAcks (默认 256)!
+    if (ckptOpt.exists { case (ckptSeq, ckptDigest) => seq == ckptSeq && current("digest") == ckptDigest }) {
+      return
+    }
+    ...
+    next = if (p("parent") == JsNull) None else Some(checkParent(p("parent")))
+  }
+}
+```
+
+同时，如果某条 `ACK` 所引用的早期业务 `GROUP` 帧已经被下文讲的消费者 Purge 合法删掉了怎么办？看 `verifyChain` 第 `1285-1292` 行的处理：若该 `GROUP` 帧仍在表中，则解压校验其摘要与 `ACK` 引用摘要一致；若因低于消费者水位已被回收（查询为空），则放行继续校验 `ACK` 主干链。这样既保住了未消费区间的防篡改校验，又不会阻碍历史数据帧回收。
+
+---
+
+## 3 常驻运行的三层 Purge 机制（类比 InnoDB Undo Purge）
+
+InnoDB 之所以能长年累月跑下去，靠的是后台 Purge 线程不断推进最老 ReadView 水位，把不再被任何活跃事务引用的 Undo Page 摘除复用；MySQL 8.0.30 的 `log_files_governor` 也是按最老 `Log_consumer` 水位回收 `#ib_redo` 文件。
+
+同理，Pekko CDC 在常驻运行中会产生三类随写入量增长的历史记录：状态库 `pekko_capture_log` 里的 **`GROUP` 数据帧**、**`ACK` 控制帧**，以及目标库的 **`pekko_sync_cdc_group_ledger` 幂等账本**。三者的生命周期不同，必须拆成三套独立水位在线清理。
+
+```text
+pekko_capture_log (状态库 L)
+ ├── GROUP 帧 (sub_1): ──────[已删 <= 9800]──────►│ observed_floor=9801 ... 最新 10200
+ ├── GROUP 帧 (sub_2): ──[已删 <= 9100]──►│ observed_floor=9101 ........... 最新 10195
+ └── ACK 控制帧:       ────────[已删 < ckpt(9950), 但跳过 pinned 围栏帧]────►│ 保留最近 256 条 ACK
+
+pekko_sync_cdc_group_ledger (目标库 T)
+ └── 账本行:           ────────[DELETE committed_at < NOW - 60min LIMIT 5000]──►│ 保留最近 60 分钟窗口
+```
+
+### 3.1 第一层：按订阅独立水位回收 `GROUP` 帧（`reclaimConsumedGroups`）
+
+如果整个 `pekko_capture_log` 只取所有表的全局最小水位做删除，任何一张表稍微慢一点就会卡住所有表的垃圾回收。`MySQLCaptureStore.reclaimConsumedGroups`（[`MySQLCaptureStore.scala:928-1012`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/capture/MySQLCaptureStore.scala)）利用复合索引 `deliveries(capture_id, subscription_id, seq)` 按订阅各自清理：
+
+1. 对处于 `CAPTURE_READY` 的活跃订阅，联表查出每个订阅自己的 `MIN(c.observed_floor) - 1` 作为该订阅的 `safeFloor`；对已进入 `CANCELED / CAPTURE_STOPPED` 的退订表，其剩余全部 `GROUP` 帧均列入可删范围；
+2. 单轮总预算默认 `maxDeleteRows = 5000`，每次按 `500` 条切小批执行 `DELETE FROM pekko_capture_log WHERE capture_id=? AND kind='GROUP' AND seq IN (...)`，避免大事务长时间锁住索引页影响前台追加写；
+3. **字节账本原子扣减**：整个回收运行在持有 `SELECT lineage FROM pekko_capture_readers WHERE capture_id=? FOR UPDATE` 行锁的 `tx` 事务内，删完当场执行 `UPDATE pekko_capture_readers SET used_bytes = GREATEST(0, used_bytes - ?)`，与前台 `appendBatch` 的容量递增严格串行，不会出现 `used_bytes` 记成负数或漂移。
+
+### 3.2 第二层：锚点推进与历史 `ACK` 帧回收（`checkpointAndReclaimHistoricalAcks`）
+
+光删 `GROUP` 不删 `ACK` 行不行？我们在线上吃过这个亏：高频压测跑完十几万行后，`GROUP` 帧全删干净了，`pekko_capture_log` 里却留下了 `189,037` 条历史 `ACK` 帧，白白占着 `125 MiB` 表空间。
+
+`checkpointAndReclaimHistoricalAcks`（[`MySQLCaptureStore.scala:1054-1135`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/capture/MySQLCaptureStore.scala)）专门负责回收 `ACK` 帧，但这里有一个非常容易写漏的安全约束——**不能把正在做初始化的围栏锚点给删了**：
+
+```scala
+// MySQLCaptureStore.scala:1091-1110
+val pinned = scala.collection.mutable.Set[Long](ckpt)
+rows(c, "SELECT DISTINCT covered_seq FROM pekko_capture_fences WHERE capture_id=? AND covered_seq IS NOT NULL", captureId)
+  .foreach(r => pinned += r("covered_seq").toLong)
+rows(c, "SELECT payload FROM pekko_capture_log WHERE capture_id=? AND kind='B_INTENT'", captureId)
+  .foreach { r =>
+    r("payload").parseJson.asJsObject.fields.get("ack").foreach {
+      case JsNumber(v) => pinned += v.toLongExact
+      case _           => ()
+    }
+  }
+
+val candidates = rows(c,
+  "SELECT seq, ... FROM pekko_capture_log WHERE capture_id=? AND kind='ACK' AND seq<? ORDER BY seq ASC LIMIT ?",
+  captureId, ckpt, maxDeleteRows
+).filterNot(r => pinned.contains(r("seq").toLong))
+```
+
+逻辑很清楚：先保留最近 `retainRecentAcks = 256` 条 `ACK` 并将第 256 条升格写入 `pekko_capture_ack_checkpoints_v1`；再把 `pekko_capture_fences`（快照 `LOW/HIGH/F` 围栏引用）和 `B_INTENT`（挂起订阅写前锚点）正在引用的 `ACK` 序号全部加入 `pinned` 保护集；最后只删除 `< ckpt` 且不在 `pinned` 中的旧 `ACK`。删除积累出表空间空洞（`DATA_FREE`）后，再由 `CaptureLogPhysicalReclaimer` 在满足碎片阈值时调用 `ALTER TABLE pekko_capture_log ENGINE=InnoDB, ALGORITHM=INPLACE, LOCK=NONE` 把物理磁盘归还操作系统，使常驻表体积稳定在 `1 MiB` 以内。
+
+### 3.3 第三层：目标库 `group_ledger` 滑动窗口裁剪与参数边界账
+
+最后看目标库的 `pekko_sync_cdc_group_ledger`（[`MySQLCdcApplyEngine.scala:266-301`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/sink/MySQLCdcApplyEngine.scala)）。因为目标库和状态库物理上可能完全隔离，目标库没法跨实例去 `JOIN` 状态库的 `event_journal` 查最小水位，所以代码采用基于提交时间戳的滑动窗口裁剪：
+- 伴生对象静态 Map `lastLedgerTrimAt` 按 `host:port/database` 节流，每 `60 秒` 最多触发一次（早期曾误将该 Map 放在每次新建的实例上，导致每批都跑一次 `DELETE`，已在代码审计中修正为进程级静态缓存）；
+- 首次执行时自动检查并以 `ALGORITHM=INPLACE, LOCK=NONE` 在线补齐 `idx_group_ledger_committed_at(committed_at)` 二级索引，避免按时间删行扫全表；
+- 每次执行 `DELETE FROM pekko_sync_cdc_group_ledger WHERE committed_at < (UTC_TIMESTAMP(6) - INTERVAL ? MINUTE) LIMIT 5000`（默认保留 `60` 分钟）。
+
+**这笔时间账必须算清楚：60 分钟保留期在什么极端情况下会不够用？**
+- 正常运行时，`T` 提交后 `J` 最多隔 `500ms` 就会合并刷盘；一旦 `J` 推进，重启再也不会回头读这批数据，账本哪怕 1 分钟后删掉也绝对安全。
+- **唯一会触碰边界的情况是**：某张表恰好在“目标事务 `T` 刚提交成功、但 `J` 还没来得及刷盘”的那几百毫秒窗口内遭遇故障进入 `PAUSED`，并且**人工停机超过了 60 分钟**才调用 `/resume`，此时同一目标库上其他仍在运行的表触发了定时裁剪，把这最后未刷 `J` 的几批账本记录删掉了。
+  - 若这几批全是单主键增删改：由于业务表执行的是 `FULL` 镜像全列覆盖 `ON DUPLICATE KEY UPDATE` 和 `DELETE WHERE pk = ?`，重放一遍在最终行值上依然是幂等的；
+  - 若这几批里恰好包含主键迁移组（`pk.d + pk.c`）且中间穿插了相关键重用，失去账本保护就可能产生冲突。因此，生产环境若预计单表故障人工响应时间可能达到数小时，应将配置项 `ledger-retention-minutes` 调大至覆盖最大人工排障周期（例如 `1440`，即 24 小时）。
+
+---
+
+## 小结
+
+把恢复和 Purge 合在一起看，整套设计其实做了一件很朴素的事：**用局部确定性证据链（折叠锚点 `ACK` + `event_journal` 行锁反查 + 目标同事务账本）替代脆弱的跨库全局锁，再为每一份证据配好严格的过期条件**。
+
+前三篇谈的都是表进入稳定流之后的运行机制。但一张存量已有几千万行的老表刚加进来时，源表每秒还在不停地增删改，甚至中途还加了一列字段，怎么不锁表把历史数据搬完并严丝合缝接上实时流？下一篇进入初始化与演进内核——见[第四篇：无锁全量转流与多版本 Schema](04-batch-to-stream-low-high.md)。

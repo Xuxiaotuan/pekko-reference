@@ -1,130 +1,232 @@
-# 设计说明（四）：无锁全量转流协议、跨节点切片扫描与在线 Schema 演进
+# Pekko CDC 内核剖析（四）：无锁全量转流与多版本 Schema——从一致性快照切分到在线加列
 
 作者：xuyinyin
-[系列总纲](README.md) · [01：资源与隔离域](01-why-pekko-for-resident-cdc.md) · [02：数据面契约](02-source-and-recovery-contract.md) · [03：T/J/D 恢复与回收](03-real-mysql-journal-failure.md) · [04：无锁批流汇合与 DDL](04-batch-to-stream-low-high.md) · [05：与 Flink CDC 架构对照](05-pekko-vs-flink-cdc.md)
+[系列导读](README.md) · [第一篇：执行模型与资源边界](01-why-pekko-for-resident-cdc.md) · [第二篇：行变更生命周期](02-source-and-recovery-contract.md) · [第三篇：崩溃恢复与 Purge](03-real-mysql-journal-failure.md) · [第四篇：无锁转流与多版本 Schema](04-batch-to-stream-low-high.md) · [第五篇：与 Flink CDC 的路线对照](05-pekko-vs-flink-cdc.md)
+
+前三篇讲的是表进入稳定流之后的运行机制。而在那之前，每一张新订阅的表都要先跨过一道门槛：源表存量有几百万行，前台每秒还在不停地做增删改，甚至同步中途还执行了一条 `ALTER TABLE ADD COLUMN`——怎么在不加任何表锁（No `FTWRL`）、也不在源库拖出超长只读事务的前提下，把存量数据搬完并严丝合缝接上实时流？
+
+## 0 结论
+
+无锁全量转流的难点不在“扫得快”，而在**跨连接读视图不一致**与**流式表结构漂移**。当前实现由四条核心规则闭环：
+
+1. **捕获起点 `B` 必须在任何快照连接开启前闭合**。单靠持久化分页游标跨连接续扫，在 `REPEATABLE READ` 下存在必现的漏行反例。
+2. **切片查询采用短生命周期 `CONSISTENT SNAPSHOT` + SQL 行构造器（Row Constructor）元组边界**。每个切片在 `30s~120s` 内读完即主动 `rollback()` 释放 ReadView，不阻碍 InnoDB Purge 线程推进 History List；联合主键通过 ``(`k1`,`k2`) > (?,?)`` 走聚簇索引范围扫描。
+3. **提供“逐窗 `LOW/HIGH` 页封存”与“跨节点并行直扫 + `(B, F]` 全镜像覆盖”两条转流路径**。后者利用 `binlog_row_image = FULL` 下每次更新/删除都是状态重置映射的性质，允许多个 Worker 节点在不同时刻各自开快照直写目标表，最后靠顺序回放 `(B, F]` 消解全部中间态差异。
+4. **流内实现类“DD MVCC”的多版本 Schema 切批**。每条 `GROUP` 帧自带写入时的 `schemaId`，读取端在 `schemaId` 变化处强制切开批次，`OnlineDdlTableGraphEvolver` 卡在旧批次落完、新批次落库前的缝隙里幂等执行安全加列或类型拓宽。
 
 ---
 
-## 1. 问题定义与约束条件
+## 1 两个双会话反例：为什么朴素快照与跨连接游标会静默丢行？
 
-本节说明一张新订阅表如何在源表持续读写、甚至中途发生表结构变更（DDL）的条件下，完成存量历史数据复制并无缺口地切换至实时增量流（`STREAMING`）。
+在动手看 `BootstrapRunner` 之前，先用两段最小双会话 SQL 时序把常见的错误捷径证伪掉。
 
-设计约束如下：
-1. **禁止源库表锁**：不允许执行 `FLUSH TABLES WITH READ LOCK` 或 `LOCK TABLES ... READ`，不能阻塞源库在线业务事务。
-2. **禁止超长只读事务**：对百万至千万行表做初始化时，不能在源库维持单个持续数十分钟的 `REPEATABLE READ` 事务，否则会阻碍 InnoDB Purge 线程回收全局 Undo Log。
-3. **通用主键与数据类型支持**：必须支持有符号/无符号整型（含 `BIGINT UNSIGNED`）、字符串主键（`CHAR / VARCHAR`）以及多列联合主键 `(k_1, \dots, k_d)` 的按索引有序切片，不能退化为 `LIMIT offset, size` 深分页全表扫。
-4. **流式 Schema 演进安全**：增量运行期间源表若执行加列、列类型拓宽等兼容 DDL，系统应在数据批次边界自动完成目标表结构演进；若执行删列、类型窄化或改主键等非安全 DDL，必须在写入目标表前准确拦截并暂停该表。
+### 1.1 反例一：扫完全表再记位点开 Binlog
 
----
-
-## 2. 备选方案评估与否决依据（Alternatives Considered）
-
-### 2.1 全量与增量衔接方案对比
-- **备选 A1：先执行整表 `SELECT` 导出，导出完成后读取此刻 `SHOW MASTER STATUS` 启动增量**
-  - *否决原因*：快照读视图在 $t_0$ 建立，增量从导出结束时刻 $t_2$ 开始。在 $(t_0, t_2)$ 窗口内对已扫描区间发生的任何 `UPDATE / DELETE` 既不在 $t_0$ 读视图内，也在 $t_2$ 增量起点之前，必然造成数据丢失。
-- **备选 A2：维护单个分页主键游标持久化到数据库，进程重启后在新连接上执行 `WHERE pk > saved_cursor` 续扫**
-  - *否决原因*：**跨连接 `REPEATABLE READ` 读视图不可拼接**。设连接 1 在 $t_0$ 开启快照，表中有 `'k-100'`、`'k-300'`，读完 `'k-100'` 并持久化游标后断开；但早在 $t_1 > t_0$ 时另一并发事务已提交插入 `'k-050'`。连接 2 在 $t_2 > t_1$ 开启新读视图执行 `WHERE pk > 'k-100'`，将永久漏掉 `'k-050'`（除非在连接 1 开启前就已经在 Binlog 流中锚定了捕获起点 `B`，并在快照后重放 `B` 之后的全部增量）。
-- **备选 A3：仅提供单线程逐窗 `LOW -> 扫描 -> HIGH -> 落盘 Spool 表 -> 合并写目标表` 唯一路径**
-  - *否决原因*：逐页计算 SHA-256 并落盘中间表（`pekko_bootstrap_pages`）虽具备极强的逐页取证能力，但每行数据经历“源库读 → 状态库写 RAW → 状态库写 FINAL → 目标库写”三次落盘，且每个窗口均需等待源库两次控制标记往返，大表初始化吞吐受限。
-- **选定方案：统一 `B → SCANNING → REPLAYING(B, F] → STREAMING` 状态机下提供双模式**——保留逐窗 `LOW / HIGH` 封存模式用于严格页级审计场景，同时提供**跨节点并行直扫直写 + `(B, F]` 全镜像幂等覆盖模式**作为生产大表默认路径。
-
-### 2.2 在线 DDL 处理方案对比
-- **备选 B1：Capture 发现表结构变化即直接修改目标表**
-  - *否决原因*：违反解耦时序。Capture 看到 DDL 时，Worker 队列与日志 `L` 中往往还积压着数百批按**旧 Schema** 编码的历史行事件；若提前修改目标表结构或刷新元数据，旧批次写入可能因非空默认值或类型变化出错。**目标表 DDL 必须严格卡在旧 Schema 最后一批写完之后、新 Schema 第一批写入之前执行。**
-- **选定方案：每条日志帧绑定 `schemaId`，读取端在 `schemaId` 切换点强制切批，写入端在批次入口前置执行幂等 Schema 演进。**
-
----
-
-## 3. 核心协议与算法设计
-
-### 3.1 订阅围栏绑定与主键区间切分
-
-源码落点：[`BootstrapRunner.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/bootstrap/BootstrapRunner.scala)、[`BootstrapSnapshot.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/bootstrap/BootstrapSnapshot.scala)、[`BootstrapRowCodec.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/bootstrap/BootstrapRowCodec.scala)。
-
-1. **前置条件（`B` 闭合与目标认领）**：
-   任务启动后，必须先由 `SharedMySQLCapture` 向源库控制表写入 `SUBSCRIBE` 标记并在 Binlog 流中确认事务闭合，生成不可变的起点序号 `B.sequence`；随后 `BootstrapTarget.claim` 在目标库创建独占空表并登记 `pekko_bootstrap_targets` 所有权记录。**在 `B` 闭合前绝不允许打开任何快照查询。**
-2. **联合主键字典序区间切分**：
-   对于主键列向量 $K = (k_1, k_2, \dots, k_d)$，`BootstrapSnapshot` 首先查询当前最大主键值冻结为上界 $U$（空表则直接跳入 `REPLAYING`），随后通过主键聚簇索引按步长 `windowRows` 切分出无重叠左开右闭区间序列：
-
-   $$
-   W_1 = (-\infty, U_1],\quad W_2 = (U_1, U_2],\quad \dots,\quad W_m = (U_{m-1}, U]
-   $$
-
-   查询单个区间 $(L_i, U_i]$ 时，对复合主键自动展开标准字典序比较谓词（避免错误生成 `k1 > ? AND k2 > ?`）：
-
-   $$
-   K > V \iff \bigvee_{j=1}^{d} \left( \bigwedge_{p=1}^{j-1} (k_p = v_p) \;\land\; (k_j > v_j) \right)
-   $$
-
-   `BootstrapRowCodec` 使用 `BigInteger` 编码 `BIGINT UNSIGNED`（最高支持 $2^{64}-1$），并对 `DATE`、`TIME`、`TIMESTAMP`、`DECIMAL`、`FLOAT/DOUBLE`、`JSON` 与 `BLOB` 列做无损类型映射。
-
-### 3.2 双模式收敛机制证明
-
-#### 模式一：逐窗 `LOW / HIGH` 封存模式（`fast-snapshot = false`）
-每个窗口 $W_i$ 独立经历以下步骤：
-1. 请求源端写入窗口低水位围栏 $\text{LOW}_i$；
-2. 开启短生命周期 `START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY`，按页读取 $W_i$ 存量数据后**立即关闭连接释放 InnoDB ReadView**；
-3. 请求源端写入窗口高水位围栏 $\text{HIGH}_i$；
-4. 读取 `L` 中序号落入 $(\text{LOW}_i, \text{HIGH}_i]$ 的本表事件组，在内存中按主键折叠：`Delete` 移除该键，`Create / Update` 以完整 `after` 镜像覆盖该键，生成封存页与页级 SHA-256 `manifest`；
-5. 按 `appliedPage` 逐页幂等写入目标表；全部窗口完成后写入终点围栏 `F`，再从 `B.sequence` 顺序回放至 `F.sequence`。
-
-#### 模式二：跨节点并行直扫直写模式（`fast-snapshot = true`）
-源码落点：[`ParallelChunkSnapshotExecutor.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/bootstrap/ParallelChunkSnapshotExecutor.scala)、[`SnapshotChunkWorker.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/stream/SnapshotChunkWorker.scala)。
-
-在并行模式下，省略每窗前后的 `LOW / HIGH` 围栏与中间 Spool 表：`BootstrapRunner` 通过 Pekko `Receptionist` 发现集群中所有 Worker 节点上的 `SnapshotChunkWorker` Actor，在集群级并发预算 `snapshot-parallelism` 约束下将 $W_1 \dots W_m$ 轮询分发至各节点并发执行 `scanDirect` + 批量 `ON DUPLICATE KEY UPDATE` 直写目标表（单切片若遇瞬态连接异常，自动改派其他节点重试最多 3 次）。所有切片写完后，闭合围栏 `F` 并调用 `BootstrapReplaySink` 严格按序回放 `L(B, F]` 区间内的全部事件组。
-
-```mermaid
-sequenceDiagram
-    participant Runner as BootstrapRunner
-    participant Cap as SharedMySQLCapture / L
-    participant Workers as Cluster SnapshotChunkWorkers
-    participant Target as Target MySQL T
-
-    Runner->>Cap: 1. 确认订阅起点围栏 B 已闭合 (seq = s_B)
-    Runner->>Runner: 2. 冻结主键上界 U, 切分互不相交区间 W_1..W_m
-    par 集群有界并发直扫直写 (任意切片读视图 t_i 均满足 s_B < t_i < s_F)
-        Runner->>Workers: 分发切片 W_i
-        Workers->>Target: 短事务 RR 读取 + 批量 INSERT ... ON DUPLICATE KEY UPDATE
-    end
-    Workers-->>Runner: 全部切片返回行数与摘要
-    Runner->>Cap: 3. 写入并确认有限追赶终点围栏 F (seq = s_F)
-    Runner->>Cap: 4. 顺序读取 L(s_B, s_F] 全部事件组
-    Runner->>Target: 5. 按 Binlog 严格全序应用 Upsert(after) / Delete 并登记 group_ledger
-    Runner->>Runner: 6. 校验通过, CAS 切换BootstrapJournal 为 STREAMING (deltaAfter = s_F)
+```text
+Session 1 (CDC 扫描线程)                        Session 2 (在线业务写入)
+─────────────────────────────────────────────  ───────────────────────────────────────
+t0: START TRANSACTION WITH CONSISTENT SNAPSHOT;
+    SELECT * FROM orders; -- 开始扫 1000 万行
+                                               t1: UPDATE orders SET amount=99 WHERE id=5;
+                                                   COMMIT; (生成 binlog pos = 1200)
+t2: 全表扫描结束 (id=5 读到的仍是 t0 时的旧值!)
+t3: SHOW MASTER STATUS; -- 拿到 pos = 1800, 从 1800 开始读 Binlog
 ```
 
-**并行直写 + `(B, F]` 顺序回放的收敛性证明**：
-由于各切片互不相交（$W_i \cap W_j = \varnothing$），并行扫描阶段不同节点不会写同一主键（注：若快照期间业务发生了跨切片边界的主键修改 `k1 -> k2`，也会在回放阶段被双成员组 `pk.d(k1) + pk.c(k2)` 精确修正）。对任意主键 $k$，设其在覆盖它的切片读视图时刻 $t_i \in (B, F)$ 的状态为 $\sigma_k(t_i) \in \text{Row} \cup \{\bot\}$（若 $k > U$ 未被任何切片扫描，则初态为 $\bot$），设 `L(B, F]` 中涉及键 $k$ 的有序操作序列为 $E_k = \langle e_1, \dots, e_r \rangle$：
-- **情况 1（$r = 0$，即 $(B, F]$ 期间键 $k$ 未发生任何变更）**：必有 $\sigma_k(B) = \sigma_k(t_i) = \sigma_k(F)$，切片阶段写入的 $\sigma_k(t_i)$ 即为 $F$ 时刻的精确终态；
-- **情况 2（$r \ge 1$，即 $(B, F]$ 期间键 $k$ 发生过至少一次插入、更新或删除）**：由于强制要求源库 `binlog_row_image = FULL`，每条 `Create / Update` 均包含完整的全列镜像 `after`，对应的 `INSERT ... ON DUPLICATE KEY UPDATE` 与 `DELETE` 均为**不依赖目标表旧值的全状态重置操作**（即对任意初态 $x$ 与重置操作 $e_r$，恒有 $e_r(x) = \sigma_k(\text{after } e_r)$）。因此无论阶段一写入的目标表初态是 $\bot$ 还是某个中间版本 $\sigma_k(t_i)$，当阶段二按严格因果全序执行完 $e_1 \dots e_r$ 后，目标表在键 $k$ 上的状态唯一由最后一次事件 $e_r$ 决定，恒等于 $\sigma_k(F)$。
+`id = 5` 在 `t1` 的修改既不在 `t0` 的一致性读视图里，又落在了 `t3` 增量起点 `1800` 之前，目标表永远停留在了旧值。早期 `mysqldump --single-transaction --master-data=2` 之所以不丢这行，是因为它在开启快照前会短暂加一把全局读锁 `FLUSH TABLES WITH READ LOCK` 把所有写事务卡住拿到精确位点——而在共享几千张在线业务表的生产实例上，哪怕一次慢查询拖住 `FTWRL` 几秒钟，整台 MySQL 的前台写入就会全部雪崩。
 
-### 3.3 流式在线 Schema 演进协议（`OnlineDdlTableGraphEvolver`）
+### 1.2 反例二：把分页游标持久化，崩溃重启后换新连接 `WHERE id > cursor` 续扫
 
-源码落点：[`CdcSchemaEvolution.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/bootstrap/CdcSchemaEvolution.scala)、[`CapturedLogReader.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/capture/CapturedLogReader.scala)、[`OnlineDdlTableGraphEvolver.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/bootstrap/OnlineDdlTableGraphEvolver.scala)。
+这是更隐蔽的一个坑。假设我们不用全局锁，只按主键分页扫表，每扫完一页把最大主键 `cursor` 存盘，宕机重启后开新连接从 `WHERE id > cursor` 接着往下扫。看下面这段真实 MySQL `REPEATABLE READ` 时序（以字符串主键或业务非自增主键为例）：
 
-为确保表结构变更严格对齐数据批次边界，演进协议由捕获、切批与前置执行三步组成：
+```sql
+-- 初始状态: 表 t 里有 ('ord-100'), ('ord-300') 两行
 
-1. **多版本 Schema 登记**：`MySQLCaptureStore.rememberSchema` 对比新旧列定义。若发生变更，调用 `CdcSchemaEvolution` 校验并分配新 `schemaId`（定义规范化 JSON 的 SHA-256），存入历史版本表 `pekko_capture_schemas`（不覆盖旧版本，以便滞后消费者仍能按旧 `schemaId` 解析积压帧），后续写入 `L` 的 `GROUP` 帧均携带新 `schemaId`。
-2. **数据批次在 `schemaId` 变界处切分**：`CapturedLogReader.readBatch` 与内存快路在组装批次时，仅合并与本批首条记录具有相同 `schemaId` 的连续帧（`entries.takeWhile(_.schemaId == batchSchemaId)`）。一旦遇到新 `schemaId`，当前批次立即封口返回，新 `schemaId` 帧留待下一批次处理。
-3. **目标写入前幂等演进**：`TableCdcGraph` 在调用 `sink.commit` 前先调用 `schemaEvolver.ensureSchema(subscriptionId, batch)`：
-   - **允许自动演进的兼容变更**：末尾或中间新增可空列/带默认值列（`ADD COLUMN`）、同族整数拓宽（如 `TINYINT -> SMALLINT -> INT -> BIGINT`）、字符串最大长度扩容（如 `VARCHAR(32) -> VARCHAR(128)`）。演进器先查目标表当前实际列元数据，仅对尚未落地的变更生成并执行 `ALTER TABLE`，写入 `pekko_cdc_ddl_audit_v1` 审计记录，同步更新 `pekko_bootstrap_targets.schema_id`（并在 `MySQLCdcApplyEngine` 中以新 `schemaFingerprint` 自然切换列元数据缓存键）；
-   - **拒绝自动演进的破坏性变更**：删除列（`DROP COLUMN`，默认关闭）、类型窄化或跨族变更（如 `BIGINT -> INT`、`VARCHAR -> INT`）、新增无默认值 `NOT NULL` 列、主键列变更。此时直接抛出 `SCHEMA_EVOLUTION_REJECTED`，由 `TableActor` 捕获并归类为 `schema_incompatible` 转入 `PAUSED`。
+-- [t0] CDC 旧进程连接 C1 开启一致性快照
+C1> START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY;
+
+-- [t1] 业务连接 B1 插入一条字典序更靠前的新记录并提交
+B1> INSERT INTO t VALUES ('ord-050');
+B1> COMMIT;
+
+-- [t2] C1 扫第一页 (LIMIT 1): 因 RR 快照在 t0 建立，看不到 t1 提交的 'ord-050'，第一行直接读到 'ord-100'!
+C1> SELECT id FROM t ORDER BY id LIMIT 1;
+-- 返回: 'ord-100'。旧进程持久化 cursor = 'ord-100'，随后进程崩溃断开 C1。
+
+-- [t3] CDC 新进程重启，打开新连接 C2 建立新的 RR 快照，从持久化游标续扫:
+C2> START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY;
+C2> SELECT id FROM t WHERE id > 'ord-100' ORDER BY id LIMIT 1;
+-- 返回: 'ord-300' !
+```
+
+看结果：**`'ord-050'` 被彻底漏掉了**——对连接 `C1` 来说它提交得太晚（不可见），对连接 `C2` 来说它的键值又太小（被 `id > 'ord-100'` 过滤掉了）。
+
+这也正是 [`BootstrapSnapshot.scala:6`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/bootstrap/BootstrapSnapshot.scala) 文件头第一句注释写明 `One read view per window. Page offsets are never resumed in a replacement transaction` 的原因：**跨连接的两个 RR 读视图之间没有任何可拼接性；要想不漏掉 `'ord-050'`，唯一的办法是在 `t0` 之前就先在 Binlog 流里钉死订阅起点围栏 `B`，确保 `B1` 在 `t1` 的插入一定被捕获进持久日志 `L`，等快照扫完后再从 `B` 回放补齐。**
 
 ---
 
-## 4. 关键故障窗口分析（Failure Windows）
+## 2 切片规划与两条无锁转流路径源码剖析
 
-| 故障切点 | 重启后的持久证据 | 恢复处置方式 |
-|---|---|---|
-| **并行快照已完成 15/20 个切片时某台 Worker Pod 重启** | 若只是远程 `SnapshotChunkWorker` 节点断开，主控 `BootstrapRunner` 捕获单切片超时/异常；若主控节点自身重启，`Journal` 仍处于 `SCANNING` 且尚未写入 `F` | 前者直接将失败切片改派存活 Worker 重试；后者重启后因目标表支持 `ON DUPLICATE KEY UPDATE` 全列覆盖，重跑切片并在 `(B, F]` 回放后收敛至精确一致态 |
-| **`REPLAYING` 回放 `(B, F]` 半途崩溃** | `BootstrapJournal` 保存了已确认的 `deltaAfter` 与固定终点围栏 `F` | 重启后从 `deltaAfter` 继续向 `F` 回放，已提交批次由 `group_ledger` 幂等跳过，不会重新触发全表快照扫描 |
-| **在线 DDL 已在目标表执行成功，但在更新 `pekko_bootstrap_targets.schema_id` 前进程崩溃** | 目标物理表已包含新列，`bootstrap_targets.schema_id` 仍为旧指纹，新批次尚未提交 | 重启重放该批次时，`CdcSchemaEvolutionExecutor` 检查目标表列已存在，幂等跳过 `ALTER TABLE`，补齐 `bootstrap_targets.schema_id` 更新后正常写入该批次 |
-| **初始化期间用户主动发起 `Cancel`** | 任务尚未进入 `STREAMING`，`BootstrapJournal` 置为取消态 | 控制面安全释放 `pekko_bootstrap_targets` 独占认领记录（允许后续重建同名目标表任务），并视 `B` 是否已绑定选择 `cancelPending` 或发送 `STOP` 围栏 |
+### 2.1 前置校验与联合主键行构造器切片（`BootstrapSnapshot`）
+
+进入扫描前，`BootstrapSnapshot.validate`（[`BootstrapSnapshot.scala:37-65`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/bootstrap/BootstrapSnapshot.scala)）先连源库做一轮硬性体检：
+
+```scala
+val f = one(query(c, "SELECT @@binlog_format AS f,@@binlog_row_image AS r,@@binlog_order_commits AS o"), ...)
+require(f("f") == "ROW" && f("r") == "FULL" && f("o") == "1", "unsupported bootstrap binlog profile")
+```
+
+这里除了 `ROW` 和 `FULL`，还专门校验了 `@@binlog_order_commits == 1`（保证组提交写入 Binlog 的顺序与 InnoDB 事务提交顺序一致）。
+
+接着是主键切片边界的构造。真实业务表经常使用多列联合主键（例如 `(tenant_id, order_no)`）或 `BIGINT UNSIGNED`（值域上限 $2^{64}-1$，超出 Java `Long.MAX_VALUE`）。如果把双列主键边界写成 `WHERE tenant_id > ? AND order_no > ?`，会直接漏掉同一 `tenant_id` 下 `order_no` 更大的所有行。
+
+`BootstrapSnapshot`（`BootstrapSnapshot.scala:17-35, 76-80`）配合 `BootstrapRowCodec`（内部以 `BigInteger` 处理无符号 64 位整数）直接使用 SQL 标准行构造器（Row Constructor）：
+
+```scala
+// BootstrapSnapshot.scala:17-35
+private val keyColsSql  = codec.primaryKeyColumns.map(k => s"`$k`").mkString(",")
+private val keyTupleSql = if (codec.isCompositeKey) s"($keyColsSql)" else keyColsSql
+
+private def bounds(lower: Option[String], upper: String): (String, Seq[Any]) = {
+  val upperArgs = codec.decodeCursorJdbcArgs(upper)
+  lower match {
+    case None    => (s"$keyTupleSql<=$placeholderTuple", upperArgs)
+    case Some(l) => (s"$keyTupleSql>$placeholderTuple AND $keyTupleSql<=$placeholderTuple",
+                     codec.decodeCursorJdbcArgs(l) ++ upperArgs)
+  }
+}
+```
+
+对于联合主键 `(tenant_id, order_no)`，生成的切片与分页查询形如：
+
+```sql
+SELECT `tenant_id`,`order_no`,... FROM `orders`
+WHERE (`tenant_id`,`order_no`) > (?,?) AND (`tenant_id`,`order_no`) <= (?,?)
+ORDER BY `tenant_id`,`order_no` LIMIT ?
+```
+
+自 MySQL 5.7.3 优化器引入 Row Constructor Range Optimization 起，上述行构造器比较在语义上等价于展开后的字典序谓词 `(tenant_id > ?) OR (tenant_id = ? AND order_no > ?)`，且优化器可直接下推至聚簇索引 B+Tree 做精准的 `range` 扫描，避免深分页 `OFFSET` 扫盘。
+
+更重要的是每个切片连接都在 `finally` 块里立即执行 `c.rollback()` 关闭只读事务（`BootstrapSnapshot.scala:128, 175`）：哪怕整张表要扫半小时，源库 InnoDB 在任意时刻看到的都只是持续几百毫秒到几秒的短平快 ReadView，History List 长度不会失控膨胀。
+
+### 2.2 路径一：逐窗 `LOW / HIGH` 内存折叠与页级封存（`fast-snapshot = false`）
+
+`BootstrapRunner.scanStep` 提供了两条完成全量的路径。默认保守路径走逐窗 `LOW / HIGH` 审计模式：
+
+```text
+对每个窗口 W_i = (L_i, U_i]:
+  1) 向源端控制表写入窗口低位围栏 LOW_i，等待 L 确认闭合
+  2) 开启短事务 CONSISTENT SNAPSHOT 读出 W_i 内所有页写入状态库 RAW 页，立即关闭源端事务
+  3) 向源端控制表写入窗口高位围栏 HIGH_i，等待 L 确认闭合
+  4) 读取 L(LOW_i, HIGH_i] 内属于本表的增量组，与 RAW 页在内存中按主键做 Fold 折叠
+  5) 计算每页 SHA-256 摘要写入 FINAL 页与 manifest，再逐页幂等写入目标表推进 appliedPage
+```
+
+这条路径的特点是**每走完一个窗口都留下一份带哈希封存的快照证据**，哪怕在往目标表写第 3 页时进程挂了，重启后也不用回源库重扫，校验完 `manifest` 接着写第 4 页即可；缺点也很直观——每行数据要在状态库多中转两次，且每个窗口都要等源库打两次围栏。
+
+### 2.3 路径二：跨节点并行直扫直写 + `(B, F]` 全镜像收敛（`fast-snapshot = true`）
+
+面对几十万到上千万行的大表，我们更关心怎么把集群里所有 Worker Pod 的网卡和连接池全用起来。
+
+打开 `fast-snapshot = true` 后，`BootstrapRunner.scanStep`（[`BootstrapRunner.scala:255-315`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/bootstrap/BootstrapRunner.scala)）彻底省掉了每个窗口前后的 `LOW / HIGH` 围栏和中间 Spool 表，交给 `SnapshotChunkWorker.executeAcrossCluster`（[`SnapshotChunkWorker.scala:80-161`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/stream/SnapshotChunkWorker.scala)）执行跨节点扇出：
+
+```scala
+// SnapshotChunkWorker.scala:103-156（核心调度逻辑）
+val effectiveParallelism = math.max(1, math.min(clusterParallelism, 32))
+...
+def executeRangeWithFailover(range: ChunkRange, attempt: Int, pool: Vector[ActorRef[Command]]) = {
+  val worker = activePool(Math.floorMod(rr.getAndIncrement(), activePool.size))
+  worker.ask[Reply](ExecuteChunk(taskId, windowId, range.index, range.lower, range.upper, pageRows, _))
+    .flatMap {
+      case ChunkSucceeded(_, wId, digest, rows, addr, elapsedMs) =>
+        Future.successful(ChunkSealResult(range, wId, digest, rows, elapsedMs) -> addr)
+      case ChunkFailed(_, wId, err) if attempt < 3 && !canceled() =>
+        // 单个切片失败：1 秒后重新向 Receptionist 拉取存活节点列表，改派其他健康 Pod 重试!
+        after(1.second, ...)(executeRangeWithFailover(range, attempt + 1, discoverLiveWorkers()))
+      ...
+    }
+}
+
+Source(ranges)
+  .mapAsync(effectiveParallelism)(range => executeRangeWithFailover(range, 0, workers))
+  .runWith(Sink.seq)
+```
+
+这里有两处非常务实的工程细节：
+1. **`clusterParallelism` 是集群总并发上限，而不是“每台 Worker 乘一份”**。我们在 K8s 压测时曾踩过一个真实线上故障：当目标 MySQL Pod 只有 `1Gi` 内存限制时，如果按 Worker 副本数倍增并发写入连接，16 路大批量 `rewriteBatchedStatements` 同时往里灌会直接把目标 MySQL 打到 OOMKilled。改成集群全局共享 `effectiveParallelism`（默认 8）轮询分发后，无论 Worker HPA 扩容到几个副本，打在源库和目标库上的并发流始终稳定可控；在双 Worker Pod 实测下，128,000 行全量扫描落库耗时 **`3.60s`（`35,585 rows/s`）**，端到端 `4.16s` 切入 `STREAMING`。
+2. **为什么不同节点在不同时刻 $t_1, t_2 \dots t_m$ 各自开快照直写目标表，中间连 `LOW/HIGH` 都没打，最后回放一遍 `(B, F]` 就能保证一模一样？**
+
+把任意一个主键 $k$ 在 `[B, F]` 期间的生命周期摊开看就全明白了：
+
+```text
+Binlog 时间轴:  B (seq=100) ───────────► t_i (切片 W_i 快照读时刻) ───────────► F (seq=850)
+键 k 的变化:       初值 v0   ──[e1: 改为 v1]──► 切片读到 v1 写入目标表 ──[e2: 改为 v2]──► 终态 v2
+```
+
+等所有切片全部写完后，`BootstrapRunner` 在源端打下终点围栏 `F(seq=850)`，随后进入 `REPLAYING` 阶段，从 `B(seq=100)` 到 `F(seq=850)` **按严格 Binlog 顺序回放每一条事件**：
+- 如果键 $k$ 在 `(B, F]` 里根本没动过：切片写进去的就是最终值，回放阶段没有任何关于 $k$ 的事件，结果正确；
+- 如果键 $k$ 动过（比如经历了 `e1(v1) -> e2(v2)`，甚至最后被 `e3` 删除了）：因为源库强制开了 **`binlog_row_image = FULL`**，回放时的每一次 `Upsert` 带的都是**完整的全列新镜像**（而不是相对增量 `amount = amount + 1`）。回放 `e1` 时把目标表覆盖成 `v1`（幂等无变化），接着回放 `e2` 时覆盖成 `v2`（若最后是 `e3` 删除则删掉该行）。
+- 哪怕键 $k$ 是在快照冻结上界 $U$ 之后才新插入的（所有切片都没扫到它，目标表里初态为空），它的 `Create` 事件也一定完整躺在 `(B, F]` 里，回放完照样精确落库。
+
+换句话说，**在 `FULL` 行镜像下，每一条行级事件都是一个不依赖目标旧值的“全状态覆盖算子”**，按因果全序把 `(B, F]` 刷过一遍之后，切片阶段因读视图时间差留下的所有新旧参差都会被彻底抹平，精确收敛到 `F` 这一刻的一致快照（因此在任务状态正式从 `REPLAYING` 跳到 `STREAMING` 之前，业务侧不应提前读取尚处于过渡态的目标表）。
 
 ---
 
-## 5. 设计代价与未覆盖边界（Trade-offs & Open Limits）
+## 3 流内多版本 Schema：怎么把 `ALTER TABLE` 精准卡在批次缝隙里？
 
-1. **初始化期间目标表的中间态不可见性假设**：在并行快速快照（`fast-snapshot = true`）完成 `REPLAYING(B, F]` 并切入 `STREAMING` 之前，目标表处于“部分切片在 $t_i$ 的状态 + 尚未回放完 $(B, F]$ 删除与更新”的过渡态。因此业务查询方必须以任务状态达到 `STREAMING` 作为目标表可读的准入信号，不能在 `SCANNING / REPLAYING` 期间将目标表暴露给强一致业务读取。
-2. **回放窗口内的日志保留要求**：在某张大表执行全量扫描的整个耗时窗口 $[t_{\text{start}}, t_{\text{end}}]$ 内，该表从 `B` 起产生的增量 `GROUP` 帧必须在 `L` 中完整保留供 `REPLAYING` 阶段读取。若某张超大表全量耗时极长且在此期间自身写入量超过 `per-table-max-log-bytes`（默认 `128 MiB`），会触发单表日志配额保护暂停，需针对大表同步调大单表配额上限。
-3. **复杂 DDL 语法边界**：当前在线演进器基于结构化前后 Schema 差异生成目标端标准 `ALTER TABLE`，不直接透传源库原始方言 DDL 文本（例如分区表维护语句、外键约束变更、存储过程或生成列虚拟表达式），遇到不支持的结构差异会保守暂停。
+表切入 `STREAMING` 之后，跑着跑着源表执行了一条 `ALTER TABLE source_v4_ddl ADD COLUMN remark VARCHAR(255) NULL`。
+
+在数据库内核里（比如 PolarDB 的 Nonblock DDL），解决 DDL 与 DML 并发的核心思路是**给数据字典（DD）引入多版本**：旧事务绑定旧版本 DD 读视图，新事务绑定新版本 DD 读视图。放到异步解耦的 CDC 管道里，这个矛盾更突出：当 `SharedMySQLCapture` 从 Binlog 读到 `ALTER TABLE` 语句时，状态库 `pekko_capture_log` 里可能还躺着前几秒钟写入的 2,000 行**只有 4 列**的旧数据，紧接着后面进来的才是**有 5 列**的新数据。如果捕获端一看到 DDL 就跑去改目标表或者覆盖唯一的表结构记录，滞后消费的旧数据立刻就会错位。
+
+代码通过三步配合把 Schema 做成了跟着数据流走的多版本属性：
+
+### 第一步：捕获侧保留历史版本，给每条 `GROUP` 帧打上当时的 `schemaId`
+`SharedMySQLCapture.rememberSchemas` 解析到 Debezium 表结构变更事件时，`MySQLCaptureStore.rememberSchema` 为新结构算出规范化 SHA-256 指纹 `schemaId`，同时把历史每个版本的完整列定义保留在版本库中（可通过 `store.schemaVersion(table, schemaId)` 按指纹精确反查）；此后追加进 `pekko_capture_log` 的每一行 `GROUP` 记录，都在 `schema_id` 列写死该事件发生那一刻生效的指纹。
+
+### 第二步：读取侧在 `schemaId` 变化的精确位置切开批次
+看 [`CapturedLogReader.scala:131-135`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/capture/CapturedLogReader.scala) 从 `L` 读一批数据的写法（上一篇看过的内存快路 `CaptureTableGraphAccess.scala:67, 86` 也有完全对称的拦截）：
+
+```scala
+// CapturedLogReader.scala:132-135
+val batchSchemaId = allEntries.head.schemaId
+val entries       = allEntries.takeWhile(_.schemaId == batchSchemaId)
+val idJson        = identityForSchema(id, sub, batchSchemaId)
+```
+
+假设一次查出来 128 条记录，前 50 条是 `schema_v1`（4 列），第 51 条开始变成 `schema_v2`（5 列）。`takeWhile` 会在第 50 条处直接截断，先把这 50 条封成一个纯 `schema_v1` 的批次发往下游；剩下的 78 条留到下一轮拉取，封成纯 `schema_v2` 的批次。**这保证了下游拿到的任何一个 `CdcCapturedBatch` 永远不会出现新旧列混装。**
+
+### 第三步：落库前卡缝执行幂等演进（`OnlineDdlTableGraphEvolver`）
+在 `TableCdcGraph` 的 `mapAsync(1)` 串行管道里，每个批次调 `sink.commit` 之前都先经过 `OnlineDdlTableGraphEvolver.ensureSchema`（[`OnlineDdlTableGraphEvolver.scala:51-82`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/bootstrap/OnlineDdlTableGraphEvolver.scala)）：
+
+```scala
+// OnlineDdlTableGraphEvolver.scala:64-80
+val current = activeSchema.get()
+if (latest.schemaId == current.schemaId) Done
+else {
+  CdcSchemaEvolution.plan(targetTable, current, latest, policy, mysqlDialect) match {
+    case SchemaEvolutionResult.NoChange(_) =>
+      activeSchema.set(latest); Done
+    case SchemaEvolutionResult.EvolutionPlanned(plan) =>
+      val audit = executor.applyPlan(captureId, plan) // 查目标表实际列元数据，幂等执行 ALTER TABLE
+      activeSchema.set(latest)
+      onEvolved(current, latest, audit)               // 同步更新 pekko_bootstrap_targets.schema_id!
+      Done
+    case SchemaEvolutionResult.EvolutionRejected(reasons) =>
+      throw new CdcSchemaEvolutionException(reasons)  // 破坏性变更：抛异常由 TableActor 冻结为 PAUSED
+  }
+}
+```
+
+把前 50 条旧批次和后 78 条新批次连起来看执行顺序：
+1. 第 1 批（前 50 条，`v1`）到达：`latest == current (v1)`，`ensureSchema` 直接放行，4 列旧数据正常写入 4 列目标表；
+2. 第 2 批（后 78 条，`v2`）到达：`latest (v2) != current (v1)`，`CdcSchemaEvolution.plan` 比对前后结构：
+   - 若属于无损兼容演进（新增可空/带默认值列、整数同族拓宽如 `INT -> BIGINT`、`VARCHAR` 长度扩容），`executor.applyPlan` 先核查目标表列是否已存在（防止上次刚跑完 `ALTER TABLE` 还没来得及更新状态就崩溃重入报错），幂等执行 `ALTER TABLE` 并把 `pekko_bootstrap_targets.schema_id` 更新为 `v2`；紧接着 `MySQLCdcApplyEngine` 因为缓存键包含 `schemaFingerprint` 自动加载新表 5 列元数据，78 条新数据丝滑落库，全程 0 停机；
+   - 若属于删列（默认禁用防误删数据）、缩窄精度或修改主键，`plan` 返回 `EvolutionRejected`，当场抛出异常把这张表精准停在第 50 条已提交、第 51 条未写入的干净边界上。
+
+---
+
+## 小结
+
+全量转流和多版本 Schema 表面上是两个独立功能，底层靠的其实是同一个思想：**不要试图用一把跨时间的全局锁去冻结变化，而是在单调日志流里打准围栏（`B / F` 与 `schemaId`），把并发变化约束进可重放、可幂等覆盖的有界区间里解决**。
+
+到这里，Pekko CDC 自身的四个核心机制（分片资源模型、事件组与双路队列、`T/J/D` 恢复与 Purge、无锁转流与在线 DDL）已经全部拆完。最后一篇我们把镜头拉远，将这套“共享日志 + 表级 Actor 状态机”设计与业界最成熟的 **Apache Flink CDC 3.x** 放在同一张桌面上做一次源码级的路线对照——见[第五篇：表级 Actor 状态机与 Flink CDC 全局 Barrier 算子图](05-pekko-vs-flink-cdc.md)。
