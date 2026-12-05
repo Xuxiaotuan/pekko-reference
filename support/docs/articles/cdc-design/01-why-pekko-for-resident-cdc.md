@@ -23,7 +23,7 @@
 - **表级状态机层（`TableActor`）**——规模为近期活跃订阅表 $S_{\text{warm}}$，负责串行化单表生命周期转移、异常退避与空闲卸载，自身不执行任何阻塞 SQL；
 - **有界阻塞执行层（`cdc-graph-blocking` + `CdcConnectionPool`）**——规模为固定线程与连接预算 $W$，所有表的快照扫描与目标事务提交共享这组有界槽位。
 
-下文按这个顺序展开：第 1 节分析传统静态管道模型的成立条件与三个失配点；第 2 节进入 `SharedMySQLCapture` 源码，拆解单写者双锁与回调前缀屏障；第 3 节进入 Worker 侧，拆解四层粒度对齐、线程隔离与同 `persistenceId` 交接；第 4 节辨析三个最容易混淆的概念。
+下文按这个顺序展开：第 1 节分析传统静态管道模型的成立条件与三个失配点；第 2 节给出 Pekko CDC 的整体物理拓扑、三条运行通路与四个持久状态域全景；第 3 节进入 `SharedMySQLCapture` 源码，拆解单写者双锁与回调前缀屏障；第 4 节进入 Worker 侧，拆解四层粒度对齐、线程隔离与同 `persistenceId` 交接；第 5 节辨析三个最容易混淆的概念。
 
 ---
 
@@ -63,11 +63,90 @@ JVM 上的高并发框架（无论是 Pekko Actor 还是 Netty EventLoop）都�
 
 ---
 
-## 2 捕获侧内核：`SharedMySQLCapture` 的双层互斥与前缀确认屏障
+## 2 Pekko CDC 整体架构：两类节点、三条通路与四个状态域
+
+在钻进捕获端和执行端源码细节之前，先把本文实现的 Pekko CDC 整体架构摊开摆在桌面上。
+
+### 2.1 物理部署拓扑与两类角色节点
+
+生产运行时由一套共享同一 Pekko Cluster（Artery TCP）但按节点角色隔离的两类无状态容器组成，外接源库、状态库与目标库三类 MySQL 实例：
+
+```mermaid
+flowchart LR
+    subgraph SourceDB["源端 MySQL 实例"]
+        Binlog["物理 Binlog 流 (FULL 镜像)"]
+        CtrlTbl["pekko_capture_control<br/>(B / STOP / WAKE / F 围栏表)"]
+        SrcSnap["业务源表聚簇索引<br/>(短事务 CONSISTENT SNAPSHOT)"]
+    end
+
+    subgraph CaptureCluster["pekko-cdc-capture 集群 (role=capture, 双副本热备)"]
+        CapActive["CaptureDomainActor (Active)<br/>SharedMySQLCapture + Pending 屏障"]
+        CapStandby["CaptureDomainActor (Standby)<br/>热备待命 · 542ms 漂移接管"]
+    end
+
+    subgraph StateDB["状态库 MySQL (stateUuid != sourceUuid)"]
+        TaskTbl["pekko_cdc_tasks_v1<br/>(N=十万级冷热目录)"]
+        LogTbl["pekko_capture_log (L)<br/>(Z1: 压缩帧 + ACK 锚点链 D)"]
+        JrnTbl["event_journal (J)<br/>(表级事件溯源进度)"]
+    end
+
+    subgraph WorkerCluster["pekko-cdc-worker 集群 (role=worker, HPA 弹性伸缩)"]
+        API["REST 控制面 & /metrics<br/>(CdcTaskRoutes)"]
+        TActor["分片 TableActor + TableCdcGraph<br/>(每表独立状态机 · 空闲 Passivate)"]
+        ChunkW["SnapshotChunkWorker #1..K<br/>(Receptionist 跨节点协同池)"]
+    end
+
+    subgraph TargetDB["目标端 MySQL 实例"]
+        Apply["MySQLCdcApplyEngine<br/>(PK-Hash 分桶批写 + Online DDL)"]
+        Ledger["pekko_sync_cdc_group_ledger (T)<br/>(同事务幂等账本 · 60m 滑动裁剪)"]
+    end
+
+    Binlog -->|"唯一 1 条 Dump 连接"| CapActive
+    CapActive -->|"1. 持久落盘 Z1: 压缩帧"| LogTbl
+    CapActive ==>|"2. CompressedPushBatch (Artery 旁路直推)"| TActor
+    LogTbl -.->|"3. 落伍/恢复时按序回退拉取"| TActor
+    API --> TaskTbl
+    TActor -->|"打入 B / F 围栏"| CtrlTbl
+    TActor -->|"扇出主键切片"| ChunkW
+    SrcSnap -->|"分页流式扫描"| ChunkW
+    ChunkW -->|"并行直写基线"| Apply
+    TActor -->|"增量提交 + DDL 演进"| Apply
+    Apply --- Ledger
+    TActor -->|"尾感知合并刷盘"| JrnTbl
+```
+
+两类服务进程的职责切分非常干净：
+- **`pekko-cdc-capture`（捕获集群，入口 [`CdcCaptureRuntimeMain.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/capture/CdcCaptureRuntimeMain.scala)）**：专职负责从源库抽取物理 Binlog、跨回调拼装完整事件组、向状态库写入 `Z1:` 压缩日志帧并向活跃 Worker 节点做二进制旁路推送。它**绝不触碰任何目标表写入，也不参与全量快照扫描**。
+- **`pekko-cdc-worker`（执行与控制集群，入口 [`CdcRuntimeMain.scala`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/stream/CdcRuntimeMain.scala)）**：对外暴露任务启停/恢复 HTTP API（`CdcTaskRoutes`）与 Prometheus 监控指标（`CdcMetricsRegistry`）；对内通过 `TableCdcSharding` 将活跃表均衡分片为独立的 `TableActor`，并通过 Pekko `Receptionist` 在每个节点注册 `SnapshotChunkWorker` 组成跨 Pod 快照算力池，支持按负载 HPA 动态扩缩容。
+
+### 2.2 三条核心运行通路
+
+围绕一张表的完整生命周期，数据与控制信号沿着三条互不干扰的通路流转：
+
+1. **控制与生命周期通路（冷热解耦）**：调用 `POST /api/v1/cdc-tasks` 后，`CdcTaskStore` 在状态库登记任务定义；Worker 控制面仅将处于可调度状态的活跃任务送入 `TableCdcSharding` 唤醒对应 `TableActor`。运行期支持按单表粒度执行暂停、指数退避重连、手动 `/resume` 恢复及取消释放；长期无流量的表在 30 分钟空闲后自动触发 `Passivate` 从 JVM 堆卸载。
+2. **跨节点无锁全量转流通路**：新表初始化时，`TableActor` 驱动 `BootstrapRunner` 先向源端 `pekko_capture_control` 写入订阅标记并等待捕获端闭合起点 `B`；随后由 `SnapshotChunkWorker` 跨集群多个 Worker Pod 按有界并发预算流式分页读取源表并直写目标表；切片全部落库后打下终点 `F`，顺序回放 `L(B, F]` 内的 `FULL` 行镜像抹平快照时间差，无缝切入 `STREAMING`（第四篇详述）。
+3. **双路增量数据通路（热推 + 冷拉）**：进入实时流后，`SharedMySQLCapture` 每刷入一批 `pekko_capture_log`（冷路径持久兜底），立即将该批事件打包为 `CompressedPushBatch` 经 Artery TCP 直推给目标 `TableActor` 内存缓冲队列（热路径，线上命中率约 `94.6%`，端到端首包延迟约 `178ms`）。一旦某个 `TableActor` 因目标锁等待、分片重平衡或刚从暂停恢复而错过内存推送，`CaptureTableGraphAccess` 自动切回 `CapturedLogReader` 查表补齐缺口，追平后再次切回内存直推（第二篇详述）。
+
+### 2.3 四个持久状态域与六包代码分层
+
+由于取消了全局同步 Checkpoint，系统把一致性证据拆入四个物理隔离的持久状态域，并由一套扁平的六包代码结构（`cn.xuyinyin.magic.cdc.*`）分层承载：
+
+| 状态域符号 | 物理存储位置 | 写入主体 | 守护的核心事实 | 对应源码包 |
+|---|---|---|---|---|
+| **`D`** | 状态库 Debezium Offset 表 + `pekko_capture_ack_checkpoints_v1` | `SharedMySQLCapture` | 源端物理 Binlog 已安全转存进 `L` 的连续前缀位点与检查点锚点 | `cdc.capture` |
+| **`L`** | 状态库 `pekko_capture_log` + `pekko_capture_consumers_v1` | Capture 写帧 / Worker 推进水位 | 单调递增序号 `sequence` 组织的共享不可变事件流（`GROUP / BARRIER / ACK`） | `cdc.capture`、`cdc.model` |
+| **`J`** | 状态库 Pekko Persistence `event_journal`（及控制投影 `pekko_cdc_tasks_v1`） | 单表 `BootstrapJournal` | 每张表当前所处阶段（`SCANNING / REPLAYING / STREAMING`）与已确认消费游标 `deltaAfter` | `cdc.bootstrap`、`cdc.platform` |
+| **`T`** | 目标库业务表 + `pekko_sync_cdc_group_ledger` + `pekko_bootstrap_targets` | `MySQLCdcApplyEngine` | 目标端业务行数据、同事务写入的事件组幂等收据与当前生效 `schema_id` | `cdc.sink`、`cdc.stream` |
+
+看清这张全景图之后，接下来第 3 节和第 4 节就分别拆开 `pekko-cdc-capture` 与 `pekko-cdc-worker` 两个进程内部最核心的并发控制机制。
+
+---
+
+## 3 捕获侧内核：`SharedMySQLCapture` 的双层互斥与前缀确认屏障
 
 捕获平面由 `pekko-cdc-capture` 进程承载。为了在保证“每个 `captureId` 全局唯一写者”的同时消除单点故障，代码在集群层和数据库层叠了两道锁。
 
-### 2.1 Cluster Sharding 热备路由与 MySQL `GET_LOCK` 互斥
+### 3.1 Cluster Sharding 热备路由与 MySQL `GET_LOCK` 互斥
 
 集群层由 `CaptureDomainSharding`（[`CaptureDomainSharding.scala:32-86`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/capture/CaptureDomainSharding.scala)）管理：`pekko-cdc-capture` 启动双副本或更多副本，每个 `captureId` 作为一个分片实体路由到其中一个节点激活，其余副本保持热备（Warm Standby）。主副本宕机或滚动发版时，分片自动漂移到存活副本拉起，省去了冷启动容器和 JVM 预热的几十秒开销（实测切换约 `542ms`）。
 
@@ -87,7 +166,7 @@ require(query(owner, s"SELECT GET_LOCK('$lockName', 0)").head == "1",
 1. **为什么强制检查 `stateUuid != sourceUuid`？** 因为 Debezium 开启了 `provide.transaction.metadata = true` 来追踪事务结束边界（`END`）。如果把状态库建在源库同一个 MySQL 实例里，`SharedMySQLCapture` 每次往 `pekko_capture_log` 写日志本身就会产生新的 MySQL 事务，这些事务又会通过 Binlog 流回 `SharedMySQLCapture`，形成死循环式的事务元数据自激反馈。
 2. **`GET_LOCK` 绑定在长连接 `owner` 的会话生命周期上**。如果旧节点抢占锁尚未释放，`tryActivate()` 拿到 `false`，`CaptureDomainActor` 不会报错崩溃，而是退回 `standby()` 状态通过 `timers.startSingleTimer("retry-acquire", RetryAcquire, 2.seconds)`（`CaptureDomainSharding.scala:46`）轮询等待旧连接断开释放。同时，在同 JVM 内发生分片迁出再迁入时，`CaptureSnapshotMonitor.beforeStart()` 会在拿到 `GET_LOCK` 后主动注销残留的 `debezium.mysql` JMX MBean，避免嵌入式引擎报命名空间冲突。
 
-### 2.2 回调前缀屏障：为什么很像 InnoDB 8.0 的 `Link_buf`？
+### 3.2 回调前缀屏障：为什么很像 InnoDB 8.0 的 `Link_buf`？
 
 熟悉 MySQL 8.0 内核的读者一定记得 InnoDB Redo 的 `Link_buf`：多个 `mtr` 并发往 log buffer 拷贝日志，结束顺序可能乱序（比如 `mtr1` 和 `mtr3` 拷完了，`mtr2` 还没拷完），`log_writer` 线程只能顺着 `Link_buf` 找到**连续无空洞的最大前缀 `m_tail`** 刷盘，绝不能跳过未完成的 `mtr2` 去确认 `mtr3`。
 
@@ -141,7 +220,7 @@ Callback #1: 含事务 END(tx=T99) + 普通行 r2
 
 可以看到两件事：第一，只要 `pending.size < 8` 且驻留字节 `<= 16 MiB` 的硬上限没超，挂起的未闭合事件不会阻塞下一批回调进来完成配对；第二，Debezium 的位点确认永远严格对齐已经落入 `L` 的连续前缀，绝不会出现“位点推过去了，跨批半组却丢在内存里”的空洞。
 
-### 2.3 两个生产边界：单表配额摘除与零流量启动自激
+### 3.3 两个生产边界：单表配额摘除与零流量启动自激
 
 把日志 `L` 垫在中间后，还有两个现实问题必须处理：
 
@@ -150,7 +229,7 @@ Callback #1: 含事务 END(tx=T99) + 普通行 r2
 
 ---
 
-## 3 执行侧内核：四层粒度嵌套与阻塞资源隔离
+## 4 执行侧内核：四层粒度嵌套与阻塞资源隔离
 
 转到 `pekko-cdc-worker` 一侧，设计的核心是把“表的数量”从“线程和连接的数量”上彻底剥离。整套结构从粗到细由四层嵌套组成：
 
@@ -161,7 +240,7 @@ Callback #1: 含事务 END(tx=T99) + 普通行 r2
               └── 阻塞池 cdc-graph-blocking + HikariCP ← 固定线程数与按角色隔离连接池，全节点共享
 ```
 
-### 3.1 `TableActor` 只管状态转移，绝不碰 JDBC
+### 4.1 `TableActor` 只管状态转移，绝不碰 JDBC
 
 在 `ShardedCdcWorkerService.scala:54-97` 中，`TableCdcSharding` 按 `taskId` 将活跃表均匀哈希到集群所有 Worker 节点上。翻开 `TableActor.scala`，你会发现整个 600 多行的状态机里没有任何一个 `java.sql.Connection` 引用，也没有一处 `Await.result`——所有耗时动作全部通过 `context.pipeToSelf` 投递给异步 Future，Actor 本身只在微秒级内完成状态切换：
 
@@ -169,7 +248,7 @@ Callback #1: 含事务 END(tx=T99) + 普通行 r2
 - **非兼容错误原地冻结**：若是字段窄化/删列（`schema_incompatible`）、账本冲突（`protocol_conflict`）或重试预算耗尽，立即调用 `onPermanentPause` 将控制表置为 `PAUSED`（自动抹除异常栈里的数据库密码），当前表停机待命，同节点的其他 `TableActor` 毫发无损；
 - **空闲钝化（Passivation）**：处于 `Idle` 状态的实体自动挂载 `IdleTimeout`（默认 30 分钟，`TableActor.scala:230-237`），到期向 Shard 发送 `ClusterSharding.Passivate(context.self)` 优雅停止，把长期不动的表从堆内存里彻底清退。
 
-### 3.2 阻塞线程池与七角色连接池隔离
+### 4.2 阻塞线程池与七角色连接池隔离
 
 真正干重活的 SQL 操作落在哪里？打开 `CdcBootstrapKernel.scala:30-42`：
 
@@ -185,7 +264,7 @@ private val graphBlockingEc: ExecutionContext =
 
 同样地，数据库连接如果全塞进同一个连接池，几张大表并发拉取全量快照就会把状态库写进度或控制面 HTTP 查询的连接全部借光，引发连接池饥饿死锁。因此 `CdcJdbcConnections`（[`CdcJdbcConnections.scala:10-53`](../../../../common/src/main/scala/cn/xuyinyin/magic/cdc/platform/CdcJdbcConnections.scala)）与 `CdcRuntime` 以 `(role, jdbcUrl, username)` 为键，在 `CdcConnectionPool` 中拆出了职责严格隔离的独立 HikariCP 连接池：`source`（源表快照读）、`source-observer`（源端会话排空观察）、`state`（状态与目标写入）、`capture-log`（`L` 表读取）、`material`（窗口封存页）、`journal`（持久化校验）以及 `control`（Worker 控制面巡检与 API）。
 
-### 3.3 一个极易踩中的生命周期坑：同 `persistenceId` 的双活交接
+### 4.3 一个极易踩中的生命周期坑：同 `persistenceId` 的双活交接
 
 在实现“先跑完 `BootstrapRunner` 全量转流，再交给 `TableCdcGraph` 持续消费”这两阶段衔接时，我们在逐行审计代码时曾抓到一个非常隐蔽的 Actor 泄漏与双活隐患。
 
@@ -201,7 +280,7 @@ private val graphBlockingEc: ExecutionContext =
 
 ---
 
-## 4 三个需要辨析的概念
+## 5 三个需要辨析的概念
 
 最后把工程讨论中最容易混用的三组概念单独拎出来对齐：
 
