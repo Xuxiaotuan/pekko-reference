@@ -627,6 +627,16 @@ final class CdcTaskRoutes(service: Option[CdcTaskService])(implicit ec: Executio
                     }
                   }
                 },
+                path(Segment / "actor-detail") { id =>
+                  get {
+                    completeResult {
+                      identifier(id)
+                      runtime
+                        .taskActorDetailJson(id)
+                        .map(obj => StatusCodes.OK -> obj)
+                    }
+                  }
+                },
                 path(Segment) { id =>
                   get {
                     completeResult {

@@ -36,6 +36,7 @@ import com.typesafe.config.Config
 import org.apache.pekko.actor.typed.ActorSystem
 import org.apache.pekko.cluster.sharding.typed.scaladsl.ClusterSharding
 import org.apache.pekko.cluster.typed.Cluster
+import org.apache.pekko.util.Timeout
 import org.slf4j.LoggerFactory
 import spray.json._
 
@@ -574,6 +575,7 @@ final class CdcCaptureControlService(
           }
         )
       }
+      val hotShardIds = node.activeEntityIds.map(eid => math.abs(eid.hashCode % shards)).distinct.sorted
       JsObject(
         "nodeId"                 -> JsString(node.nodeId),
         "role"                   -> JsString("worker"),
@@ -586,6 +588,7 @@ final class CdcCaptureControlService(
         "liveThreads"            -> JsNumber(node.liveThreads),
         "cpuCores"               -> JsNumber(node.cpuCores),
         "hostedShards"           -> JsNumber(node.hostedShards),
+        "hotShardIds"            -> JsArray(hotShardIds.map(JsNumber(_))),
         "activeEntities"         -> JsNumber(node.activeEntities),
         "rowsAppliedTotal"       -> JsNumber(node.rowsAppliedTotal),
         "snapshotRowsTotal"      -> JsNumber(node.snapshotRowsTotal),
@@ -810,6 +813,213 @@ final class CdcCaptureControlService(
 
   override def get(taskId: String): Future[Option[CdcTaskView]] =
     Future(store.get(taskId))
+
+  private def readCaptureSubscriptionAndJournalMeta(taskId: String): (JsObject, JsObject) = {
+    val conn = store.open()
+    try {
+      def strOrNull(v: String): JsValue = Option(v).filter(_.nonEmpty).map(JsString(_)).getOrElse(JsNull)
+
+      val subObj: JsObject = {
+        val st = conn.prepareStatement(
+          """SELECT state, desired_state, capture_readiness, owner_attempt, capture_owner_epoch,
+            |       capture_lease_id, b_offset, high_offset, f_offset, k_offset, updated_at
+            |FROM pekko_cdc_capture_subscription_v1 WHERE task_id = ?""".stripMargin)
+        try {
+          st.setString(1, taskId)
+          val rs = st.executeQuery()
+          try {
+            if (rs.next()) {
+              JsObject(
+                "state"             -> strOrNull(rs.getString("state")),
+                "desiredState"      -> strOrNull(rs.getString("desired_state")),
+                "captureReadiness"  -> strOrNull(rs.getString("capture_readiness")),
+                "ownerAttempt"      -> strOrNull(rs.getString("owner_attempt")),
+                "captureOwnerEpoch" -> Option(rs.getObject("capture_owner_epoch")).map(x => JsNumber(x.toString.toLong)).getOrElse(JsNull),
+                "captureLeaseId"    -> strOrNull(rs.getString("capture_lease_id")),
+                "bOffset"           -> strOrNull(rs.getString("b_offset")),
+                "highOffset"        -> strOrNull(rs.getString("high_offset")),
+                "fOffset"           -> strOrNull(rs.getString("f_offset")),
+                "kOffset"           -> strOrNull(rs.getString("k_offset")),
+                "updatedAt"         -> JsNumber(rs.getLong("updated_at"))
+              )
+            } else JsObject.empty
+          } finally rs.close()
+        } catch {
+          case _: Throwable => JsObject.empty
+        } finally st.close()
+      }
+
+      val persistenceId = s"bootstrap-v1-$taskId"
+      val journalMeta: JsObject = {
+        var eventCount = 0L
+        var maxSeqNr   = 0L
+        try {
+          val jst = conn.prepareStatement(
+            "SELECT COUNT(*) AS cnt, COALESCE(MAX(sequence_number), 0) AS max_seq FROM event_journal WHERE persistence_id = ?")
+          try {
+            jst.setString(1, persistenceId)
+            val jrs = jst.executeQuery()
+            try {
+              if (jrs.next()) {
+                eventCount = jrs.getLong("cnt")
+                maxSeqNr = jrs.getLong("max_seq")
+              }
+            } finally jrs.close()
+          } finally jst.close()
+        } catch {
+          case _: Throwable => ()
+        }
+        JsObject(
+          "persistenceId"        -> JsString(persistenceId),
+          "journalPlugin"        -> JsString("jdbc-journal (pekko-persistence-jdbc)"),
+          "snapshotPlugin"       -> JsString("jdbc-snapshot-store"),
+          "persistedEventsCount" -> JsNumber(eventCount),
+          "maxSequenceNr"        -> JsNumber(maxSeqNr)
+        )
+      }
+
+      (subObj, journalMeta)
+    } finally conn.close()
+  }
+
+  override def taskActorDetailJson(taskId: String): Future[JsObject] = {
+    val baseF = Future {
+      val task = store.get(taskId).getOrElse(throw new CdcPlatformException("NOT_FOUND"))
+      val now  = System.currentTimeMillis()
+      val sum  = telemetryStore.aggregate(now, captureMaxBytes, store.counts)
+      val (subMeta, journalMeta) = readCaptureSubscriptionAndJournalMeta(taskId)
+      (task, now, sum, subMeta, journalMeta)
+    }
+
+    baseF.flatMap { case (t, now, summary, subMeta, journalMeta) =>
+      val shards      = numberOfShards
+      val sysName     = systemName
+      val shardId     = math.abs(t.taskId.hashCode % shards)
+      val capShardId  = math.abs(t.captureId.hashCode % shards)
+      val workerNodes = summary.nodes.filter(_.role == "worker")
+      val captureNodes = summary.nodes.filter(_.role == "capture")
+      val ledgerByCap = summary.captureLedgers.map(l => l.captureId -> l).toMap
+      val capById     = settings.captures.map(c => c.id -> c).toMap
+
+      val ownerWorkerOpt = workerNodes.find(_.activeEntityIds.contains(t.taskId))
+      val isHot          = ownerWorkerOpt.isDefined
+
+      val activeCapOpt = ledgerByCap
+        .get(t.captureId)
+        .flatMap(_.incarnation)
+        .flatMap(inc => captureNodes.find(_.incarnation == inc))
+        .orElse(captureNodes.find(_.activeEntities > 0))
+        .orElse(captureNodes.headOption)
+
+      val headSeq  = ledgerByCap.get(t.captureId).map(_.nextSeq).getOrElse(0L)
+      val ackFloor = summary.consumerFloors.getOrElse(t.taskId, 0L)
+      val seqLag   = if (ackFloor > 0L && headSeq > ackFloor) headSeq - ackFloor else 0L
+
+      val liveInspectF: Future[Option[TablePushProtocol.ActorInspectionReply]] =
+        if (isHot && shardingSystemOpt.isDefined) {
+          val sys = shardingSystemOpt.get
+          implicit val askTimeout: Timeout = Timeout(1200.millis)
+          try {
+            ClusterSharding(sys)
+              .entityRefFor(TablePushProtocol.TypeKey, t.taskId)
+              .ask(TablePushProtocol.InspectActor(_))
+              .map(Some(_))
+              .recover { case _ => None }
+          } catch {
+            case NonFatal(_) => Future.successful(None)
+          }
+        } else Future.successful(None)
+
+      liveInspectF.map { liveOpt =>
+        val capCfgOpt = capById.get(t.captureId)
+        val srcEndpoint = capCfgOpt
+          .map(c => s"${c.source.host}:${c.source.port}/${c.source.database}")
+          .getOrElse(t.captureId)
+        val sharedLogUri = capCfgOpt
+          .map(c => s"${c.targetHost}:${c.targetPort}/${c.targetDatabase}#pekko_capture_log")
+          .getOrElse("pekko_capture_log")
+        val targetLabel = t.targetId
+          .flatMap(tid => settings.targets.find(_.id == tid).map(ep => s"${ep.id} (${ep.dialect})"))
+          .getOrElse("default (mysql)")
+        val resolvedAddr = ownerWorkerOpt.map(_.address).getOrElse("sharded")
+
+        val liveActorJson: JsValue = liveOpt match {
+          case Some(r) =>
+            val idleMs = math.max(0L, now - r.lastActivityAtMs)
+            val passivateRemMs =
+              if (r.passivateIdleAfterMs > 0L) math.max(0L, r.passivateIdleAfterMs - idleMs) else 0L
+            JsObject(
+              "actorPath"             -> JsString(r.actorPath),
+              "actorUid"              -> JsNumber(r.actorUid),
+              "behaviorState"         -> JsString(r.behaviorState),
+              "dispatcherId"          -> JsString(r.dispatcherId),
+              "createdAtMs"           -> JsNumber(r.createdAtMs),
+              "uptimeMs"              -> JsNumber(math.max(0L, now - r.createdAtMs)),
+              "lastActivityAtMs"      -> JsNumber(r.lastActivityAtMs),
+              "idleForMs"             -> JsNumber(idleMs),
+              "passivateIdleAfterMs"  -> JsNumber(r.passivateIdleAfterMs),
+              "passivateRemainingMs"  -> JsNumber(passivateRemMs),
+              "messagesProcessed"     -> JsNumber(r.messagesProcessed),
+              "arteryPushBatches"     -> JsNumber(r.arteryPushBatches),
+              "arteryCompressedBytes" -> JsNumber(r.arteryCompressedBytes),
+              "pushedGroupsOffered"   -> JsNumber(r.pushedGroupsOffered),
+              "batchesCommitted"      -> JsNumber(r.batchesCommitted),
+              "groupsCommitted"       -> JsNumber(r.groupsCommitted),
+              "coalescedJournalSaves" -> JsNumber(r.coalescedJournalSaves),
+              "lastBatchSeq"          -> JsNumber(r.lastBatchSeq),
+              "lastCursorBound"       -> JsString(r.lastCursorBound),
+              "lastCommitDurationMs"  -> JsNumber(r.lastCommitDurationMs),
+              "lastCommitAtMs"        -> JsNumber(r.lastCommitAtMs),
+              "retryAttempt"          -> JsNumber(r.retryAttempt),
+              "maxTransientRetries"   -> JsNumber(r.maxTransientRetries),
+              "lastDiagnostic"        -> r.lastDiagnostic.map(JsString(_)).getOrElse(JsNull),
+              "childActors"           -> JsArray(r.childActors.map(JsString(_)))
+            )
+          case None =>
+            JsNull
+        }
+
+        JsObject(
+          "observedAt" -> JsNumber(now),
+          "taskId"     -> JsString(t.taskId),
+          "table"      -> JsString(t.table),
+          "targetTable"-> JsString(t.targetTable),
+          "generation" -> JsString(t.generation),
+          "phase"      -> JsString(t.phase),
+          "sharding" -> JsObject(
+            "systemName"           -> JsString(sysName),
+            "entityTypeKey"        -> JsString(TablePushProtocol.TypeKey.name),
+            "shardId"              -> JsNumber(shardId),
+            "numberOfShards"       -> JsNumber(shards),
+            "residency"            -> JsString(if (isHot) "HOT_IN_HEAP" else "COLD_PASSIVATED"),
+            "workerNode"           -> ownerWorkerOpt.map(w => JsString(w.nodeId)).getOrElse(JsNull),
+            "workerAddress"        -> ownerWorkerOpt.map(w => JsString(w.address)).getOrElse(JsNull),
+            "actorPath"            -> JsString(s"pekko://$sysName@$resolvedAddr/system/sharding/pekko-cdc-table/$shardId/${t.taskId}"),
+            "captureId"            -> JsString(t.captureId),
+            "captureShardId"       -> JsNumber(capShardId),
+            "captureNode"          -> activeCapOpt.map(c => JsString(c.nodeId)).getOrElse(JsNull),
+            "captureAddress"       -> activeCapOpt.map(c => JsString(c.address)).getOrElse(JsNull),
+            "sourceEndpoint"       -> JsString(srcEndpoint),
+            "sharedLogUri"         -> JsString(sharedLogUri),
+            "targetEndpoint"       -> JsString(targetLabel)
+          ),
+          "liveActor"           -> liveActorJson,
+          "captureSubscription" -> subMeta,
+          "watermarks" -> JsObject(
+            "consumerAckSeq"  -> JsNumber(ackFloor),
+            "captureHeadSeq"  -> JsNumber(headSeq),
+            "seqLag"          -> JsNumber(seqLag),
+            "journalRevision" -> JsNumber(t.journalRevision),
+            "hasInitEvidence" -> JsBoolean(t.initializationEvidence.nonEmpty),
+            "retryCount"      -> JsNumber(t.retryCount),
+            "failureCode"     -> t.failureCode.map(JsString(_)).getOrElse(JsNull),
+            "failureDetail"   -> t.failureDetail.map(JsString(_)).getOrElse(JsNull)
+          ),
+          "journal" -> journalMeta
+        )
+      }
+    }
+  }
 
   override def listAfter(after: Option[String], limit: Int): Future[CdcTaskPage] =
     Future(store.listAfter(after, limit))

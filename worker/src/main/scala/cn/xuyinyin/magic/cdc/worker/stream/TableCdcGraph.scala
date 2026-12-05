@@ -20,7 +20,7 @@ import org.apache.pekko.stream.{KillSwitches, Materializer, UniqueKillSwitch}
 import org.apache.pekko.stream.scaladsl.{Keep, Sink}
 import scala.concurrent.{ExecutionContext, Future}
 import scala.util.{Failure, Success}
-import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong, AtomicReference}
 import org.slf4j.LoggerFactory
 import spray.json._
 
@@ -69,12 +69,22 @@ final case class TableGraphSettings(
     batchSize: Int = 128,
     coalesceAckBatches: Int = 1)
 
+final case class TableStreamRuntimeStats(
+    batchesCommitted: Long = 0L,
+    groupsCommitted: Long = 0L,
+    coalescedJournalSaves: Long = 0L,
+    lastBatchSeq: Long = -1L,
+    lastCursorBound: String = "",
+    lastCommitDurationMs: Double = 0.0,
+    lastCommitAtMs: Long = 0L)
+
 final case class TableGraphMaterialized(
     killSwitch: UniqueKillSwitch,
     completion: Future[Done],
     latestCheckpoint: () => Option[BatchCheckpoint],
     failure: () => Option[Throwable] = () => None,
-    offerPushed: Vector[PushedCaptureGroup] => Unit = _ => ()) {
+    offerPushed: Vector[PushedCaptureGroup] => Unit = _ => (),
+    runtimeStats: () => TableStreamRuntimeStats = () => TableStreamRuntimeStats()) {
   def stop(): Future[Done] = { killSwitch.shutdown(); completion }
 }
 
@@ -128,10 +138,17 @@ final class TableCdcGraph(
       activeSettings.nextBatchSequence,
       activeSettings.batchSize,
       activeSettings.consumerId)(blockingEc)
-    val coalesceEvery    = math.max(1, activeSettings.coalesceAckBatches)
-    var batchesSinceAck  = 0
-    var lastAckFlushMs   = 0L
-    val pendingUnflushed = new AtomicReference[Option[(CdcCapturedBatch, BatchCheckpoint)]](None)
+    val coalesceEvery          = math.max(1, activeSettings.coalesceAckBatches)
+    var batchesSinceAck        = 0
+    var lastAckFlushMs         = 0L
+    val pendingUnflushed       = new AtomicReference[Option[(CdcCapturedBatch, BatchCheckpoint)]](None)
+    val batchesCommittedCnt    = new AtomicLong(0L)
+    val groupsCommittedCnt     = new AtomicLong(0L)
+    val coalescedSavesCnt      = new AtomicLong(0L)
+    val lastBatchSeqRef        = new AtomicLong(-1L)
+    val lastCursorBoundRef     = new AtomicReference[String]("")
+    val lastCommitDurNanosRef  = new AtomicLong(0L)
+    val lastCommitAtMsRef      = new AtomicLong(0L)
 
     def persistAndAck(batch: CdcCapturedBatch, checkpoint: BatchCheckpoint): Future[Done] = {
       pendingUnflushed.set(None)
@@ -162,14 +179,21 @@ final class TableCdcGraph(
         schemaEvolver.ensureSchema(activeSettings.subscriptionId, batch)(blockingEc).flatMap { _ =>
           val commitStartNanos = System.nanoTime()
           sink.commit(activeSettings.subscriptionId, activeSettings.executionId, batch)(blockingEc).flatMap { result =>
-            CdcMetrics.recordSinkCommitDurationNanos(System.nanoTime() - commitStartNanos)
+            val durNanos = System.nanoTime() - commitStartNanos
+            CdcMetrics.recordSinkCommitDurationNanos(durNanos)
             val checkpoint = result match {
               case Committed(value)        => value
               case AlreadyCommitted(value) => value
             }
             CdcMetrics.recordRowsApplied(activeSettings.subscriptionId, batch.rows.size)
+            val now = System.currentTimeMillis()
+            batchesCommittedCnt.incrementAndGet()
+            groupsCommittedCnt.addAndGet(batch.rows.size.toLong)
+            lastBatchSeqRef.set(checkpoint.batchSequence)
+            lastCursorBoundRef.set(Option(checkpoint.cursor.upperBound).getOrElse(""))
+            lastCommitDurNanosRef.set(durNanos)
+            lastCommitAtMsRef.set(now)
             batchesSinceAck += 1
-            val now         = System.currentTimeMillis()
             val isTailBatch = coalesceEvery > 1 && batch.rows.size < math.max(2, activeSettings.batchSize / 4)
             val shouldFlush =
               coalesceEvery <= 1 || isTailBatch || batchesSinceAck >= coalesceEvery || (now - lastAckFlushMs) >= 500L
@@ -177,6 +201,7 @@ final class TableCdcGraph(
               // Target DML and group ledger (`T`) are already atomically committed; coalescing `event_journal` (`J`)
               // and `consumers_v1` ACK writes under burst load cuts State DB write amplification while preserving safety.
               pendingUnflushed.set(Some((batch, checkpoint)))
+              coalescedSavesCnt.incrementAndGet()
               CdcMetrics.recordJournalWriteCoalesced()
               Future.successful(Done)
             } else {
@@ -205,7 +230,25 @@ final class TableCdcGraph(
       }
       runOnClosedOnce()
     }(ExecutionContext.parasitic)
-    TableGraphMaterialized(kill, done, () => journal.latest, () => failureRef.get(), offerPushed)
+    TableGraphMaterialized(
+      kill,
+      done,
+      () => journal.latest,
+      () => failureRef.get(),
+      offerPushed,
+      () =>
+        TableStreamRuntimeStats(
+          batchesCommitted = batchesCommittedCnt.get(),
+          groupsCommitted = groupsCommittedCnt.get(),
+          coalescedJournalSaves = coalescedSavesCnt.get(),
+          lastBatchSeq = lastBatchSeqRef.get(),
+          lastCursorBound = lastCursorBoundRef.get(),
+          lastCommitDurationMs = BigDecimal(lastCommitDurNanosRef.get().toDouble / 1e6)
+            .setScale(2, BigDecimal.RoundingMode.HALF_UP)
+            .toDouble,
+          lastCommitAtMs = lastCommitAtMsRef.get()
+        )
+    )
   }
 }
 

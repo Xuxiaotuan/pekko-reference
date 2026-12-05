@@ -244,6 +244,9 @@ trait CdcTaskService {
 
   def get(taskId: String): Future[Option[CdcTaskView]]
 
+  def taskActorDetailJson(taskId: String): Future[JsObject] =
+    Future.failed(new CdcPlatformException("NOT_FOUND"))
+
   def listAfter(after: Option[String], limit: Int): Future[CdcTaskPage]
 
   def cancel(taskId: String): Future[CdcTaskView]

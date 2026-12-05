@@ -258,7 +258,7 @@ final class CdcClusterTelemetryStore(val open: () => Connection) {
       nowMillis: Long,
       captureMaxBytes: Map[String, Long] = Map.empty,
       phaseCounts: Map[String, Long] = Map.empty,
-      activeWindowMillis: Long = 15000L): CdcClusterSummary = connection { c =>
+      activeWindowMillis: Long = 7500L): CdcClusterSummary = connection { c =>
     val minUpdated = nowMillis - math.max(1000L, activeWindowMillis)
     val nodes = query(
       c,

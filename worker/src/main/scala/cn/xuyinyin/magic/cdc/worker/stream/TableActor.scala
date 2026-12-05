@@ -27,12 +27,16 @@ object TableActor {
   type WakeStart           = TablePushProtocol.WakeStart
   type RemotePause         = TablePushProtocol.RemotePause
   type RemoteResume        = TablePushProtocol.RemoteResume
-  type RemoteStop          = TablePushProtocol.RemoteStop
-  val PushCompressedBatch = TablePushProtocol.PushCompressedBatch
-  val WakeStart           = TablePushProtocol.WakeStart
-  val RemotePause         = TablePushProtocol.RemotePause
-  val RemoteResume        = TablePushProtocol.RemoteResume
-  val RemoteStop          = TablePushProtocol.RemoteStop
+  type RemoteStop           = TablePushProtocol.RemoteStop
+  type InspectActor         = TablePushProtocol.InspectActor
+  type ActorInspectionReply = TablePushProtocol.ActorInspectionReply
+  val PushCompressedBatch  = TablePushProtocol.PushCompressedBatch
+  val WakeStart            = TablePushProtocol.WakeStart
+  val RemotePause          = TablePushProtocol.RemotePause
+  val RemoteResume         = TablePushProtocol.RemoteResume
+  val RemoteStop           = TablePushProtocol.RemoteStop
+  val InspectActor         = TablePushProtocol.InspectActor
+  val ActorInspectionReply = TablePushProtocol.ActorInspectionReply
 
   final case class Start(replyTo: ActorRef[Reply])                                                extends Command
   final case class StartRecovered(replyTo: ActorRef[Reply])                                       extends Command
@@ -122,7 +126,70 @@ object TableActor {
       onTransientRetry: (Int, String, String) => Unit = (_, _, _) => (),
       onPermanentPause: (String, String) => Unit = (_, _) => ()) {
 
-    private var retryAttempt: Int = 0
+    private var retryAttempt: Int         = 0
+    private val createdAtMs: Long          = System.currentTimeMillis()
+    private var lastActivityAtMs: Long     = createdAtMs
+    private var messagesProcessed: Long    = 0L
+    private var arteryPushBatches: Long    = 0L
+    private var arteryCompressedBytes: Long = 0L
+    private var pushedGroupsOffered: Long  = 0L
+    private var lastDiagnostic: Option[String] = None
+
+    private def recordMsg(): Unit = {
+      messagesProcessed += 1L
+      lastActivityAtMs = System.currentTimeMillis()
+    }
+
+    private def buildInspection(
+        behaviorState: String,
+        materializedOpt: Option[TableGraphMaterialized],
+        diagOverride: Option[String] = None): ActorInspectionReply = {
+      val st = materializedOpt.map(_.runtimeStats()).getOrElse(TableStreamRuntimeStats())
+      val fullPath =
+        try {
+          val addr = org.apache.pekko.cluster.typed.Cluster(context.system).selfMember.address
+          context.self.path.toSerializationFormatWithAddress(addr)
+        } catch {
+          case _: Throwable => context.self.path.toString
+        }
+      val selfSer = context.self.path.toSerializationFormat
+      val parsedUid = selfSer.lastIndexOf('#') match {
+        case idx if idx >= 0 => scala.util.Try(selfSer.substring(idx + 1).toLong).getOrElse(0L)
+        case _               => 0L
+      }
+      val children = context.children.map { c =>
+        val cs = c.path.toSerializationFormat
+        val suffix = cs.lastIndexOf('#') match {
+          case idx if idx >= 0 => cs.substring(idx)
+          case _               => ""
+        }
+        s"${c.path.name}$suffix"
+      }.toVector
+      ActorInspectionReply(
+        actorPath = fullPath,
+        actorUid = parsedUid,
+        behaviorState = behaviorState,
+        dispatcherId = "pekko.actor.default-dispatcher",
+        createdAtMs = createdAtMs,
+        lastActivityAtMs = lastActivityAtMs,
+        passivateIdleAfterMs = idlePassivateAfter.map(_.toMillis).getOrElse(0L),
+        messagesProcessed = messagesProcessed,
+        arteryPushBatches = arteryPushBatches,
+        arteryCompressedBytes = arteryCompressedBytes,
+        pushedGroupsOffered = pushedGroupsOffered,
+        batchesCommitted = st.batchesCommitted,
+        groupsCommitted = st.groupsCommitted,
+        coalescedJournalSaves = st.coalescedJournalSaves,
+        lastBatchSeq = st.lastBatchSeq,
+        lastCursorBound = st.lastCursorBound,
+        lastCommitDurationMs = st.lastCommitDurationMs,
+        lastCommitAtMs = st.lastCommitAtMs,
+        retryAttempt = retryAttempt,
+        maxTransientRetries = maxTransientRetries,
+        lastDiagnostic = diagOverride.orElse(lastDiagnostic),
+        childActors = children
+      )
+    }
 
     private def errorMessage(err: Throwable): String =
       Option(err.getMessage).getOrElse(err.toString)
@@ -144,6 +211,7 @@ object TableActor {
         wasStreaming: Boolean,
         replyTo: Option[ActorRef[Reply]]): Behavior[Command] = {
       replyTo.foreach(_ ! Failed(reason))
+      lastDiagnostic = Some(reason.take(512))
       val code = ExecutionFailure.classifyMessage(reason)
       if (retryAttempt < maxTransientRetries && ExecutionFailure.Retryable.contains(code)) {
         retryAttempt += 1
@@ -187,6 +255,7 @@ object TableActor {
         Behaviors.same
       case Status(replyTo)                 => replyTo ! Running(false); Behaviors.same
       case GetPhase(replyTo)               => replyTo ! PhaseReply(phase, reason); Behaviors.same
+      case InspectActor(replyTo)           => replyTo ! buildInspection(s"Transitional($busyLabel)", None, reason); Behaviors.same
       case Passivate if allowPassivateStop => Behaviors.stopped
       case _                               => Behaviors.same
     }
@@ -249,6 +318,10 @@ object TableActor {
 
         case GetPhase(replyTo) =>
           replyTo ! PhaseReply(TablePhase.Idle, None)
+          Behaviors.same
+
+        case InspectActor(replyTo) =>
+          replyTo ! buildInspection("Idle", None)
           Behaviors.same
 
         case IdleTimeout =>
@@ -358,19 +431,27 @@ object TableActor {
 
     private def streaming(materialized: TableGraphMaterialized): Behavior[Command] = {
       retryAttempt = 0
+      lastDiagnostic = None
       scheduleIdlePassivation()
       Behaviors.receiveMessage {
-        case Start(replyTo)          => replyTo ! Started; Behaviors.same
-        case StartRecovered(replyTo) => replyTo ! Started; Behaviors.same
+        case Start(replyTo)          => recordMsg(); replyTo ! Started; Behaviors.same
+        case StartRecovered(replyTo) => recordMsg(); replyTo ! Started; Behaviors.same
 
         case PushCapturedGroups(_, groups) =>
+          recordMsg()
+          pushedGroupsOffered += groups.size.toLong
           scheduleIdlePassivation()
           materialized.offerPushed(groups)
           Behaviors.same
 
         case PushCompressedBatch(packed) =>
+          recordMsg()
+          arteryPushBatches += 1L
+          arteryCompressedBytes += packed.compressedBytes.length.toLong
+          val unpacked = CapturePayloadCodec.unpackPushBatch(packed.compressedBytes)
+          pushedGroupsOffered += unpacked.size.toLong
           scheduleIdlePassivation()
-          materialized.offerPushed(CapturePayloadCodec.unpackPushBatch(packed.compressedBytes))
+          materialized.offerPushed(unpacked)
           Behaviors.same
 
         case Pause(reason, replyTo) =>
@@ -407,9 +488,10 @@ object TableActor {
           cancelIdlePassivation()
           handleFailureOrRetry(error, wasStreaming = true, None)
 
-        case Status(replyTo)   => replyTo ! Running(true); Behaviors.same
-        case GetPhase(replyTo) => replyTo ! PhaseReply(TablePhase.Streaming, None); Behaviors.same
-        case _                 => Behaviors.same
+        case Status(replyTo)       => replyTo ! Running(true); Behaviors.same
+        case GetPhase(replyTo)     => replyTo ! PhaseReply(TablePhase.Streaming, None); Behaviors.same
+        case InspectActor(replyTo) => replyTo ! buildInspection("StreamingActive", Some(materialized)); Behaviors.same
+        case _                     => Behaviors.same
       }
     }
 
@@ -421,6 +503,7 @@ object TableActor {
         case PhaseFailed(_, _) => replyTo ! PausedReply(reason); paused(reason, wasStreaming = wasStreaming)
         case Status(r)         => r ! Running(false); Behaviors.same
         case GetPhase(r)       => r ! PhaseReply(TablePhase.Stopping, Some(reason)); Behaviors.same
+        case InspectActor(r)   => r ! buildInspection("StoppingToPaused", None, Some(reason)); Behaviors.same
         case _                 => Behaviors.same
       }
 
@@ -470,9 +553,10 @@ object TableActor {
         context.self ! Stop(context.system.ignoreRef[Reply])
         Behaviors.same
 
-      case Status(replyTo)   => replyTo ! Running(false); Behaviors.same
-      case GetPhase(replyTo) => replyTo ! PhaseReply(TablePhase.Initializing, Some(lastReason)); Behaviors.same
-      case Passivate         => timers.cancel(AutoRetryTimerKey); Behaviors.stopped
+      case Status(replyTo)       => replyTo ! Running(false); Behaviors.same
+      case GetPhase(replyTo)     => replyTo ! PhaseReply(TablePhase.Initializing, Some(lastReason)); Behaviors.same
+      case InspectActor(replyTo) => replyTo ! buildInspection("RetryingBackoff", None, Some(lastReason)); Behaviors.same
+      case Passivate             => timers.cancel(AutoRetryTimerKey); Behaviors.stopped
       case _                 => Behaviors.same
     }
 
@@ -506,9 +590,10 @@ object TableActor {
       case RemotePause(newReason)  => paused(newReason, wasStreaming = wasStreaming)
       case RemoteResume(_)         => context.self ! Resume(context.system.ignoreRef[Reply]); Behaviors.same
       case RemoteStop(_)           => idle()
-      case Status(replyTo)         => replyTo ! Running(false); Behaviors.same
-      case GetPhase(replyTo)       => replyTo ! PhaseReply(TablePhase.Paused, Some(reason)); Behaviors.same
-      case Passivate               => Behaviors.stopped
+      case Status(replyTo)       => replyTo ! Running(false); Behaviors.same
+      case GetPhase(replyTo)     => replyTo ! PhaseReply(TablePhase.Paused, Some(reason)); Behaviors.same
+      case InspectActor(replyTo) => replyTo ! buildInspection("Paused", None, Some(reason)); Behaviors.same
+      case Passivate             => Behaviors.stopped
       case _                       => Behaviors.same
     }
 
