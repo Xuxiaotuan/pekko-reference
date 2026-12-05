@@ -1,0 +1,55 @@
+package cn.xuyinyin.magic.cdc.stream
+
+import cn.xuyinyin.magic.cdc.model.TablePushProtocol
+import org.apache.pekko.Done
+import org.apache.pekko.actor.typed.{ActorRef, ActorSystem}
+import org.apache.pekko.cluster.sharding.typed.ShardingEnvelope
+import org.apache.pekko.cluster.sharding.typed.scaladsl.{ClusterSharding, Entity, EntityRef, EntityTypeKey}
+
+import scala.concurrent.Future
+import scala.concurrent.duration.FiniteDuration
+
+/**
+ * Pekko Cluster Sharding region for table-level CDC entities.
+ *
+ * Each subscribed table is addressed by its entityId (tableId / taskId):
+ *   - Cold tables consume zero Actor/JDBC resources until addressed.
+ *   - Idle tables automatically Passivate via ClusterSharding.Passivate, stopping their
+ *     materialized TableCdcGraph cleanly and freeing JVM memory.
+ *   - Horizontal Worker scaling rebalances table entities natively via Pekko Cluster.
+ */
+object TableCdcSharding {
+
+  val TypeKey: EntityTypeKey[TableActor.Command] = TablePushProtocol.TypeKey
+
+  def init(
+      system: ActorSystem[_],
+      graphForTable: String => TableCdcGraph,
+      idlePassivateAfter: Option[FiniteDuration] = None,
+      snapshotForTable: String => Option[() => Future[Done]] = _ => None,
+      catchUpForTable: String => Option[() => Future[Done]] = _ => None,
+      role: Option[String] = None,
+      onTransientRetry: (String, Int, String, String) => Unit = (_, _, _, _) => (),
+      onPermanentPause: (String, String, String) => Unit = (_, _, _) => ())
+      : ActorRef[ShardingEnvelope[TableActor.Command]] = {
+    val sharding = ClusterSharding(system)
+    val baseEntity = Entity(TypeKey) { entityContext =>
+      val tableId = entityContext.entityId
+      TableActor.sharded(
+        tableId = tableId,
+        shard = entityContext.shard,
+        graph = () => graphForTable(tableId),
+        idlePassivateAfter = idlePassivateAfter,
+        runSnapshot = snapshotForTable(tableId),
+        runCatchUp = catchUpForTable(tableId),
+        onTransientRetry = (attempt, code, detail) => onTransientRetry(tableId, attempt, code, detail),
+        onPermanentPause = (code, detail) => onPermanentPause(tableId, code, detail))
+    }.withStopMessage(TableActor.Passivate)
+
+    val configured = role.fold(baseEntity)(baseEntity.withRole)
+    sharding.init(configured)
+  }
+
+  def entityRef(system: ActorSystem[_], tableId: String): EntityRef[TableActor.Command] =
+    ClusterSharding(system).entityRefFor(TypeKey, tableId)
+}

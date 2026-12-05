@@ -1,8 +1,0 @@
-{
-  "initializationImplemented": false,
-  "legacyStartupExpectations": false,
-  "scenario": "GRA",
-  "startupOutcome": "ORIGINAL_ASSERTIONS",
-  "status": "passed",
-  "variant": "GRAPH"
-}

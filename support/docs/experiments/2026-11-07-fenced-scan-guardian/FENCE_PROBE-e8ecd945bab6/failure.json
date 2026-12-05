@@ -1,6 +1,0 @@
-{
-  "class": "java.lang.IllegalArgumentException",
-  "message": "requirement failed: condition timed out: managed worker ready",
-  "mode": "FENCE_PROBE",
-  "proxy": []
-}

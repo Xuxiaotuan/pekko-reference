@@ -54,3 +54,28 @@ final case class CaptureFence(
     sequence: Option[Long],
     covered: Boolean,
     obsolete: Boolean = false)
+
+final class CaptureAdmissionException(val code: String, cause: Throwable = null)
+    extends IllegalStateException(code, cause)
+
+final case class CaptureStartupEvidence(
+    runtimeAttemptId: String,
+    phase: String,
+    reasonCode: Option[String],
+    loadedCheckpoint: String,
+    snapshot: String,
+    currentCheckpoint: String,
+    ackFloor: Long,
+    durableAck: Long,
+    confirmedAck: Long)
+
+final case class CaptureReleaseEvidence(
+    runtimeAttemptId: String,
+    operationId: String,
+    acceptingCommands: Boolean,
+    localTermination: String,
+    serverRelease: String,
+    ownerReleased: Boolean,
+    reusable: Boolean,
+    reasonCode: Option[String],
+    observedAt: Long)

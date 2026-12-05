@@ -84,6 +84,8 @@ final class CdcConnectionPool(
       _ => {
         val cfg = new HikariConfig()
         cfg.setJdbcUrl(effectiveUrl)
+        if (effectiveUrl.startsWith("jdbc:mysql:")) cfg.setDriverClassName("com.mysql.cj.jdbc.Driver")
+        else if (effectiveUrl.startsWith("jdbc:h2:")) cfg.setDriverClassName("org.h2.Driver")
         if (username != null) cfg.setUsername(username)
         if (password != null) cfg.setPassword(password)
         cfg.setMaximumPoolSize(maxPoolSize)

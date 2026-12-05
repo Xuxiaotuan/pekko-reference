@@ -1,5 +1,0 @@
-{
-  "error": "java.lang.IllegalArgumentException: requirement failed: condition timed out: full-field a",
-  "scenario": "LG15",
-  "status": "failed"
-}

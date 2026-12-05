@@ -1,4 +1,0 @@
-{
-  "error": "java.util.NoSuchElementException: empty.head",
-  "scenario": "RG06-inventory-rollback"
-}

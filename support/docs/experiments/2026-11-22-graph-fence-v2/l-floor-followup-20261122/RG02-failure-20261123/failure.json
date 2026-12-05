@@ -1,4 +1,0 @@
-{
-  "error": "java.lang.IllegalArgumentException: requirement failed: condition timed out: full-field a",
-  "scenario": "RG02-slow-table"
-}

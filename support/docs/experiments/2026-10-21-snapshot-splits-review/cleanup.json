@@ -1,8 +1,0 @@
-{
-  "container": "pekko-cdc-stage-c-20261019",
-  "initialState": "exited",
-  "finalState": "exited",
-  "otherClientsBeforeStop": 0,
-  "schemasDeleted": false,
-  "volumesDeleted": false
-}

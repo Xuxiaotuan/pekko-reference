@@ -1,7 +1,0 @@
-{
-  "firstObservation": {
-    "sourceTransactions": 0,
-    "otherProbeConnections": 1
-  },
-  "followup": "separate processlist and lsof showed no remaining probe connection; no connection was killed"
-}

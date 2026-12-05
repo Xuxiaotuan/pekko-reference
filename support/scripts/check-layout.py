@@ -1,29 +1,53 @@
 #!/usr/bin/env python3
-"""Check the canonical repository layout; no database or filesystem mutation."""
+"""Verify repository 3-module structure, Scala package paths, and canonical documentation tree."""
 from pathlib import Path
 import re
-root=Path(__file__).resolve().parents[2]
-required=['common/src/main/scala','support/deploy/local','support/deploy/kubernetes/cdc-runtime','support/docs/architecture','support/docs/guides','support/docs/articles','support/docs/development','support/docs/archive','support/docs/experiments']
-for name in required:
-    assert (root/name).is_dir(),f'missing canonical directory: {name}'
-assert 'Project(id = "pekko-server", base = file("common"))' in (root/'build.sbt').read_text()
-for path in (root/'common/src/main/scala').rglob('*.scala'):
-    match=re.search(r'^package\s+([\w.]+)',path.read_text(),re.M)
-    if match:
-        package_path=match[1].replace('.','/')
-        if path.name=='package.scala':
-            obj=re.search(r'^package\s+object\s+(\w+)',path.read_text(),re.M)
-            if obj:
-                package_path += '/' + obj[1]
-        # Only named compatibility payloads/entry aliases retain historical namespaces.
-        compatibility={
-            'LegacyTableSchedulingModels.scala':'cn/xuyinyin/magic/workflow/scheduling',
-            'LegacySupervisorEntrypoints.scala':'cn/xuyinyin/magic/workflow/scheduling',
-        }
-        if path.parent.name=='compat' and path.name in compatibility:
-            assert package_path==compatibility[path.name],f'compatibility namespace changed: {path}'
-            continue
-        assert path.parent.relative_to(root/'common/src/main/scala').as_posix()==package_path,f'package/path mismatch: {path}'
-for name in ['support/docs/README.md','support/docs/architecture/README.md','support/docs/guides/README.md','support/docs/articles/README.md','support/docs/development/README.md','support/docs/archive/README.md','support/deploy/local/README.md','support/scripts/README.md']:
-    assert (root/name).is_file(),f'missing navigation index: {name}'
-print('Canonical roots, package paths, preserved SBT project ID and navigation indexes: PASS')
+
+root = Path(__file__).resolve().parents[2]
+
+required_dirs = [
+    "common/src/main/scala",
+    "capture/src/main/scala",
+    "worker/src/main/scala",
+    "docs/articles",
+    "docs/guide",
+    "support/deploy/local",
+    "support/deploy/kubernetes/cdc-runtime",
+]
+for rel in required_dirs:
+    assert (root / rel).is_dir(), f"missing canonical directory: {rel}"
+
+build_txt = (root / "build.sbt").read_text()
+for project_id in ("pekko-cdc-common", "pekko-cdc-capture", "pekko-cdc-worker"):
+    assert f'id = "{project_id}"' in build_txt, f"missing SBT project: {project_id}"
+
+for mod in ("common", "capture", "worker"):
+    scala_root = root / mod / "src/main/scala"
+    for path in scala_root.rglob("*.scala"):
+        text = path.read_text()
+        match = re.search(r"^package\s+([\w.]+)", text, re.M)
+        if match:
+            package_path = match[1].replace(".", "/")
+            if path.name == "package.scala":
+                obj = re.search(r"^package\s+object\s+(\w+)", text, re.M)
+                if obj:
+                    package_path += "/" + obj[1]
+            actual = path.parent.relative_to(scala_root).as_posix()
+            assert actual == package_path, f"package/path mismatch in {mod}: {path}"
+
+required_docs = [
+    "README.md",
+    "docs/articles/README.md",
+    "docs/articles/01-why-pekko-for-resident-cdc.md",
+    "docs/articles/02-source-and-recovery-contract.md",
+    "docs/articles/03-real-mysql-journal-failure.md",
+    "docs/articles/04-batch-to-stream-low-high.md",
+    "docs/articles/05-pekko-vs-flink-cdc.md",
+    "docs/guide/architecture.md",
+    "docs/guide/configuration.md",
+    "docs/guide/deployment.md",
+]
+for rel in required_docs:
+    assert (root / rel).is_file(), f"missing canonical document: {rel}"
+
+print("3-module layout, package paths, and canonical documentation tree: PASS")

@@ -1,7 +1,0 @@
-{
-  "close": "injected-exception-before-physical-close",
-  "commit": "returned",
-  "connectionId": 214,
-  "serverSessionCount": 1,
-  "serverTransactionCount": 0
-}

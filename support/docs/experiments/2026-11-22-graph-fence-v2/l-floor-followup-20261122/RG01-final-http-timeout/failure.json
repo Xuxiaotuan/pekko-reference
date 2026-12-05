@@ -1,4 +1,0 @@
-{
-  "error": "java.net.http.HttpTimeoutException: request timed out",
-  "scenario": "RG01-enable-restart"
-}

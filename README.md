@@ -1,101 +1,106 @@
-# Pekko CDC Runtime
+# Pekko CDC
 
-> **当前基线**：CDC 实现以本仓库的 `main` 分支为唯一基线。当前远端历史默认分支仍是旧 Workflow 工程，不能作为 CDC 代码基线。`main` 的生产部署由两个应用模块组成：`pekko-cdc-capture` 和 `pekko-cdc-worker`。
+面向**多表常驻运行（Multi-Table Resident CDC）**场景设计的分布式 MySQL 实时同步引擎，基于 **Scala 2.13 / Java 17 / Apache Pekko 1.1.3 / Debezium 3.6** 构建。
 
-## 两个生产模块
+不同于把每张表的同步建模为批流计算引擎上的“常驻算子拓扑”，Pekko CDC 将**源库单点 Binlog 捕获**与**表级分布式状态机调度**在物理进程与存储域上解耦：同一 MySQL 源实例只维持单条 Binlog dump 连接，成百上千张表作为轻量级 Pekko Cluster Sharding 实体按需激活、独立全量切片、独立退避自愈、空闲自动钝化（Passivate）释放堆内存。
 
-```text
-pekko-cdc-capture  1 个副本
-  └── 每个 MySQL capture domain 一个 SharedMySQLCapture
+---
 
-pekko-cdc-worker   至少 2 个副本
-  └── 领取 TaskLease
-      └── materialize 独立 TableCdcGraph
-          └── TableActor 管理 Graph 生命周期
-```
-
-Capture 保持单副本并由 Capture lease 保护 Reader。Worker 至少运行两个副本，通过 Control DB 竞争任务租约，扩容不会复制 Capture Reader。
-
-构建两个生产模块：
-
-```bash
-sbt 'pekko-cdc-capture/Docker/publishLocal' 'pekko-cdc-worker/Docker/publishLocal'
-```
-
-核心共享实现位于 `common`，SBT 项目 ID 仍保留为 `pekko-server` 以兼容既有命令和历史持久化类型。`capture` 与 `worker` 只提供各自的应用入口和镜像。旧 Workflow、前端和历史持久化迁移不属于这两个生产模块。
-
-项目目标是面向单 MySQL 实例的按需常驻 CDC：通过共享 Reader 捕获变更，为新增表执行分页全量与增量衔接，再持续同步到目标。70 万张表是目标场景，尚不是 70 万张真实物理表的容量验收结果。
-
-生产启动类分别是 `cn.xuyinyin.magic.cdc.capture.CaptureMain` 和 `cn.xuyinyin.magic.cdc.worker.WorkerMain`，只装配 CDC 服务和 `/api/v1/cdc-*` 路由。`CdcRuntimeMain` 仅作为旧脚本兼容入口，不是当前生产模块。原 Workflow HTTP、Cron 和管理前端不属于当前入口。历史实验和失败证据仍在 `support/docs/experiments`，旧前端试验保留在 `common/src/test/examples/legacy-console`。
-
-生产 `workflow` 目录已移除。旧 Actor、执行器、注册表和 Workflow receipt 投影保留在测试设施；生产仅保留历史状态模型、manifest 迁移及必要的旧表互斥/配额兼容。生产包和排除测试类的真实 MySQL 接管检查见[运行时收敛记录](support/docs/experiments/2026-11-08-cdc-standalone-entry/retire-workflow-runtime-20261111/README.md)。系列文章见 [CDC 设计系列](support/docs/articles/cdc-design/README.md)。
-
-## 构建与启动
-
-使用 Java 17 和仓库指定的 SBT。共享 Core 的构建项目 ID 保持 `pekko-server`，物理目录是 `common`。
-
-```bash
-sbt 'pekko-server/compile' 'pekko-server/Test/compile'
-sbt runCdcRuntime
-sbt 'pekko-server/Universal/stage'
-```
-
-CDC 平台需要显式配置 `pekko.workflow.cdc-platform.enabled` 和 `pekko.cdc-standalone.http.port`。独立入口默认仅允许回环地址；HTTP 绑定成功不等于 Reader 捕获就绪或表初始化完成。受管启动还需显式 guardian/supervisor 配置；无法确认旧 owner 隔离和资源释放时须安全暂停。配置和验证边界见[独立入口记录](support/docs/experiments/2026-11-08-cdc-standalone-entry/README.md)。
-
-普通编译与单元测试不是 MySQL、Journal、Sink 故障恢复实验。旧版本的实验结论和失败证据以各自冻结版本为准。
-
-## MySQL schema
-
-Journal/Snapshot 和完整组目标账本须由部署流程预建。以下命令初始化 Journal schema；显式 CDC 平台还会初始化自己的控制/L/Bootstrap 辅助表，SDK 会创建派生的 offset/history 表，权限和完整前提见[配置指南](support/docs/guides/configuration.md#持久化与目标表前提)。
-
-```bash
-mysql -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USER" -p "$DB_NAME" \
-  < common/src/main/resources/db/mysql/pekko-persistence-schema.sql
-```
-
-必需变量为 `DB_HOST`、`DB_PORT`、`DB_NAME`、`DB_USER` 和 `DB_PASSWORD`。
-完整配置与外部 MySQL 恢复测试见 [配置指南](support/docs/guides/configuration.md)，两节点本地
-拓扑与生产注意事项见 [部署指南](support/docs/guides/deployment.md)。
-
-## 证据边界
-
-- Task 8 的 H2 双节点恢复和 Singleton 接管属于本地集成证据。
-- 真实 MySQL Source / Actor Journal / Sink 的八窗口记录见[恢复实验](support/docs/experiments/2026-10-19-recovery-windows/README.md)。
-  当时七项收敛、C2 进入失败终态；这是保留的历史结果。后续有界恢复和明确拒绝修复见 [26 项真实矩阵](support/docs/experiments/2026-10-21-checkpoint-rejection/README.md)，其中安全暂停不计收敛。
-- [A 阶段构建与回归记录](support/docs/experiments/2026-10-19-stage-a-convergence/README.md)区分源码保全、依赖体积、启动检查和真实故障结果；没有 70 万表容量或生产可用性证明。
-- Task 2 仍保留公开 wire `Option[Long]` 未强制 unboxing 和 terminal event 字符串
-  缺少总 byte bound 的既有证据缺口。
-- Task 7 仍保留 route-level 400/409 及逐路由 503/504/500 错误矩阵不完整的既有
-  证据缺口。
-
-## CDC Runtime 学习入口
-
-当前 CDC 主线以 [`644d8bd`](https://github.com/Xuxiaotuan/pekko-reference/tree/644d8bdcc6d9721e7a08232b935793f05d70dac5) 为基线。生产部署只保留两个角色：`pekko-cdc-capture` 负责一个 MySQL 实例的 `SharedMySQLCapture`，`pekko-cdc-worker` 负责表级任务。`pekko-server` 仍是 SBT project ID 和兼容入口，不是第三个生产模块。
-
-```mermaid
-flowchart TB
-    DB["一个 MySQL 实例"] --> C["pekko-cdc-capture x1"]
-    C --> R["SharedMySQLCapture"]
-    R --> L["持久日志 L"]
-    L --> W["pekko-cdc-worker >= 2"]
-    W --> A["TableActor / TableCdcGraphRuntime"]
-    A --> K["表级 Checkpoint"]
-    K --> T["目标事务 + Journal + D"]
-```
+## 核心架构与状态域
 
 ```mermaid
 flowchart LR
-    B["B / K"] --> LOW["LOW"]
-    LOW --> CH["分页 Chunk"]
-    CH --> HIGH["HIGH"]
-    HIGH --> F["回放到 F"]
-    F --> TJ["T/J/D"]
-    TJ --> STREAM["STREAMING"]
-    RESTART["跨 JVM 无 continuation"] --> RESET["清理旧 baseline，revision + 1"]
-    RESET --> LOW
-    UNKNOWN["fence / L floor 证据不足"] --> PAUSE["安全暂停"]
+  subgraph SRC["Source MySQL"]
+    BINLOG["ROW/FULL Binlog +<br/>pekko_capture_control"]
+    TABLES["业务源表 (InnoDB)"]
+  end
+
+  subgraph CAP["pekko-cdc-capture (Capture Role)"]
+    CDS["CaptureDomainSharding<br/>(主备热切 HA)"]
+    SMC["SharedMySQLCapture<br/>(Link_buf 前缀屏障)"]
+  end
+
+  subgraph STATE["State / Control MySQL"]
+    D[("D: Offset / History")]
+    L[("L: pekko_capture_log<br/>(Z1 压缩 + ACK 哈希链)")]
+    J[("J: event_journal<br/>(表级事件溯源进度)")]
+  end
+
+  subgraph WRK["pekko-cdc-worker (Worker Role >= 2)"]
+    SCW["SnapshotChunkWorker<br/>(跨节点并行无锁全量)"]
+    TA["TableCdcSharding / TableActor<br/>(每表独立状态机 + 空闲钝化)"]
+    TCG["TableCdcGraph<br/>(mapAsync(1) + ACK 合并)"]
+  end
+
+  subgraph TGT["Target MySQL"]
+    T[("T: 业务目标表 +<br/>pekko_sync_cdc_group_ledger")]
+  end
+
+  BINLOG --> CDS --> SMC
+  SMC -->|"持久追加"| L
+  SMC -->|"连续前缀确认"| D
+  SMC -.->|"Artery TCP 直推快路"| TA
+  L -->|"缺口兜底补齐"| TCG
+  TABLES -->|"无表锁主键切片"| SCW --> T
+  TA --> TCG
+  TCG -->|"1. 同事务幂等落库"| T
+  TCG -->|"2. 持久化流进度"| J
+  TCG -->|"3. 确认消费水位"| L
 ```
 
-本轮真实材料验证了同 owner continuation 和无 continuation 的跨 JVM full rescan。两条路径都完成真实 MySQL、Debezium Reader、Actor Journal、MySQL Sink 的逐字段对账。[实验材料](https://github.com/Xuxiaotuan/pekko-reference/blob/644d8bdcc6d9721e7a08232b935793f05d70dac5/support/docs/experiments/2026-11-22-cross-chunk-restart/README.md)。已有两表共享 Reader Graph 材料用于机制级验证，因此本项目不把七十万张真实物理表作为当前必要验收目标。
+核心提交顺序不变式：**目标表 DML 与完整组去重账本同事务先行提交（`T`），再推进单表事件溯源日志（`J`），随后向共享捕获域确认消费水位（`L`），最后仅在连续前缀全部覆盖后推进源库恢复位点（`D`）。**
 
-仍保留三条未验证边界：source fence v2 的独立 guardian/observer/controller 多 owner 接管，L floor 的独立跨进程恢复矩阵，以及 `TableCdcGraphRuntime` 从 façade 演进为完整 materialized Graph。
+---
+
+## 三模块物理结构
+
+工程按编译期职责边界严格拆分为三个 SBT 模块（`worker` 生产运行期零 Debezium 依赖，`capture` 生产运行期零 HTTP / Sink 依赖）：
+
+| 模块目录 | SBT Project ID | 交付产物 | 核心职责与依赖边界 |
+| :--- | :--- | :--- | :--- |
+| [`common/`](common/src/main/scala/cn/xuyinyin/magic/cdc) | `pekko-cdc-common` | 内部共享库 JAR | 领域代数模型（`model`）、代际栅栏 JDBC（`jdbc`）、共享日志 `L` 存储与编解码（`MySQLCaptureStore`）、分片推送协议（`TablePushProtocol`）与平台配置契约 |
+| [`capture/`](capture/src/main/scala/cn/xuyinyin/magic/cdc/capture) | `pekko-cdc-capture` | 容器镜像 `pekko-cdc-capture`<br/>入口 `CaptureMain` | 独享 `io.debezium` 依赖；承载 `SharedMySQLCapture`、`MySQLCdcGroupAssembler`、`CaptureDomainSharding` 热备分片、慢表配额熔断与三层后台 GC |
+| [`worker/`](worker/src/main/scala/cn/xuyinyin/magic/cdc) | `pekko-cdc-worker` | 容器镜像 `pekko-cdc-worker`<br/>入口 `WorkerMain` | 独享 `pekko-http` 与完整执行管线；承载无锁全量（`bootstrap`）、分片表实体与流图（`stream`）、目标端同事务幂等账本（`sink`）与 `/api/v1/cdc-*` 管控 API |
+
+---
+
+## 快速构建与验证
+
+环境要求：**JDK 17**、**SBT 1.9.x**。
+
+```bash
+# 1. 编译全部三个模块（主代码 + 测试代码）
+sbt 'Test / compile'
+
+# 2. 运行全部单元与集成测试套件
+sbt testAll
+
+# 3. 代码格式检查（遵循 .scalafmt.conf, maxColumn = 120）
+cs launch org.scalameta:scalafmt-cli_2.13:3.5.9 -- --check --config .scalafmt.conf \
+  common/src capture/src worker/src
+
+# 4. 构建两个独立角色的生产容器镜像到本地 Docker
+sbt dockerBuild
+
+# 5. 校验三模块目录结构与文档完整性
+python3 support/scripts/check-layout.py
+```
+
+---
+
+## 文档导航
+
+仓库文档统一收敛于 [`docs/`](docs) 目录，无额外散落索引：
+
+### 1. 工程参考指南（[`docs/guide/`](docs/guide)）
+- **[架构与源码导读](docs/guide/architecture.md)**：三模块物理分层、7 个子包核心类索引、`D / L / J / T` 库表清单、HTTP API 与内置监控指标。
+- **[配置与账号规范](docs/guide/configuration.md)**：`pekko.cdc.*` 完整 HOCON 配置字典、源库与状态库账号最小权限隔离边界、MySQL 初始化脚本。
+- **[部署与运维手册](docs/guide/deployment.md)**：本地双角色联调、Docker Compose 演练与 Kubernetes（`CaptureDomainSharding` + `Worker HPA`）生产部署指南。
+
+### 2. 内核设计系列文章（[`docs/articles/`](docs/articles/README.md)）
+面向数据库内核与流计算开发者的五篇深度设计解析（附完整源码行号锚点与实测数据）：
+1. [第一篇：多表常驻 CDC 为什么选择 Actor 分片而不是重型流算子图](docs/articles/01-why-pekko-for-resident-cdc.md)
+2. [第二篇：单源共享捕获、跨回调事务组配对与 Artery 推拉自愈](docs/articles/02-source-and-recovery-contract.md)
+3. [第三篇：四状态域崩溃恢复矩阵、`CommitUnknown` 自证与三层日志回收](docs/articles/03-real-mysql-journal-failure.md)
+4. [第四篇：无表锁一致性快照、跨节点并行 Chunk 读取与 Online DDL 演进](docs/articles/04-batch-to-stream-low-high.md)
+5. [第五篇：Pekko CDC 与 Flink CDC 3.6 的架构边界、实测数据对比与机理解释](docs/articles/05-pekko-vs-flink-cdc.md)
