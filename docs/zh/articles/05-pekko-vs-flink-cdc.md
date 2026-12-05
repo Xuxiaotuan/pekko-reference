@@ -195,3 +195,21 @@ flowchart TB
 5. 最后与 Flink CDC 3.6 的全局 Barrier 模型把设计说明与实测数据摊开对账（[第五篇](05-pekko-vs-flink-cdc.md)），看清每一份收益背后支付了怎样的物理与协议成本。
 
 把假设写清，把反例留住，把每一笔取舍的账算明白——这就是本系列想交付的全部内核设计思考。
+
+---
+
+## 六、在真实集群一键复现 500 表偏斜压测与 K8s 混沌验收
+
+仓库内置了零第三方依赖的 **500 表二八偏斜 OLTP 压测对账器**（[`support/benchmark/pareto-500-tables.py`](../../../support/benchmark/pareto-500-tables.py)）与 **Kubernetes 五大混沌故障注入套件**（[`support/chaos/k8s-chaos-verify.sh`](../../../support/chaos/k8s-chaos-verify.sh)），可直接在 `2 × 1Gi Capture + 2 × 1Gi Worker` 集群上复现本文结论并导出实测 Markdown 报告：
+
+```bash
+# 1. 自动创建 500 对源/目标表 -> 单次 batch 请求全量接入 -> 运行二八偏斜写入 -> 全表 CRC32 行级对账
+python3 support/benchmark/pareto-500-tables.py --tables 500 provision --seed-rows 200
+python3 support/benchmark/pareto-500-tables.py --tables 500 onboard --wait-streaming
+python3 support/benchmark/pareto-500-tables.py --tables 500 workload --duration-sec 180 \
+  --report-out target/benchmark-500-report.md
+python3 support/benchmark/pareto-500-tables.py --tables 500 verify
+
+# 2. 执行 K8s 5 大混沌演练（Capture 强杀切换、Worker 扩缩容漂移、DROP COLUMN 毒丸隔离、在线加列、暂停积压追平）
+./support/chaos/k8s-chaos-verify.sh
+```

@@ -51,7 +51,10 @@ english_only_globs = [
     "support/deploy/**/*.conf",
     "support/scripts/*.py",
     "support/scripts/*.sh",
+    "support/benchmark/*.py",
+    "support/chaos/*.sh",
     "docs/guide/*.md",
+    "CHANGELOG.md",
 ]
 for pat in english_only_globs:
     for path in root.glob(pat):
@@ -64,7 +67,11 @@ for pat in english_only_globs:
 required_docs = [
     "LICENSE",
     "NOTICE",
+    "CHANGELOG.md",
     "README.md",
+    "support/grafana/pekko-cdc-overview.json",
+    "support/benchmark/pareto-500-tables.py",
+    "support/chaos/k8s-chaos-verify.sh",
     "docs/guide/architecture.md",
     "docs/guide/configuration.md",
     "docs/guide/deployment.md",

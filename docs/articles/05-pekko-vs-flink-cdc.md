@@ -83,3 +83,23 @@ Reproducible automated benchmarks comparing Pekko CDC's sharded execution model 
    - You need **stateful multi-table stream joins, windowed aggregations, or complex CEP** in flight before landing in the sink;
    - Your target is an analytical lakehouse format (**Apache Iceberg / Paimon / Hudi**) that relies on coordinated global two-phase-commit file manifest commits per checkpoint interval.
    Conversely, when your workload is **multi-table resident OLTP-to-OLTP / operational data mirror synchronization** demanding **minimal cluster footprint, single upstream binlog connection, sub-second failover, dynamic per-table lifecycle, and zero cross-table fault propagation**, Pekko CDC's actor-sharded architecture sits in its natural sweet spot.
+
+---
+
+## 6. Reproducing the 500-Table Pareto Benchmark & Kubernetes Chaos Suite
+
+To reproduce these multi-table resident replication characteristics and fault-isolation guarantees on a live Kubernetes cluster (such as `2 x 1Gi Capture Pods + 2 x 1Gi Worker Pods`) or local Docker Compose environment:
+
+```bash
+# 1. Provision 500 source + target mirror tables, batch-onboard in 1 request,
+#    drive 80/20 Pareto skewed OLTP load, and verify 100% CRC32 XOR row consistency:
+python3 support/benchmark/pareto-500-tables.py --tables 500 provision --seed-rows 200
+python3 support/benchmark/pareto-500-tables.py --tables 500 onboard --wait-streaming
+python3 support/benchmark/pareto-500-tables.py --tables 500 workload --duration-sec 180 \
+  --report-out target/benchmark-500-report.md
+python3 support/benchmark/pareto-500-tables.py --tables 500 verify
+
+# 2. Run the 5-scenario Kubernetes chaos suite (Capture kill -9, Worker elastic rebalance,
+#    single-table DROP COLUMN poison-pill isolation, Online DDL evolution, and Pause/Resume burst):
+./support/chaos/k8s-chaos-verify.sh
+```

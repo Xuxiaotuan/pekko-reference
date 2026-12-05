@@ -120,3 +120,15 @@ For terminal scripting, use [`support/scripts/cdc-ctl.sh`](../../support/scripts
 
 ### 4.4 Prometheus & Grafana Observability
 Both Kubernetes deployments carry `prometheus.io/scrape: "true"` annotations (`:9090/metrics` on Capture pods and `:8080/metrics` on Worker pods). Import [`support/grafana/pekko-cdc-overview.json`](../../support/grafana/pekko-cdc-overview.json) into Grafana to monitor active vs passivated `TableActor` counts, Artery fast-path push ratios, $O(1)$ dropped `L` partitions, upstream binlog lag, and `P50 / P95 / P99` target sink commit latency.
+
+### 4.5 500-Table Pareto Benchmark & Kubernetes Chaos Verification
+Use [`support/benchmark/pareto-500-tables.py`](../../support/benchmark/pareto-500-tables.py) and [`support/chaos/k8s-chaos-verify.sh`](../../support/chaos/k8s-chaos-verify.sh) to stress-test multi-hundred-table resident workloads and verify 100% row-level `CRC32` convergence across Capture `kill -9`, Worker shard rebalancing, poison-pill `DROP COLUMN` isolation, and online DDL evolution:
+
+```bash
+python3 support/benchmark/pareto-500-tables.py --tables 500 provision --seed-rows 200
+python3 support/benchmark/pareto-500-tables.py --tables 500 onboard --wait-streaming
+python3 support/benchmark/pareto-500-tables.py --tables 500 workload --duration-sec 180 --report-out target/bench.md
+python3 support/benchmark/pareto-500-tables.py --tables 500 verify
+
+./support/chaos/k8s-chaos-verify.sh
+```
