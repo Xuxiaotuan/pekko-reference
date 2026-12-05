@@ -1923,12 +1923,15 @@
         const a = item.actor;
         const isSel = a.id === selectedActorId;
         const hostShort = shortNodeName(a.hostNode || '');
+        const dispName = a.name.length > 26 ? a.name.slice(0, 25) + '…' : a.name;
+        const stateHost = `${hostShort} · ${a.state}`;
+        const dispSub = stateHost.length > 31 ? stateHost.slice(0, 30) + '…' : stateHost;
         return `<g class="actor-svg-node ${isSel ? 'selected' : ''}" onclick="selectTopoActor('${escapeHtml(a.id)}')">
           <rect class="node-card" x="${item.x}" y="${item.y}" width="${item.w}" height="${item.h}" rx="9" fill="${cardFill}" stroke="${cardStroke}" stroke-width="1.4" />
           <rect x="${item.x}" y="${item.y}" width="5" height="${item.h}" rx="2.5" fill="${item.accent}" />
           <text x="${item.x + 14}" y="${item.y + 21}" fill="${item.accent}" font-size="9.5" font-family="ui-monospace, monospace" font-weight="700">${escapeHtml(a.actorType)}</text>
-          <text x="${item.x + 14}" y="${item.y + 41}" fill="${textPrimary}" font-size="12.5" font-weight="700">${escapeHtml(a.name)}</text>
-          <text x="${item.x + 14}" y="${item.y + 60}" fill="${textMuted}" font-size="10.5" font-family="ui-monospace, monospace">${escapeHtml(hostShort)} · ${escapeHtml(a.state)}</text>
+          <text x="${item.x + 14}" y="${item.y + 41}" fill="${textPrimary}" font-size="12" font-weight="700">${escapeHtml(dispName)}</text>
+          <text x="${item.x + 14}" y="${item.y + 60}" fill="${textMuted}" font-size="10.5" font-family="ui-monospace, monospace">${escapeHtml(dispSub)}</text>
         </g>`;
       }).join('');
 
