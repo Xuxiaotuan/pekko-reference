@@ -27,56 +27,18 @@ These three constraints dictate two architectural axioms:
 
 ### 2.1 Physical Topology & Compiler-Isolated Roles
 
-Production deployments run two stateless container roles inside one Pekko Cluster (Artery TCP), backed by three logical MySQL roles (Source, State/Control, and Target):
+Production deployments run two stateless container roles inside one Pekko Cluster (Artery TCP `:2551`), backed by Source, State/Control, and Target databases:
 
-```mermaid
-flowchart LR
-    subgraph SourceDB["Source MySQL Instance"]
-        Binlog["ROW/FULL Binlog Stream"]
-        CtrlTbl["pekko_capture_control<br/>(B / STOP / WAKE / F Fence Table)"]
-        SrcSnap["Clustered Index Pages<br/>(Short REPEATABLE READ Chunks)"]
-    end
+![Pekko CDC Sharded Actor Architecture & Four State Domains](../assets/arch-overview.svg)
 
-    subgraph CaptureCluster["pekko-cdc-capture (role=capture, Active + Warm Standby)"]
-        CapActive["CaptureDomainActor (Active)<br/>SharedMySQLCapture + Pending Barrier"]
-        CapStandby["CaptureDomainActor (Standby)<br/>Warm Standby · ~542ms Failover"]
-    end
+On a live Kubernetes cluster (`2 Capture + 2 Worker` pods), the built-in Runtime Console (`:8080/ui`) renders these two role deployments, shard placements, and `0 B JVM Heap` passivated cold tables directly from Pekko Cluster Sharding metadata:
 
-    subgraph StateDB["State MySQL (stateUuid != sourceUuid)"]
-        TaskTbl["pekko_cdc_tasks_v1<br/>(Catalog for 100k+ Tables)"]
-        LogTbl["pekko_capture_log (L)<br/>(Z1: Frames + SHA-256 ACK Chain D)"]
-        JrnTbl["event_journal (J)<br/>(Per-Table EventSourced State)"]
-    end
+![Pekko CDC Live Cluster Topology Console](../assets/ui-cluster-topology.png)
 
-    subgraph WorkerCluster["pekko-cdc-worker (role=worker, HPA 2..8)"]
-        API["REST Control Plane<br/>(CdcTaskRoutes)"]
-        TActor["Sharded TableActor + TableCdcGraph<br/>(Per-Table FSM · 30m Idle Passivate)"]
-        ChunkW["SnapshotChunkWorker #1..K<br/>(Receptionist Cluster Pool)"]
-    end
-
-    subgraph TargetDB["Target MySQL Instance"]
-        Apply["MySQLCdcApplyEngine<br/>(PK-Hash Bucketed Upsert + Online DDL)"]
-        Ledger["pekko_sync_cdc_group_ledger (T)<br/>(Atomic Group Ledger · Sliding Purge)"]
-    end
-
-    Binlog -->|"Single Dump Connection"| CapActive
-    CapActive -->|"1. Durable Z1: Frame Append"| LogTbl
-    CapActive ==>|"2. CompressedPushBatch (Artery Fast Path)"| TActor
-    LogTbl -.->|"3. Gap-Healing Fallback Pull"| TActor
-    API --> TaskTbl
-    TActor -->|"Emit B / F Fences"| CtrlTbl
-    TActor -->|"Fan Out PK Chunks"| ChunkW
-    SrcSnap -->|"Paged Range Scan"| ChunkW
-    ChunkW -->|"Direct Parallel Upsert"| Apply
-    TActor -->|"Ordered Batch + DDL Evolution"| Apply
-    Apply --- Ledger
-    TActor -->|"Tail-Aware Coalesced Flush"| JrnTbl
-```
-
-The codebase enforces this boundary at compile time across three SBT modules:
-- **`pekko-cdc-capture`** ([`CdcCaptureRuntimeMain.scala`](../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/CdcCaptureRuntimeMain.scala)): exclusively owns `io.debezium` dependencies, implements [`SourceCaptureEngine`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/spi/SourceCaptureEngine.scala), appends frames to `L`, and pushes binary hints to Workers. It never touches target tables or snapshot scans.
-- **`pekko-cdc-worker`** ([`CdcRuntimeMain.scala`](../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/CdcRuntimeMain.scala)): ships **zero Debezium JARs**, exposes `/api/v1/cdc-*`, shards `TableActor` entities across Worker pods, and registers `SnapshotChunkWorker` actors via Pekko `Receptionist` for elastic cluster-wide snapshot execution.
-- **`pekko-cdc-common`**: houses `cdc.spi`, domain models, epoch-fenced JDBC, and the shared-log `L` store/client contracts.
+The codebase enforces strict classpath isolation at compile time across three SBT modules:
+- **`pekko-cdc-capture`** ([`CaptureMain.scala`](../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/CaptureMain.scala), `role=capture`): exclusively owns `io.debezium` and `pekko-http` dependencies. It implements [`SourceCaptureEngine`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/spi/SourceCaptureEngine.scala), appends frames to `L`, pushes binary hints to Workers, and serves the global REST API, Prometheus `/metrics`, and two-layer Actor Runtime Console (`:8080/ui`). It never touches target DML or snapshot scans.
+- **`pekko-cdc-worker`** ([`WorkerMain.scala`](../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/WorkerMain.scala), `role=worker`): ships **zero `io.debezium` JARs and zero `pekko-http` JARs**, runs the `ShardedTaskActivator` ClusterSingleton on the oldest Worker node, shards `TableActor` entities across 100 hash buckets, and registers `SnapshotChunkWorker` actors via Pekko `Receptionist` for elastic cluster-wide snapshot execution.
+- **`pekko-cdc-common`**: houses `cdc.spi`, domain models (`CdcFastJson`), epoch-fenced JDBC, Artery wire protocols (`TablePushProtocol`), and the range-partitioned shared-log `L` store/client contracts.
 
 ### 2.2 Three Orthogonal Runtime Paths
 
@@ -179,3 +141,12 @@ Across all 450+ lines of [`TableActor.scala`](../../worker/src/main/scala/cn/xuy
 
 ### 4.2 Avoiding Dual-Writer `persistenceId` Leaks Across Cutover
 Both `BootstrapRunner` (snapshot/replay phase) and `TableCdcGraph` (resident streaming phase) persist state into `BootstrapJournal` (`persistenceId = "bootstrap-v1-" + captureId + "-" + taskId`). [`CdcBootstrapKernel.scala`](../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/kernel/CdcBootstrapKernel.scala) enforces strict single-writer handoff: `runBootstrapUntilStreaming` stops its temporary `BootstrapJournal` actor in `finally` before returning, and `TableCdcGraph` guards its `onClosed` hook with an `AtomicBoolean` so the streaming `BootstrapJournal` stops and decrements `activeLocalEntities` exactly once on termination or passivation.
+
+### 4.3 Cross-Role Artery Control & Non-Waking Typed Actor Introspection (`InspectActor`)
+Because `pekko-cdc-worker` runs headless without HTTP, `pekko-cdc-capture` binds a Cluster Sharding proxy (`role = worker`) for [`TablePushProtocol.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/cluster/TablePushProtocol.scala) to dispatch `WakeStart`, `RemotePause`, `RemoteResume`, and `RemoteStop` directly over Artery TCP (`:2551`), backed by periodic reconciliation from the `ShardedTaskActivator` ClusterSingleton.
+
+For live runtime observability (`GET /api/v1/cdc-tasks/{id}/actor-detail`), naively calling `entityRef.ask(InspectActor)` on a passivated cold table would cause Cluster Sharding to re-materialize the cold actor into JVM heap! [`CdcCaptureControlService.scala`](../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/api/CdcCaptureControlService.scala) avoids this anti-pattern via **two-phase non-waking introspection**:
+1. It first inspects `ShardRegion.GetClusterShardingStats` to verify whether `taskId` is currently materialized in an active shard; if passivated, it returns `Passivated (0 JVM Heap)` immediately with zero Artery wakeups.
+2. Only when materialized in heap does it ask `InspectActor` over Artery TCP, extracting the live incarnation `#<uid>` from `ActorPath.toSerializationFormat` (100% public Pekko API), FSM state, dispatcher, 30-minute passivation countdown, Artery batch counters, and supervision hierarchy:
+
+![Pekko CDC Live Typed Actor & Mailbox Introspection](../assets/ui-actor-introspection.png)

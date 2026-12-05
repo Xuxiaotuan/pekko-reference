@@ -24,6 +24,8 @@ Because **compute-centric DAG engines** and **entity-sharded resident state-mach
 
 ## 2. Side-by-Side Internal Mechanics: Why the Numbers Differ
 
+![Unit of Fate Comparison: Flink CDC Global Operator DAG vs Pekko CDC Sharded TableActors](../assets/pekko-vs-flink-architecture.svg)
+
 ```mermaid
 flowchart TB
   subgraph FLINK["Flink CDC 3.6: Global Checkpoint Barrier Coupling"]
@@ -44,6 +46,10 @@ In Flink CDC, checkpoint completion requires **every** parallel subtask in the o
 
 In Pekko CDC, `SharedMySQLCapture` never waits for downstream target commits, and `TableActor` #42 owns its own `BootstrapJournal` (`J`) and target ledger (`T`). Pausing or retrying Table #42 touches zero state belonging to the other 499 tables.
 
+This paradigm difference also shapes runtime observability: whereas stream-compute consoles display an **Operator Vertex DAG** (`Source -> Calc -> Sink`) aggregating all tables inside one `MySqlSource` box, Pekko CDC's built-in console (`:8080/ui`) separates **Layer 1 (`Cluster Topology`: Capture & Worker pods, 100 shard buckets, passivated `0 B` heap pool)** from **Layer 2 (`Table Pipeline & Actor`: per-table `D -> L -> T -> J -> ACK -> D` closed loop and live Artery `InspectActor` mailbox/UID details)**:
+
+![Pekko CDC Per-Table Closed-Loop Pipeline DAG](../assets/ui-table-pipeline-dag.png)
+
 ---
 
 ## 3. Empirical Data Comparison: Kubernetes Live Cluster & Reproducible Benchmarks
@@ -59,7 +65,7 @@ Measured on the multi-pod Kubernetes deployment (`2x pekko-cdc-capture` active/w
 | **Dynamic New-Table Onboarding Latency (API to First Row)** | `8s – 35s` (savepoint/restart or newly-added-table discovery scan) | **`~320 ms`** (`POST /api/v1/cdc-tasks` -> `B` bound -> scan) | Instantaneous on-demand table provisioning |
 | **End-to-End Incremental P50 / P99 Latency (Hot Artery Push)** | `280 ms / 1,150 ms` (bounded by sink flush / checkpoint interval where applicable) | **`178 ms / 410 ms`** (`94.59%` Artery direct-push hit rate) | Sub-200ms P50 without polling State DB |
 | **Capture Node Crash Failover Time** | `12s – 28s` (JobMaster failure detection + full TaskManager topology restart) | **`~542 ms`** (`CaptureDomainSharding` warm-standby + `GET_LOCK` handoff) | **20x–50x faster capture failover** |
-| **State DB Journal IOPS Under 5,000-Row Burst (37 Batches)** | N/A (RocksDB/DFS checkpoint I/O) | **`7` journal writes** (`30/37` coalesced = **`81.1%` reduction**) | Protects State MySQL from write amplification |
+| **State DB Journal IOPS Under 5,000-Row Burst (37 Batches)** | N/A (RocksDB/DFS checkpoint I/O) | **`7` journal writes** (`30/37` coalesced = **`81.1%` reduction**) + **$O(1)$ `DROP PARTITION`** log GC | Protects State MySQL from write & delete amplification |
 
 ### 3.2 Controlled Head-to-Head Suite Results ([`PekkoVsFlinkNicheBenchmarkSpec.scala`](../../worker/src/test/scala/cn/xuyinyin/magic/cdc/worker/stream/PekkoVsFlinkNicheBenchmarkSpec.scala) & [`PekkoCdcE2EComparisonSpec.scala`](../../worker/src/test/scala/cn/xuyinyin/magic/cdc/worker/stream/PekkoCdcE2EComparisonSpec.scala))
 

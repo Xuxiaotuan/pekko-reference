@@ -69,55 +69,17 @@ JVM 上的高并发框架（无论是 Pekko Actor 还是 Netty EventLoop）都�
 
 ### 2.1 物理部署拓扑与两类角色节点
 
-生产运行时由一套共享同一 Pekko Cluster（Artery TCP）但按节点角色隔离的两类无状态容器组成，外接源库、状态库与目标库三类 MySQL 实例：
+生产运行时由一套共享同一 Pekko Cluster（Artery TCP `:2551`）但按节点角色与运行期 Classpath 严格隔离的两类无状态容器组成，外接源库、状态库与目标库（支持 MySQL / PostgreSQL）：
 
-```mermaid
-flowchart LR
-    subgraph SourceDB["源端 MySQL 实例"]
-        Binlog["物理 Binlog 流 (FULL 镜像)"]
-        CtrlTbl["pekko_capture_control<br/>(B / STOP / WAKE / F 围栏表)"]
-        SrcSnap["业务源表聚簇索引<br/>(短事务 CONSISTENT SNAPSHOT)"]
-    end
+![Pekko CDC 分布式 Actor 分片架构与 D/L/J/T 四状态域](../../assets/arch-overview.svg)
 
-    subgraph CaptureCluster["pekko-cdc-capture 集群 (role=capture, 双副本热备)"]
-        CapActive["CaptureDomainActor (Active)<br/>SharedMySQLCapture + Pending 屏障"]
-        CapStandby["CaptureDomainActor (Standby)<br/>热备待命 · 542ms 漂移接管"]
-    end
+在真实 Kubernetes 集群（`2 Capture + 2 Worker`）上，内置运行时控制台（`:8080/ui`）直接将这套两类角色 Pod、分片路由与冷表钝化池渲染为如下实时物理拓扑：
 
-    subgraph StateDB["状态库 MySQL (stateUuid != sourceUuid)"]
-        TaskTbl["pekko_cdc_tasks_v1<br/>(N=十万级冷热目录)"]
-        LogTbl["pekko_capture_log (L)<br/>(Z1: 压缩帧 + ACK 锚点链 D)"]
-        JrnTbl["event_journal (J)<br/>(表级事件溯源进度)"]
-    end
+![Pekko CDC 集群物理 Pod 与 Actor 分片驻留实时控制台](../../assets/ui-cluster-topology.png)
 
-    subgraph WorkerCluster["pekko-cdc-worker 集群 (role=worker, HPA 弹性伸缩)"]
-        API["REST 控制面 & /metrics<br/>(CdcTaskRoutes)"]
-        TActor["分片 TableActor + TableCdcGraph<br/>(每表独立状态机 · 空闲 Passivate)"]
-        ChunkW["SnapshotChunkWorker #1..K<br/>(Receptionist 跨节点协同池)"]
-    end
-
-    subgraph TargetDB["目标端 MySQL 实例"]
-        Apply["MySQLCdcApplyEngine<br/>(PK-Hash 分桶批写 + Online DDL)"]
-        Ledger["pekko_sync_cdc_group_ledger (T)<br/>(同事务幂等账本 · 60m 滑动裁剪)"]
-    end
-
-    Binlog -->|"唯一 1 条 Dump 连接"| CapActive
-    CapActive -->|"1. 持久落盘 Z1: 压缩帧"| LogTbl
-    CapActive ==>|"2. CompressedPushBatch (Artery 旁路直推)"| TActor
-    LogTbl -.->|"3. 落伍/恢复时按序回退拉取"| TActor
-    API --> TaskTbl
-    TActor -->|"打入 B / F 围栏"| CtrlTbl
-    TActor -->|"扇出主键切片"| ChunkW
-    SrcSnap -->|"分页流式扫描"| ChunkW
-    ChunkW -->|"并行直写基线"| Apply
-    TActor -->|"增量提交 + DDL 演进"| Apply
-    Apply --- Ledger
-    TActor -->|"尾感知合并刷盘"| JrnTbl
-```
-
-两类服务进程的职责切分非常干净：
-- **`pekko-cdc-capture`（捕获集群，入口 [`CdcCaptureRuntimeMain.scala`](../../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/CdcCaptureRuntimeMain.scala)）**：专职负责从源库抽取物理 Binlog、跨回调拼装完整事件组、向状态库写入 `Z1:` 压缩日志帧并向活跃 Worker 节点做二进制旁路推送。它**绝不触碰任何目标表写入，也不参与全量快照扫描**。
-- **`pekko-cdc-worker`（执行与控制集群，入口 [`CdcRuntimeMain.scala`](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/CdcRuntimeMain.scala)）**：对外暴露任务启停/恢复 HTTP API（`CdcTaskRoutes`）与 Prometheus 监控指标（`CdcMetricsRegistry`）；对内通过 `TableCdcSharding` 将活跃表均衡分片为独立的 `TableActor`，并通过 Pekko `Receptionist` 在每个节点注册 `SnapshotChunkWorker` 组成跨 Pod 快照算力池，支持按负载 HPA 动态扩缩容。
+两类服务进程的职责与依赖切分极其纯粹：
+- **`pekko-cdc-capture`（捕获与全局控制面集群，入口 [`CaptureMain.scala`](../../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/CaptureMain.scala)，`role=capture`）**：全仓**唯一**携带 `io.debezium` 与 `pekko-http` 依赖的角色。对源库通过 `CaptureDomainSharding` 主备租约抢占单条物理 Binlog 连接、经 `Pending` 前缀屏障拼装事件组写入状态库 `pekko_capture_log`（`L`）并经 Artery TCP 向活跃 Worker 旁路直推；对运维与外部系统承载全局汇总的 REST API（`CdcTaskRoutes`）、双层 Actor 控制台（`/ui`）与集群聚合 Prometheus `/metrics`（`CdcCaptureControlService`）。它**绝不触碰任何目标表 DML，也不参与全量快照扫描**。
+- **`pekko-cdc-worker`（纯计算分片执行集群，入口 [`WorkerMain.scala`](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/WorkerMain.scala)，`role=worker`）**：彻底剥离 HTTP 与 Debezium（**运行期零 `io.debezium`、零 `pekko-http` JAR**）。集群最老 Worker 节点自动运行 `ClusterSingleton` 单例 `ShardedTaskActivator` 周期巡检活跃任务目录，配合来自 Capture 控制面的 Artery `EntityRef` 指令按需唤醒 100 个哈希分片上的 `TableActor`，并通过 Pekko `Receptionist` 在每个 Worker Pod 注册 `SnapshotChunkWorker` 组成跨节点并行快照算力池，支持按 CPU / 吞吐负载无状态 HPA 弹性扩缩容。
 
 ### 2.2 三条核心运行通路
 
@@ -129,14 +91,14 @@ flowchart LR
 
 ### 2.3 四个持久状态域与三模块代码分层
 
-由于取消了全局同步 Checkpoint，系统把一致性证据拆入四个物理隔离的持久状态域，并按编译期依赖边界拆分为 `common`（公共模型与共享日志存储）、`capture`（独享 Debezium 依赖的捕获运行时）、`worker`（独享 HTTP 与流图/Sink 执行的调度运行时）三个模块承载：
+由于取消了全局同步 Checkpoint，系统把一致性证据拆入四个物理隔离的持久状态域，并按严格无交叉包（zero split packages）的编译期依赖边界拆分为 `common`（公共代数、共享日志 `L` 存储与 `cdc.spi` 扩展契约）、`capture`（独享 Debezium 与 Pekko HTTP 控制面的捕获运行时）、`worker`（零 HTTP / 零 Debezium 的纯分片执行引擎）三个模块承载：
 
 | 状态域符号 | 物理存储位置 | 写入主体 | 守护的核心事实 | 所属模块与源码包 |
 |---|---|---|---|---|
-| **`D`** | 状态库 Debezium Offset 表 + `pekko_capture_ack_checkpoints_v1` | `SharedMySQLCapture` | 源端物理 Binlog 已安全转存进 `L` 的连续前缀位点与检查点锚点 | `capture/` (`cdc.capture`) |
-| **`L`** | 状态库 `pekko_capture_log` + `pekko_capture_consumers_v1` | Capture 写帧 / Worker 推进水位 | 单调递增序号 `sequence` 组织的共享不可变事件流（`GROUP / BARRIER / ACK`） | `common/` (`cdc.capture`、`cdc.model`、`cdc.jdbc`) |
-| **`J`** | 状态库 Pekko Persistence `event_journal`（及控制投影 `pekko_cdc_tasks_v1`） | 单表 `BootstrapJournal` | 每张表当前所处阶段（`SCANNING / REPLAYING / STREAMING`）与已确认消费游标 `deltaAfter` | `common/` + `worker/` (`cdc.bootstrap`、`cdc.platform`) |
-| **`T`** | 目标库业务表 + `pekko_sync_cdc_group_ledger` + `pekko_bootstrap_targets` | `MySQLCdcApplyEngine` | 目标端业务行数据、同事务写入的事件组幂等收据与当前生效 `schema_id` | `worker/` (`cdc.sink`、`cdc.stream`) |
+| **`D`** | 状态库 Debezium Offset 表 + `pekko_capture_ack_checkpoints_v1` | `SharedMySQLCapture` | 源端物理 Binlog 已安全转存进 `L` 的连续前缀位点与检查点锚点 | `capture/` (`cdc.capture.*`) + `common/` (`cdc.sharedlog.ack`) |
+| **`L`** | 状态库 `pekko_capture_log`（`RANGE (seq)` 分区）+ `pekko_capture_log_pinned` + `pekko_capture_consumers_v1` | Capture 写帧 / Worker 推进水位 | 单调递增序号 `seq` 组织的共享不可变事件流（`GROUP / BARRIER / ACK`）与 $O(1)$ 分区淘汰下界 | `common/` (`cdc.sharedlog.*`、`cdc.model`、`cdc.jdbc`) |
+| **`J`** | 状态库 Pekko Persistence `event_journal`（及控制投影 `pekko_cdc_tasks_v1`） | 单表 `BootstrapJournal` | 每张表当前所处阶段（`SCANNING / REPLAYING / STREAMING`）与已确认消费游标 `deltaAfter` | `common/` (`cdc.journal`、`cdc.control`) + `worker/` (`cdc.worker.*`) |
+| **`T`** | 目标库业务表 + `pekko_sync_cdc_group_ledger` + `pekko_bootstrap_targets` | `SinkApplyEngine`（MySQL / PostgreSQL） | 目标端业务行数据、同事务写入的事件组 SHA-256 幂等收据与当前生效 `schema_id` | `common/` (`cdc.spi`) + `worker/` (`cdc.worker.sink.*`) |
 
 看清这张全景图之后，接下来第 3 节和第 4 节就分别拆开 `pekko-cdc-capture` 与 `pekko-cdc-worker` 两个进程内部最核心的并发控制机制。
 
@@ -277,6 +239,20 @@ private val graphBlockingEc: ExecutionContext =
 修复后的交接边界在 [`CdcBootstrapKernel.scala:60-72, 118-206`](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/kernel/CdcBootstrapKernel.scala) 与 [`TableCdcGraph.scala:84-126`](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/stream/TableCdcGraph.scala) 中写得很死：
 1. `runBootstrapUntilStreaming` 在 `try ... finally` 块末尾立即向临时日志 Actor 发送 `session.journal ! BootstrapJournal.Stop`，确保函数返回前旧实例已退出；
 2. `TableCdcGraph` 接收幂等关闭钩子 `onClosed`（通过 `AtomicBoolean` 保证无论流正常结束、`materializeRecovered` 恢复失败还是异常中止都恰好触发一次），在流终止瞬间销毁常驻 `BootstrapJournal` 并扣减 Worker 活跃实体计数 `activeLocalEntities`。
+
+### 4.4 跨角色 Artery 控制协议与非唤醒式 Typed Actor 内省（`InspectActor`）
+
+既然 `pekko-cdc-worker` 彻底剔除了 `pekko-http`，把全局 REST API 与 `/ui` 控制台统一收口在 `pekko-cdc-capture` 上，那么当用户在控制台点击某张表的 `Pause` / `Resume` / `Resync`，或者点开 `Pekko Actor & Mailbox` 页签查看远端 Worker 堆内的实时 Actor 细节时，跨节点通信是怎么闭环的？
+
+答案就在 [`TablePushProtocol.scala`](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/cluster/TablePushProtocol.scala) 与 [`CdcCaptureControlService.scala`](../../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/api/CdcCaptureControlService.scala) 中：
+
+1. **只启动 Sharding Proxy、不承载实体**：`pekko-cdc-capture` 节点在加入集群时以 Proxy 模式绑定 `EntityTypeKey[TablePushProtocol.Command]("pekko-cdc-table")`（因为 `role=worker` 限制了实体只会实例化在 Worker Pod 上）。控制面拿到 `sharding.entityRefFor(TableEntityKey, taskId)` 后，即可通过 Artery TCP 直接向目标表所在的 Worker 分片投递 `WakeStart`、`RemotePause`、`RemoteResume` 或 `RemoteStop`；同时最老 Worker 节点上的 `ClusterSingleton`（`ShardedTaskActivator`）每 30 秒做一次目录对账兜底，防止网络闪断漏掉瞬时唤醒消息。
+2. **非唤醒式实时内省（Zero-Wake Introspection）**：这是分片 Actor 系统做监控面板时最容易踩中的一个反模式——**如果你直接调用 `sharding.entityRefFor(key, coldTaskId).ask(InspectActor)` 去查询一张已经 `Passivate` 钝化的冷表，Cluster Sharding 会以为有业务消息到达，当场把这张冷表重新实例化拉回 JVM 堆内存！**  
+   一旦前端页面轮询查看几十张冷表，“零堆驻留”的设计就会被监控探针自己亲手破坏。为此，`CdcCaptureControlService.inspectTableActor` 执行严格的两步法：
+   - **先查分片路由表**：向 `ShardRegion` 查询 `GetClusterShardingStats`，在内存快照里核对该 `taskId` 当前是否真正驻留在某个 `Shard` 的活跃实体集合中。若不在其中，立即直接组装 `materialized = false, behaviorState = "Passivated (0 JVM Heap)"` 返回前端，**绝不向 `EntityRef` 发送任何消息**；
+   - **仅对热实体发 `InspectActor`**：确认该表当前处于堆内热态后，才经 Artery TCP 发送 `InspectActor(replyTo)`，由远端 `TableActor` 实时采集其序列化全路径（从 `ActorPath.toSerializationFormat` 提取真实实例 `#UID`，零反射、零 `private[pekko]` 内部 API 依赖）、当前行为状态（`Idle / Bootstrapping / StreamingActive / BackoffWaiting`）、Dispatcher、剩余钝化倒计时（`30m - idleMs`）、Artery 直推字节与批次计数，以及底层子 Actor 监管树（`BootstrapJournal` + `TableCdcGraph KillSwitch`）：
+
+![Pekko CDC 跨节点实时 Typed Actor 内省与监管树视图](../../assets/ui-actor-introspection.png)
 
 ---
 

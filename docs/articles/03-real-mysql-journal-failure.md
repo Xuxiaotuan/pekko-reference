@@ -1,6 +1,8 @@
-# Part 03: Four-Domain Crash Recovery, `CommitUnknown` Resolution & Three-Tier Log Purge
+# Part 03: Four-Domain Crash Recovery, `CommitUnknown` Resolution & $O(1)$ Partition Purge
 
 **Series Navigation:** [Part 02](02-source-and-recovery-contract.md) · [Index](README.md) · **Next:** [Part 04: Lockless Snapshot-to-Stream Cutover & Online DDL](04-batch-to-stream-low-high.md) · **[中文版](../zh/articles/03-real-mysql-journal-failure.md)**
+
+![Four-Domain Crash Recovery & O(1) Rolling Partition Reclamation](../assets/crash-recovery-and-partition-gc.svg)
 
 ---
 
@@ -41,13 +43,21 @@ In real JDBC drivers, a broken TCP socket during `connection.commit()` throws `S
 ### 2.2 Cross-Verifying `J` Before Advancing GC Watermarks in `L`
 Suppose a buggy or stale Worker attempts to acknowledge batch $k$ in `pekko_capture_consumers_v1` (`L`), which would authorize background GC to delete `GROUP` frames `<= seq(k)`—before `event_journal` (`J`) actually persisted `sequenceNr = r`! If the Worker then crashed, `J` would ask to replay deleted frames from `L`.
 
-[`CaptureConsumerStore.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/ack/CaptureConsumerStore.scala) closes this hole via [`BootstrapJournalProgressVerifier.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/journal/BootstrapJournalProgressVerifier.scala), querying `event_journal ... FOR SHARE` to verify that the durable Pekko Persistence journal row at `sequence_nr = r` genuinely exists and carries the matching cursor before allowing `observed_floor` to advance.
+[`CaptureConsumerStore.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/ack/CaptureConsumerStore.scala) closes this hole via [`BootstrapJournalProgressVerifier.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/journal/BootstrapJournalProgressVerifier.scala), querying `SELECT ... FROM event_journal WHERE persistence_id=? AND sequence_number>=? ORDER BY sequence_number LIMIT 2 FOR SHARE` inside the **same `REPEATABLE READ` State DB transaction** to verify both that `sequence_nr = r` exists undeleted and that `!r.next()` holds (fencing out any stale Worker superseded by `sequence_nr = r + 1`).
+
+### 2.3 Real Kubernetes Lifecycle Edge Cases: `Resync` Generation Races & Journal Schema Evolution
+Long-lived production operation surfaced two additional state-machine invariants:
+1. **`Resync` Outgoing `STOP` (`g1`) vs. Incoming Generation (`g2`) Ordering**: Triggering `POST /api/v1/cdc-tasks/{id}/resync` marks outgoing generation `g1` as `desired_state = CANCELED` (requiring an upstream `STOP` fence `K`) while inserting replacement generation `g2` (`RUNNING`). [`CdcCaptureRuntime.scala`](../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/runtime/CdcCaptureRuntime.scala) reconciles `CANCELED` unsubscriptions strictly **before** `RUNNING` admissions and keeps `g2` queued while `g1`'s `STOP` marker is still in flight through Debezium; meanwhile, [`CdcTaskStore.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/control/CdcTaskStore.scala) guards all phase/retry updates with `AND desired_state <> 'CANCELED'` so late exceptions from `g1` can never resurrect a canceled task back into `PAUSED`.
+2. **Zero-Downtime `EventSourcedBehavior` Package Migration**: Refactoring packages across modules (`cdc.bootstrap.BootstrapJournal` -> `cdc.journal.BootstrapJournal`) breaks replay if historical `event_journal` rows retain legacy manifests. [`LegacyBootstrapJournalMigration.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/journal/LegacyBootstrapJournalMigration.scala) (`JacksonMigration` wired in `reference.conf`) plus startup manifest normalization ensures seamless rolling upgrades across existing journals.
 
 ---
 
-## 3. Folding the `ACK` Hash Chain & Three-Tier Online Purge
+## 3. $O(1)$ Rolling Partition Reclamation & Multi-Tier Online Purge
 
-A resident CDC cluster running for months appends tens of millions of frames across State DB and Target DB. Without bounded, online garbage collection, disks inevitably fill up. Pekko CDC runs a coordinated **three-tier online purge**:
+A resident CDC cluster running for months appends tens of millions of frames across State DB and Target DB. Deleting millions of InnoDB rows solely via `DELETE` doubles write IOPS and fragments B+Tree extents. Pekko CDC combines **Tier-0 `RANGE (seq)` $O(1)$ `DROP PARTITION` reclamation** with three fine-grained watermarks:
+
+### 3.0 Tier 0: Rolling `RANGE (seq)` Partitioning & `pekko_capture_log_pinned` Control Rescue
+Because `pekko_capture_log.seq` is strictly monotonic, [`CaptureLogPartitionManager.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/store/CaptureLogPartitionManager.scala) partitions `pekko_capture_log` by `RANGE (seq)` (`100,000` sequences per partition plus an always-empty tail sentinel `p_max` pre-split via zero-copy `REORGANIZE PARTITION p_max`). Because sealed partitions may still hold long-lived `PROFILE`, `SCHEMA`, or `BARRIER` frames alongside consumed `GROUP` frames, the manager first rescues non-`GROUP` control frames into `pekko_capture_log_pinned` (`INSERT IGNORE`, transparently queried via `UNION` by `CapturedLogReader`) before executing metadata-only **`ALTER TABLE pekko_capture_log DROP PARTITION p_bound`** for any partition strictly below `globalSafeCeiling`—returning `.ibd` disk space to the OS in $O(1)$ milliseconds with zero Undo/Redo amplification.
 
 ### 3.1 Tier 1: Per-Subscription `GROUP` Frame Reclamation
 If `pekko_capture_log` used a single global minimum watermark across all tables, one paused table would block GC for 999 healthy tables. Instead, [`CaptureAckChainStore.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/ack/CaptureAckChainStore.scala) (`reclaimConsumedGroups`) deletes `GROUP` frames **independently per `subscription_id`** up to `MIN(c.observed_floor) - 1`, and immediately purges orphaned `GROUP` frames of `CANCELED` or `CAPTURE_STOPPED` (quota-evicted) subscriptions in bounded 500-row chunks.

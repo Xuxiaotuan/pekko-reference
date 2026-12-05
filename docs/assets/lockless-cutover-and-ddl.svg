@@ -1,0 +1,122 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 490" width="1160" height="490">
+  
+  <style>
+    text { font-family: 'Helvetica Neue', Helvetica, Arial, -apple-system, sans-serif; }
+    .mono { font-family: 'JetBrains Mono', Menlo, Consolas, monospace; }
+  </style>
+  <defs>
+    <marker id="arr-blue" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#2563eb"/>
+    </marker>
+    <marker id="arr-green" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#16a34a"/>
+    </marker>
+    <marker id="arr-purple" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#9333ea"/>
+    </marker>
+    <marker id="arr-amber" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#d97706"/>
+    </marker>
+    <marker id="arr-red" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#dc2626"/>
+    </marker>
+    <marker id="arr-slate" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#64748b"/>
+    </marker>
+  </defs>
+
+  <rect width="1160" height="490" fill="#ffffff"/>
+  <text x="28" y="34" fill="#111827" font-size="17" font-weight="700">Lockless Parallel Snapshot Cutover (B -&gt; Chunks -&gt; F) &amp; Multi-Version Schema Evolution</text>
+  <text x="28" y="54" fill="#6b7280" font-size="12">Zero FTWRL, sub-second InnoDB ReadViews, 35,585 rows/s parallel scan, and zero-downtime online DDL</text>
+
+  <!-- Part A: Lockless Snapshot Timeline -->
+  <rect x="24" y="74" width="1112" height="182" rx="10" fill="#f0fdf4" stroke="#86efac" stroke-width="1.4"/>
+  <text x="40" y="96" fill="#15803d" font-size="11.5" font-weight="700" class="mono">PART A — LOCKLESS (B, F] RIGHT-OVERWRITE SNAPSHOT CONVERGENCE (fast-snapshot = true)</text>
+
+  
+    <g>
+      <rect x="40" y="114" width="196" height="116" rx="8" fill="#ffffff" stroke="#d8b4fe" stroke-width="1.5" />
+      <rect x="40" y="114" width="5" height="116" rx="2.5" fill="#9333ea"/>
+      <text x="54" y="136" fill="#9333ea" font-size="10" font-weight="700" class="mono">1. Seal Lower Fence B</text>
+      <text x="54" y="157" fill="#111827" font-size="12.5" font-weight="700">pekko_capture_control</text>
+      <text x="54" y="177" fill="#6b7280" font-size="10" class="mono">Closed before any SELECT</text>
+    </g>
+  
+    <g>
+      <rect x="272" y="114" width="248" height="116" rx="8" fill="#ffffff" stroke="#93c5fd" stroke-width="1.5" />
+      <rect x="272" y="114" width="5" height="116" rx="2.5" fill="#2563eb"/>
+      <text x="286" y="136" fill="#2563eb" font-size="10" font-weight="700" class="mono">2. Parallel PK Chunks</text>
+      <text x="286" y="157" fill="#111827" font-size="12.5" font-weight="700">SnapshotChunkWorker Pool</text>
+      <text x="286" y="177" fill="#6b7280" font-size="10" class="mono">(k1,k2)&gt;(?,?) + rollback()</text>
+    </g>
+  
+    <g>
+      <rect x="556" y="114" width="196" height="116" rx="8" fill="#ffffff" stroke="#d8b4fe" stroke-width="1.5" />
+      <rect x="556" y="114" width="5" height="116" rx="2.5" fill="#9333ea"/>
+      <text x="570" y="136" fill="#9333ea" font-size="10" font-weight="700" class="mono">3. Seal Upper Fence F</text>
+      <text x="570" y="157" fill="#111827" font-size="12.5" font-weight="700">All Chunks Persisted</text>
+      <text x="570" y="177" fill="#6b7280" font-size="10" class="mono">Seals catch-up ceiling</text>
+    </g>
+  
+    <g>
+      <rect x="788" y="114" width="178" height="116" rx="8" fill="#ffffff" stroke="#bae6fd" stroke-width="1.5" />
+      <rect x="788" y="114" width="5" height="116" rx="2.5" fill="#0284c7"/>
+      <text x="802" y="136" fill="#0284c7" font-size="10" font-weight="700" class="mono">4. Replay L(B, F]</text>
+      <text x="802" y="157" fill="#111827" font-size="12.5" font-weight="700">FULL Row Overwrite</text>
+      <text x="802" y="177" fill="#6b7280" font-size="10" class="mono">Heals t1..tm skew</text>
+    </g>
+  
+    <g>
+      <rect x="1000" y="114" width="120" height="116" rx="8" fill="#ffffff" stroke="#86efac" stroke-width="1.5" />
+      <rect x="1000" y="114" width="5" height="116" rx="2.5" fill="#16a34a"/>
+      <text x="1014" y="136" fill="#16a34a" font-size="10" font-weight="700" class="mono">5. Cutover</text>
+      <text x="1014" y="157" fill="#111827" font-size="12.5" font-weight="700">STREAMING</text>
+      <text x="1014" y="177" fill="#6b7280" font-size="10" class="mono">Artery Push</text>
+    </g>
+
+  <path d="M 236 172 L 266 172" fill="none" stroke="#9333ea" stroke-width="2.2" marker-end="url(#arr-purple)"/>
+  <path d="M 520 172 L 550 172" fill="none" stroke="#2563eb" stroke-width="2.2" marker-end="url(#arr-blue)"/>
+  <path d="M 752 172 L 782 172" fill="none" stroke="#9333ea" stroke-width="2.2" marker-end="url(#arr-purple)"/>
+  <path d="M 966 172 L 994 172" fill="none" stroke="#16a34a" stroke-width="2.4" marker-end="url(#arr-green)"/>
+
+  <!-- Part B: Multi-Version Schema Batch Split -->
+  <rect x="24" y="276" width="1112" height="186" rx="10" fill="#fff7ed" stroke="#fdba74" stroke-width="1.4"/>
+  <text x="40" y="300" fill="#c2410c" font-size="11.5" font-weight="700" class="mono">PART B — IN-STREAM MULTI-VERSION SCHEMA BATCH SPLITTING &amp; FAIL-CLOSED ONLINE DDL</text>
+
+  
+    <g>
+      <rect x="40" y="320" width="240" height="116" rx="8" fill="#ffffff" stroke="#93c5fd" stroke-width="1.5" />
+      <rect x="40" y="320" width="5" height="116" rx="2.5" fill="#2563eb"/>
+      <text x="54" y="342" fill="#2563eb" font-size="10" font-weight="700" class="mono">SharedLog Frames (1..50)</text>
+      <text x="54" y="363" fill="#111827" font-size="12.5" font-weight="700">schemaId = v1 (4 cols)</text>
+      <text x="54" y="383" fill="#6b7280" font-size="10" class="mono">takeWhile(== v1) -&gt; Batch #1</text>
+    </g>
+  
+    <g>
+      <rect x="318" y="320" width="264" height="116" rx="8" fill="#ffffff" stroke="#fdba74" stroke-width="1.5" />
+      <rect x="318" y="320" width="5" height="116" rx="2.5" fill="#ea580c"/>
+      <text x="332" y="342" fill="#ea580c" font-size="10" font-weight="700" class="mono">Seam: OnlineDdlEvolver</text>
+      <text x="332" y="363" fill="#111827" font-size="12.5" font-weight="700">Diff v1 -&gt; v2 Before Batch #2</text>
+      <text x="332" y="383" fill="#6b7280" font-size="10" class="mono">ADD/WIDEN -&gt; ALTER · DROP -&gt; PAUSE</text>
+    </g>
+  
+    <g>
+      <rect x="620" y="320" width="240" height="116" rx="8" fill="#ffffff" stroke="#86efac" stroke-width="1.5" />
+      <rect x="620" y="320" width="5" height="116" rx="2.5" fill="#16a34a"/>
+      <text x="634" y="342" fill="#16a34a" font-size="10" font-weight="700" class="mono">SharedLog Frames (51..128)</text>
+      <text x="634" y="363" fill="#111827" font-size="12.5" font-weight="700">schemaId = v2 (5 cols)</text>
+      <text x="634" y="383" fill="#6b7280" font-size="10" class="mono">Pure v2 Batch #2 -&gt; Upsert</text>
+    </g>
+  
+    <g>
+      <rect x="898" y="320" width="222" height="116" rx="8" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5" />
+      <rect x="898" y="320" width="5" height="116" rx="2.5" fill="#475569"/>
+      <text x="912" y="342" fill="#475569" font-size="10" font-weight="700" class="mono">Blast Radius = 0%</text>
+      <text x="912" y="363" fill="#111827" font-size="12.5" font-weight="700">Per-Table Isolation</text>
+      <text x="912" y="383" fill="#6b7280" font-size="10" class="mono">Poison DDL pauses only 1 table</text>
+    </g>
+
+  <path d="M 280 378 L 312 378" fill="none" stroke="#2563eb" stroke-width="2.2" marker-end="url(#arr-blue)"/>
+  <path d="M 582 378 L 614 378" fill="none" stroke="#ea580c" stroke-width="2.2" marker-end="url(#arr-amber)"/>
+  <path d="M 860 378 L 892 378" fill="none" stroke="#16a34a" stroke-width="2.2" marker-end="url(#arr-green)"/>
+</svg>

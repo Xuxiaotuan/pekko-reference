@@ -14,6 +14,8 @@
 3. **目标端幂等靠同事务写 `pekko_sync_cdc_group_ledger`，不靠行值比对**。业务 DML 与事件组摘要在同一个 InnoDB 本地事务里提交，严格区分“首次生效（`Committed`）”“崩溃重放（`AlreadyCommitted`）”与“载荷篡改冲突（`ProtocolConflict`）”。
 4. **状态库进度 `J` 降级为重启回扫游标，允许有界合并刷盘**。正因为目标库 `T` 自身具备精确判重能力，流管线不必每提交一批 `T` 都同步写一次状态库 `event_journal`，在满载流量下合并刷盘即可省去 80% 以上的状态库随机写。
 
+![一行变更的内核生命周期：跨回调主键配对、双通道指针与目标账本](../../assets/dual-path-group-lifecycle.svg)
+
 ---
 
 ## 1 事件的数据组织：从 `SourceRecord` 到 `pekko_capture_log` 物理帧
@@ -68,7 +70,9 @@ def id(protocol: MySQLCdcGroupProtocol, e: MySQLCdcEnvelope): String = {
 2. 收到带 `__debezium.newkey` 的 `Delete` 时，将其存入槽位 `half = Some(m)`，**此时不把它加入就绪列表 `ready`，该记录所属的回调因 `covered` 未包含该组 ID 而停在 `pending` 队头无法确认**；
 3. 下一条记录到达（哪怕来自下一次 Debezium 回调）时，强制校验 `op == Create`、`d.newKey == m.key`、`m.oldKey == d.key` 以及两条记录的 `sourceOffset / valueSchema` 完全一致，配对组装成 `Vector("pk.d" -> d.envelope, "pk.c" -> m.envelope)` 后清空 `half`，前后两个回调的确认条件才一并满足。
 
-这里有一个很实在的 CPU 优化细节：`canonicalJson` 要求所有 JSON 对象键严格按字典序排列，以便跨 JVM 算出逐字节一致的哈希。早期写法每次调 `.canonicalJson` 都要把子串 `.parseJson` 反解析成 Spray-JSON AST 树再排序打印，且 `hash()` 用 `.map(b => f"${b & 0xFF}%02x").mkString`（每算一次 SHA-256 触发 32 次 `String.format`）。现代码将 `canonicalJson` 改为 `lazy val`，利用已知键名字典序（`"envelope" < "eventId" < "role"`，`"groupId" < "members" < "version"`）直接按序拼接，并用 JDK 17 无分配的 `HexFormat.of().formatHex` 替代格式化循环——单核做 8,000 次 SHA-256 的耗时从约 `50ms` 降到了 `1.5ms` 以内。
+这里经历了两轮扎实的 CPU 与 GC 热路径打磨：`canonicalJson` 要求所有 JSON 对象键严格按字典序排列，以便跨 JVM、跨语言算出逐字节一致的 SHA-256 摘要。第一轮优化先消除了 `.parseJson` 反复解析与 `String.format("%02x")` 分配；第二轮优化则在 [`CdcFastJson.scala`](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/model/CdcFastJson.scala) 中进一步引入了基于 Jackson Streaming `JsonGenerator` 的零 AST 直写编码器：
+- 在捕获端解析 Debezium `Struct` 时，直接按字典序字段流式写出规范化 UTF-8 JSON，配合 `ThreadLocal[MessageDigest]` 与 JDK 17 无分配 `HexFormat.of().formatHex` 一步算出 `groupId` 与帧摘要；
+- 彻底绕开了在高频大宽表写入下为每一行构造多层不可变 `Spray-JSON` `JsObject / JsValue` AST 树所带来的年轻代对象分配压力，单核做 8,000 次规范化编码 + SHA-256 的耗时压到了 `1.5ms` 以内。
 
 ### 1.3 磁盘格式：`pekko_capture_log` 表结构与 `Z1:` 透明压缩
 
@@ -173,6 +177,10 @@ if (first != null) {
 - **Artery 直推包**（由 `CapturePayloadCodec.packPushBatch` 二进制流式压缩，不带任何可靠性重传负担，`pushQueue` 满 8192 条即静默丢弃）只负责“大概率命中时省掉一次读库 SQL 和轮询等待”；在 K8s 实测 5,000 行突发写入下，快路命中率达 **`94.59%`**（37 批里 35 批走纯内存直推，仅刚启动和收尾 2 批查库）；
 - **持久表 `pekko_capture_log`** 负责兜底一切异常：不管是丢包、Pod 滚动升级、分片漂移还是新表刚追完快照切流，只要前驱指针接不上，`pushQueue.clear()` 一行代码切回 `readBatch`，连半点状态锁都不用加。
 
+在运行时控制台的 `Table Pipeline & Actor` 视图中，这条由 `Artery Push` 快路、`poll (B, F]` 查表慢路以及 `Commit T -> Persist J -> Consumer ACK (L) -> GC L & Release D` 组成的单表闭环回路一目了然：
+
+![单表四状态域双通道与水位闭环实时 DAG](../../assets/ui-table-pipeline-dag.png)
+
 ---
 
 ## 3 目标端落库：同事务账本、分桶并发与状态库写合并
@@ -273,6 +281,16 @@ if (!shouldFlush) {
 这段逻辑有两个保护阀门，缺一不可：
 1. **`isTailBatch`（尾批立即刷盘）**：上游突发写入时，每批都是满载 128 组，走合并分支省掉状态库写 I/O；一旦突发结束，最后一批不满载的尾批（`< batchSize / 4`）到达，`isTailBatch` 立即为 `true`，当场把进度和消费者水位刷到最新，不会留着尾巴阻碍捕获日志 `L` 的后台回收；
 2. **`rawDone` 收尾刷盘（`TableCdcGraph.scala:190-195`）**：当流因为取消、重平衡或钝化通过 `KillSwitch` 正常停止时，收尾回调检查 `pendingUnflushed.getAndSet(None)`，把最后暂存的一批补刷入库后再宣告流完成。线上实测 5,000 行突发同步共拆成 37 个批次，其中 **30 次状态库 `event_journal` 写入被直接合并省去（削减 81.1%）**。
+
+### 3.4 异构方言扩展契约：从 MySQL 分桶批写到 PostgreSQL `UNNEST` 列式压入（`cdc.spi`）
+
+由于整套幂等证明只要求目标存储支持**“在同一本地 ACID 事务内同时提交业务表变更与 `pekko_sync_cdc_group_ledger` 收据”**，它天然不绑死在 MySQL 方言上。
+
+在 [`SinkApplyEngine.scala`](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/spi/SinkApplyEngine.scala) 定义的扩展契约之上，[`PostgresSinkApplyEngine.scala`](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/sink/postgres/PostgresSinkApplyEngine.scala) 实现了面向 PostgreSQL 目标库的原生高性能写入引擎：
+1. **复用完全相同的账本裁决语义**：在同一 PostgreSQL 事务内先以 `SELECT group_id, evidence FROM pekko_sync_cdc_group_ledger WHERE group_id = ANY(?)` 批量过滤重放组并拦截 `ProtocolConflict`，随后用 `INSERT INTO pekko_sync_cdc_group_ledger ... ON CONFLICT DO NOTHING` 登记新组；
+2. **`UNNEST` 列数组单次往返压入**：针对同一批次内连续的同类型 `Upsert` 或 `Delete` 操作，不再逐行绑定参数跑多条语句，而是按列组装强类型数组，通过一条 `INSERT INTO target (c1, c2, ...) SELECT * FROM UNNEST(?::bigint[], ?::text[], ...) ON CONFLICT (pk) DO UPDATE SET ...` 在单次网络往返（1 RTT）内完成整批写入。
+
+这意味着无论下游挂接的是同构 MySQL 备库，还是异构 PostgreSQL 业务读库，上层 `TableActor`、`TableCdcGraph` 与 `BootstrapJournal` 的状态机代码一行都不用改。
 
 ---
 

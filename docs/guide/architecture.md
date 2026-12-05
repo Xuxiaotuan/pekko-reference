@@ -1,6 +1,8 @@
 # Architecture, Package Hierarchy & SPI Extension Guide
 
-This guide documents Pekko CDC's three-module compile boundary, cohesive sub-package hierarchy, `cdc.spi` extension points for new database dialects, the four persistent state domains (`D / L / J / T`), and the REST control plane.
+This guide documents Pekko CDC's three-module compile boundary, cohesive sub-package hierarchy, `cdc.spi` extension points for new database dialects, the four persistent state domains (`D / L / J / T`), and the REST & Artery introspection control plane.
+
+![Pekko CDC Sharded Actor Architecture & Four State Domains](../assets/arch-overview.svg)
 
 ---
 
@@ -20,7 +22,7 @@ flowchart BT
 ```
 
 - **Zero Split Packages**: Every Scala package belongs to exactly one SBT module, ensuring clean encapsulation and module boundaries.
-- **Master / TaskManager Separation & Minimal Blast Radius**: `pekko-cdc-capture` acts as the global Master Coordinator & Source Manager (owning `pekko-http` + `io.debezium`), while `pekko-cdc-worker` runs as a pure headless TaskManager shipping **zero `io.debezium` and zero `pekko-http` JARs** in production.
+- **Capture / Worker Role Separation & Minimal Blast Radius**: `pekko-cdc-capture` (`role=capture`) serves as the upstream Binlog Capture & Cluster Control Plane (exclusively owning `pekko-http` + `io.debezium`), while `pekko-cdc-worker` (`role=worker`) runs as a headless sharded execution engine shipping **zero `io.debezium` and zero `pekko-http` JARs** in production.
 
 ---
 
@@ -38,27 +40,27 @@ flowchart BT
 | `cdc.sharedlog.ack` | [`CaptureAckChainStore.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/ack/CaptureAckChainStore.scala), [`CaptureConsumerStore.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/ack/CaptureConsumerStore.scala), [`CaptureWake.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/ack/CaptureWake.scala) | SHA-256 `ACK` coverage chain, monotonic anchor folding, per-subscription GC watermarks, and idle-source `WAKE` slots |
 | `cdc.sharedlog.codec` | [`CapturePayloadCodec.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/codec/CapturePayloadCodec.scala) | Transparent `Z1:` Deflate frame compression and binary push-batch packing |
 | `cdc.sharedlog.client` | [`CaptureControlClient.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/client/CaptureControlClient.scala), [`CaptureTableGraphAccess.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/client/CaptureTableGraphAccess.scala), [`CapturedLogReader.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/client/CapturedLogReader.scala) | Worker-side shared-log client and lock-free `prevSubscriptionSeq` push/pull switchover |
-| `cdc.journal` | [`BootstrapJournal.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/journal/BootstrapJournal.scala), [`BootstrapJournalProgressVerifier.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/journal/BootstrapJournalProgressVerifier.scala) | Pekko Typed `EventSourcedBehavior` per-table progress journal and cross-DB receipt verifier |
+| `cdc.journal` | [`BootstrapJournal.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/journal/BootstrapJournal.scala), [`BootstrapJournalProgressVerifier.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/journal/BootstrapJournalProgressVerifier.scala), [`LegacyBootstrapJournalMigration.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/journal/LegacyBootstrapJournalMigration.scala) | Pekko Typed `EventSourcedBehavior` per-table progress journal, `LIMIT 2 FOR SHARE` receipt verifier, and rolling Jackson manifest migration |
 | `cdc.schema` | [`CdcTableSchema.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/schema/CdcTableSchema.scala), [`CdcSchemaEvolution.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/schema/CdcSchemaEvolution.scala) | Canonical table schema AST and lossless online DDL compatibility planner |
 | `cdc.control` | [`CdcTaskStore.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/control/CdcTaskStore.scala), [`CdcClusterTelemetryStore.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/control/CdcClusterTelemetryStore.scala), [`CdcSourceCatalogDiscovery.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/control/CdcSourceCatalogDiscovery.scala), [`CdcMetricsRegistry.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/control/CdcMetricsRegistry.scala) | Durable task catalog, cluster-wide node heartbeat & telemetry aggregation (`pekko_cdc_cluster_nodes_v1`), and upstream catalog PK discovery |
-| `cdc.cluster` | [`TablePushProtocol.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/cluster/TablePushProtocol.scala), [`CdcRuntimeLeaseStore.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/cluster/CdcRuntimeLeaseStore.scala) | Cluster Sharding push & remote lifecycle wire protocol (`pekko-cdc-table`) and optimistic-concurrency domain leases |
+| `cdc.cluster` | [`TablePushProtocol.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/cluster/TablePushProtocol.scala), [`CdcRuntimeLeaseStore.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/cluster/CdcRuntimeLeaseStore.scala) | Cluster Sharding push, remote lifecycle (`WakeStart / RemotePause / RemoteResume / RemoteStop`), and non-waking `InspectActor` wire protocol (`pekko-cdc-table`) |
 
-### 2.2 `capture/` — Global Master Control Plane, Runtime UI & Sharded Binlog Capture
+### 2.2 `capture/` — Upstream Binlog Capture, Cluster Control Plane & Runtime UI
 
 | Package | Key Classes | Responsibility |
 | :--- | :--- | :--- |
-| `cdc.capture` | [`CaptureMain.scala`](../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/CaptureMain.scala), [`CdcCaptureRuntimeMain.scala`](../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/CdcCaptureRuntimeMain.scala) | Master process entrypoint wiring HTTP `/ui`, Artery push/control proxy, `CdcClusterNodeReporter`, and `CaptureDomainSharding` |
-| `cdc.capture.api` | [`CdcTaskRoutes.scala`](../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/api/CdcTaskRoutes.scala), [`CdcCaptureControlService.scala`](../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/api/CdcCaptureControlService.scala) | Global Master `/api/v1/*` REST control plane, `/api/v1/cdc-cluster` node aggregation, and Flink/Spark-style Runtime Web UI (`/ui`) |
-| `cdc.capture.runtime` | [`CdcCaptureRuntime.scala`](../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/runtime/CdcCaptureRuntime.scala), [`CaptureDomainSharding.scala`](../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/runtime/CaptureDomainSharding.scala) | Multi-pod active/warm-standby sharding, subscription reconciliation, per-table quota circuit breaker, and 3-tier GC |
+| `cdc.capture` | [`CaptureMain.scala`](../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/CaptureMain.scala), [`CdcCaptureRuntimeMain.scala`](../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/CdcCaptureRuntimeMain.scala) | Capture process entrypoint wiring HTTP `:8080/ui`, Artery push/control proxy, `CdcClusterNodeReporter`, and `CaptureDomainSharding` |
+| `cdc.capture.api` | [`CdcTaskRoutes.scala`](../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/api/CdcTaskRoutes.scala), [`CdcCaptureControlService.scala`](../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/api/CdcCaptureControlService.scala) | Cluster `/api/v1/*` REST control plane, `/api/v1/cdc-topology`, Artery `InspectActor` introspection, and two-layer Pekko Actor Runtime Console (`/ui`) |
+| `cdc.capture.runtime` | [`CdcCaptureRuntime.scala`](../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/runtime/CdcCaptureRuntime.scala), [`CaptureDomainSharding.scala`](../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/runtime/CaptureDomainSharding.scala) | Multi-pod active/warm-standby sharding, subscription reconciliation, per-table quota circuit breaker, and $O(1)$ partition + 3-tier GC |
 | `cdc.capture.guard` | [`CaptureStartupGuard.scala`](../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/guard/CaptureStartupGuard.scala), [`CaptureReleaseGuard.scala`](../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/guard/CaptureReleaseGuard.scala), [`CaptureResourceObserver.scala`](../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/guard/CaptureResourceObserver.scala) | Fail-closed startup recovery admission and bounded close/session release verification |
 | `cdc.capture.gc` | [`CaptureLogPhysicalReclaimer.scala`](../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/gc/CaptureLogPhysicalReclaimer.scala) | Fragmentation-triggered online InnoDB tablespace reclamation (`ALTER TABLE ... ENGINE=InnoDB`) |
 | `cdc.capture.mysql` | [`SharedMySQLCapture.scala`](../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/mysql/SharedMySQLCapture.scala), [`MySQLCdcGroupAssembler.scala`](../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/mysql/MySQLCdcGroupAssembler.scala), [`MySQLSourceRecordDecoder.scala`](../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/mysql/MySQLSourceRecordDecoder.scala), [`DebeziumEngineAccess.scala`](../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/mysql/DebeziumEngineAccess.scala) | MySQL implementation of `SourceCaptureEngine`: `GET_LOCK` fencing, `Link_buf` callback barrier, and PK-update pairing |
 
-### 2.3 `worker/` — Headless Elastic TaskManager, Distributed Snapshot & Target Sink
+### 2.3 `worker/` — Headless Sharded Execution Engine, Distributed Snapshot & Target Sink
 
 | Package | Key Classes | Responsibility |
 | :--- | :--- | :--- |
-| `cdc.worker` | [`WorkerMain.scala`](../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/WorkerMain.scala), [`CdcRuntime.scala`](../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/CdcRuntime.scala) | Headless TaskManager entrypoint booting Pekko Cluster, Cluster Bootstrap, `TableCdcSharding`, `CdcClusterNodeReporter`, and `:9090/metrics` |
+| `cdc.worker` | [`WorkerMain.scala`](../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/WorkerMain.scala), [`CdcRuntime.scala`](../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/CdcRuntime.scala) | Headless Worker entrypoint (`0` HTTP / `0` Debezium JARs) booting Pekko Cluster, `ShardedTaskActivator` ClusterSingleton, `TableCdcSharding`, and `CdcClusterNodeReporter` |
 | `cdc.worker.kernel` | [`CdcBootstrapKernel.scala`](../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/kernel/CdcBootstrapKernel.scala), [`CdcTableSessionFactory.scala`](../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/kernel/CdcTableSessionFactory.scala), [`CdcJdbcConnections.scala`](../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/kernel/CdcJdbcConnections.scala) | Dedicated `cdc-graph-blocking` thread pool, 7-role JDBC pool isolation, and per-table session assembly |
 | `cdc.worker.stream` | [`TableActor.scala`](../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/stream/TableActor.scala), [`TableCdcGraph.scala`](../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/stream/TableCdcGraph.scala), [`SnapshotChunkWorker.scala`](../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/stream/SnapshotChunkWorker.scala), [`ShardedCdcWorkerService.scala`](../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/stream/ShardedCdcWorkerService.scala) | Pure functional sharded table FSM, `mapAsync(1)` ordered graph with ACK coalescing, and cluster-wide chunk worker pool |
 | `cdc.worker.bootstrap` | [`BootstrapRunner.scala`](../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/bootstrap/BootstrapRunner.scala), [`BootstrapAuditor.scala`](../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/bootstrap/BootstrapAuditor.scala) | Dialect-agnostic `B -> Snapshot -> F -> Replay(B, F]` state machine and cryptographic window auditor |
@@ -95,21 +97,25 @@ To add a new upstream source or downstream target dialect without modifying the 
 | **`J`** | `event_journal`, `event_tag`, `snapshot` | State DB | Pre-created via `pekko-persistence-schema.sql` | Per-table event-sourced state machine journal |
 | **`T`** | Target tables + `pekko_sync_cdc_group_ledger` + `pekko_bootstrap_targets` | Target DB | Ledger pre-created via `pekko-sync-cdc-group-ledger-schema.sql` | Atomic target DML + transaction-group deduplication ledger |
 
-### 4.2 Global Master REST API & Runtime Web UI (`pekko-cdc-capture`, Port `8080`)
+### 4.2 Cluster REST API & Runtime Web UI (`pekko-cdc-capture`, Port `8080`)
 
 | Endpoint | Description |
 | :--- | :--- |
-| `GET /` &rarr; `GET /ui` | Built-in Flink/Spark-style Master Runtime Web UI (cluster-aggregated `D/L/J/T` KPIs, Capture Master & Worker TaskManager node table, throughput sparkline, batch onboarding, and task lifecycle actions) |
+| `GET /` &rarr; `GET /ui` | Built-in Two-Layer Pekko Actor Runtime Console (`Cluster Topology`, per-table `Execution Pipeline DAG`, live `Pekko Actor & Mailbox` introspection, `D/L/J/T` watermarks, and parameters) |
 | `GET /metrics` | Prometheus text exposition endpoint (task phase gauges, fast-path vs fallback counters, snapshot/sink metrics) |
-| `GET /api/v1/cdc-status` | Overall Master platform health, active sharded entity count, and concurrency capacity |
-| `GET /api/v1/cdc-cluster` | Cluster-wide aggregated node heartbeats (`capture` Masters + `worker` TaskManagers), shared-log `L` ledger usage, and summed KPIs |
+| `GET /api/v1/cdc-status` | Overall platform health, active sharded entity count, and concurrency capacity |
+| `GET /api/v1/cdc-cluster` | Cluster-wide aggregated node heartbeats (`capture` + `worker` pods), shared-log `L` ledger usage, and summed KPIs |
+| `GET /api/v1/cdc-topology` | Live Pekko Cluster Sharding placement (`GetClusterShardingStats`), active/standby domains, Receptionist pools, and passivated subscriptions |
+| `GET /api/v1/cdc-config` | Sanitized effective HOCON & runtime configuration parameters (`pekko.cdc.*`, cluster roles, and limits) |
 | `GET /api/v1/cdc-metrics` | Cluster-aggregated JSON telemetry summary and per-phase task distribution |
 | `GET /api/v1/cdc-captures` | Readiness (`ADMISSION_READY`, etc.) and runtime health for every configured `captureId` |
 | `GET /api/v1/cdc-captures/{captureId}/tables?pattern=` | Discover upstream base tables, ordered PK columns, and estimated row counts |
 | `POST /api/v1/cdc-tasks` | Submit a single resident table sync task (`captureId`, `table`, `targetTable`, `generation`) |
 | `POST /api/v1/cdc-tasks/batch` | Batch-onboard multiple PK tables by regex `tablePattern` or explicit `tables` list |
+| `POST /api/v1/cdc-tasks/batch-action` | Execute bulk lifecycle transitions (`resume`, `pause`, `cancel`) across task IDs or phase filters |
 | `GET /api/v1/cdc-tasks?after=&pageSize=&phase=` | Cursor-paginated list of tasks (up to `100` per page, optional `phase` filter) |
 | `GET /api/v1/cdc-tasks/{taskId}` | Detailed status, recovery evidence, and credential-redacted failure diagnostics for one task |
+| `GET /api/v1/cdc-tasks/{taskId}/actor-detail` | Non-waking Artery `InspectActor` introspection (incarnation `#UID`, FSM behavior, dispatcher, passivation countdown, and supervision tree) |
 | `POST /api/v1/cdc-tasks/{taskId}/pause` | Gracefully drain current batch and pause a `TableActor` while retaining its `L` subscription |
 | `POST /api/v1/cdc-tasks/{taskId}/resume` | Resume a `PAUSED` table directly from its last durable checkpoint without re-snapshotting |
 | `POST /api/v1/cdc-tasks/{taskId}/resync` | Cancel current generation and trigger a clean lockless resync under the next `generation` |

@@ -1,0 +1,131 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1140 490" width="1140" height="490">
+  
+  <style>
+    text { font-family: 'Helvetica Neue', Helvetica, Arial, -apple-system, sans-serif; }
+    .mono { font-family: 'JetBrains Mono', Menlo, Consolas, monospace; }
+  </style>
+  <defs>
+    <marker id="arr-blue" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#2563eb"/>
+    </marker>
+    <marker id="arr-green" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#16a34a"/>
+    </marker>
+    <marker id="arr-purple" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#9333ea"/>
+    </marker>
+    <marker id="arr-amber" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#d97706"/>
+    </marker>
+    <marker id="arr-red" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#dc2626"/>
+    </marker>
+    <marker id="arr-slate" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#64748b"/>
+    </marker>
+  </defs>
+
+  <rect width="1140" height="490" fill="#ffffff"/>
+  <text x="28" y="34" fill="#111827" font-size="17" font-weight="700">Four-Domain Crash Recovery (08S01 CommitUnknown) &amp; O(1) Rolling Partition Reclamation</text>
+  <text x="28" y="54" fill="#6b7280" font-size="12">How T / J / L / D resolve ambiguous commits and reclaim millions of shared-log frames in O(1) metadata time</text>
+
+  <!-- Top Half: Crash Recovery Pipeline -->
+  <rect x="24" y="74" width="1092" height="176" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.4"/>
+  <text x="40" y="96" fill="#334155" font-size="11.5" font-weight="700" class="mono">PART A — DETERMINISTIC CRASH &amp; ZOMBIE-FENCED WATERMARK PIPELINE</text>
+
+  
+    <g>
+      <rect x="40" y="114" width="218" height="114" rx="8" fill="#ffffff" stroke="#fdba74" stroke-width="1.5" />
+      <rect x="40" y="114" width="5" height="114" rx="2.5" fill="#d97706"/>
+      <text x="54" y="136" fill="#d97706" font-size="10" font-weight="700" class="mono">Step 1 · Target Commit (T)</text>
+      <text x="54" y="157" fill="#111827" font-size="12.5" font-weight="700">DML + group_ledger</text>
+      <text x="54" y="177" fill="#6b7280" font-size="10" class="mono">08S01 -&gt; CommitUnknown</text>
+    </g>
+  
+    <g>
+      <rect x="312" y="114" width="228" height="114" rx="8" fill="#ffffff" stroke="#c4b5fd" stroke-width="1.5" />
+      <rect x="312" y="114" width="5" height="114" rx="2.5" fill="#7c3aed"/>
+      <text x="326" y="136" fill="#7c3aed" font-size="10" font-weight="700" class="mono">Step 2 · Journal Write (J)</text>
+      <text x="326" y="157" fill="#111827" font-size="12.5" font-weight="700">BootstrapJournal</text>
+      <text x="326" y="177" fill="#6b7280" font-size="10" class="mono">JacksonMigration + CAS</text>
+    </g>
+  
+    <g>
+      <rect x="594" y="114" width="238" height="114" rx="8" fill="#ffffff" stroke="#93c5fd" stroke-width="1.5" />
+      <rect x="594" y="114" width="5" height="114" rx="2.5" fill="#2563eb"/>
+      <text x="608" y="136" fill="#2563eb" font-size="10" font-weight="700" class="mono">Step 3 · Fenced Floor (L)</text>
+      <text x="608" y="157" fill="#111827" font-size="12.5" font-weight="700">LIMIT 2 FOR SHARE</text>
+      <text x="608" y="177" fill="#6b7280" font-size="10" class="mono">Fences zombie Worker ACK</text>
+    </g>
+  
+    <g>
+      <rect x="886" y="114" width="212" height="114" rx="8" fill="#ffffff" stroke="#86efac" stroke-width="1.5" />
+      <rect x="886" y="114" width="5" height="114" rx="2.5" fill="#16a34a"/>
+      <text x="900" y="136" fill="#16a34a" font-size="10" font-weight="700" class="mono">Step 4 · Anchor Fold (D)</text>
+      <text x="900" y="157" fill="#111827" font-size="12.5" font-weight="700">ack_checkpoints_v1</text>
+      <text x="900" y="177" fill="#6b7280" font-size="10" class="mono">Startup walk &lt;= 256 ACKs</text>
+    </g>
+
+  <path d="M 258 176 L 306 176" fill="none" stroke="#d97706" stroke-width="2.2" marker-end="url(#arr-amber)"/>
+  
+    <g>
+      <rect x="256.0" y="136" width="58.0" height="20" rx="10" fill="#ffffff" stroke="#fecaca" stroke-width="1.1"/>
+      <text x="285" y="149.5" text-anchor="middle" fill="#dc2626" font-size="10" font-weight="600" class="mono">W1</text>
+    </g>
+  <path d="M 540 176 L 588 176" fill="none" stroke="#7c3aed" stroke-width="2.2" marker-end="url(#arr-purple)"/>
+  
+    <g>
+      <rect x="538.0" y="136" width="58.0" height="20" rx="10" fill="#ffffff" stroke="#fecaca" stroke-width="1.1"/>
+      <text x="567" y="149.5" text-anchor="middle" fill="#dc2626" font-size="10" font-weight="600" class="mono">W2</text>
+    </g>
+  <path d="M 832 176 L 880 176" fill="none" stroke="#2563eb" stroke-width="2.2" marker-end="url(#arr-blue)"/>
+  
+    <g>
+      <rect x="830.0" y="136" width="58.0" height="20" rx="10" fill="#ffffff" stroke="#fecaca" stroke-width="1.1"/>
+      <text x="859" y="149.5" text-anchor="middle" fill="#dc2626" font-size="10" font-weight="600" class="mono">W3</text>
+    </g>
+
+  <!-- Bottom Half: Rolling RANGE Partitioning & Control-Frame Rescue -->
+  <rect x="24" y="268" width="1092" height="196" rx="10" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.4"/>
+  <text x="40" y="292" fill="#1d4ed8" font-size="11.5" font-weight="700" class="mono">PART B — ROLLING RANGE (seq) PARTITIONING &amp; CONTROL-FRAME RESCUE (CaptureLogPartitionManager)</text>
+
+  
+    <g>
+      <rect x="40" y="312" width="220" height="112" rx="8" fill="#fef2f2" stroke="#fca5a5" stroke-width="1.5" stroke-dasharray="5 3"/>
+      <rect x="40" y="312" width="5" height="112" rx="2.5" fill="#dc2626"/>
+      <text x="54" y="334" fill="#dc2626" font-size="10" font-weight="700" class="mono">Partition p_100000 (Sealed)</text>
+      <text x="54" y="355" fill="#111827" font-size="12.5" font-weight="700">seq &lt; globalSafeCeiling</text>
+      <text x="54" y="375" fill="#6b7280" font-size="10" class="mono">O(1) DROP PARTITION</text>
+    </g>
+  
+    <g>
+      <rect x="292" y="312" width="220" height="112" rx="8" fill="#ffffff" stroke="#93c5fd" stroke-width="1.5" />
+      <rect x="292" y="312" width="5" height="112" rx="2.5" fill="#2563eb"/>
+      <text x="306" y="334" fill="#2563eb" font-size="10" font-weight="700" class="mono">Partition p_200000 (Active)</text>
+      <text x="306" y="355" fill="#111827" font-size="12.5" font-weight="700">100,000 &lt;= seq &lt; 200,000</text>
+      <text x="306" y="375" fill="#6b7280" font-size="10" class="mono">Serving catch-up polls</text>
+    </g>
+  
+    <g>
+      <rect x="544" y="312" width="224" height="112" rx="8" fill="#ffffff" stroke="#86efac" stroke-width="1.5" />
+      <rect x="544" y="312" width="5" height="112" rx="2.5" fill="#16a34a"/>
+      <text x="558" y="334" fill="#16a34a" font-size="10" font-weight="700" class="mono">Partition p_300000 + p_max</text>
+      <text x="558" y="355" fill="#111827" font-size="12.5" font-weight="700">Hot Z1: Frame Appends</text>
+      <text x="558" y="375" fill="#6b7280" font-size="10" class="mono">REORGANIZE empty p_max</text>
+    </g>
+  
+    <g>
+      <path d="M 816 319 L 816 415 A 140.0 11 0 0 0 1096 415 L 1096 319 Z" fill="#ffffff" stroke="#9333ea" stroke-width="1.6"/>
+      <ellipse cx="956.0" cy="319" rx="140.0" ry="11" fill="#ffffff" stroke="#9333ea" stroke-width="1.6"/>
+      <text x="830" y="344" fill="#9333ea" font-size="10" font-weight="700" class="mono">PINNED CONTROL ARCHIVE</text>
+      <text x="830" y="364" fill="#111827" font-size="12.5" font-weight="700">pekko_capture_log_pinned</text>
+      <text x="830" y="383" fill="#6b7280" font-size="10" class="mono">Rescues SCHEMA &amp; BARRIER</text>
+    </g>
+
+  <path d="M 150 424 C 320 456, 650 456, 812 406" fill="none" stroke="#9333ea" stroke-width="2.0" stroke-dasharray="5 3" marker-end="url(#arr-purple)"/>
+  
+    <g>
+      <rect x="328.2" y="436" width="315.6" height="20" rx="10" fill="#ffffff" stroke="#d8b4fe" stroke-width="1.1"/>
+      <text x="486" y="449.5" text-anchor="middle" fill="#9333ea" font-size="10" font-weight="600" class="mono">Rescue Control Frames Before O(1) DROP PARTITION</text>
+    </g>
+</svg>

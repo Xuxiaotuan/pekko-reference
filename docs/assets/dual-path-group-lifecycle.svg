@@ -1,0 +1,132 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1140 470" width="1140" height="470">
+  
+  <style>
+    text { font-family: 'Helvetica Neue', Helvetica, Arial, -apple-system, sans-serif; }
+    .mono { font-family: 'JetBrains Mono', Menlo, Consolas, monospace; }
+  </style>
+  <defs>
+    <marker id="arr-blue" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#2563eb"/>
+    </marker>
+    <marker id="arr-green" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#16a34a"/>
+    </marker>
+    <marker id="arr-purple" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#9333ea"/>
+    </marker>
+    <marker id="arr-amber" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#d97706"/>
+    </marker>
+    <marker id="arr-red" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#dc2626"/>
+    </marker>
+    <marker id="arr-slate" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#64748b"/>
+    </marker>
+  </defs>
+
+  <rect width="1140" height="470" fill="#ffffff"/>
+  <text x="28" y="34" fill="#111827" font-size="17" font-weight="700">Row Mutation Lifecycle: Cross-Callback PK Pairing, prevSubscriptionSeq Link &amp; Atomic Group Ledger</text>
+  <text x="28" y="54" fill="#6b7280" font-size="12">How an UPDATE changing a primary key crosses processes without XA while saving 81% of state-DB journal writes</text>
+
+  <!-- Step 1: Cross-Callback Assembler -->
+  <rect x="24" y="78" width="256" height="330" rx="10" fill="#faf5ff" stroke="#d8b4fe" stroke-width="1.4"/>
+  <text x="38" y="100" fill="#7e22ce" font-size="11" font-weight="700" class="mono">1. CAPTURE ASSEMBLER (Link_buf)</text>
+  
+    <g>
+      <rect x="38" y="116" width="228" height="76" rx="8" fill="#ffffff" stroke="#e9d5ff" stroke-width="1.5" />
+      <rect x="38" y="116" width="5" height="76" rx="2.5" fill="#9333ea"/>
+      <text x="52" y="138" fill="#9333ea" font-size="10" font-weight="700" class="mono">Callback #0 (Held: rem=1)</text>
+      <text x="52" y="159" fill="#111827" font-size="12.5" font-weight="700">DELETE old_pk=10</text>
+      <text x="52" y="179" fill="#6b7280" font-size="10" class="mono">Header: newkey=20</text>
+    </g>
+  
+    <g>
+      <rect x="38" y="208" width="228" height="76" rx="8" fill="#ffffff" stroke="#e9d5ff" stroke-width="1.5" />
+      <rect x="38" y="208" width="5" height="76" rx="2.5" fill="#9333ea"/>
+      <text x="52" y="230" fill="#9333ea" font-size="10" font-weight="700" class="mono">Callback #1 (Paired!)</text>
+      <text x="52" y="251" fill="#111827" font-size="12.5" font-weight="700">CREATE new_pk=20</text>
+      <text x="52" y="271" fill="#6b7280" font-size="10" class="mono">Header: oldkey=10</text>
+    </g>
+  
+    <g>
+      <rect x="38" y="304" width="228" height="86" rx="8" fill="#ffffff" stroke="#86efac" stroke-width="1.5" />
+      <rect x="38" y="304" width="5" height="86" rx="2.5" fill="#16a34a"/>
+      <text x="52" y="326" fill="#16a34a" font-size="10" font-weight="700" class="mono">Atomic MySQLCdcGroup</text>
+      <text x="52" y="347" fill="#111827" font-size="12.5" font-weight="700">Vector(pk.d, pk.c)</text>
+      <text x="52" y="367" fill="#6b7280" font-size="10" class="mono">CdcFastJson + Hex SHA256</text>
+    </g>
+  <path d="M 152 192 L 152 204" fill="none" stroke="#9333ea" stroke-width="1.8" marker-end="url(#arr-purple)"/>
+  <path d="M 152 284 L 152 300" fill="none" stroke="#16a34a" stroke-width="2" marker-end="url(#arr-green)"/>
+
+  <!-- Step 2: Dual Transport (L + Artery) -->
+  <rect x="316" y="78" width="250" height="330" rx="10" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.4"/>
+  <text x="330" y="100" fill="#1d4ed8" font-size="11" font-weight="700" class="mono">2. DUAL TRANSPORT &amp; POINTER</text>
+  
+    <g>
+      <rect x="330" y="118" width="222" height="92" rx="8" fill="#ffffff" stroke="#86efac" stroke-width="1.5" />
+      <rect x="330" y="118" width="5" height="92" rx="2.5" fill="#16a34a"/>
+      <text x="344" y="140" fill="#16a34a" font-size="10" font-weight="700" class="mono">Artery TCP Fast-Path</text>
+      <text x="344" y="161" fill="#111827" font-size="12.5" font-weight="700">PushedCaptureGroup</text>
+      <text x="344" y="181" fill="#6b7280" font-size="10" class="mono">seq=108 · prevSubSeq=105</text>
+    </g>
+  
+    <g>
+      <path d="M 330 259 L 330 353 A 111.0 11 0 0 0 552 353 L 552 259 Z" fill="#ffffff" stroke="#2563eb" stroke-width="1.6"/>
+      <ellipse cx="441.0" cy="259" rx="111.0" ry="11" fill="#ffffff" stroke="#2563eb" stroke-width="1.6"/>
+      <text x="344" y="284" fill="#2563eb" font-size="10" font-weight="700" class="mono">SHARED LOG (L)</text>
+      <text x="344" y="304" fill="#111827" font-size="12.5" font-weight="700">pekko_capture_log</text>
+      <text x="344" y="323" fill="#6b7280" font-size="10" class="mono">Z1:Deflate (~598B/frame)</text>
+    </g>
+
+  <path d="M 266 346 C 296 346, 294 164, 326 164" fill="none" stroke="#16a34a" stroke-width="2.2" marker-end="url(#arr-green)"/>
+  <path d="M 266 356 L 326 316" fill="none" stroke="#2563eb" stroke-width="2.2" marker-end="url(#arr-blue)"/>
+
+  <!-- Step 3: Causal Verifier -->
+  <rect x="602" y="78" width="248" height="330" rx="10" fill="#f0fdf4" stroke="#86efac" stroke-width="1.4"/>
+  <text x="616" y="100" fill="#15803d" font-size="11" font-weight="700" class="mono">3. CAUSAL MERGE (Worker)</text>
+  
+    <g>
+      <rect x="616" y="118" width="220" height="110" rx="8" fill="#ffffff" stroke="#86efac" stroke-width="1.5" />
+      <rect x="616" y="118" width="5" height="110" rx="2.5" fill="#16a34a"/>
+      <text x="630" y="140" fill="#16a34a" font-size="10" font-weight="700" class="mono">CaptureTableGraphAccess</text>
+      <text x="630" y="161" fill="#111827" font-size="12.5" font-weight="700">prevSubSeq == expected?</text>
+      <text x="630" y="181" fill="#6b7280" font-size="10" class="mono">Hit (94.6%): Zero SQL Read</text>
+    </g>
+  
+    <g>
+      <rect x="616" y="256" width="220" height="118" rx="8" fill="#ffffff" stroke="#bfdbfe" stroke-width="1.5" stroke-dasharray="5 3"/>
+      <rect x="616" y="256" width="5" height="118" rx="2.5" fill="#2563eb"/>
+      <text x="630" y="278" fill="#2563eb" font-size="10" font-weight="700" class="mono">Gap / DDL Boundary</text>
+      <text x="630" y="299" fill="#111827" font-size="12.5" font-weight="700">pushQueue.clear -&gt; poll L</text>
+      <text x="630" y="319" fill="#6b7280" font-size="10" class="mono">Splits at schemaId change</text>
+    </g>
+
+  <path d="M 552 164 L 612 164" fill="none" stroke="#16a34a" stroke-width="2.4" marker-end="url(#arr-green)"/>
+  <path d="M 552 312 L 612 312" fill="none" stroke="#2563eb" stroke-width="1.8" stroke-dasharray="5 3" marker-end="url(#arr-blue)"/>
+
+  <!-- Step 4: Atomic Target + Coalesced J -->
+  <rect x="886" y="78" width="230" height="330" rx="10" fill="#fff7ed" stroke="#fdba74" stroke-width="1.4"/>
+  <text x="900" y="100" fill="#c2410c" font-size="11" font-weight="700" class="mono">4. LOCAL TX + COALESCING</text>
+  
+    <g>
+      <path d="M 900 129 L 900 229 A 101.0 11 0 0 0 1102 229 L 1102 129 Z" fill="#ffffff" stroke="#d97706" stroke-width="1.6"/>
+      <ellipse cx="1001.0" cy="129" rx="101.0" ry="11" fill="#ffffff" stroke="#d97706" stroke-width="1.6"/>
+      <text x="914" y="154" fill="#d97706" font-size="10" font-weight="700" class="mono">TARGET LOCAL TX (T)</text>
+      <text x="914" y="174" fill="#111827" font-size="12.5" font-weight="700">DML + group_ledger</text>
+      <text x="914" y="193" fill="#6b7280" font-size="10" class="mono">FOR UPDATE + IN dedup</text>
+    </g>
+  
+    <g>
+      <path d="M 900 279 L 900 373 A 101.0 11 0 0 0 1102 373 L 1102 279 Z" fill="#ffffff" stroke="#9333ea" stroke-width="1.6"/>
+      <ellipse cx="1001.0" cy="279" rx="101.0" ry="11" fill="#ffffff" stroke="#9333ea" stroke-width="1.6"/>
+      <text x="914" y="304" fill="#9333ea" font-size="10" font-weight="700" class="mono">COALESCED JOURNAL (J)</text>
+      <text x="914" y="324" fill="#111827" font-size="12.5" font-weight="700">event_journal + ACK</text>
+      <text x="914" y="343" fill="#6b7280" font-size="10" class="mono">81.1% writes skipped</text>
+    </g>
+
+  <path d="M 836 174 L 896 174" fill="none" stroke="#16a34a" stroke-width="2.4" marker-end="url(#arr-green)"/>
+  <path d="M 1001 240 L 1001 264" fill="none" stroke="#9333ea" stroke-width="2.0" stroke-dasharray="4 3" marker-end="url(#arr-purple)"/>
+
+  <text x="28" y="442" fill="#475569" font-size="12">Key Invariant: Because Target T commits business rows and SHA-256 group_ledger atomically, replaying un-coalesced batches returns AlreadyCommitted with zero duplicate mutations.</text>
+</svg>

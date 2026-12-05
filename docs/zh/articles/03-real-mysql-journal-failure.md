@@ -14,7 +14,9 @@
 - **`D` 只代表源端日志落盘进度**，且只有在 `pekko_capture_log` 中核验完 `ACK` 父子链无断层后才可采信；通过 `pekko_capture_ack_checkpoints_v1` 锚点折叠，启动回溯深度被锁死在最近 `256` 个 `ACK` 节点以内。
 - **`J` 只代表表级回扫起点与日志保留下界**。推进消费者水位 `observed_floor` 是不可逆操作（会触发日志物理删除），因此必须在同一状态库 `REPEATABLE READ` 事务内用 `SELECT ... LIMIT 2 FOR SHARE` 交叉核验 `event_journal` 最新事件未被删除且无后继抢占写者。
 - **`T` 是消解未决提交（`CommitUnknown`）的最终裁决者**。遇到 `COMMIT` 阶段网络闪断（`08S01`）或 `J` 合并刷盘前宕机，重启统一从旧 `J.deltaAfter` 重读，由目标库 `group_ledger` 决定跳过还是补写。
-- **常驻空间靠三层独立水位 Purge 收敛为常数**：订阅级 `observed_floor` 清理已消费 `GROUP` 帧，锚点下界（扣除活跃围栏 `pinned` 集合）清理历史 `ACK` 帧，60 分钟滑动时间窗清理目标库 `group_ledger`。
+- **常驻空间靠 `RANGE (seq)` 滚动分区 $O(1)$ `DROP PARTITION` + 三层独立水位 Purge 收敛为常数**：先将控制/Schema/围栏帧转存至 `pekko_capture_log_pinned` 后直接按分区元数据秒级淘汰历史日志，再配合订阅级 `observed_floor`、锚点下界（扣除活跃围栏 `pinned` 集合）与 60 分钟滑动时间窗清理目标库 `group_ledger`。
+
+![四状态域崩溃恢复与共享日志 O(1) 滚动分区回收全景](../../assets/crash-recovery-and-partition-gc.svg)
 
 ---
 
@@ -93,6 +95,20 @@ require(event.state == receipt.state && !r.next(), "bootstrap Journal progress c
 - **基础设施抖动**（连接池借用超时、死锁 `40001`、网络断连 `08S01`、`No operations allowed after statement closed`）$\to$ 走 `TableActor` 退避自愈（最多 8 次，耗尽升格为 `retry_budget_exhausted`）；
 - **语义与所有权冲突**（`protocol_conflict`、`schema_incompatible`、`target_owner_conflict`）$\to$ **0 次重试**，直接落入 `PAUSED`，把脱敏后的根因写入 `pekko_cdc_tasks_v1.failure_detail`，交由运维排查后调用 `/api/v1/cdc-tasks/{id}/resume` 恢复。
 
+### 切点四：生产 K8s 实测踩出的两个深水区边界——`Resync` 代际竞态与 `EventSourcedBehavior` 包重构迁移
+
+在真实 K8s 集群经历多轮灰度演进与批量表重刷（`Resync`）时，我们还抓到了两处教科书很少提及、却在长生命周期常驻引擎中必现的状态演化隐患：
+
+1. **同表 `Resync` 世代交替时的 `STOP` 围栏竞态与 `CANCELED` 复活防御**  
+   当运维对单表发起 `POST /api/v1/cdc-tasks/{id}/resync` 时，控制面会将旧代任务 `g1` 标记为 `desired_state = CANCELED`（需要向源库 `pekko_capture_control` 打入 `STOP` 标记并等待 Binlog 闭合 `K`），同时立即插入同源表的新代任务 `g2`（`desired_state = RUNNING`）。这里藏着两个并发陷阱：
+   - 若 [`CdcCaptureRuntime.scala`](../../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/runtime/CdcCaptureRuntime.scala) 的 `reconcileSubscriptions` 先扫描 `RUNNING` 任务再去处理 `CANCELED` 任务，或者在 `g1` 的 `STOP` 标记尚未流经 Debezium 闭合前就急着为 `g2` 注册订阅，`SharedMySQLCapture` 会检测到同一张物理源表存在未闭合的旧活跃订阅而抛错，导致新创建的 `g2` 无辜跌入 `PAUSED`；
+   - 与此同时，若 `g1` 在被取消的那一刻恰好有一批在途 SQL 异常回调 `CdcTaskStore.updatePhase(..., PAUSED)`，无条件 `UPDATE` 会把已经 `CANCELED` 的僵尸任务重新改写回 `PAUSED`！  
+   因此内核固定了三条铁律：（a）`reconcileSubscriptions` 严格按 **`CANCELED` 退订先于 `RUNNING` 准入** 的顺序执行；（b）只要同源表仍有旧代订阅处于 `STOP` 闭合途中，`g2` 保持 `QUEUED` 等待下一轮对账无损准入；（c）[`CdcTaskStore.scala`](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/control/CdcTaskStore.scala) 中所有状态回写与重试计数递增均附带 `AND desired_state <> 'CANCELED'` 单调性护栏，彻底封死已取消任务复活的可能。
+
+2. **持久化事件日志 `event_journal` 的跨模块重构兼容性（`LegacyBootstrapJournalMigration`）**  
+   在将工程重构拆分为 `common / capture / worker` 三模块时，`BootstrapJournal` 的全限定类名从旧包迁入了 `cn.xuyinyin.magic.cdc.journal.BootstrapJournal`。代码编译打包一切顺利，但一部署到已有存量任务的 K8s 状态库上，存量 `TableActor` 恢复回放 `event_journal` 时立即抛出 `NotSerializableException`——因为数周前写入数据库的 `event_ser_manifest` 与内嵌 JSON 类型标记依然写着旧类名！  
+   这提醒我们：**任何写入 `EventSourcedBehavior` 持久表的事件类都是跨版本公开存储协议**。我们在 [`LegacyBootstrapJournalMigration.scala`](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/journal/LegacyBootstrapJournalMigration.scala)（配合 `common/src/main/resources/reference.conf` 的 `pekko.serialization.jackson.migrations` 映射）与 `CdcTaskStoreSchema` 启动期元数据归一化中补齐了双向兼容层，使历史任务无需清库重刷即可平滑跨代升级。
+
 ---
 
 ## 2 源端 `D` 的可信化：从 7,110 节点全链回溯爆预算到锚点折叠
@@ -137,16 +153,31 @@ private def verifyChain(c: Connection, head: Long): Unit = {
 
 InnoDB 之所以能长年累月跑下去，靠的是后台 Purge 线程不断推进最老 ReadView 水位，把不再被任何活跃事务引用的 Undo Page 摘除复用；MySQL 8.0.30 的 `log_files_governor` 也是按最老 `Log_consumer` 水位回收 `#ib_redo` 文件。
 
-同理，Pekko CDC 在常驻运行中会产生三类随写入量增长的历史记录：状态库 `pekko_capture_log` 里的 **`GROUP` 数据帧**、**`ACK` 控制帧**，以及目标库的 **`pekko_sync_cdc_group_ledger` 幂等账本**。三者的生命周期不同，必须拆成三套独立水位在线清理。
+同理，Pekko CDC 在常驻运行中会产生三类随写入量增长的历史记录：状态库 `pekko_capture_log` 里的 **`GROUP` 数据帧**、**`ACK / SCHEMA / BARRIER` 控制帧**，以及目标库的 **`pekko_sync_cdc_group_ledger` 幂等账本**。为了在高频写入下彻底根除 InnoDB B+Tree 大规模 `DELETE` 带来的页碎片与 Undo/Redo 写放大，当前内核采用**“第零层 `RANGE (seq)` 滚动分区 $O(1)$ 整块摘除 + 三层细粒度兜底 Purge”**的组合架构。
+
+### 3.0 第零层基石：`RANGE (seq)` 滚动分区 $O(1)$ `DROP PARTITION` 与控制帧归档保活（`CaptureLogPartitionManager`）
+
+如果只靠 `DELETE FROM pekko_capture_log WHERE seq < ?` 逐批删行，每写入 1,000 万帧就要再执行 1,000 万次二级索引与聚簇索引删除标记——不仅白白消耗一半状态库 IOPS，还会留下大量半满 B+Tree 页（`DATA_FREE` 空洞），逼着运维定期跑昂贵的 `ALTER TABLE ... ENGINE=InnoDB` 表重建。
+
+既然 `pekko_capture_log` 的帧序号 `seq` 是严格单调递增的，为什么不能像 Kafka 分段日志（Log Segment）或时序库那样直接按 `RANGE (seq)` 分区，过期一整段就 `DROP PARTITION` 呢？
+
+直接分区会撞上一个精妙的障碍：**`pekko_capture_log` 里不仅躺着短命的 `GROUP` 数据帧，还混着长命的 `PROFILE`、`SCHEMA`（历史多版本表结构定义）与未闭合 `BARRIER` 控制帧！** 如果一刀 `DROP PARTITION p_100000` 把整个分区物理删掉，某个滞后表回查旧版本 `SCHEMA` 指纹时就会找不到元数据。
+
+[`CaptureLogPartitionManager.scala`](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/store/CaptureLogPartitionManager.scala) 用一套非常干净的“**先救援长命控制帧，再 $O(1)$ 摘除密封分区**”协议解开了这个死结：
+1. **无锁预分裂空尾分区（Zero-Copy Tail Split）**：表按 `PARTITION BY RANGE (seq)` 初始化为若干固定步长分区（默认 `100,000` 帧一段）加一个始终保持为空的哨兵尾分区 `p_max`（`VALUES LESS THAN MAXVALUE`）。当最新 `headSeq` 逼近最高有限分区上界时，后台提前对**尚无数据的空 `p_max`** 执行 `ALTER TABLE pekko_capture_log REORGANIZE PARTITION p_max INTO (PARTITION p_next ..., PARTITION p_max ...)`——由于移动行数为 0，元数据分裂在毫秒级瞬间完成；
+2. **控制帧归档救援（Control-Frame Rescue）**：当某个旧分区 `p_bound` 的上界严格小于全局安全下界 `globalSafeCeiling`（即所有活跃订阅的 `MIN(observed_floor)` 与检查点锚点 `ckptSeq` 的最小值）时，回收器先将该分区内极少量的非 `GROUP` 控制帧（`kind <> 'GROUP'`）通过幂等的 `INSERT IGNORE INTO pekko_capture_log_pinned SELECT ...` 救援到独立的轻量归档表（`CapturedLogReader` 查询控制帧时透明 `UNION` 该表）；
+3. **$O(1)$ 物理文件级释放**：确认控制帧全部归档后，直接执行 `ALTER TABLE pekko_capture_log DROP PARTITION p_bound`——无需写一行 Undo Log，InnoDB 直接在文件系统层解除 `.ibd` 分区文件链接，数百万帧占用的磁盘空间在几十毫秒内瞬间归还操作系统，零 B+Tree 碎片！
+
+在此基础上，下面三层细粒度 Purge 分别负责**尚未跨过整分区边界的慢表局部清理**、**未启用分区环境下的行级兜底**以及**目标端账本滑动裁剪**：
 
 ```text
-pekko_capture_log (状态库 L)
- ├── GROUP 帧 (sub_1): ──────[已删 <= 9800]──────►│ observed_floor=9801 ... 最新 10200
- ├── GROUP 帧 (sub_2): ──[已删 <= 9100]──►│ observed_floor=9101 ........... 最新 10195
- └── ACK 控制帧:       ────────[已删 < ckpt(9950), 但跳过 pinned 围栏帧]────►│ 保留最近 256 条 ACK
+pekko_capture_log (状态库 L · RANGE(seq) 分区)
+ ├── 密封旧分区 (< globalSafeCeiling): ──[救援控制帧至 pinned ──► O(1) DROP PARTITION]──► 零碎片物理释放
+ ├── GROUP 帧 (活跃分区内细粒度兜底):   ──[已删 <= safeFloor]──►│ observed_floor ... 最新 headSeq
+ └── ACK 控制帧 (锚点推进):            ──[保留最近 256 条 ACK + pinned 围栏保护集]──►
 
 pekko_sync_cdc_group_ledger (目标库 T)
- └── 账本行:           ────────[DELETE committed_at < NOW - 60min LIMIT 5000]──►│ 保留最近 60 分钟窗口
+ └── 账本行:                           ──[DELETE committed_at < NOW - 60min LIMIT 5000]──►
 ```
 
 ### 3.1 第一层：按订阅独立水位回收 `GROUP` 帧（`reclaimConsumedGroups`）

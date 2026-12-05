@@ -2,6 +2,8 @@
 
 **Series Navigation:** [Part 03](03-real-mysql-journal-failure.md) · [Index](README.md) · **Next:** [Part 05: Pekko CDC vs. Apache Flink CDC 3.6](05-pekko-vs-flink-cdc.md) · **[中文版](../zh/articles/04-batch-to-stream-low-high.md)**
 
+![Lockless Parallel Snapshot Cutover & Multi-Version Schema Evolution](../assets/lockless-cutover-and-ddl.svg)
+
 ---
 
 ## 1. Why Resuming `REPEATABLE READ` Cursors Across Pooled Connections Drops Rows
@@ -53,6 +55,11 @@ val completedFuture = Source(ranges)
 1. **Cluster-wide concurrency cap (`effectiveParallelism <= 32`)**: Scaling Worker pods via HPA distributes chunk load across more JVMs and NICs without multiplying total concurrent queries against the upstream master.
 2. **Per-chunk failover without full-table restart**: If Pod-2 is evicted mid-chunk, `executeRangeWithFailover` refreshes `Receptionist` after 1 second and re-dispatches only that single `ChunkRange` to a healthy pod.
 3. **Why `(B, F]` replay converges without per-chunk `LOW / HIGH` watermarks**: Every chunk reads a state $S_i$ at some timestamp $t_i \in (t_B, t_F)$. Because `L(B, F]` contains **full row images (`FULL`)** in strict binlog commit order for every mutation between $t_B$ and $t_F$, replaying `L(B, F]` sequentially after all chunks finish (`INSERT ... ON DUPLICATE KEY UPDATE` / `DELETE`) deterministically overwrites stale chunk rows with the exact post-$F$ state—proven by induction per primary key!
+
+### 2.4 Concurrent DDL Mid-Snapshot: Resolving MySQL Error `1412 (ER_TABLE_DEF_CHANGED)`
+What happens if an online `ALTER TABLE ... ADD COLUMN` commits on the upstream MySQL master at $t_1$ **after** a `SnapshotChunkWorker` opened `START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY` at $t_0$, right before the chunk executes `SELECT ... WHERE pk > ?` at $t_2$?
+
+MySQL 8.0 detects that the Data Dictionary table definition version ($t_1$) is newer than the transaction's MVCC `ReadView` ($t_0$) and aborts the query with **`SQLException (ErrorCode = 1412, ER_TABLE_DEF_CHANGED): Table definition has changed, please retry transaction`**. [`ExecutionFailure.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/model/ExecutionFailure.scala) classifies Error `1412` as `TransientInfrastructure` so `SnapshotChunkWorker` closes the stale read transaction and retries only that single `ChunkRange` under a fresh short `ReadView`, while previously completed chunks remain intact and `L(B, F]` + multi-version `schemaId` replay reconciles all pre- and post-DDL rows losslessly.
 
 ---
 

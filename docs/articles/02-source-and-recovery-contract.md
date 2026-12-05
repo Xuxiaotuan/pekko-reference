@@ -2,6 +2,8 @@
 
 **Series Navigation:** [Part 01](01-why-pekko-for-resident-cdc.md) · [Index](README.md) · **Next:** [Part 03: Four-Domain Crash Recovery & Log Purge](03-real-mysql-journal-failure.md) · **[中文版](../zh/articles/02-source-and-recovery-contract.md)**
 
+![Row Mutation Lifecycle: Cross-Callback PK Pairing, Dual-Path Queue & Group Ledger](../assets/dual-path-group-lifecycle.svg)
+
 ---
 
 ## 1. Atomic Transaction Groups ($I_g$): Why Single-Row Replay Breaks Primary-Key Updates
@@ -43,6 +45,8 @@ final case class MySQLCdcGroup(
 1. **Ordinary row event (no `newkey / oldkey` headers)**: immediately emits a single-member group `Vector(("single." + op.code) -> env)`.
 2. **`DELETE` with `__debezium.newkey`**: parks the decoded member in `pendingDelete = Some(member)` without adding its `groupId` to `coveredGroups`—holding Callback `#0`'s `RetainedCallback` at the head of `pendingCallbacks` unacknowledged.
 3. **Subsequent `CREATE` with `__debezium.oldkey`**: verifies `d.newKey == c.key`, `c.oldKey == d.key`, and identical `sourceOffset / valueSchema`, emits the atomic two-member group `Vector("pk.d" -> d.envelope, "pk.c" -> c.envelope)`, and unlocks both callbacks for contiguous prefix acknowledgement.
+
+To eliminate young-generation GC churn on wide OLTP tables, [`CdcFastJson.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/model/CdcFastJson.scala) encodes canonical key-sorted UTF-8 JSON directly from Debezium `Struct` payloads via a streaming Jackson `JsonGenerator` + `ThreadLocal[MessageDigest]` + zero-allocation JDK 17 `HexFormat.of().formatHex`, bypassing intermediate Spray-JSON AST allocations (`< 1.5 ms` per 8,000 SHA-256 group digests on a single core).
 
 ### 1.3 Physical Storage Format: `pekko_capture_log` & Transparent `Z1:` Compression
 
@@ -102,6 +106,10 @@ On the Worker side, [`CaptureTableGraphAccess.scala`](../../common/src/main/scal
 3. `g.prevSubscriptionSeq == expected`: exact causal predecessor match—append to fast-path batch (`Zero SQL` against `pekko_capture_log`, `94.59%` hit rate under 5,000-row bursts);
 4. Otherwise (`prevSubscriptionSeq != expected`): packet loss or shard migration detected—`pushQueue.clear()` and fall back to `reader.readBatch(...)` over `pekko_capture_log` to heal the gap seamlessly.
 
+In the Runtime Console (`Table Pipeline & Actor`), this dual-path transport and four-domain closed-loop watermark pipeline (`D -> L -> T -> J -> ACK -> D`) is rendered live per table:
+
+![Pekko CDC Per-Table Closed-Loop Pipeline DAG](../assets/ui-table-pipeline-dag.png)
+
 ---
 
 ## 3. Target Apply (`T`): Atomic Group Ledger, PK-Hash Bucketing & 80%+ Journal Write Coalescing
@@ -119,3 +127,6 @@ When `applyParallelism > 1`, `toApply.size >= 16`, and `toApply.forall(_._3.size
 Because `T` (`target table + pekko_sync_cdc_group_ledger`) is already idempotently committed, replaying batches `101..103` after a crash when `J` still points to `100` is a side-effect-free `AlreadyCommitted` lookup! [`TableCdcGraph.scala`](../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/stream/TableCdcGraph.scala) exploits this invariant to coalesce `J` (`event_journal`) and `L` (`consumers_v1`) flushes across `coalesceAckBatches` (or `500ms`), with two safety valves:
 - **`isTailBatch`**: any partial batch (`< batchSize / 4`) at the end of a burst flushes immediately so consumer GC watermarks never lag;
 - **`rawDone` shutdown flush**: graceful `KillSwitch` stop or passivation flushes `pendingUnflushed` before completing the stream—cutting State DB journal write IOPS by **81.1%** in production burst benchmarks.
+
+### 3.4 Heterogeneous Sink Dialect Extension: PostgreSQL `UNNEST` Batching (`cdc.spi`)
+Because the recovery invariant only requires committing target DML and `pekko_sync_cdc_group_ledger` atomically inside one local RDBMS transaction, [`SinkApplyEngine.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/spi/SinkApplyEngine.scala) generalizes cleanly across target dialects. [`PostgresSinkApplyEngine.scala`](../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/sink/postgres/PostgresSinkApplyEngine.scala) preserves identical `group_id = ANY(?)` ledger deduplication while packing contiguous `Upsert` / `Delete` rows into typed column arrays (`INSERT INTO target SELECT * FROM UNNEST(?::bigint[], ?::text[], ...) ON CONFLICT (pk) DO UPDATE`), applying entire batches in a single network round-trip with zero changes to `TableActor` or `TableCdcGraph`.

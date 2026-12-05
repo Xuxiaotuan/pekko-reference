@@ -27,7 +27,9 @@
 
 ## 1 两套架构的完整设计说明对照
 
-要看懂后面的性能与隔离数据，必须先把两套系统内部“控制怎么走、全量怎么切、增量怎么推、状态放哪里”画在同一张比例尺下。
+要看懂后面的性能与隔离数据，必须先把两套系统内部“控制怎么走、全量怎么切、增量怎么推、状态放哪里”画在同一张比例尺下：
+
+![命运共同体对比：Flink CDC 全局算子 DAG vs Pekko CDC 表级分片 Actor](../../assets/pekko-vs-flink-architecture.svg)
 
 ```mermaid
 flowchart TB
@@ -82,7 +84,15 @@ flowchart TB
 3. **跨节点流式直写与 `(B, F]` 右覆盖转流（`BootstrapRunner` + `SnapshotChunkWorker`）**  
    新表启动时不在内存里攒整块切片，也不开任何临时 Binlog 连接：先在源端闭合捕获起点 `B`，接着通过 Pekko `Receptionist` 发现集群所有存活 Worker 节点上的 `SnapshotChunkWorker`，按集群总预算 `effectiveParallelism` 流式分页（每页 `1,000` 行）直接批量 `Upsert` 目标表；全部切片写完后打下终点 `F`，按严格因果顺序回放 `L(B, F]` 内的 `FULL` 行镜像抹平所有切片读视图时间差，无缝切入 `STREAMING`。
 4. **双路队列增量消费、流内 DDL 与 `T / J / D` 显式账本恢复**  
-   进入实时流后，正常态下捕获端直接经 Artery TCP 将 `CompressedPushBatch` 推送至 `TableActor` 内存队列（省去读库 SQL），异常或落伍时凭 `prevSubscriptionSeq` 单向链表校验零丢包切回读 `L`；读取端在 `schemaId` 切换边界自动切批交由 `OnlineDdlTableGraphEvolver` 执行幂等在线加列/拓宽；目标端通过业务表与 `pekko_sync_cdc_group_ledger` 同事务提交（`T`）配合 `event_journal` 尾感知合并刷盘（`J`）与三层在线 Purge 闭环恢复。
+   进入实时流后，正常态下捕获端直接经 Artery TCP 将 `CompressedPushBatch` 推送至 `TableActor` 内存队列（省去读库 SQL），异常或落伍时凭 `prevSubscriptionSeq` 单向链表校验零丢包切回读 `L`；读取端在 `schemaId` 切换边界自动切批交由 `OnlineDdlTableGraphEvolver` 执行幂等在线加列/拓宽；目标端通过业务表与 `pekko_sync_cdc_group_ledger` 同事务提交（`T`，同时支持 MySQL 分桶批写与 PostgreSQL `UNNEST`）配合 `event_journal` 尾感知合并刷盘（`J`）与 `RANGE (seq)` $O(1)$ 分区淘汰闭环恢复。
+
+### 1.3 运行时可观测性与拓扑范式对照：从算子 Vertex DAG 到双层 Actor 拓扑
+
+两套内核模型的差异，同样直接体现在运行时控制台的拓扑表达上：
+- 在 Flink Web UI 中，拓扑图的一等公民是**算子顶点（Operator Vertex：`Source -> Calc -> Sink`）**——所有被同一个作业接管的几百张表折叠在同一个 `MySqlSource` 顶点内部，很难从算子图上单独拎出第 37 张表的消费滞后、独立暂停它或查看它的内存驻留状态；
+- 在 Pekko CDC 内置的运行时控制台（`pekko-cdc-capture` `:8080/ui`）中，拓扑天然拆为上下贯通的两层：**Layer 1（Cluster Topology）** 展示 `Capture` 主备租约节点、无 HTTP 头部的 `Worker` 计算节点、100 个分片路由矩阵与 `0 B JVM Heap` 钝化冷表池；下钻任意单表即进入 **Layer 2（Table Pipeline & Actor）**，独立展示该表的 `D -> L -> T -> J -> ACK -> D` 闭环水位、异常诊断与通过 Artery `InspectActor` 实时抓取的 Actor `#UID`、邮箱计数及 30 分钟钝化倒计时：
+
+![Pekko CDC 单表闭环 DAG 与实时水位控制台](../../assets/ui-table-pipeline-dag.png)
 
 ---
 
@@ -116,7 +126,7 @@ flowchart TB
 | **单表实时增量吞吐（5,000 行突发实测）** | 持续 **`1,519 rows/s`** / 峰值 **`2,448 rows/s`**（含 350B 文本负载压缩直推 `1,794 rows/s`） | **`5,000 ~ 20,000+ rows/s`** | **Flink CDC**（纯内存直传无中转写库） |
 | **实时增量端到端首包延迟** | **`~178ms`**（Artery 二进制直推命中率 **`94.59%`**，`event_journal` 写合并率 **`81.1%`**） | 内存流式 Sink `50 ~ 300ms`；2PC 湖仓 Sink 受限于 Checkpoint 间隔（`10s ~ 60s`） | 流式 JDBC 相当；2PC 场景各有侧重 |
 | **捕获单点故障切换 / 启动恢复耗时** | 双副本热备漂移接管 **`542ms`**；冷启动锚点校验 **`1.75 ~ 2.41s`** | JobManager / TaskManager 从 Checkpoint 重建算子图恢复 **`10s ~ 60s`** | **Pekko CDC**（热备 Actor 抢锁即接管） |
-| **中转日志驻留空间（5,000 行突发后）** | `Z1:` 压缩帧均长 **`598.6B`**（降 `>55%`），突发后 **16s 内自动回落至 `0.602 MiB`**（`ACK` 恒定 `~299` 行） | RocksDB 本地状态目录 + 远端 DFS Checkpoint 文件 | 各按存储介质收敛 |
+| **中转日志驻留空间与物理回收** | `Z1:` 压缩帧均长 **`598.6B`**（降 `>55%`），配合 `RANGE (seq)` **$O(1)$ `DROP PARTITION`** + `pekko_capture_log_pinned` 控制帧救援，零碎片秒级归还磁盘（常驻 `< 1 MiB`） | RocksDB 本地 SST 压缩 + 远端 DFS Checkpoint 目录异步文件 GC | 各按存储介质收敛（Pekko 消除行级 DELETE 碎片） |
 
 ### 3.2 可复现专项基准实验数据（冷目录、毒丸隔离与在线加表）
 

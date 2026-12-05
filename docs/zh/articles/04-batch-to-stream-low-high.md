@@ -14,6 +14,8 @@
 3. **提供“逐窗 `LOW/HIGH` 页封存”与“跨节点并行直扫 + `(B, F]` 全镜像覆盖”两条转流路径**。后者利用 `binlog_row_image = FULL` 下每次更新/删除都是状态重置映射的性质，允许多个 Worker 节点在不同时刻各自开快照直写目标表，最后靠顺序回放 `(B, F]` 消解全部中间态差异。
 4. **流内实现类“DD MVCC”的多版本 Schema 切批**。每条 `GROUP` 帧自带写入时的 `schemaId`，读取端在 `schemaId` 变化处强制切开批次，`OnlineDdlTableGraphEvolver` 卡在旧批次落完、新批次落库前的缝隙里幂等执行安全加列或类型拓宽。
 
+![无锁并行快照转流 (B -> Chunks -> F) 与流内多版本 Schema 切批演进](../../assets/lockless-cutover-and-ddl.svg)
+
 ---
 
 ## 1 两个双会话反例：为什么朴素快照与跨连接游标会静默丢行？
@@ -169,6 +171,26 @@ Binlog 时间轴:  B (seq=100) ───────────► t_i (切片 
 - 哪怕键 $k$ 是在快照冻结上界 $U$ 之后才新插入的（所有切片都没扫到它，目标表里初态为空），它的 `Create` 事件也一定完整躺在 `(B, F]` 里，回放完照样精确落库。
 
 换句话说，**在 `FULL` 行镜像下，每一条行级事件都是一个不依赖目标旧值的“全状态覆盖算子”**，按因果全序把 `(B, F]` 刷过一遍之后，切片阶段因读视图时间差留下的所有新旧参差都会被彻底抹平，精确收敛到 `F` 这一刻的一致快照（因此在任务状态正式从 `REPLAYING` 跳到 `STREAMING` 之前，业务侧不应提前读取尚处于过渡态的目标表）。
+
+### 2.4 当全量快照撞上并发 `ALTER TABLE`：`MySQL Error 1412 (ER_TABLE_DEF_CHANGED)` 的成因与自愈
+
+如果源表不是在进入 `STREAMING` 之后才改表结构，而是在**正在跑全量快照切片的半路上**，DBA 突然在源库执行了一条在线 `ALTER TABLE ... ADD COLUMN` 呢？
+
+我们在真实 K8s 压测中正面撞上了这个经典的 MySQL 8.0 内核边界，报错信息一字不差如下：
+
+```text
+java.sql.SQLException: Table definition has changed, please retry transaction (ErrorCode = 1412, SQLState = HY000)
+```
+
+为什么无锁 `INSTANT / INPLACE` DDL 也会让正在读快照的 JDBC 连接报错？这要回到 MySQL 8.0 数据字典（Data Dictionary）与 InnoDB MVCC 的交互规则：
+1. 时刻 $t_0$：`SnapshotChunkWorker` 开启只读事务 `START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY`，此时事务拿到了时间点 $t_0$ 的一致性 `ReadView`；
+2. 时刻 $t_1$（$t_1 > t_0$）：源库上的 `ALTER TABLE` 提交，更新了数据字典中该表的结构定义版本号（Table Definition Version / MDL 演化时间戳）；
+3. 时刻 $t_2$：`SnapshotChunkWorker` 在 $t_0$ 的事务内发出 `SELECT ... FROM source_table WHERE pk > ?`。MySQL 发现**该表的数据字典定义版本（$t_1$）晚于当前事务 `ReadView` 的建立时刻（$t_0$）**，由于 InnoDB 无法用新表结构安全解释旧 `ReadView` 下的历史 Undo 版本，内核直接拒绝执行并返回错误码 **`1412`（`ER_TABLE_DEF_CHANGED`）**，明确要求客户端关闭当前事务重试！
+
+在早期未识别该错误码时，`1412` 会被归为 `unclassified_failure` 直接把任务打进 `PAUSED`。想透上面的时间轴后，自愈方案水到渠成：
+- **精确归类为瞬态可重试错误**：[`ExecutionFailure.scala`](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/model/ExecutionFailure.scala) 将 MySQL 错误码 `1412`（以及连接闪断与分片 `AskTimeout`）识别为 `TransientInfrastructure`；
+- **切片级原地开新事务重扫**：`SnapshotChunkWorker` 捕获异常后自动关闭旧连接，1 秒后在**最新表结构定义**下开启新的短 `CONSISTENT SNAPSHOT` 重扫当前失败的那一个切片（此前已落库的几十个切片完全不必重扫）；
+- **`(B, F]` + 多版本 Schema 兜底收敛**：由于起点 `B` 早已闭合，那条 `ALTER TABLE` 事件本身及其前后的所有行变更都已带着各自的 `schemaId` 躺在共享日志 `L(B, F]` 中。等切片扫完进入 `REPLAYING` 时，第 3 节的多版本切批演进器会自动对齐目标表列结构并按序覆盖，实现快照期并发 DDL 的零人工干预自愈。
 
 ---
 

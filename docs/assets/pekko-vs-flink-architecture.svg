@@ -1,0 +1,119 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 530" width="1160" height="530">
+  
+  <style>
+    text { font-family: 'Helvetica Neue', Helvetica, Arial, -apple-system, sans-serif; }
+    .mono { font-family: 'JetBrains Mono', Menlo, Consolas, monospace; }
+  </style>
+  <defs>
+    <marker id="arr-blue" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#2563eb"/>
+    </marker>
+    <marker id="arr-green" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#16a34a"/>
+    </marker>
+    <marker id="arr-purple" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#9333ea"/>
+    </marker>
+    <marker id="arr-amber" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#d97706"/>
+    </marker>
+    <marker id="arr-red" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#dc2626"/>
+    </marker>
+    <marker id="arr-slate" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#64748b"/>
+    </marker>
+  </defs>
+
+  <rect width="1160" height="530" fill="#ffffff"/>
+  <text x="28" y="34" fill="#111827" font-size="17" font-weight="700">Unit of Fate Comparison: Flink CDC Global Operator DAG vs. Pekko CDC Sharded TableActors</text>
+  <text x="28" y="54" fill="#6b7280" font-size="12">Why decoupling capture via Shared Log (L) isolates poison-pill DDL to 1 table and cuts resident cluster RAM by 45%-78%</text>
+
+  <!-- Top: Flink CDC 3.6 -->
+  <rect x="24" y="74" width="1112" height="184" rx="10" fill="#fef2f2" stroke="#fca5a5" stroke-width="1.4"/>
+  <text x="40" y="96" fill="#b91c1c" font-size="11.5" font-weight="700" class="mono">APACHE FLINK CDC 3.6 — JOB-SCOPED PIPELINED REGION &amp; GLOBAL CHANDY-LAMPORT BARRIERS (~2.19 - 5.42 GiB RAM)</text>
+
+  
+    <g>
+      <rect x="40" y="114" width="236" height="120" rx="8" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5" />
+      <rect x="40" y="114" width="5" height="120" rx="2.5" fill="#475569"/>
+      <text x="54" y="136" fill="#475569" font-size="10" font-weight="700" class="mono">MySqlSourceEnumerator</text>
+      <text x="54" y="157" fill="#111827" font-size="12.5" font-weight="700">Heap Split &amp; Schema State</text>
+      <text x="54" y="177" fill="#6b7280" font-size="10" class="mono">All monitored tableSchemas</text>
+    </g>
+  
+    <g>
+      <rect x="314" y="114" width="248" height="120" rx="8" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5" />
+      <rect x="314" y="114" width="5" height="120" rx="2.5" fill="#2563eb"/>
+      <text x="328" y="136" fill="#2563eb" font-size="10" font-weight="700" class="mono">Snapshot / Binlog Reader</text>
+      <text x="328" y="157" fill="#111827" font-size="12.5" font-weight="700">8096-Row Heap Map + Netty</text>
+      <text x="328" y="177" fill="#6b7280" font-size="10" class="mono">Zero disk hop -&gt; 20k+ rows/s</text>
+    </g>
+  
+    <g>
+      <rect x="600" y="114" width="244" height="120" rx="8" fill="#ffffff" stroke="#fca5a5" stroke-width="1.5" />
+      <rect x="600" y="114" width="5" height="120" rx="2.5" fill="#dc2626"/>
+      <text x="614" y="136" fill="#dc2626" font-size="10" font-weight="700" class="mono">Global Checkpoint Barrier</text>
+      <text x="614" y="157" fill="#111827" font-size="12.5" font-weight="700">Shared Pipelined Region</text>
+      <text x="614" y="177" fill="#6b7280" font-size="10" class="mono">1 poison DDL -&gt; Job Failover!</text>
+    </g>
+  
+    <g>
+      <rect x="882" y="114" width="236" height="120" rx="8" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5" />
+      <rect x="882" y="114" width="5" height="120" rx="2.5" fill="#0284c7"/>
+      <text x="896" y="136" fill="#0284c7" font-size="10" font-weight="700" class="mono">Stateful SQL &amp; Lakehouse</text>
+      <text x="896" y="157" fill="#111827" font-size="12.5" font-weight="700">Joins / Windows / 2PC Sink</text>
+      <text x="896" y="177" fill="#6b7280" font-size="10" class="mono">Best for Paimon/Iceberg/Doris</text>
+    </g>
+
+  <path d="M 276 174 L 308 174" fill="none" stroke="#64748b" stroke-width="2" marker-end="url(#arr-slate)"/>
+  <path d="M 562 174 L 594 174" fill="none" stroke="#dc2626" stroke-width="2.2" marker-end="url(#arr-red)"/>
+  <path d="M 844 174 L 876 174" fill="none" stroke="#2563eb" stroke-width="2" marker-end="url(#arr-blue)"/>
+
+  <!-- Bottom: Pekko CDC -->
+  <rect x="24" y="280" width="1112" height="224" rx="10" fill="#f0fdf4" stroke="#86efac" stroke-width="1.4"/>
+  <text x="40" y="302" fill="#15803d" font-size="11.5" font-weight="700" class="mono">APACHE PEKKO CDC — SHARED LOG (L) DECOUPLING &amp; PER-TABLE SHARDED ACTORS (~1.20 GiB HA RAM · 0% BLAST RADIUS)</text>
+
+  
+    <g>
+      <rect x="40" y="356" width="236" height="124" rx="8" fill="#ffffff" stroke="#d8b4fe" stroke-width="1.5" />
+      <rect x="40" y="356" width="5" height="124" rx="2.5" fill="#9333ea"/>
+      <text x="54" y="378" fill="#9333ea" font-size="10" font-weight="700" class="mono">CaptureDomainSharding</text>
+      <text x="54" y="399" fill="#111827" font-size="12.5" font-weight="700">1 Binlog Conn + Control UI</text>
+      <text x="54" y="419" fill="#6b7280" font-size="10" class="mono">542ms warm-standby failover</text>
+    </g>
+  
+    <g>
+      <path d="M 314 367 L 314 469 A 124.0 11 0 0 0 562 469 L 562 367 Z" fill="#ffffff" stroke="#2563eb" stroke-width="1.6"/>
+      <ellipse cx="438.0" cy="367" rx="124.0" ry="11" fill="#ffffff" stroke="#2563eb" stroke-width="1.6"/>
+      <text x="328" y="392" fill="#2563eb" font-size="10" font-weight="700" class="mono">SHARED LOG (L) BUFFER</text>
+      <text x="328" y="412" fill="#111827" font-size="12.5" font-weight="700">Z1 Frames + O(1) Partition GC</text>
+      <text x="328" y="431" fill="#6b7280" font-size="10" class="mono">Decouples slow/paused tables</text>
+    </g>
+  
+    <g>
+      <rect x="600" y="356" width="244" height="124" rx="8" fill="#ffffff" stroke="#86efac" stroke-width="1.5" />
+      <rect x="600" y="356" width="5" height="124" rx="2.5" fill="#16a34a"/>
+      <text x="614" y="378" fill="#16a34a" font-size="10" font-weight="700" class="mono">Sharded TableActor #1..N</text>
+      <text x="614" y="399" fill="#111827" font-size="12.5" font-weight="700">Isolated FSM + 30m Passivate</text>
+      <text x="614" y="419" fill="#6b7280" font-size="10" class="mono">Cold tables = 0 B JVM Heap</text>
+    </g>
+  
+    <g>
+      <rect x="882" y="356" width="236" height="124" rx="8" fill="#ffffff" stroke="#fdba74" stroke-width="1.5" />
+      <rect x="882" y="356" width="5" height="124" rx="2.5" fill="#d97706"/>
+      <text x="896" y="378" fill="#d97706" font-size="10" font-weight="700" class="mono">OLTP Multi-Tenant Niche</text>
+      <text x="896" y="399" fill="#111827" font-size="12.5" font-weight="700">Dynamic REST Onboard/Pause</text>
+      <text x="896" y="419" fill="#6b7280" font-size="10" class="mono">100k catalog · 35.6k snap/s</text>
+    </g>
+
+  <path d="M 276 426 L 308 426" fill="none" stroke="#2563eb" stroke-width="2.2" marker-end="url(#arr-blue)"/>
+  <path d="M 276 376 C 415 316, 465 316, 594 376" fill="none" stroke="#16a34a" stroke-width="2.4" marker-end="url(#arr-green)"/>
+  
+    <g>
+      <rect x="348.4" y="316" width="179.2" height="20" rx="10" fill="#ffffff" stroke="#86efac" stroke-width="1.1"/>
+      <text x="438" y="329.5" text-anchor="middle" fill="#16a34a" font-size="10" font-weight="600" class="mono">Artery Direct Push (94.6%)</text>
+    </g>
+  <path d="M 562 426 L 594 426" fill="none" stroke="#2563eb" stroke-width="1.8" stroke-dasharray="5 3" marker-end="url(#arr-blue)"/>
+  <path d="M 844 418 L 876 418" fill="none" stroke="#16a34a" stroke-width="2.2" marker-end="url(#arr-green)"/>
+</svg>
