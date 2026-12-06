@@ -69,7 +69,9 @@ final private[runtime] class CaptureGarbageCollector(
 
   def runDomainCycle(entry: Entry): Unit = {
     enforcePerTableQuota(entry)
-    reclaimConsumedAndHistoricalLogs(entry)
+    entry.reader.withGcTransaction {
+      reclaimConsumedAndHistoricalLogs(entry)
+    }
     maybeReclaimPhysicalTablespace(entry)
   }
 

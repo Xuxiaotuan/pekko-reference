@@ -504,6 +504,126 @@ class PekkoNativeCdcSpec extends AnyFlatSpec with Matchers {
     }
   }
 
+  it should "auto-recover passivated cold TableActor on Artery push without resetting idle timer on status probes" in {
+    val system                        = localActorSystem("cold-wake-spec")
+    implicit val ec: ExecutionContext = system.executionContext
+    implicit val mat                  = SystemMaterializer(system).materializer
+    try {
+      val pushedCount = new AtomicInteger(0)
+      val settings    = TableGraphSettings("orders_cold", "src-1", "exec-cold", "d" * 64)
+      val capture = new TableGraphCapture {
+        override def tableSourceWithPush(
+            sub: String,
+            node: String,
+            exec: String,
+            after: Long,
+            seq: Long,
+            batchSize: Int,
+            consumer: String
+          )(implicit ec: ExecutionContext) =
+          (
+            Source.maybe[CdcCapturedBatch].mapMaterializedValue(_ => NotUsed),
+            groups => { pushedCount.addAndGet(groups.size); () })
+
+        override def tableSource(
+            sub: String,
+            node: String,
+            exec: String,
+            after: Long,
+            seq: Long,
+            batchSize: Int,
+            consumer: String
+          )(implicit ec: ExecutionContext) =
+          Source.maybe[CdcCapturedBatch].mapMaterializedValue(_ => NotUsed)
+
+        override def acknowledgeTableBatch(
+            sub: String,
+            node: String,
+            consumer: String,
+            b: CdcCapturedBatch,
+            rev: Long
+          )(implicit ec: ExecutionContext) =
+          Future.successful(Done)
+      }
+      val sink = new TableGraphSink {
+        override def commit(sub: String, exec: String, b: CdcCapturedBatch)(implicit ec: ExecutionContext) =
+          Future.successful(
+            Committed(
+              BatchCheckpoint(
+                b.sourceNodeId,
+                b.partitionId,
+                b.batchSequence,
+                b.batchId,
+                SourceCursor("L", "1", "{}"),
+                1,
+                1)))
+      }
+      val journal = new TableGraphJournal {
+        override def persist(cp: BatchCheckpoint)(implicit ec: ExecutionContext) = Future.successful(1L)
+        override def latest                                                      = None
+      }
+
+      val shardProbe =
+        TestProbe[org.apache.pekko.cluster.sharding.typed.scaladsl.ClusterSharding.ShardCommand]()(system)
+      val statusProbe = TestProbe[TableActor.Reply]()(system)
+      val phaseProbe  = TestProbe[TableActor.PhaseReply]()(system)
+
+      val actor = system.systemActorOf(
+        TableActor.sharded(
+          tableId = "orders_cold",
+          shard = shardProbe.ref,
+          graph = () => new TableCdcGraph(capture, settings, sink, journal),
+          idlePassivateAfter = Some(300.millis),
+          autoRecoverOnPush = Some(() => Future.successful(true))
+        ),
+        "cold-wake-actor"
+      )
+
+      // Actor starts in `idle` (simulating newly spawned cold entity on Artery push arrival)
+      actor ! TableActor.PushCapturedGroups(
+        "orders_cold",
+        Vector(PushedCaptureGroup("orders_cold", "orders_cold", "s1", 42L, 0L, "{\"id\":42}"))
+      )
+
+      eventuallyPhase(actor, phaseProbe, TablePhase.Streaming)
+      val waitPushDeadline = System.nanoTime() + 3.seconds.toNanos
+      while (pushedCount.get() < 1 && System.nanoTime() < waitPushDeadline) Thread.sleep(20L)
+      pushedCount.get() shouldBe 1
+
+      // Repeated StartRecovered / Status probes must NOT prevent idle passivation
+      actor ! TableActor.StartRecovered(statusProbe.ref)
+      statusProbe.expectMessage(TableActor.Started)
+      actor ! TableActor.Status(statusProbe.ref)
+      statusProbe.expectMessage(TableActor.Running(true))
+
+      shardProbe
+        .expectMessageType[org.apache.pekko.cluster.sharding.typed.scaladsl.ClusterSharding.Passivate[_]](2.seconds)
+    } finally {
+      system.terminate()
+      Await.result(system.whenTerminated, 10.seconds)
+    }
+  }
+
+  it should "reply ChunkFailed immediately when SnapshotChunkWorker executeLocal throws synchronously" in {
+    val system = localActorSystem("chunk-sync-err-spec")
+    try {
+      val worker = system.systemActorOf(
+        SnapshotChunkWorker.poolBehavior(
+          poolSize = 2,
+          executeLocal = (_, _, _, _, _, _) => throw new IllegalStateException("TASK_NOT_FOUND_SYNC")
+        ),
+        "sync-fail-pool"
+      )
+      val replyProbe = TestProbe[SnapshotChunkWorker.Reply]()(system)
+      worker ! SnapshotChunkWorker.ExecuteChunk("t1", "w1", 0L, None, "100", 50, replyProbe.ref)
+      val failed = replyProbe.expectMessageType[SnapshotChunkWorker.ChunkFailed](2.seconds)
+      failed.error should include("TASK_NOT_FOUND_SYNC")
+    } finally {
+      system.terminate()
+      Await.result(system.whenTerminated, 10.seconds)
+    }
+  }
+
   private def eventuallyPhase(
       actor: org.apache.pekko.actor.typed.ActorRef[TableActor.Command],
       probe: TestProbe[TableActor.PhaseReply],

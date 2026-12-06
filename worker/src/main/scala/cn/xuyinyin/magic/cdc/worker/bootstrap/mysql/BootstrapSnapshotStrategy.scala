@@ -45,18 +45,7 @@ private[cdc] object BootstrapSnapshotStrategy {
         "chunkRows"   -> JsNumber(limits.chunkRows),
         "pageRows"    -> JsNumber(limits.pageRows)))
 
-    val pool = Executors.newFixedThreadPool(
-      limits.snapshotParallelism,
-      new ThreadFactory {
-        private val seq = new AtomicInteger(0)
-        override def newThread(r: Runnable): Thread = {
-          val t = new Thread(r, s"cdc-snapshot-chunk-${bootstrapId.take(8)}-${seq.incrementAndGet()}")
-          t.setDaemon(true)
-          t
-        }
-      })
-    val chunkEc = ExecutionContext.fromExecutorService(pool)
-    val tDist0  = System.nanoTime()
+    val tDist0 = System.nanoTime()
 
     val distFut: Future[Option[(Vector[ChunkSealResult], Set[String])]] =
       distributedChunkExecutor match {
@@ -83,52 +72,67 @@ private[cdc] object BootstrapSnapshotStrategy {
         Future.successful(ParallelSnapshotResult(completedChunks, root, totalRows, elapsedMs))
 
       case None =>
-        ParallelChunkSnapshotExecutor.executeAsync(
-          ranges = ranges,
-          parallelism = limits.snapshotParallelism,
-          initialRoot = current.completionRoot,
-          runChunk = { range =>
-            val t0 = System.nanoTime()
-            val w  = BootstrapStepContinuation.windowId(bootstrapId, current.revision, range.index, 0)
-            val scanned = target.withDirectWriter { writePage =>
-              source.scanDirect(w, range.lower, range.upper, limits.pageRows, canceled) { (_, rows) =>
-                writePage(rows)
-              }
+        val pool = Executors.newFixedThreadPool(
+          limits.snapshotParallelism,
+          new ThreadFactory {
+            private val seq = new AtomicInteger(0)
+            override def newThread(r: Runnable): Thread = {
+              val t = new Thread(r, s"cdc-snapshot-chunk-${bootstrapId.take(8)}-${seq.incrementAndGet()}")
+              t.setDaemon(true)
+              t
             }
-            val elapsedMs = math.max(1L, (System.nanoTime() - t0) / 1000000L)
-            val digest    = MySQLCdcGroup.hash(s"$w|${range.lower.getOrElse("")}|${range.upper}|$scanned")
-            ChunkSealResult(range, w, digest, scanned, elapsedMs)
-          },
-          canceled = canceled
-        )(chunkEc)
-    }
+          })
+        val chunkEc = ExecutionContext.fromExecutorService(pool)
+        ParallelChunkSnapshotExecutor
+          .executeAsync(
+            ranges = ranges,
+            parallelism = limits.snapshotParallelism,
+            initialRoot = current.completionRoot,
+            runChunk = { range =>
+              val t0 = System.nanoTime()
+              val w  = BootstrapStepContinuation.windowId(bootstrapId, current.revision, range.index, 0)
+              val scanned = target.withDirectWriter { writePage =>
+                source.scanDirect(w, range.lower, range.upper, limits.pageRows, canceled) { (_, rows) =>
+                  writePage(rows)
+                }
+              }
+              val elapsedMs = math.max(1L, (System.nanoTime() - t0) / 1000000L)
+              val digest    = MySQLCdcGroup.hash(s"$w|${range.lower.getOrElse("")}|${range.upper}|$scanned")
+              ChunkSealResult(range, w, digest, scanned, elapsedMs)
+            },
+            canceled = canceled
+          )(chunkEc)
+          .andThen { case _ => pool.shutdown() }(ec)
+    }(ec)
 
-    resultFut.andThen { case _ => pool.shutdown() }.map { parallelResult =>
-      val rowsPerSec =
-        if (parallelResult.elapsedMillis > 0) (parallelResult.totalRows * 1000L) / parallelResult.elapsedMillis
-        else parallelResult.totalRows
+    resultFut.map { parallelResult =>
+      scala.concurrent.blocking {
+        val rowsPerSec =
+          if (parallelResult.elapsedMillis > 0) (parallelResult.totalRows * 1000L) / parallelResult.elapsedMillis
+          else parallelResult.totalRows
 
-      emit(
-        "PARALLEL_SNAPSHOT_COMPLETE",
-        Seq(
-          "chunks"        -> JsNumber(parallelResult.chunks.size),
-          "totalRows"     -> JsNumber(parallelResult.totalRows),
-          "parallelism"   -> JsNumber(limits.snapshotParallelism),
-          "elapsedMillis" -> JsNumber(parallelResult.elapsedMillis),
-          "rowsPerSec"    -> JsNumber(rowsPerSec)))
+        emit(
+          "PARALLEL_SNAPSHOT_COMPLETE",
+          Seq(
+            "chunks"        -> JsNumber(parallelResult.chunks.size),
+            "totalRows"     -> JsNumber(parallelResult.totalRows),
+            "parallelism"   -> JsNumber(limits.snapshotParallelism),
+            "elapsedMillis" -> JsNumber(parallelResult.elapsedMillis),
+            "rowsPerSec"    -> JsNumber(rowsPerSec)))
 
-      updateProgress { x =>
-        x.copy(
-          index = parallelResult.chunks.size.toLong,
-          nextLower = current.upper,
-          window = None,
-          manifest = None,
-          appliedPage = 0,
-          attempt = 0,
-          completionRoot = parallelResult.completionRoot)
+        updateProgress { x =>
+          x.copy(
+            index = parallelResult.chunks.size.toLong,
+            nextLower = current.upper,
+            window = None,
+            manifest = None,
+            appliedPage = 0,
+            attempt = 0,
+            completionRoot = parallelResult.completionRoot)
+        }
+        ()
       }
-      ()
-    }
+    }(ec)
   }
 
   def executeFastParallel(
@@ -140,20 +144,29 @@ private[cdc] object BootstrapSnapshotStrategy {
       canceled: () => Boolean,
       distributedChunkExecutor: Option[AsyncDistributedChunkExecutor],
       emit: (String, Seq[(String, JsValue)]) => Unit,
-      updateProgress: (BootstrapProgress => BootstrapProgress) => BootstrapProgress): Unit =
-    Await.result(
-      executeFastParallelAsync(
-        bootstrapId,
-        current,
-        source,
-        target,
-        limits,
-        canceled,
-        distributedChunkExecutor,
-        emit,
-        updateProgress)(ExecutionContext.parasitic),
-      15.minutes
-    )
+      updateProgress: (BootstrapProgress => BootstrapProgress) => BootstrapProgress): Unit = {
+    val coordPool = Executors.newSingleThreadExecutor { (r: Runnable) =>
+      val t = new Thread(r, s"cdc-snapshot-coord-${bootstrapId.take(8)}")
+      t.setDaemon(true)
+      t
+    }
+    val coordEc = ExecutionContext.fromExecutorService(coordPool)
+    try
+      Await.result(
+        executeFastParallelAsync(
+          bootstrapId,
+          current,
+          source,
+          target,
+          limits,
+          canceled,
+          distributedChunkExecutor,
+          emit,
+          updateProgress)(coordEc),
+        15.minutes
+      )
+    finally coordPool.shutdown()
+  }
 
   def executeWindowFold(
       bootstrapId: String,

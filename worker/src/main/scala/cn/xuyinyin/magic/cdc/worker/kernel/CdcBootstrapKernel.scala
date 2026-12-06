@@ -75,6 +75,12 @@ final class CdcBootstrapKernel(
 
   def captures: Vector[CdcCaptureView] = captureRegistry.captures
 
+  def blockingEc: ExecutionContext = graphBlockingEc
+
+  def subscriptionsWithPendingStreamWork(captureId: String): Set[String] =
+    try captureRegistry.handle(captureId).store.subscriptionsWithPendingStreamWork()
+    catch { case scala.util.control.NonFatal(_) => Set.empty }
+
   def start(): Unit = captureRegistry.start()
 
   def bindGuardianRefs(

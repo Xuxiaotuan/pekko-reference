@@ -87,7 +87,7 @@ final class CdcCaptureRuntime(
     pools.open("source", sourceUrl, config.source.username, config.source.password, maxPoolSize = 2)
   }
 
-  private val reconciler = new CaptureSubscriptionReconciler(incarnation, openControl)
+  private val reconciler = new CaptureSubscriptionReconciler(incarnation, openControl)(domainBlockingEc)
   private val gc = new CaptureGarbageCollector(
     openState = openState,
     openControl = openControl,
@@ -140,18 +140,34 @@ final class CdcCaptureRuntime(
       leases.initialize()
     }
 
-  /** Driven by `CaptureDomainActor` 1s `Behaviors.withTimers` tick on `domainBlockingEc`. */
-  def tickDomainHeartbeat(captureId: String): Unit = {
-    val opt = synchronized(entries.get(captureId))
-    opt.foreach { e =>
-      if (!leases.renewCapture(e.lease, leaseTtlMillis)) {
-        e.reader.requestClose()
-        leases.releaseCapture(e.lease, "UNKNOWN")
-        synchronized { entries.remove(captureId); () }
-      } else {
-        reconciler.scheduleReconcile(e)
+  /**
+   * Driven by `CaptureDomainActor` 1s `Behaviors.withTimers` tick on `domainBlockingEc`.
+   * If lease renewal fails, drains `e.reader.requestClose()` asynchronously BEFORE returning `false`
+   * so `CaptureDomainActor` never starts a replacement `SharedMySQLCapture` while the old one is still closing.
+   */
+  def tickDomainHeartbeatAsync(captureId: String): Future[Boolean] =
+    Future(scala.concurrent.blocking {
+      synchronized(entries.get(captureId)) match {
+        case None => Future.successful(false)
+        case Some(e) =>
+          if (!leases.renewCapture(e.lease, leaseTtlMillis)) {
+            synchronized { entries.remove(captureId); () }
+            e.reader
+              .requestClose()
+              .transform { _ =>
+                leases.releaseCapture(e.lease, "UNKNOWN")
+                scala.util.Success(false)
+              }(domainBlockingEc)
+          } else {
+            reconciler.scheduleReconcile(e)
+            Future.successful(e.reader.failure.isEmpty)
+          }
       }
-    }
+    })(domainBlockingEc).flatten
+
+  def tickDomainHeartbeat(captureId: String): Unit = {
+    Await.result(tickDomainHeartbeatAsync(captureId), Duration(15, "seconds"))
+    ()
   }
 
   /** Driven by `CaptureDomainActor` 15s `Behaviors.withTimers` tick on `domainBlockingEc`. */

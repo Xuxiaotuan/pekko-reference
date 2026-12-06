@@ -633,6 +633,8 @@ final class MySQLCaptureStore(
 
   def tableSetDigest: String = querySupport.tableSetDigest
 
+  def subscriptionsWithPendingStreamWork(): Set[String] = querySupport.subscriptionsWithPendingStreamWork()
+
   def reclaimConsumedGroups(maxDeleteRows: Int = 5000): (Int, Long, Long) = {
     require(maxDeleteRows > 0 && maxDeleteRows <= 20000, "invalid GC batch size")
     tx(ackChainStore.reclaimConsumedGroups(_, maxDeleteRows))

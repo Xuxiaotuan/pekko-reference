@@ -100,6 +100,41 @@ final private[store] class CaptureLogQuerySupport(
       values.map(r => s"${r("request_id")}|${r("table_name")}|${r("generation")}").mkString("[", ",", "]"))
   }
 
+  /**
+   * Returns `CAPTURE_READY` subscription IDs that either have not yet registered a `WORKFLOW` tail
+   * consumer or have unconsumed `GROUP` frames in `pekko_capture_log` beyond their consumer floor.
+   * Used by `ShardedTaskActivator` so zero-lag passivated cold tables stay at `0 B` heap.
+   */
+  def subscriptionsWithPendingStreamWork(): Set[String] = connection { c =>
+    val missingWorkflowSql =
+      """SELECT s.request_id AS sub_id
+        |FROM pekko_capture_subscriptions s
+        |WHERE s.capture_id = ? AND s.status = 'CAPTURE_READY'
+        |  AND NOT EXISTS (
+        |    SELECT 1 FROM pekko_capture_consumers_v1 w
+        |    WHERE w.capture_id = s.capture_id
+        |      AND w.subscription_id = s.request_id
+        |      AND w.consumer_kind = 'WORKFLOW'
+        |  )""".stripMargin
+    val missingWorkflow = jdbc.query(c, missingWorkflowSql, captureId).map(_("sub_id")).toSet
+
+    val laggingGroupsSql =
+      """SELECT DISTINCT l.subscription_id AS sub_id
+        |FROM pekko_capture_log l
+        |LEFT JOIN (
+        |  SELECT subscription_id, MAX(GREATEST(observed_floor, journal_floor)) AS max_floor
+        |  FROM pekko_capture_consumers_v1
+        |  WHERE capture_id = ?
+        |  GROUP BY subscription_id
+        |) cf ON cf.subscription_id = l.subscription_id
+        |WHERE l.capture_id = ?
+        |  AND l.kind = 'GROUP'
+        |  AND l.subscription_id IS NOT NULL
+        |  AND l.seq > COALESCE(cf.max_floor, 0)""".stripMargin
+    val lagging = jdbc.query(c, laggingGroupsSql, captureId, captureId).map(_("sub_id")).toSet
+    missingWorkflow ++ lagging
+  }
+
   def recoveryInventory: (Boolean, Boolean, Boolean, Boolean) = connection { c =>
     def any(sql: String): Boolean = jdbc.query(c, sql, captureId).nonEmpty
 

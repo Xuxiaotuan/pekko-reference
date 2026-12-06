@@ -73,7 +73,12 @@ object SnapshotChunkWorker {
 
           Behaviors.receiveMessage { case ExecuteChunk(taskId, windowId, rangeIndex, lower, upper, pageRows, replyTo) =>
             implicit val ec: ExecutionContext = context.executionContext
-            executeLocal(taskId, windowId, rangeIndex, lower, upper, pageRows).onComplete {
+            val safeFut =
+              scala.util.Try(executeLocal(taskId, windowId, rangeIndex, lower, upper, pageRows)) match {
+                case Success(fut) => fut
+                case Failure(err) => Future.failed(err)
+              }
+            safeFut.onComplete {
               case Success((digest, rows, elapsedMs)) =>
                 replyTo ! ChunkSucceeded(rangeIndex, windowId, digest, rows, nodeAddress, elapsedMs)
               case Failure(err) =>

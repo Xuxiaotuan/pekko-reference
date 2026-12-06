@@ -77,10 +77,21 @@ final class ShardedCdcWorkerService(
       lower: Option[String],
       upper: String,
       pageRows: Int): Future[(String, Int, Long)] = {
-    val _      = rangeIndex
-    val record = store.getRecord(taskId).getOrElse(throw new CdcPlatformException("NOT_FOUND"))
-    kernel.executeSnapshotChunk(record.definition, taskId, windowId, lower, upper, pageRows)
+    val _ = rangeIndex
+    Future(scala.concurrent.blocking {
+      store.getRecord(taskId).getOrElse(throw new CdcPlatformException("NOT_FOUND")).definition
+    })(kernel.blockingEc).flatMap { definition =>
+      kernel.executeSnapshotChunk(definition, taskId, windowId, lower, upper, pageRows)
+    }(kernel.blockingEc)
   }
+
+  private[worker] def canAutoRecoverOnPush(taskId: String): Future[Boolean] =
+    Future(scala.concurrent.blocking {
+      store.get(taskId).exists { t =>
+        DesiredState.fromWire(t.desiredState).contains(DesiredState.Running) &&
+        TaskPhase.fromWire(t.phase).contains(TaskPhase.Streaming)
+      }
+    })(kernel.blockingEc)
 
   private def markEntityHot(taskId: String): Unit = {
     activeLocalEntitySet.add(taskId)
@@ -184,33 +195,47 @@ final class ShardedCdcWorkerService(
 
   private[worker] def reconcileRunningTasks(log: org.slf4j.Logger): Unit =
     try {
+      val pendingStreamByCapture: Map[String, Set[String]] =
+        settings.captures.map(c => c.id -> kernel.subscriptionsWithPendingStreamWork(c.id)).toMap
       var after: Option[String] = None
       var routed                = 0
+      var skippedCold           = 0
       var done                  = false
       while (!done && !stopping) {
         val page = store.listAfter(after, 100)
         page.items
           .filter(isEligibleToWake)
           .foreach { task =>
-            val ref = TableCdcSharding.entityRef(system, task.taskId)
-            val cmd: ActorRef[TableActor.Reply] => TableActor.Command =
-              if (TaskPhase.fromWire(task.phase).contains(TaskPhase.Streaming))
-                replyTo => TableActor.StartRecovered(replyTo)
-              else replyTo => TableActor.Start(replyTo)
-            ref.ask[TableActor.Reply](cmd).onComplete { res =>
-              logger.info(
-                "Sharded TableActor reconcile taskId={} table={} phase={} result={}",
-                task.taskId.take(12),
-                task.table,
-                task.phase,
-                res)
+            val isStreaming = TaskPhase.fromWire(task.phase).contains(TaskPhase.Streaming)
+            val shouldWake =
+              if (!isStreaming) true
+              else pendingStreamByCapture.getOrElse(task.captureId, Set.empty).contains(task.taskId)
+
+            if (!shouldWake) {
+              skippedCold += 1
+            } else {
+              val ref = TableCdcSharding.entityRef(system, task.taskId)
+              val cmd: ActorRef[TableActor.Reply] => TableActor.Command =
+                if (isStreaming) replyTo => TableActor.StartRecovered(replyTo)
+                else replyTo => TableActor.Start(replyTo)
+              ref.ask[TableActor.Reply](cmd).onComplete { res =>
+                logger.info(
+                  "Sharded TableActor reconcile taskId={} table={} phase={} result={}",
+                  task.taskId.take(12),
+                  task.table,
+                  task.phase,
+                  res)
+              }
+              routed += 1
             }
-            routed += 1
           }
         after = page.nextAfter
         if (after.isEmpty) done = true
       }
-      log.info("ShardedTaskActivator reconciled active RUNNING tasks routed={} across Pekko Cluster Sharding", routed)
+      log.info(
+        "ShardedTaskActivator reconciled RUNNING tasks routed={} skippedColdPassivated={} across Pekko Cluster Sharding",
+        Int.box(routed),
+        Int.box(skippedCold))
     } catch {
       case NonFatal(e) =>
         log.warn("ShardedTaskActivator reconcile failed (will retry in 30s): {}", e.getMessage)

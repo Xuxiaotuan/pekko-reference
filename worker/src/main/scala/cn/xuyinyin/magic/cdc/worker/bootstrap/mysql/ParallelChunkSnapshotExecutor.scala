@@ -2,9 +2,8 @@ package cn.xuyinyin.magic.cdc.worker.bootstrap.mysql
 
 import cn.xuyinyin.magic.cdc.model.MySQLCdcGroup
 
-import java.util.concurrent.Semaphore
-import java.util.concurrent.atomic.AtomicBoolean
-import scala.concurrent.{Await, ExecutionContext, Future}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReferenceArray}
+import scala.concurrent.{Await, ExecutionContext, Future, blocking}
 import scala.concurrent.duration._
 
 final case class ChunkRange(index: Long, lower: Option[String], upper: String)
@@ -66,25 +65,33 @@ object ParallelChunkSnapshotExecutor {
     if (ranges.isEmpty) {
       Future.successful(ParallelSnapshotResult(Vector.empty, initialRoot, 0L, 0L))
     } else {
-      val permits = new Semaphore(parallelism)
-      val aborted = new AtomicBoolean(false)
+      val workerSlots = math.min(parallelism, ranges.size)
+      val cursor      = new AtomicInteger(0)
+      val aborted     = new AtomicBoolean(false)
+      val results     = new AtomicReferenceArray[ChunkSealResult](ranges.size)
 
-      val futures: Vector[Future[ChunkSealResult]] = ranges.map { range =>
-        Future {
-          permits.acquire()
-          try {
-            if (aborted.get() || canceled()) throw new IllegalStateException("parallel chunk snapshot canceled")
-            runChunk(range)
-          } catch {
-            case e: Throwable =>
+      val workers: Seq[Future[Unit]] = (0 until workerSlots).map { _ =>
+        Future(blocking {
+          var idx = cursor.getAndIncrement()
+          while (idx < ranges.size) {
+            if (aborted.get() || canceled()) {
               aborted.set(true)
-              throw e
-          } finally permits.release()
-        }
+              throw new IllegalStateException("parallel chunk snapshot canceled")
+            }
+            try {
+              results.set(idx, runChunk(ranges(idx)))
+            } catch {
+              case e: Throwable =>
+                aborted.set(true)
+                throw e
+            }
+            idx = cursor.getAndIncrement()
+          }
+        })
       }
 
-      Future.sequence(futures).map { raw =>
-        val completed = raw.sortBy(_.range.index)
+      Future.sequence(workers).map { _ =>
+        val completed = Vector.tabulate(ranges.size)(results.get)
         val root      = foldCompletionRoot(initialRoot, completed)
         val totalRows = completed.map(_.rowCount.toLong).sum
         val elapsedMs = math.max(1L, (System.nanoTime() - startNanos) / 1000000L)

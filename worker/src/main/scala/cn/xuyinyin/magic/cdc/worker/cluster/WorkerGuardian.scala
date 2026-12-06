@@ -62,7 +62,6 @@ object WorkerGuardian {
       buildServices: ActorSystem[Nothing] => (CdcBootstrapKernel, ShardedCdcWorkerService),
       readyPromise: Promise[ShardedCdcWorkerService]): Behavior[Command] =
     Behaviors.setup { ctx =>
-      implicit val ec = ctx.executionContext
       try {
         val (kernel, workerService) = buildServices(ctx.system)
 
@@ -106,6 +105,7 @@ object WorkerGuardian {
               graphForTable = workerService.buildTableGraph,
               idlePassivateAfter = Some(30.minutes),
               snapshotForTable = taskId => Some(() => workerService.runTableBootstrap(taskId)),
+              autoRecoverOnPush = taskId => Some(() => workerService.canAutoRecoverOnPush(taskId)),
               role = Some("worker"),
               onTransientRetry = workerService.recordTransientRetry,
               onPermanentPause = workerService.recordPermanentPause
@@ -120,7 +120,7 @@ object WorkerGuardian {
                       timers.startSingleTimer("initial-reconcile", ReconcileActiveTasksTick, 12.seconds)
                       timers.startTimerAtFixedRate("periodic-reconcile", ReconcileActiveTasksTick, 30.seconds)
                       Behaviors.receiveMessage { case ReconcileActiveTasksTick =>
-                        Future(blocking(workerService.reconcileRunningTasks(actCtx.log)))(ec)
+                        Future(blocking(workerService.reconcileRunningTasks(actCtx.log)))(kernel.blockingEc)
                         Behaviors.same
                       }
                     }

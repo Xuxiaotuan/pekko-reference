@@ -2,11 +2,14 @@ package cn.xuyinyin.magic.cdc.worker.bootstrap
 
 import cn.xuyinyin.magic.cdc.config.BootstrapPhase
 import cn.xuyinyin.magic.cdc.jdbc.BootstrapJdbc
-import cn.xuyinyin.magic.cdc.model.{ExecutionFailure, MySQLCdcGroup}
+import cn.xuyinyin.magic.cdc.journal.BootstrapProgress
+import cn.xuyinyin.magic.cdc.model.{CdcExecutionException, ExecutionFailure, MySQLCdcGroup}
+import cn.xuyinyin.magic.cdc.worker.bootstrap.mysql.BootstrapSnapshotStrategy
 
 import spray.json._
 
 import java.util.UUID
+import scala.concurrent.{ExecutionContext, Future, blocking}
 import scala.util.control.NonFatal
 
 /**
@@ -184,5 +187,141 @@ private[bootstrap] object BootstrapRunLoop {
     emit("FAILURE", "code" -> JsString(failure.code), "error" -> JsString(error.toString))
     update(_.copy(phase = BootstrapPhase.Paused, failure = Some(failure.code)))
     failure.releaseConfirmed
+  }
+
+  /**
+   * Non-blocking `stepAsync` coordinator that evaluates state strictly on `ec` (zero caller-thread
+   * `Await.result`) and serializes fast-parallel snapshot execution under `stepActive` + `synchronized`
+   * lease release.
+   */
+  def stepAsync(
+      runner: BootstrapRunner,
+      stop: () => Boolean,
+      continuation: Option[BootstrapProgress]
+    )(implicit ec: ExecutionContext): Future[BootstrapStepResult] = {
+    import runner._
+    Future(blocking {
+      val cur = runner.synchronized(state)
+      val canRunAsyncFastScan = runner.synchronized {
+        !stepReleaseUnknown &&
+        !stop() &&
+        capture.bootstrapReady &&
+        stepPrepared &&
+        !stepRestoring &&
+        !cur.cancelRequested &&
+        cur.phase == BootstrapPhase.Scanning &&
+        cur.window.isEmpty &&
+        cur.planned &&
+        cur.nextLower != cur.upper &&
+        limits.fastSnapshot
+      }
+      (cur, canRunAsyncFastScan)
+    })(ec).flatMap {
+      case (_, false) =>
+        Future(blocking(runner.step(stop, continuation)))(ec)
+      case (cur, true) =>
+        Future(blocking {
+          require(stepActive.compareAndSet(false, true), "concurrent bootstrap step unsupported")
+          try {
+            admission.reserveRun()
+            val conn      = leaseOpen()
+            val leaseJdbc = new BootstrapJdbc(() => conn, 1)
+            val lockName  = "bootstrap-" + MySQLCdcGroup.hash(logStore.captureId + "|" + id).take(40)
+            val acquired =
+              try leaseJdbc.query(conn, "SELECT GET_LOCK(?, 0) AS acquired", lockName).head("acquired") == "1"
+              catch {
+                case e: Throwable =>
+                  try conn.close()
+                  catch { case NonFatal(_) => () }
+                  admission.releaseRun()
+                  throw e
+              }
+            if (!acquired) {
+              try conn.close()
+              catch { case NonFatal(_) => () }
+              admission.releaseRun()
+              throw new IllegalArgumentException("bootstrap already running")
+            }
+            runner.synchronized {
+              registerRetention(cur)
+              prepareStep(continuation)
+            }
+            (conn, leaseJdbc, lockName, runner.synchronized(state))
+          } catch {
+            case e: Throwable =>
+              stepActive.set(false)
+              throw e
+          }
+        })(ec).flatMap { case (conn, leaseJdbc, lockName, scanStartState) =>
+          val snapFut =
+            try {
+              BootstrapSnapshotStrategy.executeFastParallelAsync(
+                bootstrapId = id,
+                current = scanStartState,
+                source = source,
+                target = target,
+                limits = limits,
+                canceled = () => canceled,
+                distributedChunkExecutor = distributedChunkExecutor,
+                emit = (k, kvs) => emit(k, kvs: _*),
+                updateProgress = fn => runner.synchronized(update(fn))
+              )(ec)
+            } catch {
+              case NonFatal(syncErr) => Future.failed(syncErr)
+            }
+
+          snapFut.transform { outcome =>
+            blocking {
+              runner.synchronized {
+                var release = true
+                try {
+                  outcome match {
+                    case scala.util.Success(_) => ()
+                    case scala.util.Failure(e) if NonFatal(e) =>
+                      val failure = ExecutionFailure.from(e, "bootstrap-step")
+                      emit("FAILURE", "code" -> JsString(failure.code), "error" -> JsString(e.toString))
+                      stepAudit = None
+                      if (failure.releaseConfirmed && ExecutionFailure.Retryable(
+                          failure.code) && capture.failure.isEmpty) {
+                        recover(failure.code)
+                        stepRestoring = true
+                      } else {
+                        release = failure.releaseConfirmed
+                        update(_.copy(phase = BootstrapPhase.Paused, failure = Some(failure.code)))
+                      }
+                    case scala.util.Failure(fatal) =>
+                      throw fatal
+                  }
+                } finally {
+                  try {
+                    if (leaseJdbc.query(conn, "SELECT RELEASE_LOCK(?) AS released", lockName).head("released") != "1") {
+                      release = false
+                      stepReleaseUnknown = true
+                      throw new CdcExecutionException(
+                        ExecutionFailure(
+                          ExecutionFailure.ReleaseUnknown,
+                          "bootstrap-step-lease",
+                          releaseConfirmed = false),
+                        new IllegalStateException("bootstrap lease release unconfirmed"))
+                    }
+                  } finally {
+                    try conn.close()
+                    catch { case NonFatal(_) => () }
+                    if (release) admission.releaseRun()
+                    stepActive.set(false)
+                  }
+                }
+                val accepted = state
+                stepLastObserved = Some(accepted)
+                if (!release) stepReleaseUnknown = true
+                if (release) stepLastClean = Some(accepted)
+                scala.util.Success(
+                  BootstrapStepResult(accepted, didWork = true, release, 0, validationComplete = !stepRestoring)
+                )
+              }
+            }
+          }(ec)
+        }(ec)
+    }(ec)
   }
 }

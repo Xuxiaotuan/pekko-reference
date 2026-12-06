@@ -1,6 +1,6 @@
 package cn.xuyinyin.magic.cdc.worker.stream
 
-import cn.xuyinyin.magic.cdc.model.{ExecutionFailure, TablePhase}
+import cn.xuyinyin.magic.cdc.model.TablePhase
 import cn.xuyinyin.magic.cdc.sharedlog.codec.CapturePayloadCodec
 
 import org.apache.pekko.Done
@@ -14,18 +14,10 @@ import scala.util.control.NonFatal
 import scala.util.{Failure, Success}
 
 /**
- * Pure functional, exhaustively `sealed` Pekko Typed Actor owning one table's lifecycle.
- *
- * Design invariants:
- *   - **Zero blocking IO**: contains zero `java.sql.Connection` or `Await.result` calls; all snapshot,
- *     catch-up, recovery, and shutdown operations run asynchronously via `context.pipeToSelf`.
- *   - **Zero mutable Actor state (`var`)**: runtime counters, retry budget, and diagnostics are carried
- *     immutably inside [[TableActor.ActorTelemetry]] across pure `Behavior` transitions.
- *   - **100% `sealed` exhaustivity**: external `TablePushProtocol.Command` wire messages are bridged into
- *     the actor-private `sealed trait InternalMsg` via a zero-overhead `BehaviorInterceptor` (spawning zero
- *     extra child actors while preserving `ClusterSharding.Passivate(entityRef)` identity).
- *   - **Typed failure preservation**: `Throwable` causes (including `CdcExecutionException(failure)`) flow
- *     directly into `ExecutionFailure.from(error, stage)` without premature flattening to `String`.
+ * Pure functional, exhaustively `sealed` Pekko Typed Actor owning one table's lifecycle:
+ *   - **Zero blocking IO / zero `var`**: async transitions via `pipeToSelf` and immutable [[TableActorSupport.ActorTelemetry]].
+ *   - **100% `sealed` exhaustivity**: wire messages bridged via zero-overhead `BehaviorInterceptor` with `StashBuffer(256)`.
+ *   - **Cold-table elasticity**: auto-recovers on Artery push arrival and passivates cleanly without waking on status probes.
  */
 object TableActor extends TableActorProtocolAliases {
 
@@ -43,20 +35,14 @@ object TableActor extends TableActorProtocolAliases {
   final private case class PhaseAdvanced(next: TablePhase, replyTo: Option[ActorRef[Reply]])   extends InternalMsg
   final private case class PhaseFailed(error: Throwable, stage: String, replyTo: Option[ActorRef[Reply]])
       extends InternalMsg
-  final private case class AutoRetryTick(wasStreaming: Boolean) extends InternalMsg
-  private case object IdleTimeout                               extends InternalMsg
+  final private case class AutoRetryTick(wasStreaming: Boolean)      extends InternalMsg
+  final private case class PushAutoRecoverDecision(allowed: Boolean) extends InternalMsg
+  private case object IdleTimeout                                    extends InternalMsg
 
   private case object IdleTimerKey
   private case object AutoRetryTimerKey
 
-  private val wireInterceptor: BehaviorInterceptor[Command, InternalMsg] =
-    new BehaviorInterceptor[Command, InternalMsg] {
-      override def aroundReceive(
-          ctx: TypedActorContext[Command],
-          msg: Command,
-          target: BehaviorInterceptor.ReceiveTarget[InternalMsg]): Behavior[InternalMsg] =
-        target(ctx, External(msg))
-    }
+  private val wireInterceptor = TableActorSupport.commandInterceptor[InternalMsg](External.apply)
 
   def apply(graph: () => TableCdcGraph): Behavior[Command] =
     spawnKernel { (outerSelf, context, timers, stash) =>
@@ -70,6 +56,7 @@ object TableActor extends TableActorProtocolAliases {
       idlePassivateAfter: Option[FiniteDuration] = None,
       runSnapshot: Option[() => Future[Done]] = None,
       runCatchUp: Option[() => Future[Done]] = None,
+      autoRecoverOnPush: Option[() => Future[Boolean]] = None,
       maxTransientRetries: Int = 8,
       onTransientRetry: (Int, String, String) => Unit = (_, _, _) => (),
       onPermanentPause: (String, String) => Unit = (_, _) => ()): Behavior[Command] =
@@ -85,6 +72,7 @@ object TableActor extends TableActorProtocolAliases {
         runCatchUp,
         Some(shard),
         idlePassivateAfter,
+        autoRecoverOnPush,
         maxTransientRetries,
         onTransientRetry,
         onPermanentPause)
@@ -102,8 +90,8 @@ object TableActor extends TableActorProtocolAliases {
           Behaviors.setup[InternalMsg] { context =>
             Behaviors.withTimers { timers =>
               val now = System.currentTimeMillis()
-              build(outerCtx.self, context, timers, stash).idle(
-                ActorTelemetry(createdAtMs = now, lastActivityAtMs = now))
+              build(outerCtx.self, context, timers, stash).enterIdle(
+                ActorTelemetry(createdAtMs = now, lastActivityAtMs = now, lastDataAtMs = now))
             }
           }
         }
@@ -121,14 +109,14 @@ object TableActor extends TableActorProtocolAliases {
       runCatchUp: Option[() => Future[Done]],
       shard: Option[ActorRef[ClusterSharding.ShardCommand]],
       idlePassivateAfter: Option[FiniteDuration],
+      autoRecoverOnPush: Option[() => Future[Boolean]] = None,
       maxTransientRetries: Int = 0,
       onTransientRetry: (Int, String, String) => Unit = (_, _, _) => (),
       onPermanentPause: (String, String) => Unit = (_, _) => ()) {
 
     private val ignoreReply: ActorRef[Reply] = context.system.ignoreRef[Reply]
 
-    private def errorSummary(err: Throwable): String =
-      Option(err.getMessage).filter(_.nonEmpty).getOrElse(err.toString)
+    private def errorSummary(err: Throwable): String = TableActorSupport.errorSummary(err)
 
     private def scheduleIdlePassivation(): Unit =
       idlePassivateAfter.foreach(d => timers.startSingleTimer(IdleTimerKey, IdleTimeout, d))
@@ -148,51 +136,37 @@ object TableActor extends TableActorProtocolAliases {
         materializedOpt: Option[TableGraphMaterialized],
         diagOverride: Option[String] = None): ActorInspectionReply =
       TableActorSupport.buildInspection(
-        entitySelf = entitySelf,
-        context = context,
-        behaviorState = behaviorState,
-        tel = tel,
-        idlePassivateAfter = idlePassivateAfter,
-        maxTransientRetries = maxTransientRetries,
-        materializedOpt = materializedOpt,
-        diagOverride = diagOverride
-      )
+        entitySelf,
+        context,
+        behaviorState,
+        tel,
+        idlePassivateAfter,
+        maxTransientRetries,
+        materializedOpt,
+        diagOverride)
 
     private def handleFailureOrRetry(
         error: Throwable,
         stage: String,
         wasStreaming: Boolean,
         replyTo: Option[ActorRef[Reply]],
-        tel: ActorTelemetry): Behavior[InternalMsg] = {
-      val structured = ExecutionFailure.from(error, stage)
-      val reason     = structured.detail.getOrElse(errorSummary(error))
-      val code       = structured.code
-      replyTo.foreach(_ ! Failed(reason))
-
-      if (tel.retryAttempt < maxTransientRetries && ExecutionFailure.Retryable.contains(code)) {
-        val nextAttempt = tel.retryAttempt + 1
-        val backoffSec  = math.min(30L, 1L << math.min(nextAttempt - 1, 5))
-        context.log.warn(
-          "TableActor scheduling transient self-heal retry={}/{} in {}s code={} reason={}",
-          Int.box(nextAttempt),
-          Int.box(maxTransientRetries),
-          Long.box(backoffSec),
-          code,
-          reason.take(240))
-        try onTransientRetry(nextAttempt, code, reason)
-        catch { case NonFatal(_) => () }
-        timers.startSingleTimer(AutoRetryTimerKey, AutoRetryTick(wasStreaming), backoffSec.seconds)
-        retrying(reason, tel.withRetry(nextAttempt, reason))
-      } else {
-        val finalCode =
-          if (tel.retryAttempt >= maxTransientRetries && ExecutionFailure.Retryable.contains(code))
-            ExecutionFailure.BudgetExhausted
-          else code
-        try onPermanentPause(finalCode, reason)
-        catch { case NonFatal(_) => () }
-        paused(reason, wasStreaming = wasStreaming, tel.withDiagnostic(reason))
+        tel: ActorTelemetry): Behavior[InternalMsg] =
+      TableActorSupport.classifyFailure(
+        error,
+        stage,
+        tel.retryAttempt,
+        maxTransientRetries,
+        context,
+        onTransientRetry,
+        onPermanentPause) match {
+        case TableActorSupport.ScheduleRetry(nextAttempt, backoffSec, _, reason) =>
+          replyTo.foreach(_ ! Failed(reason))
+          timers.startSingleTimer(AutoRetryTimerKey, AutoRetryTick(wasStreaming), backoffSec.seconds)
+          suspended(reason, wasStreaming = wasStreaming, isPaused = false, tel.withRetry(nextAttempt, reason))
+        case TableActorSupport.PermanentPause(_, reason) =>
+          replyTo.foreach(_ ! Failed(reason))
+          suspended(reason, wasStreaming = wasStreaming, isPaused = true, tel.withDiagnostic(reason))
       }
-    }
 
     /** Exhaustive wire-command handler for transitional states (`initializing`, `catchingUp`, `recovering`, `stopping`). */
     private def transitionalWireFallback(
@@ -203,23 +177,26 @@ object TableActor extends TableActorProtocolAliases {
         tel: ActorTelemetry,
         allowPassivateStop: Boolean = true): Behavior[InternalMsg] = {
       val passivateRequested = TableActorSupport.replyTransitionalCommand(
-        cmd = cmd,
-        entitySelf = entitySelf,
-        context = context,
-        phase = phase,
-        reason = reason,
-        busyLabel = busyLabel,
-        tel = tel,
-        idlePassivateAfter = idlePassivateAfter,
-        maxTransientRetries = maxTransientRetries
-      )
+        cmd,
+        entitySelf,
+        context,
+        phase,
+        reason,
+        busyLabel,
+        tel,
+        idlePassivateAfter,
+        maxTransientRetries)
       if (passivateRequested && allowPassivateStop) Behaviors.stopped else Behaviors.same
     }
 
-    def idle(tel: ActorTelemetry): Behavior[InternalMsg] = {
+    def enterIdle(tel: ActorTelemetry): Behavior[InternalMsg] = {
       scheduleIdlePassivation()
+      idle(tel)
+    }
+
+    private def idle(tel: ActorTelemetry): Behavior[InternalMsg] =
       Behaviors.receiveMessage {
-        case External(cmd) =>
+        case msg @ External(cmd) =>
           val nextTel = tel.onMessage()
           cmd match {
             case Start(replyTo) =>
@@ -228,7 +205,7 @@ object TableActor extends TableActorProtocolAliases {
 
             case StartRecovered(replyTo) =>
               cancelIdlePassivation()
-              startRecovery(replyTo, nextTel, fallbackToIdleOnSyncThrow = true)
+              startRecovery(replyTo, nextTel, fallbackToIdleOnFail = maxTransientRetries <= 0)
 
             case Resume(replyTo) =>
               entitySelf ! Start(replyTo)
@@ -237,12 +214,11 @@ object TableActor extends TableActorProtocolAliases {
             case Pause(reason, replyTo) =>
               cancelIdlePassivation()
               replyTo ! PausedReply(reason)
-              paused(reason, wasStreaming = false, nextTel.withDiagnostic(reason))
+              suspended(reason, wasStreaming = false, isPaused = true, nextTel.withDiagnostic(reason))
 
             case Stop(replyTo) =>
-              cancelIdlePassivation()
               replyTo ! Stopped
-              idle(nextTel)
+              enterIdle(nextTel)
 
             case WakeStart(_) =>
               entitySelf ! Start(ignoreReply)
@@ -269,15 +245,25 @@ object TableActor extends TableActorProtocolAliases {
               idle(nextTel)
 
             case InspectActor(replyTo) =>
-              replyTo ! buildInspection("Idle", nextTel, None)
-              idle(nextTel)
+              replyTo ! buildInspection("Idle", tel, None)
+              Behaviors.same
 
             case Passivate =>
               cancelIdlePassivation()
               Behaviors.stopped
 
             case PushCapturedGroups(_, _) | PushCompressedBatch(_) =>
-              idle(nextTel)
+              autoRecoverOnPush match {
+                case Some(checkFn) =>
+                  cancelIdlePassivation()
+                  context.pipeToSelf(checkFn()) {
+                    case Success(ok) => PushAutoRecoverDecision(ok)
+                    case Failure(_)  => PushAutoRecoverDecision(false)
+                  }
+                  awaitingPushAutoRecover(Vector(msg), nextTel)
+                case None =>
+                  idle(nextTel)
+              }
           }
 
         case IdleTimeout =>
@@ -285,30 +271,47 @@ object TableActor extends TableActorProtocolAliases {
           Behaviors.same
 
         case RecoveryStarted(_, _) | RecoveryFailed(_, _) | StreamCompleted(_) | StopCompleted(_, _) |
+            PauseDrainCompleted(_, _) | PhaseAdvanced(_, _) | PhaseFailed(_, _, _) | AutoRetryTick(_) |
+            PushAutoRecoverDecision(_) =>
+          Behaviors.same
+      }
+
+    private def awaitingPushAutoRecover(
+        bufferedPushes: Vector[External],
+        tel: ActorTelemetry): Behavior[InternalMsg] =
+      Behaviors.receiveMessage {
+        case PushAutoRecoverDecision(true) =>
+          bufferedPushes.foreach(m => if (!stash.isFull) stash.stash(m))
+          startRecovery(ignoreReply, tel, fallbackToIdleOnFail = false)
+
+        case PushAutoRecoverDecision(false) =>
+          stash.unstashAll(enterIdle(tel))
+
+        case pushMsg @ External(PushCapturedGroups(_, _) | PushCompressedBatch(_)) =>
+          val bounded = if (bufferedPushes.size < 64) bufferedPushes :+ pushMsg else bufferedPushes
+          awaitingPushAutoRecover(bounded, tel.onMessage())
+
+        case other @ External(_) =>
+          if (!stash.isFull) stash.stash(other)
+          Behaviors.same
+
+        case IdleTimeout | RecoveryStarted(_, _) | RecoveryFailed(_, _) | StreamCompleted(_) | StopCompleted(_, _) |
             PauseDrainCompleted(_, _) | PhaseAdvanced(_, _) | PhaseFailed(_, _, _) | AutoRetryTick(_) =>
           Behaviors.same
       }
-    }
 
     private def startRecovery(
         replyTo: ActorRef[Reply],
         tel: ActorTelemetry,
-        fallbackToIdleOnSyncThrow: Boolean): Behavior[InternalMsg] =
-      try {
-        context.pipeToSelf(graph().materializeRecovered()(context.executionContext)) {
-          case Success(value) => RecoveryStarted(value, replyTo)
-          case Failure(error) => RecoveryFailed(replyTo, error)
-        }
-        recovering(tel)
-      } catch {
-        case NonFatal(error) =>
-          if (fallbackToIdleOnSyncThrow) {
-            replyTo ! Failed(error.toString)
-            idle(tel.withDiagnostic(errorSummary(error)))
-          } else {
-            handleFailureOrRetry(error, "recover-stream", wasStreaming = true, Some(replyTo), tel)
-          }
+        fallbackToIdleOnFail: Boolean): Behavior[InternalMsg] = {
+      implicit val ec = context.executionContext
+      val fut         = Future(scala.concurrent.blocking(graph())).flatMap(_.materializeRecovered())
+      context.pipeToSelf(fut) {
+        case Success(value) => RecoveryStarted(value, replyTo)
+        case Failure(error) => RecoveryFailed(replyTo, error)
       }
+      recovering(tel, fallbackToIdleOnFail, pendingStop = None)
+    }
 
     private def startSnapshot(
         snapshotFn: () => Future[Done],
@@ -350,7 +353,8 @@ object TableActor extends TableActorProtocolAliases {
         transitionalWireFallback(cmd, TablePhase.Initializing, None, "initializing", tel.onMessage())
 
       case PhaseAdvanced(_, _) | RecoveryStarted(_, _) | RecoveryFailed(_, _) | StreamCompleted(_) |
-          StopCompleted(_, _) | PauseDrainCompleted(_, _) | AutoRetryTick(_) | IdleTimeout =>
+          StopCompleted(_, _) | PauseDrainCompleted(_, _) | AutoRetryTick(_) | PushAutoRecoverDecision(_) |
+          IdleTimeout =>
         Behaviors.same
     }
 
@@ -365,70 +369,101 @@ object TableActor extends TableActorProtocolAliases {
         transitionalWireFallback(cmd, TablePhase.CatchingUp, None, "catching up", tel.onMessage())
 
       case PhaseAdvanced(_, _) | RecoveryStarted(_, _) | RecoveryFailed(_, _) | StreamCompleted(_) |
-          StopCompleted(_, _) | PauseDrainCompleted(_, _) | AutoRetryTick(_) | IdleTimeout =>
+          StopCompleted(_, _) | PauseDrainCompleted(_, _) | AutoRetryTick(_) | PushAutoRecoverDecision(_) |
+          IdleTimeout =>
         Behaviors.same
     }
 
-    private def recovering(tel: ActorTelemetry): Behavior[InternalMsg] = Behaviors.receiveMessage {
-      case RecoveryStarted(materialized, replyTo) =>
-        watchCompletion(materialized)
-        replyTo ! Started
-        stash.unstashAll(streaming(materialized, tel.clearFailure))
+    private def recovering(
+        tel: ActorTelemetry,
+        fallbackToIdleOnFail: Boolean,
+        pendingStop: Option[(Option[ActorRef[Reply]], Boolean)]): Behavior[InternalMsg] =
+      Behaviors.receiveMessage {
+        case RecoveryStarted(materialized, replyTo) =>
+          pendingStop match {
+            case Some((stopReplyOpt, terminate)) =>
+              stash.clear()
+              replyTo ! Failed("table graph stopped during recovery")
+              context.pipeToSelf(materialized.stop())(_ => StopCompleted(stopReplyOpt, terminate))
+              stopping(tel)
+            case None =>
+              watchCompletion(materialized)
+              replyTo ! Started
+              stash.unstashAll(enterStreaming(materialized, tel.clearFailure))
+          }
 
-      case RecoveryFailed(replyTo, error) =>
-        stash.clear()
-        if (maxTransientRetries > 0)
-          handleFailureOrRetry(error, "recover-stream", wasStreaming = true, Some(replyTo), tel)
-        else {
+        case RecoveryFailed(replyTo, error) =>
+          stash.clear()
           val msg = errorSummary(error)
-          replyTo ! Failed(msg)
-          idle(tel.withDiagnostic(msg))
-        }
+          pendingStop match {
+            case Some((stopReplyOpt, terminate)) =>
+              replyTo ! Failed(msg)
+              stopReplyOpt.foreach(_ ! Stopped)
+              if (terminate) Behaviors.stopped else enterIdle(tel.withDiagnostic(msg))
+            case None =>
+              if (!fallbackToIdleOnFail && maxTransientRetries > 0)
+                handleFailureOrRetry(error, "recover-stream", wasStreaming = true, Some(replyTo), tel)
+              else {
+                replyTo ! Failed(msg)
+                enterIdle(tel.withDiagnostic(msg))
+              }
+          }
 
-      case msg @ External(PushCapturedGroups(_, _) | PushCompressedBatch(_)) =>
-        // Stash Artery fast-path batches arriving during async journal recovery so zero push batches are dropped
-        if (!stash.isFull) stash.stash(msg)
-        Behaviors.same
+        case External(Stop(stopReply)) =>
+          stash.clear()
+          recovering(tel.onMessage(), fallbackToIdleOnFail, Some((Some(stopReply), false)))
 
-      case External(cmd) =>
-        transitionalWireFallback(
-          cmd,
-          TablePhase.Initializing,
-          None,
-          "recovering",
-          tel.onMessage(),
-          allowPassivateStop = false)
+        case External(Passivate) =>
+          stash.clear()
+          recovering(tel.onMessage(), fallbackToIdleOnFail, Some((None, true)))
 
-      case PhaseAdvanced(_, _) | PhaseFailed(_, _, _) | StreamCompleted(_) | StopCompleted(_, _) |
-          PauseDrainCompleted(_, _) | AutoRetryTick(_) | IdleTimeout =>
-        Behaviors.same
-    }
+        case msg @ External(PushCapturedGroups(_, _) | PushCompressedBatch(_)) =>
+          if (pendingStop.isEmpty && !stash.isFull) stash.stash(msg)
+          Behaviors.same
+
+        case External(cmd) =>
+          transitionalWireFallback(
+            cmd,
+            TablePhase.Initializing,
+            None,
+            "recovering",
+            tel.onMessage(),
+            allowPassivateStop = false)
+
+        case PhaseAdvanced(_, _) | PhaseFailed(_, _, _) | StreamCompleted(_) | StopCompleted(_, _) |
+            PauseDrainCompleted(_, _) | AutoRetryTick(_) | PushAutoRecoverDecision(_) | IdleTimeout =>
+          Behaviors.same
+      }
 
     private def materializeDirect(replyTo: ActorRef[Reply], tel: ActorTelemetry): Behavior[InternalMsg] =
       try {
         val materialized = graph().materialize()
         watchCompletion(materialized)
         replyTo ! Started
-        streaming(materialized, tel.clearFailure)
+        enterStreaming(materialized, tel.clearFailure)
       } catch {
         case NonFatal(error) =>
           replyTo ! Failed(error.toString)
-          idle(tel.withDiagnostic(errorSummary(error)))
+          enterIdle(tel.withDiagnostic(errorSummary(error)))
       }
 
     private def materializeQuiet(tel: ActorTelemetry): Behavior[InternalMsg] =
       try {
         val materialized = graph().materialize()
         watchCompletion(materialized)
-        streaming(materialized, tel.clearFailure)
+        enterStreaming(materialized, tel.clearFailure)
       } catch {
         case NonFatal(error) =>
           val msg = errorSummary(error)
-          paused(msg, wasStreaming = false, tel.withDiagnostic(msg))
+          suspended(msg, wasStreaming = false, isPaused = true, tel.withDiagnostic(msg))
       }
 
-    private def streaming(materialized: TableGraphMaterialized, tel: ActorTelemetry): Behavior[InternalMsg] = {
+    private def enterStreaming(materialized: TableGraphMaterialized, tel: ActorTelemetry): Behavior[InternalMsg] = {
       scheduleIdlePassivation()
+      streaming(materialized, tel.touchData())
+    }
+
+    private def streaming(materialized: TableGraphMaterialized, tel: ActorTelemetry): Behavior[InternalMsg] =
       Behaviors.receiveMessage {
         case External(cmd) =>
           cmd match {
@@ -442,11 +477,13 @@ object TableActor extends TableActorProtocolAliases {
 
             case PushCapturedGroups(_, groups) =>
               materialized.offerPushed(groups)
+              scheduleIdlePassivation()
               streaming(materialized, tel.onGroupsPushed(groups.size))
 
             case PushCompressedBatch(packed) =>
               val unpacked = CapturePayloadCodec.unpackPushBatch(packed.compressedBytes)
               materialized.offerPushed(unpacked)
+              scheduleIdlePassivation()
               streaming(
                 materialized,
                 tel.onGroupsPushed(unpacked.size, packed.compressedBytes.length.toLong, isArteryBatch = true))
@@ -492,14 +529,21 @@ object TableActor extends TableActorProtocolAliases {
               streaming(materialized, nextTel)
 
             case InspectActor(replyTo) =>
-              // Do not reset idle passivation timer on passive UI inspection!
               replyTo ! buildInspection("StreamingActive", tel, Some(materialized))
               Behaviors.same
           }
 
         case IdleTimeout =>
-          shard.foreach(_ ! ClusterSharding.Passivate(entitySelf))
-          Behaviors.same
+          val lastActiveMs = math.max(tel.lastDataAtMs, materialized.runtimeStats().lastCommitAtMs)
+          val idleForMs    = math.max(0L, System.currentTimeMillis() - lastActiveMs)
+          idlePassivateAfter match {
+            case Some(d) if idleForMs < d.toMillis =>
+              timers.startSingleTimer(IdleTimerKey, IdleTimeout, math.max(50L, d.toMillis - idleForMs).millis)
+              Behaviors.same
+            case _ =>
+              shard.foreach(_ ! ClusterSharding.Passivate(entitySelf))
+              Behaviors.same
+          }
 
         case StreamCompleted(Right(_)) =>
           Behaviors.same
@@ -509,10 +553,9 @@ object TableActor extends TableActorProtocolAliases {
           handleFailureOrRetry(error, "table-stream", wasStreaming = true, None, tel)
 
         case RecoveryStarted(_, _) | RecoveryFailed(_, _) | StopCompleted(_, _) | PauseDrainCompleted(_, _) |
-            PhaseAdvanced(_, _) | PhaseFailed(_, _, _) | AutoRetryTick(_) =>
+            PhaseAdvanced(_, _) | PhaseFailed(_, _, _) | AutoRetryTick(_) | PushAutoRecoverDecision(_) =>
           Behaviors.same
       }
-    }
 
     private def stoppingToPaused(
         reason: String,
@@ -522,7 +565,7 @@ object TableActor extends TableActorProtocolAliases {
       Behaviors.receiveMessage {
         case PauseDrainCompleted(_, _) =>
           replyTo ! PausedReply(reason)
-          paused(reason, wasStreaming = wasStreaming, tel.withDiagnostic(reason))
+          suspended(reason, wasStreaming = wasStreaming, isPaused = true, tel.withDiagnostic(reason))
 
         case External(cmd) =>
           transitionalWireFallback(
@@ -534,137 +577,88 @@ object TableActor extends TableActorProtocolAliases {
             allowPassivateStop = false)
 
         case RecoveryStarted(_, _) | RecoveryFailed(_, _) | StreamCompleted(_) | StopCompleted(_, _) |
-            PhaseAdvanced(_, _) | PhaseFailed(_, _, _) | AutoRetryTick(_) | IdleTimeout =>
+            PhaseAdvanced(_, _) | PhaseFailed(_, _, _) | AutoRetryTick(_) | PushAutoRecoverDecision(_) | IdleTimeout =>
           Behaviors.same
       }
 
-    private def retrying(lastReason: String, tel: ActorTelemetry): Behavior[InternalMsg] = Behaviors.receiveMessage {
-      case AutoRetryTick(wasStreaming) =>
-        if (wasStreaming) startRecovery(ignoreReply, tel, fallbackToIdleOnSyncThrow = false)
-        else runSnapshot.fold(materializeQuiet(tel))(fn => startSnapshot(fn, None, tel))
-
-      case External(cmd) =>
-        val nextTel = tel.onMessage()
-        cmd match {
-          case Resume(replyTo) =>
-            timers.cancel(AutoRetryTimerKey)
-            val resetTel = nextTel.clearFailure
-            runSnapshot.fold(materializeDirect(replyTo, resetTel))(fn => startSnapshot(fn, Some(replyTo), resetTel))
-
-          case Stop(replyTo) =>
-            timers.cancel(AutoRetryTimerKey)
-            replyTo ! Stopped
-            idle(nextTel.clearFailure)
-
-          case Pause(reason, replyTo) =>
-            timers.cancel(AutoRetryTimerKey)
-            replyTo ! PausedReply(reason)
-            paused(reason, wasStreaming = false, nextTel.withDiagnostic(reason))
-
-          case RemotePause(reason) =>
-            entitySelf ! Pause(reason, ignoreReply)
-            retrying(lastReason, nextTel)
-
-          case RemoteResume(_) =>
-            entitySelf ! Resume(ignoreReply)
-            retrying(lastReason, nextTel)
-
-          case RemoteStop(_) =>
-            entitySelf ! Stop(ignoreReply)
-            retrying(lastReason, nextTel)
-
-          case Status(replyTo) =>
-            replyTo ! Running(false)
-            retrying(lastReason, nextTel)
-
-          case GetPhase(replyTo) =>
-            replyTo ! PhaseReply(TablePhase.Initializing, Some(lastReason))
-            retrying(lastReason, nextTel)
-
-          case InspectActor(replyTo) =>
-            replyTo ! buildInspection("RetryingBackoff", tel, None, Some(lastReason))
-            Behaviors.same
-
-          case Passivate =>
-            timers.cancel(AutoRetryTimerKey)
-            Behaviors.stopped
-
-          case Start(replyTo) =>
-            replyTo ! Failed(s"table graph is retrying after transient error: $lastReason")
-            retrying(lastReason, nextTel)
-
-          case StartRecovered(replyTo) =>
-            replyTo ! Failed(s"table graph is retrying after transient error: $lastReason")
-            retrying(lastReason, nextTel)
-
-          case PushCapturedGroups(_, _) | PushCompressedBatch(_) | WakeStart(_) =>
-            retrying(lastReason, nextTel)
-        }
-
-      case RecoveryStarted(_, _) | RecoveryFailed(_, _) | StreamCompleted(_) | StopCompleted(_, _) |
-          PauseDrainCompleted(_, _) | PhaseAdvanced(_, _) | PhaseFailed(_, _, _) | IdleTimeout =>
-        Behaviors.same
-    }
-
-    private def paused(reason: String, wasStreaming: Boolean, tel: ActorTelemetry): Behavior[InternalMsg] =
+    private def suspended(
+        reason: String,
+        wasStreaming: Boolean,
+        isPaused: Boolean,
+        tel: ActorTelemetry): Behavior[InternalMsg] =
       Behaviors.receiveMessage {
+        case AutoRetryTick(tickWasStreaming) if !isPaused =>
+          if (tickWasStreaming) startRecovery(ignoreReply, tel, fallbackToIdleOnFail = false)
+          else runSnapshot.fold(materializeQuiet(tel))(fn => startSnapshot(fn, None, tel))
+
         case External(cmd) =>
           val nextTel = tel.onMessage()
           cmd match {
             case Resume(replyTo) =>
               timers.cancel(AutoRetryTimerKey)
               val resetTel = nextTel.clearFailure
-              if (wasStreaming) startRecovery(replyTo, resetTel, fallbackToIdleOnSyncThrow = true)
+              if (wasStreaming) startRecovery(replyTo, resetTel, fallbackToIdleOnFail = isPaused)
               else
                 runSnapshot.fold(materializeDirect(replyTo, resetTel))(fn => startSnapshot(fn, Some(replyTo), resetTel))
 
             case Pause(newReason, replyTo) =>
+              timers.cancel(AutoRetryTimerKey)
               replyTo ! PausedReply(newReason)
-              paused(newReason, wasStreaming = wasStreaming, nextTel.withDiagnostic(newReason))
-
-            case Start(replyTo) =>
-              replyTo ! Failed(s"table graph is paused: $reason")
-              paused(reason, wasStreaming, nextTel)
-
-            case StartRecovered(replyTo) =>
-              replyTo ! Failed(s"table graph is paused: $reason")
-              paused(reason, wasStreaming, nextTel)
+              suspended(newReason, wasStreaming = wasStreaming, isPaused = true, nextTel.withDiagnostic(newReason))
 
             case Stop(replyTo) =>
+              timers.cancel(AutoRetryTimerKey)
               replyTo ! Stopped
-              idle(nextTel.clearFailure)
+              enterIdle(nextTel.clearFailure)
 
             case RemotePause(newReason) =>
-              paused(newReason, wasStreaming = wasStreaming, nextTel.withDiagnostic(newReason))
+              timers.cancel(AutoRetryTimerKey)
+              suspended(newReason, wasStreaming = wasStreaming, isPaused = true, nextTel.withDiagnostic(newReason))
 
             case RemoteResume(_) =>
               entitySelf ! Resume(ignoreReply)
-              paused(reason, wasStreaming, nextTel)
+              suspended(reason, wasStreaming, isPaused, nextTel)
 
             case RemoteStop(_) =>
-              idle(nextTel.clearFailure)
+              timers.cancel(AutoRetryTimerKey)
+              enterIdle(nextTel.clearFailure)
 
             case Status(replyTo) =>
               replyTo ! Running(false)
-              paused(reason, wasStreaming, nextTel)
+              suspended(reason, wasStreaming, isPaused, nextTel)
 
             case GetPhase(replyTo) =>
-              replyTo ! PhaseReply(TablePhase.Paused, Some(reason))
-              paused(reason, wasStreaming, nextTel)
+              val phase =
+                if (isPaused) TablePhase.Paused else if (wasStreaming) TablePhase.Streaming else TablePhase.Initializing
+              replyTo ! PhaseReply(phase, Some(reason))
+              suspended(reason, wasStreaming, isPaused, nextTel)
 
             case InspectActor(replyTo) =>
-              replyTo ! buildInspection("Paused", tel, None, Some(reason))
+              val label = if (isPaused) "Paused" else "RetryingBackoff"
+              replyTo ! buildInspection(label, tel, None, Some(reason))
               Behaviors.same
 
             case Passivate =>
+              timers.cancel(AutoRetryTimerKey)
               Behaviors.stopped
 
+            case Start(replyTo) =>
+              val detail = if (isPaused) s"paused: $reason" else s"retrying after transient error: $reason"
+              replyTo ! Failed(s"table graph is $detail")
+              suspended(reason, wasStreaming, isPaused, nextTel)
+
+            case StartRecovered(replyTo) =>
+              val detail = if (isPaused) s"paused: $reason" else s"retrying after transient error: $reason"
+              replyTo ! Failed(s"table graph is $detail")
+              suspended(reason, wasStreaming, isPaused, nextTel)
+
             case PushCapturedGroups(_, _) | PushCompressedBatch(_) | WakeStart(_) =>
-              paused(reason, wasStreaming, nextTel)
+              suspended(reason, wasStreaming, isPaused, nextTel)
           }
 
         case RecoveryStarted(_, _) | RecoveryFailed(_, _) | StreamCompleted(_) | StopCompleted(_, _) |
-            PauseDrainCompleted(_, _) | PhaseAdvanced(_, _) | PhaseFailed(_, _, _) | AutoRetryTick(_) | IdleTimeout =>
+            PauseDrainCompleted(_, _) | PhaseAdvanced(_, _) | PhaseFailed(_, _, _) | AutoRetryTick(_) |
+            PushAutoRecoverDecision(_) | IdleTimeout =>
           Behaviors.same
       }
 
@@ -675,7 +669,7 @@ object TableActor extends TableActorProtocolAliases {
           stash.clear()
           Behaviors.stopped
         } else {
-          stash.unstashAll(idle(tel.onMessage()))
+          stash.unstashAll(enterIdle(tel.onMessage()))
         }
 
       case msg @ External(WakeStart(_) | RemoteResume(_)) =>
@@ -692,7 +686,7 @@ object TableActor extends TableActorProtocolAliases {
           allowPassivateStop = false)
 
       case RecoveryStarted(_, _) | RecoveryFailed(_, _) | StreamCompleted(_) | PauseDrainCompleted(_, _) |
-          PhaseAdvanced(_, _) | PhaseFailed(_, _, _) | AutoRetryTick(_) | IdleTimeout =>
+          PhaseAdvanced(_, _) | PhaseFailed(_, _, _) | AutoRetryTick(_) | PushAutoRecoverDecision(_) | IdleTimeout =>
         Behaviors.same
     }
   }

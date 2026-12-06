@@ -1,9 +1,9 @@
 package cn.xuyinyin.magic.cdc.worker.stream
 
 import cn.xuyinyin.magic.cdc.cluster.TablePushProtocol
-import cn.xuyinyin.magic.cdc.model.TablePhase
+import cn.xuyinyin.magic.cdc.model.{ExecutionFailure, TablePhase}
 
-import org.apache.pekko.actor.typed.ActorRef
+import org.apache.pekko.actor.typed.{ActorRef, Behavior, BehaviorInterceptor, TypedActorContext}
 import org.apache.pekko.actor.typed.scaladsl.ActorContext
 import org.apache.pekko.cluster.typed.Cluster
 
@@ -69,6 +69,7 @@ private[stream] object TableActorSupport {
   final case class ActorTelemetry(
       createdAtMs: Long,
       lastActivityAtMs: Long,
+      lastDataAtMs: Long = 0L,
       retryAttempt: Int = 0,
       messagesProcessed: Long = 0L,
       arteryPushBatches: Long = 0L,
@@ -79,25 +80,84 @@ private[stream] object TableActorSupport {
     def onMessage(nowMs: Long = System.currentTimeMillis()): ActorTelemetry =
       copy(messagesProcessed = messagesProcessed + 1L, lastActivityAtMs = nowMs)
 
+    def touchData(nowMs: Long = System.currentTimeMillis()): ActorTelemetry =
+      copy(lastActivityAtMs = nowMs, lastDataAtMs = nowMs)
+
     def onGroupsPushed(groupCount: Int, compressedBytes: Long = 0L, isArteryBatch: Boolean = false): ActorTelemetry = {
       val now = System.currentTimeMillis()
       copy(
         messagesProcessed = messagesProcessed + 1L,
         lastActivityAtMs = now,
+        lastDataAtMs = now,
         arteryPushBatches = arteryPushBatches + (if (isArteryBatch) 1L else 0L),
         arteryCompressedBytes = arteryCompressedBytes + compressedBytes,
         pushedGroupsOffered = pushedGroupsOffered + groupCount.toLong
       )
     }
 
-    def clearFailure: ActorTelemetry =
-      copy(retryAttempt = 0, lastDiagnostic = None, lastActivityAtMs = System.currentTimeMillis())
+    def clearFailure: ActorTelemetry = {
+      val now = System.currentTimeMillis()
+      copy(retryAttempt = 0, lastDiagnostic = None, lastActivityAtMs = now, lastDataAtMs = now)
+    }
 
     def withRetry(nextAttempt: Int, diag: String): ActorTelemetry =
       copy(retryAttempt = nextAttempt, lastDiagnostic = Some(diag.take(512)))
 
     def withDiagnostic(diag: String): ActorTelemetry =
       copy(lastDiagnostic = Some(diag.take(512)))
+  }
+
+  def errorSummary(err: Throwable): String =
+    Option(err.getMessage).filter(_.nonEmpty).getOrElse(err.toString)
+
+  def commandInterceptor[M](wrap: TablePushProtocol.Command => M): BehaviorInterceptor[TablePushProtocol.Command, M] =
+    new BehaviorInterceptor[TablePushProtocol.Command, M] {
+      override def aroundReceive(
+          ctx: TypedActorContext[TablePushProtocol.Command],
+          msg: TablePushProtocol.Command,
+          target: BehaviorInterceptor.ReceiveTarget[M]): Behavior[M] =
+        target(ctx, wrap(msg))
+    }
+
+  sealed trait FailureDecision
+  final case class ScheduleRetry(nextAttempt: Int, backoffSec: Long, code: String, reason: String)
+      extends FailureDecision
+  final case class PermanentPause(finalCode: String, reason: String) extends FailureDecision
+
+  def classifyFailure(
+      error: Throwable,
+      stage: String,
+      retryAttempt: Int,
+      maxTransientRetries: Int,
+      context: ActorContext[_],
+      onTransientRetry: (Int, String, String) => Unit,
+      onPermanentPause: (String, String) => Unit): FailureDecision = {
+    val structured = ExecutionFailure.from(error, stage)
+    val summary    = errorSummary(error)
+    val reason     = structured.detail.getOrElse(summary)
+    val code       = structured.code
+    if (retryAttempt < maxTransientRetries && ExecutionFailure.Retryable.contains(code)) {
+      val nextAttempt = retryAttempt + 1
+      val backoffSec  = math.min(30L, 1L << math.min(nextAttempt - 1, 5))
+      context.log.warn(
+        "TableActor scheduling transient self-heal retry={}/{} in {}s code={} reason={}",
+        Int.box(nextAttempt),
+        Int.box(maxTransientRetries),
+        Long.box(backoffSec),
+        code,
+        reason.take(240))
+      try onTransientRetry(nextAttempt, code, reason)
+      catch { case NonFatal(_) => () }
+      ScheduleRetry(nextAttempt, backoffSec, code, reason)
+    } else {
+      val finalCode =
+        if (retryAttempt >= maxTransientRetries && ExecutionFailure.Retryable.contains(code))
+          ExecutionFailure.BudgetExhausted
+        else code
+      try onPermanentPause(finalCode, reason)
+      catch { case NonFatal(_) => () }
+      PermanentPause(finalCode, reason)
+    }
   }
 
   def buildInspection(
