@@ -193,7 +193,8 @@ final private[api] case class LiveActorDetailDto(
     retryAttempt: Int,
     maxTransientRetries: Int,
     lastDiagnostic: Option[String],
-    childActors: Vector[String])
+    childActors: Vector[String],
+    lastTraceparent: Option[String] = None)
 
 final private[api] case class CaptureSubMetaDto(
     state: Option[String],
@@ -336,6 +337,7 @@ private[api] object CdcTopologyJsonProtocol extends DefaultJsonProtocol {
       "retryAttempt"          -> r.retryAttempt.toJson,
       "maxTransientRetries"   -> r.maxTransientRetries.toJson,
       "lastDiagnostic"        -> r.lastDiagnostic.toJson,
+      "lastTraceparent"       -> r.lastTraceparent.toJson,
       "childActors"           -> r.childActors.toJson
     )
     override def read(json: JsValue): LiveActorDetailDto =

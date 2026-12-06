@@ -13,6 +13,7 @@ import cn.xuyinyin.magic.cdc.model.{
   TableGraphCapture
 }
 import cn.xuyinyin.magic.cdc.spi.{SinkApplyEngine, TargetSchemaEvolver}
+import cn.xuyinyin.magic.cdc.telemetry.CdcTraceContext
 import cn.xuyinyin.magic.cdc.model.JsonFields._
 
 import org.apache.pekko.Done
@@ -187,6 +188,8 @@ final class TableCdcGraph(
             }
             CdcMetrics.recordRowsApplied(activeSettings.subscriptionId, batch.rows.size)
             val now = System.currentTimeMillis()
+            batch.traceparent.foreach(tp =>
+              CdcTraceContext.recordCompletedE2ESpan(activeSettings.subscriptionId, tp, now))
             batchesCommittedCnt.incrementAndGet()
             groupsCommittedCnt.addAndGet(batch.rows.size.toLong)
             lastBatchSeqRef.set(checkpoint.batchSequence)

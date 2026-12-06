@@ -10,7 +10,13 @@ import cn.xuyinyin.magic.cdc.config.{
 }
 import cn.xuyinyin.magic.cdc.journal.{BootstrapJournal, BootstrapJournalAccess, BootstrapJournalProgressVerifier}
 import cn.xuyinyin.magic.cdc.model.{BatchCheckpoint, CdcCapturedBatch, CdcReplaySink, Committed, SourceCursor}
-import cn.xuyinyin.magic.cdc.schema.{CdcSchemaEvolutionExecutor, CdcTableSchema}
+import cn.xuyinyin.magic.cdc.schema.{
+  CdcColumnProjection,
+  CdcSchemaEvolutionExecutor,
+  CdcTableSchema,
+  ProjectedSinkApplyEngine,
+  SchemaEvolutionPolicy
+}
 import cn.xuyinyin.magic.cdc.sharedlog.ack.CaptureConsumerIdentity
 import cn.xuyinyin.magic.cdc.sharedlog.client.CaptureControlClient
 import cn.xuyinyin.magic.cdc.sharedlog.store.MySQLCaptureStore
@@ -167,7 +173,7 @@ final private[cdc] class CdcTableSessionFactory(
         capture.settings.bootstrapLimits.windowBytes,
         onEvent)
 
-      val (replaySink, graphSink): (CdcReplaySink, SinkApplyEngine) =
+      val (rawReplaySink, rawGraphSink): (CdcReplaySink, SinkApplyEngine) =
         if (targetDialect == "postgres") {
           val pgEngine = new PostgresSinkApplyEngine(
             openTargetConn,
@@ -212,6 +218,35 @@ final private[cdc] class CdcTableSessionFactory(
           }
           (mysqlReplay, wrappedGraphSink)
         }
+
+      val resolveBySchemaId: String => Option[CdcTableSchema] = sid =>
+        Try(CdcTableSchema.parse(capture.store.schemaVersion(task.table, sid).definition)).toOption
+
+      val activeProjectionOpt: Option[CdcColumnProjection] = task.columnProjection.filterNot(_.isIdentity).map { p =>
+        p.copy(protectedPrimaryKeys = codec.primaryKeyColumns.toSet)
+      }
+
+      val (replaySink, graphSink): (CdcReplaySink, SinkApplyEngine) = activeProjectionOpt match {
+        case None => (rawReplaySink, rawGraphSink)
+        case Some(proj) =>
+          val projectedGraphSink = new ProjectedSinkApplyEngine(rawGraphSink, proj, Some(resolveBySchemaId))
+          val projectedReplay = new CdcReplaySink {
+            override def commitBatch(
+                subscriptionId: String,
+                executionId: String,
+                batch: CdcCapturedBatch,
+                log: String => Unit
+              )(implicit ec: ExecutionContext) = {
+              val schemaOverride =
+                Try(batch.cursor.upperBound.parseJson.asJsObject.fields("schemaFingerprint")).toOption
+                  .collect { case JsString(fp) => fp }
+                  .flatMap(resolveBySchemaId)
+                  .map(proj.projectSchema)
+              rawReplaySink.commitBatch(subscriptionId, executionId, proj.rewriteBatch(batch, schemaOverride), log)(ec)
+            }
+          }
+          (projectedReplay, projectedGraphSink)
+      }
 
       val progressVerifier = if (targetEndpoint.isDefined) None else createProgressVerifier(capture)
       val isCluster =
@@ -277,38 +312,43 @@ final private[cdc] class CdcTableSessionFactory(
         .flatMap(sub => Try(capture.store.schemaVersion(task.table, sub.schemaId).definition).toOption)
         .orElse(capture.store.schema(task.table).map(_.definition))
         .getOrElse(codec.schema)
-      val schemaEvolver: TargetSchemaEvolver =
-        if (targetDialect == "postgres") TargetSchemaEvolver.NoOp
-        else {
-          val ddlExecutor = new CdcSchemaEvolutionExecutor(openTargetConn)
-          ddlExecutor.initialize()
-          new OnlineDdlTableGraphEvolver(
-            captureId = task.captureId,
-            targetTable = task.targetTable,
-            initialSchema = CdcTableSchema.parse(initialSubSchemaJson),
-            resolveLatestSchema = () => capture.store.schema(task.table).map(s => CdcTableSchema.parse(s.definition)),
-            executor = ddlExecutor,
-            onEvolved = (from, to, audit) => {
-              CdcMetricsRegistry.recordOnlineDdlEvolution()
-              val c = openTargetConn()
+      val ddlPolicy = activeProjectionOpt.fold(SchemaEvolutionPolicy()) { proj =>
+        SchemaEvolutionPolicy(
+          allowDropColumn = proj.dropColumns.nonEmpty,
+          explicitRenames = proj.renameColumns
+        )
+      }
+      val ddlExecutor = new CdcSchemaEvolutionExecutor(openTargetConn)
+      ddlExecutor.initialize()
+      val schemaEvolver: TargetSchemaEvolver = new OnlineDdlTableGraphEvolver(
+        captureId = task.captureId,
+        targetTable = task.targetTable,
+        initialSchema = CdcTableSchema.parse(initialSubSchemaJson),
+        resolveLatestSchema = () => capture.store.schema(task.table).map(s => CdcTableSchema.parse(s.definition)),
+        executor = ddlExecutor,
+        policy = ddlPolicy,
+        mysqlDialect = targetDialect == "mysql",
+        onEvolved = (from, to, audit) => {
+          CdcMetricsRegistry.recordOnlineDdlEvolution()
+          if (targetDialect == "mysql") {
+            val c = openTargetConn()
+            try {
+              val q = c.prepareStatement("UPDATE pekko_bootstrap_targets SET schema_id=? WHERE bootstrap_id=?")
               try {
-                val q = c.prepareStatement("UPDATE pekko_bootstrap_targets SET schema_id=? WHERE bootstrap_id=?")
-                try {
-                  q.setString(1, to.schemaId)
-                  q.setString(2, id)
-                  q.executeUpdate()
-                } finally q.close()
-              } finally c.close()
-              onEvent(
-                "ONLINE_DDL_EVOLVED",
-                JsObject(
-                  "fromSchema" -> JsString(from.schemaId),
-                  "toSchema"   -> JsString(to.schemaId),
-                  "ddls"       -> JsArray(audit.ddlStatements.map(JsString(_)))))
-            },
-            resolveSchemaById = sid =>
-              Try(CdcTableSchema.parse(capture.store.schemaVersion(task.table, sid).definition)).toOption)
-        }
+                q.setString(1, to.schemaId)
+                q.setString(2, id)
+                q.executeUpdate()
+              } finally q.close()
+            } finally c.close()
+          }
+          onEvent(
+            "ONLINE_DDL_EVOLVED",
+            JsObject(
+              "fromSchema" -> JsString(from.schemaId),
+              "toSchema"   -> JsString(to.schemaId),
+              "ddls"       -> JsArray(audit.ddlStatements.map(JsString(_)))))
+        },
+        resolveSchemaById = resolveBySchemaId)
 
       val graph = new TableCdcGraph(
         capture.reader,

@@ -15,7 +15,8 @@ final case class CdcCapturedBatch(
     batchSequence: Long,
     batchId: String,
     cursor: CdcCaptureCursor,
-    rows: Vector[String]) {
+    rows: Vector[String],
+    traceparent: Option[String] = None) {
   def toSourceBatch: SourceBatch =
     SourceBatch(sourceNodeId, partitionId, batchSequence, batchId, cursor.toSourceCursor, rows)
 }
@@ -32,13 +33,15 @@ final case class PushedCaptureGroup(
     sequence: Long,
     prevSubscriptionSeq: Long,
     payload: String,
-    prebound: Boolean = false)
+    prebound: Boolean = false,
+    traceparent: Option[String] = None)
     extends CborSerializable
 
 /** Binary Deflate-compressed batch envelope sent from Capture to TableActor over Artery TCP. */
 final case class CompressedPushBatch(
     subscriptionId: String,
-    compressedBytes: Array[Byte])
+    compressedBytes: Array[Byte],
+    traceparent: Option[String] = None)
     extends CborSerializable
 
 /** Capture read/acknowledge contract consumed by per-table streams without coupling to Reader internals. */

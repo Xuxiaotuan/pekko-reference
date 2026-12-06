@@ -51,6 +51,12 @@ final case class CdcColumnProjection(
   def isIdentity: Boolean =
     renameColumns.isEmpty && dropColumns.isEmpty && computedDefaults.isEmpty
 
+  def toJson: JsObject = JsObject(
+    "renameColumns"    -> JsObject(renameColumns.toVector.sortBy(_._1).map { case (k, v) => k -> JsString(v) }.toMap),
+    "dropColumns"      -> JsArray(dropColumns.toVector.sorted.map(JsString(_))),
+    "computedDefaults" -> JsObject(computedDefaults.toVector.sortBy(_._1).toMap)
+  )
+
   /** Projects a `CdcTableSchema` into the resulting downstream target schema and recomputes `schemaId`. */
   def projectSchema(sourceSchema: CdcTableSchema): CdcTableSchema = {
     val pkSet = sourceSchema.primaryKeyColumns.toSet
@@ -160,6 +166,53 @@ final case class CdcColumnProjection(
       }
       batch.copy(cursor = rewrittenCursor, rows = rewrittenRows)
     }
+}
+
+object CdcColumnProjection {
+  private val validIdentifier = "[A-Za-z_][A-Za-z0-9_]*"
+
+  def fromJson(value: JsValue): CdcColumnProjection = {
+    val fields = value match {
+      case o: JsObject => o.fields
+      case _           => throw new IllegalArgumentException("columnProjection must be a JSON object")
+    }
+    val allowed = Set("renameColumns", "dropColumns", "computedDefaults")
+    require(
+      fields.keySet.subsetOf(allowed),
+      s"unsupported columnProjection fields: ${(fields.keySet -- allowed).mkString(",")}")
+
+    val renames: Map[String, String] = fields.get("renameColumns") match {
+      case None | Some(JsNull) => Map.empty
+      case Some(JsObject(m)) =>
+        m.map {
+          case (k, JsString(v)) if k.matches(validIdentifier) && v.matches(validIdentifier) => k -> v
+          case (k, _) => throw new IllegalArgumentException(s"invalid column rename mapping for '$k'")
+        }
+      case _ => throw new IllegalArgumentException("renameColumns must be an object")
+    }
+
+    val drops: Set[String] = fields.get("dropColumns") match {
+      case None | Some(JsNull) => Set.empty
+      case Some(JsArray(elems)) =>
+        elems.map {
+          case JsString(col) if col.matches(validIdentifier) => col
+          case other => throw new IllegalArgumentException(s"invalid dropColumns element: $other")
+        }.toSet
+      case _ => throw new IllegalArgumentException("dropColumns must be an array")
+    }
+
+    val defaults: Map[String, JsValue] = fields.get("computedDefaults") match {
+      case None | Some(JsNull) => Map.empty
+      case Some(JsObject(m)) =>
+        m.foreach { case (k, _) =>
+          require(k.matches(validIdentifier), s"invalid computedDefaults column name: $k")
+        }
+        m
+      case _ => throw new IllegalArgumentException("computedDefaults must be an object")
+    }
+
+    CdcColumnProjection(renameColumns = renames, dropColumns = drops, computedDefaults = defaults)
+  }
 }
 
 /**

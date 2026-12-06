@@ -2,6 +2,7 @@ package cn.xuyinyin.magic.cdc.config
 
 import cn.xuyinyin.magic.cdc.journal.BootstrapProgress
 import cn.xuyinyin.magic.cdc.model.MySQLCdcGroup
+import cn.xuyinyin.magic.cdc.schema.CdcColumnProjection
 
 import scala.concurrent.Future
 import spray.json._
@@ -13,7 +14,8 @@ final case class CdcTaskRequest(
     table: String,
     generation: String,
     targetTable: String,
-    targetId: Option[String] = None) {
+    targetId: Option[String] = None,
+    columnProjection: Option[CdcColumnProjection] = None) {
   def validate(): Unit = {
     def valid(value: String, pattern: String) = value != null && value.matches(pattern)
     if (!valid(requestId, "[A-Za-z0-9_-]{1,128}") || !valid(captureId, "[A-Za-z0-9_-]{1,64}") ||
@@ -31,7 +33,10 @@ final case class CdcTaskRequest(
       "generation"  -> JsString(generation),
       "targetTable" -> JsString(targetTable)
     )
-    val allFields = targetId.fold(base)(tid => base.updated("targetId", JsString(tid)))
+    val withTarget = targetId.fold(base)(tid => base.updated("targetId", JsString(tid)))
+    val allFields = columnProjection.filterNot(_.isIdentity).fold(withTarget) { proj =>
+      withTarget.updated("columnProjection", proj.toJson)
+    }
     MySQLCdcGroup.canonical(JsObject(allFields))
   }
 
@@ -63,7 +68,8 @@ final case class CdcTaskView(
     cancellationEvidence: Option[String] = None,
     failureDetail: Option[String] = None,
     retryCount: Int = 0,
-    targetId: Option[String] = None)
+    targetId: Option[String] = None,
+    columnProjection: Option[CdcColumnProjection] = None)
 final case class CdcTaskAcceptance(task: CdcTaskView, created: Boolean)
 final case class CdcTaskPage(items: Vector[CdcTaskView], nextAfter: Option[String])
 final case class CdcPlatformStatus(

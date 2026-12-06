@@ -1,0 +1,392 @@
+package cn.xuyinyin.magic.cdc.capture.postgres
+
+import cn.xuyinyin.magic.cdc.config.MySQLCdcSourceConfig
+import cn.xuyinyin.magic.cdc.jdbc.CdcBlockingExecutors
+import cn.xuyinyin.magic.cdc.model.{CdcOperation, MySQLCdcGroup}
+import cn.xuyinyin.magic.cdc.sharedlog.store.MySQLCaptureStore
+
+import org.apache.pekko.Done
+import org.slf4j.LoggerFactory
+import spray.json._
+
+import java.sql.{Connection, DriverManager, Types}
+import java.util.Locale
+import java.util.concurrent.{CompletableFuture, TimeUnit}
+import java.util.concurrent.atomic.AtomicBoolean
+import scala.concurrent.{ExecutionContext, Future, Promise}
+import scala.util.control.NonFatal
+
+/**
+ * Live physical PostgreSQL logical-replication slot reader (`pg_logical_slot_peek_changes` +
+ * `pg_replication_slot_advance`) implementing [[PostgresWalStreamSource]].
+ *
+ * Design invariants:
+ *   - **Zero `ScheduledExecutorService` / zero `Thread.sleep`**: uses `CompletableFuture.delayedExecutor`
+ *     dispatched onto `CdcBlockingExecutors` (Virtual Threads on JDK 21+, daemon pool on JDK 17).
+ *   - **Prefix-ordered LSN advancement**: peeks bounded WAL changes via `pg_logical_slot_peek_changes`
+ *     and executes `pg_replication_slot_advance` ONLY inside the `commitSlot` callback AFTER
+ *     [[PostgresLogicalCaptureEngine]] has durably appended `L` and recorded `coverSequence`.
+ *   - **Automatic catalog schema bootstrap**: discovers base-table column types and primary keys from
+ *     `information_schema` at startup so `MySQLCaptureStore` schemas are ready immediately.
+ */
+final class PostgresSlotWalStreamSource(
+    source: MySQLCdcSourceConfig,
+    slotName: Option[String] = None,
+    outputPlugin: String = "wal2json",
+    openConnOverride: Option[() => Connection] = None)
+    extends PostgresWalStreamSource {
+
+  private val logger        = LoggerFactory.getLogger(getClass)
+  private val closed        = new AtomicBoolean(false)
+  private val donePromise   = Promise[Done]()
+  private val effectiveSlot = slotName.getOrElse("pekko_cdc_" + source.connectorId.replaceAll("[^a-zA-Z0-9_]", "_"))
+  private val blockingPool =
+    CdcBlockingExecutors.create(s"pg-wal-slot-${source.connectorId.take(12)}", fallbackThreads = 2)
+  implicit private val ec: ExecutionContext = blockingPool.ec
+
+  private def openConnection(): Connection = openConnOverride match {
+    case Some(fn) => fn()
+    case None =>
+      val url = s"jdbc:postgresql://${source.host}:${source.port}/${source.database}?connectTimeout=5&socketTimeout=30"
+      DriverManager.getConnection(url, source.username, source.password)
+  }
+
+  override def start(onBatch: (Vector[PostgresWalEvent], () => Unit) => Unit): Future[Done] = {
+    Future {
+      val initConn = openConnection()
+      try PostgresSlotWalStreamSource.ensureLogicalSlot(initConn, effectiveSlot, outputPlugin)
+      finally initConn.close()
+      scheduleNextPoll(onBatch, delayMs = 0L)
+    }.failed.foreach { err =>
+      if (!closed.get()) donePromise.tryFailure(err)
+    }
+    donePromise.future
+  }
+
+  private def scheduleNextPoll(onBatch: (Vector[PostgresWalEvent], () => Unit) => Unit, delayMs: Long): Unit =
+    if (!closed.get() && !donePromise.isCompleted) {
+      val delayedExec =
+        if (delayMs <= 0L) blockingPool.executor
+        else CompletableFuture.delayedExecutor(delayMs, TimeUnit.MILLISECONDS, blockingPool.executor)
+      delayedExec.execute(() => runSinglePollCycle(onBatch))
+    }
+
+  private def runSinglePollCycle(onBatch: (Vector[PostgresWalEvent], () => Unit) => Unit): Unit =
+    if (!closed.get() && !donePromise.isCompleted) {
+      try {
+        val conn = openConnection()
+        val fetched: Vector[(String, Long, String)] =
+          try PostgresSlotWalStreamSource.peekSlotChanges(conn, effectiveSlot, math.max(16, source.maxBatchSize))
+          finally conn.close()
+
+        if (fetched.isEmpty) {
+          scheduleNextPoll(onBatch, math.max(25L, source.pollIntervalMillis.toLong))
+        } else {
+          val maxLsnText = fetched.last._1
+          val decoded    = PostgresSlotWalStreamSource.decodeSlotChanges(fetched)
+          onBatch(
+            decoded,
+            () => {
+              val advConn = openConnection()
+              try PostgresSlotWalStreamSource.advanceSlot(advConn, effectiveSlot, maxLsnText)
+              finally advConn.close()
+            }
+          )
+          scheduleNextPoll(onBatch, delayMs = 0L)
+        }
+      } catch {
+        case NonFatal(err) =>
+          if (closed.get()) {
+            donePromise.trySuccess(Done)
+          } else {
+            logger.warn("PostgreSQL logical slot poll failed slot={} reason={}", effectiveSlot, err.getMessage)
+            donePromise.tryFailure(err)
+          }
+      }
+    }
+
+  override def close(): Unit =
+    if (closed.compareAndSet(false, true)) {
+      donePromise.trySuccess(Done)
+      blockingPool.close()
+    }
+}
+
+object PostgresSlotWalStreamSource {
+  import DefaultJsonProtocol._
+
+  /** Parses PostgreSQL `'X/YYYYYYYY'` LSN notation into a monotonic 64-bit integer. */
+  def parseLsn(lsnText: String): Long = {
+    val clean = lsnText.trim
+    val slash = clean.indexOf('/')
+    require(slash > 0 && slash < clean.length - 1, s"invalid PostgreSQL LSN: $lsnText")
+    val hi = java.lang.Long.parseUnsignedLong(clean.substring(0, slash), 16)
+    val lo = java.lang.Long.parseUnsignedLong(clean.substring(slash + 1), 16)
+    (hi << 32) | (lo & 0xFFFFFFFFL)
+  }
+
+  def formatLsn(lsn: Long): String =
+    f"${(lsn >>> 32).toInt}%X/${(lsn & 0xFFFFFFFFL)}%08X"
+
+  def ensureLogicalSlot(conn: Connection, slotName: String, plugin: String): Unit = {
+    val dbProd = conn.getMetaData.getDatabaseProductName.toLowerCase(Locale.ROOT)
+    if (dbProd.contains("postgresql")) {
+      val check = conn.prepareStatement("SELECT 1 FROM pg_replication_slots WHERE slot_name = ?")
+      val exists =
+        try {
+          check.setString(1, slotName)
+          val rs = check.executeQuery()
+          try rs.next()
+          finally rs.close()
+        } finally check.close()
+      if (!exists) {
+        val create = conn.prepareStatement("SELECT pg_create_logical_replication_slot(?, ?)")
+        try {
+          create.setString(1, slotName)
+          create.setString(2, plugin)
+          val rs = create.executeQuery()
+          try rs.next()
+          finally rs.close()
+        } finally create.close()
+      }
+    }
+  }
+
+  def peekSlotChanges(conn: Connection, slotName: String, limit: Int): Vector[(String, Long, String)] = {
+    val ps = conn.prepareStatement("SELECT lsn::text, xid::bigint, data FROM pg_logical_slot_peek_changes(?, NULL, ?)")
+    try {
+      ps.setString(1, slotName)
+      ps.setInt(2, limit)
+      val rs  = ps.executeQuery()
+      val out = Vector.newBuilder[(String, Long, String)]
+      try {
+        while (rs.next()) {
+          out += ((rs.getString(1), rs.getLong(2), rs.getString(3)))
+        }
+        out.result()
+      } finally rs.close()
+    } finally ps.close()
+  }
+
+  def advanceSlot(conn: Connection, slotName: String, uptoLsnText: String): Unit = {
+    val ps = conn.prepareStatement("SELECT pg_replication_slot_advance(?, ?::pg_lsn)")
+    try {
+      ps.setString(1, slotName)
+      ps.setString(2, uptoLsnText)
+      val rs = ps.executeQuery()
+      try rs.next()
+      finally rs.close()
+    } finally ps.close()
+  }
+
+  /**
+   * Decodes `wal2json` v2 per-message JSON objects (`{"action":"I"/"U"/"D"/"C", ...}`) or v1
+   * transaction arrays (`{"change":[...]}`) into ordered [[PostgresWalEvent]] entries.
+   */
+  def decodeSlotChanges(rawRows: Vector[(String, Long, String)]): Vector[PostgresWalEvent] = {
+    val out      = Vector.newBuilder[PostgresWalEvent]
+    val txCounts = scala.collection.mutable.Map.empty[Long, Long].withDefaultValue(0L)
+    var ordinal  = 0
+
+    rawRows.foreach { case (lsnStr, xid, data) =>
+      val lsn     = parseLsn(lsnStr)
+      val trimmed = Option(data).map(_.trim).getOrElse("")
+      if (trimmed.startsWith("{")) {
+        val obj = trimmed.parseJson.asJsObject.fields
+        obj.get("action").collect { case JsString(act) => act } match {
+          case Some("B") =>
+            txCounts(xid) = 0L
+          case Some("C") =>
+            out += PostgresWalEvent.TransactionCommit(lsn, xid, txCounts(xid))
+            txCounts.remove(xid)
+          case Some(act @ ("I" | "U" | "D")) =>
+            val tbl = obj("table").asInstanceOf[JsString].value
+            txCounts(xid) = txCounts(xid) + 1L
+            out += parseWal2JsonV2Mutation(lsn, xid, ordinal, act, tbl, obj)
+            ordinal += 1
+          case None if obj.contains("change") =>
+            val arr = obj("change").asInstanceOf[JsArray].elements
+            arr.foreach { elem =>
+              val ch  = elem.asJsObject.fields
+              val knd = ch("kind").asInstanceOf[JsString].value
+              val tbl = ch("table").asInstanceOf[JsString].value
+              out += parseWal2JsonV1Mutation(lsn, xid, ordinal, knd, tbl, ch)
+              ordinal += 1
+            }
+            out += PostgresWalEvent.TransactionCommit(lsn, xid, arr.size.toLong)
+          case _ => ()
+        }
+      }
+    }
+    out.result()
+  }
+
+  private def columnsArrayToObject(arrOpt: Option[JsValue]): Option[JsObject] =
+    arrOpt.collect {
+      case JsArray(cols) if cols.nonEmpty =>
+        val fields = cols.map { c =>
+          val f = c.asJsObject.fields
+          f("name").asInstanceOf[JsString].value -> f.getOrElse("value", JsNull)
+        }.toMap
+        JsObject(fields)
+    }
+
+  private def parseWal2JsonV2Mutation(
+      lsn: Long,
+      xid: Long,
+      ordinal: Int,
+      act: String,
+      table: String,
+      fields: Map[String, JsValue]): PostgresWalEvent = {
+    val afterObj = columnsArrayToObject(fields.get("columns"))
+    val idObj    = columnsArrayToObject(fields.get("identity"))
+    if (table == "pekko_capture_control" && act == "I") {
+      val a = afterObj.getOrElse(throw new IllegalArgumentException("control insert missing columns")).fields
+      PostgresWalEvent.ControlInsert(
+        lsn,
+        xid,
+        ordinal,
+        a("operation_id").convertTo[String],
+        a("action").convertTo[String],
+        a("table_name").convertTo[String],
+        a("generation").convertTo[String])
+    } else {
+      val op = act match {
+        case "I" => CdcOperation.Create
+        case "U" => CdcOperation.Update
+        case "D" => CdcOperation.Delete
+      }
+      val keyObj = act match {
+        case "I" =>
+          val pkNames = fields
+            .get("pk")
+            .collect { case JsArray(pks) => pks.map(_.asJsObject.fields("name").convertTo[String]).toSet }
+            .getOrElse(Set.empty)
+          val base = afterObj.get.fields
+          JsObject(if (pkNames.nonEmpty) base.view.filterKeys(pkNames.contains).toMap else base.take(1))
+        case "U" =>
+          idObj.orElse(afterObj).get
+        case "D" =>
+          idObj.getOrElse(throw new IllegalArgumentException(s"DELETE on $table missing REPLICA IDENTITY key"))
+      }
+      val beforeImg = if (act == "I") None else idObj
+      val afterImg  = if (act == "D") None else afterObj
+      PostgresWalEvent.RowChange(lsn, xid, ordinal, table, op, keyObj, beforeImg, afterImg)
+    }
+  }
+
+  private def parseWal2JsonV1Mutation(
+      lsn: Long,
+      xid: Long,
+      ordinal: Int,
+      kind: String,
+      table: String,
+      ch: Map[String, JsValue]): PostgresWalEvent = {
+    def zipCols(namesKey: String, valsKey: String): Option[JsObject] =
+      for {
+        case JsArray(names) <- ch.get(namesKey)
+        case JsArray(vals) <- ch.get(valsKey)
+      } yield JsObject(names.map(_.convertTo[String]).zip(vals).toMap)
+
+    val afterObj = zipCols("columnnames", "columnvalues")
+    val oldKeys  = ch.get("oldkeys").map(_.asJsObject.fields)
+    val idObj = for {
+      ok <- oldKeys
+      case JsArray(names) <- ok.get("keynames")
+      case JsArray(vals) <- ok.get("keyvalues")
+    } yield JsObject(names.map(_.convertTo[String]).zip(vals).toMap)
+
+    if (table == "pekko_capture_control" && kind == "insert") {
+      val a = afterObj.get.fields
+      PostgresWalEvent.ControlInsert(
+        lsn,
+        xid,
+        ordinal,
+        a("operation_id").convertTo[String],
+        a("action").convertTo[String],
+        a("table_name").convertTo[String],
+        a("generation").convertTo[String])
+    } else {
+      val op = kind match {
+        case "insert" => CdcOperation.Create
+        case "update" => CdcOperation.Update
+        case "delete" => CdcOperation.Delete
+      }
+      val keyObj    = idObj.orElse(afterObj.map(o => JsObject(o.fields.take(1)))).get
+      val beforeImg = if (kind == "insert") None else idObj.orElse(afterObj)
+      val afterImg  = if (kind == "delete") None else afterObj
+      PostgresWalEvent.RowChange(lsn, xid, ordinal, table, op, keyObj, beforeImg, afterImg)
+    }
+  }
+
+  /** Discovers user base tables from PostgreSQL/JDBC metadata and registers canonical schemas into `store`. */
+  def discoverCatalogSchemas(conn: Connection, store: MySQLCaptureStore): Int = {
+    val meta       = conn.getMetaData
+    val rsTables   = meta.getTables(conn.getCatalog, "public", "%", Array("TABLE"))
+    val tableNames = Vector.newBuilder[String]
+    try {
+      while (rsTables.next()) {
+        val name = rsTables.getString("TABLE_NAME")
+        if (name != null && !name.toLowerCase(Locale.ROOT).startsWith("pekko_")) {
+          tableNames += name
+        }
+      }
+    } finally rsTables.close()
+
+    var registered = 0
+    tableNames.result().foreach { tbl =>
+      val pkSet = scala.collection.mutable.LinkedHashSet.empty[String]
+      val rsPk  = meta.getPrimaryKeys(conn.getCatalog, "public", tbl)
+      try while (rsPk.next()) pkSet += rsPk.getString("COLUMN_NAME")
+      finally rsPk.close()
+
+      if (pkSet.nonEmpty) {
+        val cols  = Vector.newBuilder[JsValue]
+        val rsCol = meta.getColumns(conn.getCatalog, "public", tbl, "%")
+        try {
+          while (rsCol.next()) {
+            val colName  = rsCol.getString("COLUMN_NAME")
+            val dataType = rsCol.getInt("DATA_TYPE")
+            val typeName = Option(rsCol.getString("TYPE_NAME")).getOrElse("VARCHAR")
+            val nullable = rsCol.getInt("NULLABLE") != java.sql.DatabaseMetaData.columnNoNulls
+            val size     = rsCol.getInt("COLUMN_SIZE")
+            val base = Map[String, JsValue](
+              "name"     -> JsString(colName),
+              "jdbcType" -> JsNumber(normalizePgJdbcType(dataType, typeName)),
+              "typeName" -> JsString(typeName.toUpperCase(Locale.ROOT)),
+              "optional" -> JsBoolean(nullable)
+            )
+            val withLen = if (size > 0 && size < 10485760) base + ("length" -> JsNumber(size)) else base
+            cols += JsObject(withLen)
+          }
+        } finally rsCol.close()
+
+        val builtCols = cols.result()
+        if (builtCols.nonEmpty) {
+          val canonical = MySQLCdcGroup.canonical(
+            JsObject(
+              "columns"               -> JsArray(builtCols),
+              "primaryKeyColumnNames" -> JsArray(pkSet.toVector.map(JsString(_)))
+            )
+          )
+          store.rememberSchema(tbl, canonical)
+          registered += 1
+        }
+      }
+    }
+    registered
+  }
+
+  private def normalizePgJdbcType(jdbcType: Int, typeName: String): Int =
+    typeName.toLowerCase(Locale.ROOT) match {
+      case "int8" | "bigserial"  => Types.BIGINT
+      case "int4" | "serial"     => Types.INTEGER
+      case "int2" | "smallint"   => Types.SMALLINT
+      case "text" | "varchar"    => Types.VARCHAR
+      case "bool" | "boolean"    => Types.BOOLEAN
+      case "float8"              => Types.DOUBLE
+      case "float4"              => Types.FLOAT
+      case "numeric" | "decimal" => Types.DECIMAL
+      case _                     => jdbcType
+    }
+}

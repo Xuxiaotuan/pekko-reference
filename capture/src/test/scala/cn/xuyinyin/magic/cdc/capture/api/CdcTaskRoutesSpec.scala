@@ -10,6 +10,7 @@ import cn.xuyinyin.magic.cdc.config.{
   CdcTaskService,
   CdcTaskView
 }
+import cn.xuyinyin.magic.cdc.schema.CdcColumnProjection
 
 import scala.concurrent.Future
 
@@ -63,7 +64,8 @@ class CdcTaskRoutesSpec extends AnyWordSpecLike with Matchers with ScalatestRout
     def status                           = CdcPlatformStatus(true, "ACTIVE", None, 0, 2)
     def captures() = Future.successful(Vector(CdcCaptureView("capture-a", "shop", "STARTING", "UNKNOWN", None)))
     def submit(value: CdcTaskRequest) = {
-      submissions :+= value; Future.successful(CdcTaskAcceptance(view, submissions.size == 1))
+      submissions :+= value
+      Future.successful(CdcTaskAcceptance(view.copy(columnProjection = value.columnProjection), submissions.size == 1))
     }
     def get(id: String) = Future.successful(if (id == view.taskId) Some(view) else None)
     def listAfter(after: Option[String], limit: Int) = {
@@ -139,6 +141,37 @@ class CdcTaskRoutesSpec extends AnyWordSpecLike with Matchers with ScalatestRout
         status shouldBe StatusCodes.ServiceUnavailable
         responseAs[String] should not include "secret SQL"
         responseAs[String] should not include "password"
+      }
+    }
+    "accept and round-trip declarative columnProjection rules while rejecting malformed projections" in {
+      val service = new Service
+      val route   = new CdcTaskRoutes(Some(service))(system.dispatcher).routes
+      val projObj = JsObject(
+        "renameColumns"    -> JsObject("amount" -> JsString("total_cents")),
+        "dropColumns"      -> JsArray(JsString("pii_note")),
+        "computedDefaults" -> JsObject("region" -> JsString("ap-east"))
+      )
+      val bodyWithProj = JsObject(request.fields + ("columnProjection" -> projObj))
+      Post("/api/v1/cdc-tasks", json(bodyWithProj)) ~> route ~> check {
+        status shouldBe StatusCodes.Accepted
+        val taskProj = responseAs[String].parseJson.asJsObject.fields("task").asJsObject.fields("columnProjection")
+        taskProj shouldBe projObj
+      }
+      service.submissions.last.columnProjection shouldBe Some(
+        CdcColumnProjection(
+          renameColumns = Map("amount" -> "total_cents"),
+          dropColumns = Set("pii_note"),
+          computedDefaults = Map("region" -> JsString("ap-east"))
+        )
+      )
+
+      val invalidProj = JsObject(
+        "renameColumns" -> JsObject("bad-col!" -> JsString("ok_col"))
+      )
+      Post(
+        "/api/v1/cdc-tasks",
+        json(JsObject(request.fields + ("columnProjection" -> invalidProj)))) ~> route ~> check {
+        status shouldBe StatusCodes.BadRequest
       }
     }
   }

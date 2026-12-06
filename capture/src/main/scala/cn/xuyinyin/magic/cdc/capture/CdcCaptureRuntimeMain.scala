@@ -142,7 +142,8 @@ object CdcCaptureRuntimeMain {
           else { groups =>
             try {
               groups.groupBy(_.subscriptionId).foreach { case (subId, subGroups) =>
-                val packed = CompressedPushBatch(subId, CapturePayloadCodec.packPushBatch(subGroups))
+                val batchTp = subGroups.reverseIterator.flatMap(_.traceparent).nextOption()
+                val packed  = CompressedPushBatch(subId, CapturePayloadCodec.packPushBatch(subGroups), batchTp)
                 ClusterSharding(sys).entityRefFor(TablePushProtocol.TypeKey, subId) !
                 TablePushProtocol.PushCompressedBatch(packed)
               }

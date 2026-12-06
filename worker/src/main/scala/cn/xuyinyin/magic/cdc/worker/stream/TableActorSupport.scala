@@ -75,7 +75,8 @@ private[stream] object TableActorSupport {
       arteryPushBatches: Long = 0L,
       arteryCompressedBytes: Long = 0L,
       pushedGroupsOffered: Long = 0L,
-      lastDiagnostic: Option[String] = None) {
+      lastDiagnostic: Option[String] = None,
+      lastTraceparent: Option[String] = None) {
 
     def onMessage(nowMs: Long = System.currentTimeMillis()): ActorTelemetry =
       copy(messagesProcessed = messagesProcessed + 1L, lastActivityAtMs = nowMs)
@@ -83,7 +84,11 @@ private[stream] object TableActorSupport {
     def touchData(nowMs: Long = System.currentTimeMillis()): ActorTelemetry =
       copy(lastActivityAtMs = nowMs, lastDataAtMs = nowMs)
 
-    def onGroupsPushed(groupCount: Int, compressedBytes: Long = 0L, isArteryBatch: Boolean = false): ActorTelemetry = {
+    def onGroupsPushed(
+        groupCount: Int,
+        compressedBytes: Long = 0L,
+        isArteryBatch: Boolean = false,
+        traceparentOpt: Option[String] = None): ActorTelemetry = {
       val now = System.currentTimeMillis()
       copy(
         messagesProcessed = messagesProcessed + 1L,
@@ -91,7 +96,8 @@ private[stream] object TableActorSupport {
         lastDataAtMs = now,
         arteryPushBatches = arteryPushBatches + (if (isArteryBatch) 1L else 0L),
         arteryCompressedBytes = arteryCompressedBytes + compressedBytes,
-        pushedGroupsOffered = pushedGroupsOffered + groupCount.toLong
+        pushedGroupsOffered = pushedGroupsOffered + groupCount.toLong,
+        lastTraceparent = traceparentOpt.orElse(lastTraceparent)
       )
     }
 
@@ -213,7 +219,8 @@ private[stream] object TableActorSupport {
       retryAttempt = tel.retryAttempt,
       maxTransientRetries = maxTransientRetries,
       lastDiagnostic = diagOverride.orElse(tel.lastDiagnostic),
-      childActors = children
+      childActors = children,
+      lastTraceparent = tel.lastTraceparent
     )
   }
 

@@ -52,6 +52,7 @@ object CapturePayloadCodec {
           dos.writeLong(g.sequence)
           dos.writeLong(g.prevSubscriptionSeq)
           dos.writeBoolean(g.prebound)
+          dos.writeUTF(g.traceparent.getOrElse(""))
           val bytes = g.payload.getBytes(UTF_8)
           dos.writeInt(bytes.length)
           dos.write(bytes)
@@ -79,10 +80,12 @@ object CapturePayloadCodec {
             val seq      = dis.readLong()
             val prevSeq  = dis.readLong()
             val prebound = dis.readBoolean()
+            val rawTp    = dis.readUTF()
+            val tpOpt    = if (rawTp.nonEmpty) Some(rawTp) else None
             val len      = dis.readInt()
             val buf      = new Array[Byte](len)
             dis.readFully(buf)
-            out += PushedCaptureGroup(subId, table, schemaId, seq, prevSeq, new String(buf, UTF_8), prebound)
+            out += PushedCaptureGroup(subId, table, schemaId, seq, prevSeq, new String(buf, UTF_8), prebound, tpOpt)
             i += 1
           }
           out.result()

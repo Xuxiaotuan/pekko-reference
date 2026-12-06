@@ -2,6 +2,7 @@ package cn.xuyinyin.magic.cdc.sharedlog.client
 
 import cn.xuyinyin.magic.cdc.model.{CdcCapturedBatch, CdcMetrics, PushedCaptureGroup, TableGraphCapture}
 import cn.xuyinyin.magic.cdc.sharedlog.store.MySQLCaptureStore
+import cn.xuyinyin.magic.cdc.telemetry.CdcTraceContext
 import cn.xuyinyin.magic.cdc.model.JsonFields._
 
 import java.util.concurrent.ConcurrentHashMap
@@ -108,7 +109,13 @@ final private[cdc] class CaptureTableGraphAccess(store: MySQLCaptureStore, datab
             val fastGroups = contiguous.result()
             if (fastGroups.nonEmpty) {
               CdcMetrics.recordBatchSource(fromDirectPush = true)
-              val batch = reader.batchFromPushed(subscriptionId, fastGroups, sourceNodeId, executionId, nextSequence)
+              val inheritedTrace = fastGroups.reverseIterator
+                .flatMap(_.traceparent)
+                .nextOption()
+                .orElse(Some(CdcTraceContext.newTraceparent()))
+              val batch = reader
+                .batchFromPushed(subscriptionId, fastGroups, sourceNodeId, executionId, nextSequence)
+                .copy(traceparent = inheritedTrace)
               Some(((fastGroups.last.sequence, nextSequence + 1L), Some(batch)))
             } else {
               // Gap or stale push: fall back immediately to durable pekko_capture_log
@@ -123,8 +130,9 @@ final private[cdc] class CaptureTableGraphAccess(store: MySQLCaptureStore, datab
                 Some(consumerId)) match {
                 case Some(batch) =>
                   CdcMetrics.recordBatchSource(fromDirectPush = false)
-                  val nextAfter = batch.cursor.value.parseJson.asJsObject.long("sequence")
-                  Some(((nextAfter, nextSequence + 1L), Some(batch)))
+                  val traced    = batch.copy(traceparent = Some(CdcTraceContext.newTraceparent()))
+                  val nextAfter = traced.cursor.value.parseJson.asJsObject.long("sequence")
+                  Some(((nextAfter, nextSequence + 1L), Some(traced)))
                 case None =>
                   Some(((current, nextSequence), None))
               }

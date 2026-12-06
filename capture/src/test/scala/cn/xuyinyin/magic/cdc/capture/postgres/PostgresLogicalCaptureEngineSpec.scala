@@ -150,4 +150,74 @@ class PostgresLogicalCaptureEngineSpec extends AnyFlatSpec with Matchers {
       engine.releaseEvidence.reusable shouldBe true
     }
   }
+
+  "PostgresSlotWalStreamSource" should "parse/format LSNs, decode wal2json v1/v2 & control markers, and auto-discover catalog schemas" in {
+    val lsn = PostgresSlotWalStreamSource.parseLsn("16/B374D848")
+    PostgresSlotWalStreamSource.formatLsn(lsn) shouldBe "16/B374D848"
+
+    val v2Rows = Vector(
+      ("0/1000010", 42L, """{"action":"B"}"""),
+      (
+        "0/1000020",
+        42L,
+        """{"action":"I","schema":"public","table":"pekko_capture_control","columns":[{"name":"operation_id","value":"op-1"},{"name":"action","value":"SUBSCRIBE"},{"name":"table_name","value":"orders"},{"name":"generation","value":"g1"}]}"""
+      ),
+      (
+        "0/1000030",
+        42L,
+        """{"action":"I","schema":"public","table":"orders","columns":[{"name":"id","value":101},{"name":"amount","value":500}],"pk":[{"name":"id"}]}"""
+      ),
+      ("0/1000040", 42L, """{"action":"C"}""")
+    )
+    val decodedV2 = PostgresSlotWalStreamSource.decodeSlotChanges(v2Rows)
+    decodedV2.size shouldBe 3
+    decodedV2(0) shouldBe a[PostgresWalEvent.ControlInsert]
+    decodedV2(1) shouldBe PostgresWalEvent.RowChange(
+      PostgresSlotWalStreamSource.parseLsn("0/1000030"),
+      42L,
+      1,
+      "orders",
+      CdcOperation.Create,
+      JsObject("id" -> JsNumber(101)),
+      None,
+      Some(JsObject("id" -> JsNumber(101), "amount" -> JsNumber(500)))
+    )
+    decodedV2(2) shouldBe PostgresWalEvent.TransactionCommit(
+      PostgresSlotWalStreamSource.parseLsn("0/1000040"),
+      42L,
+      2L
+    )
+
+    val v1Rows = Vector(
+      (
+        "0/2000010",
+        77L,
+        """{"change":[{"kind":"update","schema":"public","table":"orders","columnnames":["id","amount"],"columnvalues":[101,900],"oldkeys":{"keynames":["id"],"keyvalues":[101]}}]}"""
+      )
+    )
+    val decodedV1 = PostgresSlotWalStreamSource.decodeSlotChanges(v1Rows)
+    decodedV1.size shouldBe 2
+    decodedV1(0) shouldBe a[PostgresWalEvent.RowChange]
+    decodedV1(1) shouldBe PostgresWalEvent.TransactionCommit(
+      PostgresSlotWalStreamSource.parseLsn("0/2000010"),
+      77L,
+      1L
+    )
+
+    val openL = openH2MySql("pg_disc_l")
+    val openS = openH2Postgres("pg_disc_src")
+    val store = new MySQLCaptureStore(openL, "pg-disc-1", "pg-sys-disc", maxBytes = 16L * 1024 * 1024)
+    store.initialize()
+    val conn = openS()
+    try {
+      val stmt = conn.createStatement()
+      try {
+        stmt.execute("CREATE SCHEMA IF NOT EXISTS public")
+        stmt.execute("CREATE TABLE public.customers (id BIGINT PRIMARY KEY, email VARCHAR(128) NOT NULL)")
+      } finally stmt.close()
+      val count = PostgresSlotWalStreamSource.discoverCatalogSchemas(conn, store)
+      count shouldBe 1
+      store.schema("customers").isDefined shouldBe true
+    } finally conn.close()
+  }
 }

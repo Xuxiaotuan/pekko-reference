@@ -1,8 +1,9 @@
 package cn.xuyinyin.magic.cdc.capture.mysql
 
 import cn.xuyinyin.magic.cdc.config.MySQLCdcSourceConfig
-import cn.xuyinyin.magic.cdc.model.MySQLCdcGroup
+import cn.xuyinyin.magic.cdc.model.{MySQLCdcGroup, PushedCaptureGroup}
 import cn.xuyinyin.magic.cdc.sharedlog.store.{CapturePoint, CaptureSubscription, MySQLCaptureStore}
+import cn.xuyinyin.magic.cdc.telemetry.CdcTraceContext
 
 import org.apache.kafka.connect.data.Struct
 import org.apache.kafka.connect.source.SourceRecord
@@ -33,6 +34,33 @@ private[mysql] object SharedCaptureCallbackRouter {
       action: String,
       point: CapturePoint,
       done: Long => Unit)
+
+  def flushStagedGroups(
+      stagedGroups: mutable.ArrayBuffer[(MySQLCdcGroup, () => Unit)],
+      store: MySQLCaptureStore,
+      lastPushedSeqBySub: mutable.Map[String, Long],
+      callback: Pending,
+      onGroupsAppended: Vector[PushedCaptureGroup] => Unit): Unit =
+    if (stagedGroups.nonEmpty) {
+      val batch = stagedGroups.toVector
+      stagedGroups.clear()
+      val appended = store.appendBatchWithMeta(batch.map(_._1))
+      val traceTp  = Some(CdcTraceContext.newTraceparent())
+      val pushed   = Vector.newBuilder[PushedCaptureGroup]
+      batch.zip(appended).foreach { case ((_, onCovered), (_, metaOpt)) =>
+        val meta = metaOpt.getOrElse(throw new IllegalArgumentException("group lost its durable route"))
+        val prev = lastPushedSeqBySub.getOrElse(meta.subscriptionId, 0L)
+        lastPushedSeqBySub.update(meta.subscriptionId, meta.sequence)
+        pushed += meta.copy(prevSubscriptionSeq = prev, traceparent = traceTp)
+        callback.references += meta.sequence
+        onCovered()
+      }
+      val toPush = pushed.result()
+      if (toPush.nonEmpty) {
+        try onGroupsAppended(toPush)
+        catch { case scala.util.control.NonFatal(_) => () }
+      }
+    }
 
   def processCallbackRecord(
       record: SourceRecord,

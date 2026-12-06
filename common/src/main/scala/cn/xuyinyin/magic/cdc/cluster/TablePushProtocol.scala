@@ -64,7 +64,8 @@ object TablePushProtocol {
       retryAttempt: Int,
       maxTransientRetries: Int,
       lastDiagnostic: Option[String],
-      childActors: Vector[String])
+      childActors: Vector[String],
+      lastTraceparent: Option[String] = None)
       extends CborSerializable
 
   val TypeKey: EntityTypeKey[Command] = EntityTypeKey[Command]("pekko-cdc-table")

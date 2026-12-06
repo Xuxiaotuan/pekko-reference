@@ -336,25 +336,12 @@ class SharedMySQLCapture(
         val routeCache   = mutable.Map.empty[String, Vector[CaptureSubscription]]
 
         def flushStagedGroups(): Unit =
-          if (stagedGroups.nonEmpty) {
-            val batch = stagedGroups.toVector
-            stagedGroups.clear()
-            val appended = store.appendBatchWithMeta(batch.map(_._1))
-            val pushed   = Vector.newBuilder[PushedCaptureGroup]
-            batch.zip(appended).foreach { case ((_, onCovered), (_, metaOpt)) =>
-              val meta = metaOpt.getOrElse(throw new IllegalArgumentException("group lost its durable route"))
-              val prev = lastPushedSeqBySub.getOrElse(meta.subscriptionId, 0L)
-              lastPushedSeqBySub.update(meta.subscriptionId, meta.sequence)
-              pushed += meta.copy(prevSubscriptionSeq = prev)
-              callbackEntry.references += meta.sequence
-              onCovered()
-            }
-            val toPush = pushed.result()
-            if (toPush.nonEmpty) {
-              try onGroupsAppended(toPush)
-              catch { case NonFatal(_) => () }
-            }
-          }
+          SharedCaptureCallbackRouter.flushStagedGroups(
+            stagedGroups,
+            store,
+            lastPushedSeqBySub,
+            callbackEntry,
+            onGroupsAppended)
 
         records.foreach { r =>
           SharedCaptureCallbackRouter.processCallbackRecord(

@@ -2,6 +2,8 @@ package cn.xuyinyin.magic.cdc.model
 
 import cn.xuyinyin.magic.cdc.config.CdcClusterSummary
 
+import cn.xuyinyin.magic.cdc.telemetry.CdcTraceContext
+
 import java.util.concurrent.ConcurrentHashMap
 
 import spray.json._
@@ -271,6 +273,13 @@ object CdcMetrics {
       }
     }
 
+    sb.append("# HELP cdc_e2e_trace_spans_total Completed W3C traceparent spans across Capture -> Artery -> Sink.\n")
+    sb.append("# TYPE cdc_e2e_trace_spans_total counter\n")
+    sb.append(s"cdc_e2e_trace_spans_total ${CdcTraceContext.completedSpanCount}\n")
+    sb.append("# HELP cdc_e2e_trace_max_latency_ms Maximum observed end-to-end W3C traceparent latency in ms.\n")
+    sb.append("# TYPE cdc_e2e_trace_max_latency_ms gauge\n")
+    sb.append(s"cdc_e2e_trace_max_latency_ms ${CdcTraceContext.maxE2ELatencyMs}\n")
+
     sb.toString()
   }
 
@@ -502,6 +511,13 @@ object CdcMetrics {
       }
     }
 
+    sb.append("# HELP cdc_e2e_trace_spans_total Completed W3C traceparent spans across Capture -> Artery -> Sink.\n")
+    sb.append("# TYPE cdc_e2e_trace_spans_total counter\n")
+    sb.append(s"cdc_e2e_trace_spans_total ${CdcTraceContext.completedSpanCount}\n")
+    sb.append("# HELP cdc_e2e_trace_max_latency_ms Maximum observed end-to-end W3C traceparent latency in ms.\n")
+    sb.append("# TYPE cdc_e2e_trace_max_latency_ms gauge\n")
+    sb.append(s"cdc_e2e_trace_max_latency_ms ${CdcTraceContext.maxE2ELatencyMs}\n")
+
     sb.toString()
   }
 
@@ -526,6 +542,8 @@ object CdcMetrics {
       "controlFramesArchivedTotal" -> JsNumber(controlFramesArchivedTotal.get()),
       "workerActiveEntities"       -> JsNumber(workerActiveEntities.get()),
       "sinkCommitCount"            -> JsNumber(sinkCommitCount.get()),
+      "e2eTraceSpansTotal"         -> JsNumber(CdcTraceContext.completedSpanCount),
+      "e2eTraceMaxLatencyMs"       -> JsNumber(CdcTraceContext.maxE2ELatencyMs),
       "captureLogUsedBytes" -> JsObject(
         captureLogUsedBytes.entrySet().asScala.map(e => e.getKey -> JsNumber(e.getValue.get())).toMap),
       "tasksByPhase" -> JsObject(phaseCounts.map { case (k, v) => k -> JsNumber(v) })

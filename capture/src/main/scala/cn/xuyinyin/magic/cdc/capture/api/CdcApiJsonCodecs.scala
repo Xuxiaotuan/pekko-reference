@@ -15,6 +15,7 @@ import cn.xuyinyin.magic.cdc.config.{
   CdcTaskView
 }
 import cn.xuyinyin.magic.cdc.model.CdcMetrics
+import cn.xuyinyin.magic.cdc.schema.CdcColumnProjection
 
 import scala.util.control.NonFatal
 
@@ -81,6 +82,7 @@ private[api] object CdcApiJsonCodecs extends DefaultJsonProtocol {
       "generation"             -> task.generation.toJson,
       "targetTable"            -> task.targetTable.toJson,
       "targetId"               -> task.targetId.toJson,
+      "columnProjection"       -> task.columnProjection.filterNot(_.isIdentity).map(_.toJson).getOrElse(JsNull),
       "definitionFingerprint"  -> task.definitionFingerprint.toJson,
       "desiredState"           -> task.desiredState.toJson,
       "controlRevision"        -> task.controlRevision.toJson,
@@ -294,7 +296,7 @@ private[api] object CdcApiJsonCodecs extends DefaultJsonProtocol {
       case _           => throw new CdcPlatformException("INVALID_DEFINITION")
     }
     val required = Set("requestId", "captureId", "table", "generation", "targetTable")
-    val allowed  = required + "targetId"
+    val allowed  = required ++ Set("targetId", "columnProjection")
     if (!required.subsetOf(fields.keySet) || !fields.keySet.subsetOf(allowed))
       throw new CdcPlatformException("INVALID_DEFINITION")
     def string(name: String): String = fields(name) match {
@@ -306,13 +308,20 @@ private[api] object CdcApiJsonCodecs extends DefaultJsonProtocol {
       case Some(JsString(v))   => Some(v)
       case _                   => throw new CdcPlatformException("INVALID_DEFINITION")
     }
+    val projectionOpt: Option[CdcColumnProjection] = fields.get("columnProjection") match {
+      case None | Some(JsNull) => None
+      case Some(rawProj) =>
+        try Some(CdcColumnProjection.fromJson(rawProj)).filterNot(_.isIdentity)
+        catch { case NonFatal(_) => throw new CdcPlatformException("INVALID_DEFINITION") }
+    }
     val request = CdcTaskRequest(
       string("requestId"),
       string("captureId"),
       string("table"),
       string("generation"),
       string("targetTable"),
-      targetIdOpt)
+      targetIdOpt,
+      projectionOpt)
     request.validate()
     request
   }

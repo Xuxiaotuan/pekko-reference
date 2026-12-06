@@ -22,6 +22,7 @@ import cn.xuyinyin.magic.cdc.sharedlog.store.{
   MySQLCaptureStore
 }
 import cn.xuyinyin.magic.cdc.spi.SourceCaptureEngine
+import cn.xuyinyin.magic.cdc.telemetry.CdcTraceContext
 
 import org.apache.pekko.{Done, NotUsed}
 import org.apache.pekko.stream.scaladsl.Source
@@ -98,7 +99,8 @@ final class PostgresLogicalCaptureEngine(
     walSource: PostgresWalStreamSource = PostgresWalStreamSource.idle,
     openSourceOverride: Option[() => Connection] = None,
     ownerLockName: Option[String] = None,
-    onGroupsAppended: Vector[PushedCaptureGroup] => Unit = _ => ())
+    onGroupsAppended: Vector[PushedCaptureGroup] => Unit = _ => (),
+    autoDiscoverSchemas: Boolean = false)
     extends SourceCaptureEngine {
 
   require(source.connectorId == store.captureId, "postgres capture namespace mismatch")
@@ -142,6 +144,9 @@ final class PostgresLogicalCaptureEngine(
       ownerConn = openSource()
       acquireAdvisoryFence(ownerConn)
       ensureControlTable(ownerConn)
+      if (autoDiscoverSchemas) {
+        PostgresSlotWalStreamSource.discoverCatalogSchemas(ownerConn, store)
+      }
       val profile = JsObject(
         "version"       -> JsNumber(1),
         "dialect"       -> JsString("postgres"),
@@ -216,12 +221,13 @@ final class PostgresLogicalCaptureEngine(
           if (batch.nonEmpty) {
             stagedGroups.clear()
             val appended = store.appendBatchWithMeta(batch)
+            val traceTp  = Some(CdcTraceContext.newTraceparent())
             val pushed   = Vector.newBuilder[PushedCaptureGroup]
             appended.foreach { case (_, metaOpt) =>
               val meta = metaOpt.getOrElse(throw new IllegalStateException("postgres group lost durable route"))
               val prev = lastPushedSeqBySub.getOrElse(meta.subscriptionId, 0L)
               lastPushedSeqBySub.update(meta.subscriptionId, meta.sequence)
-              pushed += meta.copy(prevSubscriptionSeq = prev)
+              pushed += meta.copy(prevSubscriptionSeq = prev, traceparent = traceTp)
               refs += meta.sequence
             }
             val toPush = pushed.result()

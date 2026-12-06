@@ -193,7 +193,8 @@ final private[api] class CdcActorDetailInspector(
             retryAttempt = r.retryAttempt,
             maxTransientRetries = r.maxTransientRetries,
             lastDiagnostic = r.lastDiagnostic,
-            childActors = r.childActors
+            childActors = r.childActors,
+            lastTraceparent = r.lastTraceparent
           )
         }
 

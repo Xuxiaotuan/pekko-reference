@@ -202,52 +202,40 @@ object TableActor extends TableActorProtocolAliases {
             case Start(replyTo) =>
               cancelIdlePassivation()
               runSnapshot.fold(materializeDirect(replyTo, nextTel))(fn => startSnapshot(fn, Some(replyTo), nextTel))
-
             case StartRecovered(replyTo) =>
               cancelIdlePassivation()
               startRecovery(replyTo, nextTel, fallbackToIdleOnFail = maxTransientRetries <= 0)
-
             case Resume(replyTo) =>
               entitySelf ! Start(replyTo)
               idle(nextTel)
-
             case Pause(reason, replyTo) =>
               cancelIdlePassivation()
               replyTo ! PausedReply(reason)
               suspended(reason, wasStreaming = false, isPaused = true, nextTel.withDiagnostic(reason))
-
             case Stop(replyTo) =>
               replyTo ! Stopped
               enterIdle(nextTel)
-
             case WakeStart(_) =>
               entitySelf ! Start(ignoreReply)
               idle(nextTel)
-
             case RemotePause(reason) =>
               entitySelf ! Pause(reason, ignoreReply)
               idle(nextTel)
-
             case RemoteResume(_) =>
               entitySelf ! Resume(ignoreReply)
               idle(nextTel)
-
             case RemoteStop(_) =>
               entitySelf ! Stop(ignoreReply)
               idle(nextTel)
-
             case Status(replyTo) =>
               replyTo ! Running(false)
               idle(nextTel)
-
             case GetPhase(replyTo) =>
               replyTo ! PhaseReply(TablePhase.Idle, None)
               idle(nextTel)
-
             case InspectActor(replyTo) =>
               replyTo ! buildInspection("Idle", tel, None)
               Behaviors.same
-
             case Passivate =>
               cancelIdlePassivation()
               Behaviors.stopped
@@ -478,15 +466,17 @@ object TableActor extends TableActorProtocolAliases {
             case PushCapturedGroups(_, groups) =>
               materialized.offerPushed(groups)
               scheduleIdlePassivation()
-              streaming(materialized, tel.onGroupsPushed(groups.size))
+              val tp = groups.reverseIterator.flatMap(_.traceparent).nextOption()
+              streaming(materialized, tel.onGroupsPushed(groups.size, traceparentOpt = tp))
 
             case PushCompressedBatch(packed) =>
               val unpacked = CapturePayloadCodec.unpackPushBatch(packed.compressedBytes)
               materialized.offerPushed(unpacked)
               scheduleIdlePassivation()
+              val tp = packed.traceparent.orElse(unpacked.reverseIterator.flatMap(_.traceparent).nextOption())
               streaming(
                 materialized,
-                tel.onGroupsPushed(unpacked.size, packed.compressedBytes.length.toLong, isArteryBatch = true))
+                tel.onGroupsPushed(unpacked.size, packed.compressedBytes.length.toLong, isArteryBatch = true, tp))
 
             case Pause(reason, replyTo) =>
               cancelIdlePassivation()
@@ -610,43 +600,34 @@ object TableActor extends TableActorProtocolAliases {
               timers.cancel(AutoRetryTimerKey)
               replyTo ! Stopped
               enterIdle(nextTel.clearFailure)
-
             case RemotePause(newReason) =>
               timers.cancel(AutoRetryTimerKey)
               suspended(newReason, wasStreaming = wasStreaming, isPaused = true, nextTel.withDiagnostic(newReason))
-
             case RemoteResume(_) =>
               entitySelf ! Resume(ignoreReply)
               suspended(reason, wasStreaming, isPaused, nextTel)
-
             case RemoteStop(_) =>
               timers.cancel(AutoRetryTimerKey)
               enterIdle(nextTel.clearFailure)
-
             case Status(replyTo) =>
               replyTo ! Running(false)
               suspended(reason, wasStreaming, isPaused, nextTel)
-
             case GetPhase(replyTo) =>
               val phase =
                 if (isPaused) TablePhase.Paused else if (wasStreaming) TablePhase.Streaming else TablePhase.Initializing
               replyTo ! PhaseReply(phase, Some(reason))
               suspended(reason, wasStreaming, isPaused, nextTel)
-
             case InspectActor(replyTo) =>
               val label = if (isPaused) "Paused" else "RetryingBackoff"
               replyTo ! buildInspection(label, tel, None, Some(reason))
               Behaviors.same
-
             case Passivate =>
               timers.cancel(AutoRetryTimerKey)
               Behaviors.stopped
-
             case Start(replyTo) =>
               val detail = if (isPaused) s"paused: $reason" else s"retrying after transient error: $reason"
               replyTo ! Failed(s"table graph is $detail")
               suspended(reason, wasStreaming, isPaused, nextTel)
-
             case StartRecovered(replyTo) =>
               val detail = if (isPaused) s"paused: $reason" else s"retrying after transient error: $reason"
               replyTo ! Failed(s"table graph is $detail")
