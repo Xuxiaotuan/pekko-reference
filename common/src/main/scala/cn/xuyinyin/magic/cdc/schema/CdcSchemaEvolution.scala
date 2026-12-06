@@ -15,6 +15,7 @@ final case class SchemaEvolutionPolicy(
     allowTypeWidening: Boolean = true,
     allowRelaxNullability: Boolean = true,
     allowDropColumn: Boolean = false,
+    explicitRenames: Map[String, String] = Map.empty,
     onlineAlgorithm: Boolean = true)
 
 sealed trait SchemaChange {
@@ -28,6 +29,10 @@ object SchemaChange {
   }
 
   final case class RelaxNullability(from: CdcColumnSpec, to: CdcColumnSpec) extends SchemaChange {
+    def columnName: String = to.name
+  }
+
+  final case class RenameColumn(from: CdcColumnSpec, to: CdcColumnSpec) extends SchemaChange {
     def columnName: String = to.name
   }
 
@@ -85,51 +90,98 @@ object CdcSchemaEvolution {
       if (col.isUnsigned) rejections += s"UNSIGNED_COLUMN_UNSUPPORTED:${col.name}"
     }
 
-    val pkSet = from.primaryKeyColumns.toSet
+    val pkSet         = from.primaryKeyColumns.toSet
+    val reverseRename = policy.explicitRenames.map { case (oldN, newN) => newN -> oldN }
 
-    // 1. Dropped columns
+    if (policy.explicitRenames.values.toVector.distinct.size != policy.explicitRenames.size) {
+      rejections += "DUPLICATE_RENAME_TARGETS"
+    }
+
+    // 1. Renamed or dropped columns
     from.columns.foreach { oldCol =>
       if (!to.byName.contains(oldCol.name)) {
-        if (pkSet.contains(oldCol.name)) rejections += s"CANNOT_DROP_PRIMARY_KEY:${oldCol.name}"
-        else if (!policy.allowDropColumn) rejections += s"DROP_COLUMN_DISABLED:${oldCol.name}"
-        else changes += SchemaChange.DropColumn(oldCol)
+        policy.explicitRenames.get(oldCol.name) match {
+          case Some(targetName) =>
+            if (pkSet.contains(oldCol.name)) rejections += s"CANNOT_RENAME_PRIMARY_KEY:${oldCol.name}"
+            else if (from.byName.contains(targetName)) rejections += s"RENAME_TARGET_ALREADY_EXISTED:$targetName"
+            else {
+              to.byName.get(targetName) match {
+                case None =>
+                  rejections += s"RENAME_TARGET_MISSING_IN_NEW_SCHEMA:${oldCol.name}->$targetName"
+                case Some(renamedCol) =>
+                  changes += SchemaChange.RenameColumn(oldCol, renamedCol)
+                  val comparableOld = oldCol.copy(name = targetName)
+                  if (comparableOld != renamedCol) {
+                    if (comparableOld.charsetName != renamedCol.charsetName)
+                      rejections += s"CHARSET_CHANGED:$targetName"
+                    else if (comparableOld.optional && !renamedCol.optional)
+                      rejections += s"NULLABILITY_TIGHTENED:$targetName"
+                    else {
+                      val typeChanged =
+                        comparableOld.jdbcType != renamedCol.jdbcType ||
+                          comparableOld.length != renamedCol.length ||
+                          comparableOld.scale != renamedCol.scale
+                      val nullRelaxed = !comparableOld.optional && renamedCol.optional
+                      if (typeChanged) {
+                        if (!policy.allowTypeWidening) rejections += s"TYPE_WIDENING_DISABLED:$targetName"
+                        else if (isSafeWidening(comparableOld, renamedCol))
+                          changes += SchemaChange.WidenColumnType(comparableOld, renamedCol)
+                        else rejections += s"INCOMPATIBLE_TYPE_CHANGE:$targetName"
+                      } else if (nullRelaxed) {
+                        if (policy.allowRelaxNullability)
+                          changes += SchemaChange.RelaxNullability(comparableOld, renamedCol)
+                        else rejections += s"RELAX_NULLABILITY_DISABLED:$targetName"
+                      }
+                    }
+                  }
+              }
+            }
+          case None =>
+            if (pkSet.contains(oldCol.name)) rejections += s"CANNOT_DROP_PRIMARY_KEY:${oldCol.name}"
+            else if (!policy.allowDropColumn) rejections += s"DROP_COLUMN_DISABLED:${oldCol.name}"
+            else changes += SchemaChange.DropColumn(oldCol)
+        }
       }
     }
 
-    // 2. Added and modified columns
+    // 2. Added and modified columns (skipping columns already accounted for via explicit rename)
     to.columns.foreach { newCol =>
-      from.byName.get(newCol.name) match {
-        case None =>
-          if (newCol.optional) {
-            if (policy.allowAddNullableColumn) changes += SchemaChange.AddColumn(newCol)
-            else rejections += s"ADD_NULLABLE_COLUMN_DISABLED:${newCol.name}"
-          } else if (newCol.defaultValue.nonEmpty) {
-            if (policy.allowAddDefaultColumn) changes += SchemaChange.AddColumn(newCol)
-            else rejections += s"ADD_DEFAULT_COLUMN_DISABLED:${newCol.name}"
-          } else {
-            rejections += s"ADD_NOT_NULL_WITHOUT_DEFAULT:${newCol.name}"
-          }
-        case Some(oldCol) =>
-          if (oldCol != newCol) {
-            if (oldCol.charsetName != newCol.charsetName)
-              rejections += s"CHARSET_CHANGED:${newCol.name}"
-            else if (oldCol.optional && !newCol.optional)
-              rejections += s"NULLABILITY_TIGHTENED:${newCol.name}"
-            else {
-              val typeChanged =
-                oldCol.jdbcType != newCol.jdbcType || oldCol.length != newCol.length || oldCol.scale != newCol.scale
-              val nullRelaxed = !oldCol.optional && newCol.optional
-              if (typeChanged) {
-                if (!policy.allowTypeWidening) rejections += s"TYPE_WIDENING_DISABLED:${newCol.name}"
-                else if (isSafeWidening(oldCol, newCol)) changes += SchemaChange.WidenColumnType(oldCol, newCol)
-                else rejections += s"INCOMPATIBLE_TYPE_CHANGE:${newCol.name}"
-              } else if (nullRelaxed) {
-                if (pkSet.contains(newCol.name)) rejections += s"PRIMARY_KEY_CANNOT_BE_NULLABLE:${newCol.name}"
-                else if (policy.allowRelaxNullability) changes += SchemaChange.RelaxNullability(oldCol, newCol)
-                else rejections += s"RELAX_NULLABILITY_DISABLED:${newCol.name}"
+      val isRenamedTarget =
+        reverseRename.get(newCol.name).exists(oldN => from.byName.contains(oldN) && !to.byName.contains(oldN))
+      if (!isRenamedTarget) {
+        from.byName.get(newCol.name) match {
+          case None =>
+            if (newCol.optional) {
+              if (policy.allowAddNullableColumn) changes += SchemaChange.AddColumn(newCol)
+              else rejections += s"ADD_NULLABLE_COLUMN_DISABLED:${newCol.name}"
+            } else if (newCol.defaultValue.nonEmpty) {
+              if (policy.allowAddDefaultColumn) changes += SchemaChange.AddColumn(newCol)
+              else rejections += s"ADD_DEFAULT_COLUMN_DISABLED:${newCol.name}"
+            } else {
+              rejections += s"ADD_NOT_NULL_WITHOUT_DEFAULT:${newCol.name}"
+            }
+          case Some(oldCol) =>
+            if (oldCol != newCol) {
+              if (oldCol.charsetName != newCol.charsetName)
+                rejections += s"CHARSET_CHANGED:${newCol.name}"
+              else if (oldCol.optional && !newCol.optional)
+                rejections += s"NULLABILITY_TIGHTENED:${newCol.name}"
+              else {
+                val typeChanged =
+                  oldCol.jdbcType != newCol.jdbcType || oldCol.length != newCol.length || oldCol.scale != newCol.scale
+                val nullRelaxed = !oldCol.optional && newCol.optional
+                if (typeChanged) {
+                  if (!policy.allowTypeWidening) rejections += s"TYPE_WIDENING_DISABLED:${newCol.name}"
+                  else if (isSafeWidening(oldCol, newCol)) changes += SchemaChange.WidenColumnType(oldCol, newCol)
+                  else rejections += s"INCOMPATIBLE_TYPE_CHANGE:${newCol.name}"
+                } else if (nullRelaxed) {
+                  if (pkSet.contains(newCol.name)) rejections += s"PRIMARY_KEY_CANNOT_BE_NULLABLE:${newCol.name}"
+                  else if (policy.allowRelaxNullability) changes += SchemaChange.RelaxNullability(oldCol, newCol)
+                  else rejections += s"RELAX_NULLABILITY_DISABLED:${newCol.name}"
+                }
               }
             }
-          }
+        }
       }
     }
 
@@ -160,6 +212,8 @@ object CdcSchemaEvolution {
         case (Some(oldP), Some(newP), Some(oldS), Some(newS)) => oldS == newS && newP > oldP
         case _                                                => false
       }
+    } else if ((oldCol.jdbcType == Types.FLOAT || oldCol.jdbcType == Types.REAL) && newCol.jdbcType == Types.DOUBLE) {
+      true
     } else false
   }
 
@@ -193,12 +247,16 @@ object CdcSchemaEvolution {
         val sqlType  = CdcTableSchema.toSqlType(col, mysqlDialect)
         val nullSpec = if (col.optional) "NULL" else "NOT NULL"
         if (mysqlDialect) s"ALTER TABLE $tbl MODIFY COLUMN $colName $sqlType $nullSpec$suffix"
-        else s"ALTER TABLE $tbl ALTER COLUMN $colName $sqlType $nullSpec"
+        else s"ALTER TABLE $tbl ALTER COLUMN $colName SET DATA TYPE $sqlType"
       case SchemaChange.RelaxNullability(_, col) =>
         val colName = quoteIdent(col.name, mysqlDialect)
         val sqlType = CdcTableSchema.toSqlType(col, mysqlDialect)
         if (mysqlDialect) s"ALTER TABLE $tbl MODIFY COLUMN $colName $sqlType NULL$suffix"
-        else s"ALTER TABLE $tbl ALTER COLUMN $colName SET NULL"
+        else s"ALTER TABLE $tbl ALTER COLUMN $colName DROP NOT NULL"
+      case SchemaChange.RenameColumn(oldCol, newCol) =>
+        val oldName = quoteIdent(oldCol.name, mysqlDialect)
+        val newName = quoteIdent(newCol.name, mysqlDialect)
+        s"ALTER TABLE $tbl RENAME COLUMN $oldName TO $newName$suffix"
       case SchemaChange.DropColumn(col) =>
         val colName = quoteIdent(col.name, mysqlDialect)
         s"ALTER TABLE $tbl DROP COLUMN $colName$suffix"
@@ -273,7 +331,10 @@ final class CdcSchemaEvolutionExecutor(open: () => Connection) {
           val skip = change match {
             case SchemaChange.AddColumn(col)  => existingCols.contains(col.name.toLowerCase(Locale.ROOT))
             case SchemaChange.DropColumn(col) => !existingCols.contains(col.name.toLowerCase(Locale.ROOT))
-            case _                            => false
+            case SchemaChange.RenameColumn(oldCol, newCol) =>
+              existingCols.contains(newCol.name.toLowerCase(Locale.ROOT)) &&
+              !existingCols.contains(oldCol.name.toLowerCase(Locale.ROOT))
+            case _ => false
           }
           if (!skip) {
             val s = c.createStatement()

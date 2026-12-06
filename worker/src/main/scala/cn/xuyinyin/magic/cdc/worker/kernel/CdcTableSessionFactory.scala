@@ -86,18 +86,34 @@ final private[cdc] class CdcTableSessionFactory(
     slotCounterOpt = Some(slotCounter)
   }
 
-  private def spawnSupervisedJournal(persistenceId: String): ActorRef[BootstrapJournal.Command] =
+  private def spawnSupervisedJournalAsync(
+      persistenceId: String): scala.concurrent.Future[ActorRef[BootstrapJournal.Command]] =
     journalGuardianOpt match {
       case Some(guardian) =>
-        Await.result(
-          guardian.ask[ActorRef[BootstrapJournal.Command]](replyTo =>
-            JournalGuardian.SpawnJournal(persistenceId, replyTo)),
-          10.seconds
-        )
+        guardian.ask[ActorRef[BootstrapJournal.Command]](replyTo =>
+          JournalGuardian.SpawnJournal(persistenceId, replyTo))
       case None =>
         // Standalone non-guardian unit test fallback
-        system.systemActorOf(BootstrapJournal(persistenceId), "cdc-journal-" + UUID.randomUUID().toString)
+        scala.concurrent.Future.successful(
+          system.systemActorOf(BootstrapJournal(persistenceId), "cdc-journal-" + UUID.randomUUID().toString)
+        )
     }
+
+  private def spawnSupervisedJournal(persistenceId: String): ActorRef[BootstrapJournal.Command] =
+    Await.result(spawnSupervisedJournalAsync(persistenceId), 10.seconds)
+
+  def createAsync(
+      task: CdcTaskRequest,
+      id: String,
+      capture: CdcCaptureHandle,
+      stopJournal: ActorRef[BootstrapJournal.Command] => Unit,
+      extraObserve: (String, JsObject) => Unit = (_, _) => (),
+      onGraphClosed: () => Unit = () => ()): scala.concurrent.Future[CdcTableSession] =
+    spawnSupervisedJournalAsync(task.captureId + "-" + id).flatMap { journal =>
+      scala.concurrent.Future(scala.concurrent.blocking {
+        buildWithJournal(task, id, capture, journal, stopJournal, extraObserve, onGraphClosed)
+      })(graphBlockingEc)
+    }(graphBlockingEc)
 
   def create(
       task: CdcTaskRequest,
@@ -106,9 +122,27 @@ final private[cdc] class CdcTableSessionFactory(
       stopJournal: ActorRef[BootstrapJournal.Command] => Unit,
       extraObserve: (String, JsObject) => Unit = (_, _) => (),
       onGraphClosed: () => Unit = () => ()): CdcTableSession = {
-    val codec = new BootstrapRowCodec(
-      capture.store.schema(task.table).getOrElse(throw new CdcPlatformException("SCHEMA_NOT_READY")).definition)
     val journal = spawnSupervisedJournal(task.captureId + "-" + id)
+    buildWithJournal(task, id, capture, journal, stopJournal, extraObserve, onGraphClosed)
+  }
+
+  private def buildWithJournal(
+      task: CdcTaskRequest,
+      id: String,
+      capture: CdcCaptureHandle,
+      journal: ActorRef[BootstrapJournal.Command],
+      stopJournal: ActorRef[BootstrapJournal.Command] => Unit,
+      extraObserve: (String, JsObject) => Unit,
+      onGraphClosed: () => Unit): CdcTableSession = {
+    val codec =
+      try {
+        new BootstrapRowCodec(
+          capture.store.schema(task.table).getOrElse(throw new CdcPlatformException("SCHEMA_NOT_READY")).definition)
+      } catch {
+        case err: Throwable =>
+          stopJournal(journal)
+          throw err
+      }
 
     try {
       val access         = new BootstrapJournalAccess(journal)

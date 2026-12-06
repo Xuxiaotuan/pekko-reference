@@ -10,6 +10,7 @@ import cn.xuyinyin.magic.cdc.config.{
   CdcSourceTableInfo,
   CdcTaskRequest
 }
+import cn.xuyinyin.magic.cdc.jdbc.CdcBlockingExecutors
 import cn.xuyinyin.magic.cdc.journal.{BootstrapJournal, BootstrapProgress}
 import cn.xuyinyin.magic.cdc.model.{ExecutionFailure, MySQLCdcGroup}
 import cn.xuyinyin.magic.cdc.sharedlog.client.CaptureControlClient
@@ -25,8 +26,7 @@ import org.apache.pekko.actor.typed.{ActorRef, ActorSystem}
 import org.apache.pekko.pattern.after
 import spray.json._
 
-import java.util.concurrent.{Executors, ThreadFactory}
-import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
+import java.util.concurrent.atomic.AtomicBoolean
 import scala.concurrent.{ExecutionContext, Future, blocking}
 import scala.concurrent.duration._
 
@@ -45,17 +45,11 @@ final class CdcBootstrapKernel(
   private val logger   = org.slf4j.LoggerFactory.getLogger(getClass)
   private val stopping = new AtomicBoolean()
 
-  private val graphBlockingExecutor = Executors.newFixedThreadPool(
-    math.max(8, settings.limits.snapshotSteps + settings.limits.tailSteps),
-    new ThreadFactory {
-      private val seq = new AtomicInteger(0)
-      def newThread(r: Runnable): Thread = {
-        val t = new Thread(r, s"cdc-graph-blocking-${seq.incrementAndGet()}")
-        t.setDaemon(true)
-        t
-      }
-    })
-  private val graphBlockingEc: ExecutionContext = ExecutionContext.fromExecutorService(graphBlockingExecutor)
+  private val graphBlockingPool = CdcBlockingExecutors.create(
+    namePrefix = "cdc-graph-blocking",
+    fallbackThreads = math.max(8, settings.limits.snapshotSteps + settings.limits.tailSteps))
+  private val graphBlockingExecutor             = graphBlockingPool.executor
+  private val graphBlockingEc: ExecutionContext = graphBlockingPool.ec
 
   private val jdbcConnections = new CdcJdbcConnections
   private val admission = new BootstrapAdmission(
@@ -182,21 +176,19 @@ final class CdcBootstrapKernel(
 
     awaitSchemaReady().flatMap { _ =>
       @volatile var lastErrorSummary: Option[String] = None
-      val sessionFut = Future(blocking {
-        tableSessionFactory.create(
-          task,
-          taskId,
-          handle,
-          stopJournal = _ ! BootstrapJournal.Stop,
-          extraObserve = (ev: String, payload: JsObject) => {
-            if (ev == "FAILURE") {
-              payload.fields.get("error").collect { case JsString(err) => err }.foreach { err =>
-                lastErrorSummary = Some(err)
-              }
+      val sessionFut = tableSessionFactory.createAsync(
+        task,
+        taskId,
+        handle,
+        stopJournal = _ ! BootstrapJournal.Stop,
+        extraObserve = (ev: String, payload: JsObject) => {
+          if (ev == "FAILURE") {
+            payload.fields.get("error").collect { case JsString(err) => err }.foreach { err =>
+              lastErrorSummary = Some(err)
             }
           }
-        )
-      })(graphBlockingEc)
+        }
+      )
 
       sessionFut.flatMap { session =>
         val runtime: TableCdcGraphRuntime = session.graph

@@ -1,6 +1,5 @@
 package cn.xuyinyin.magic.cdc.capture.runtime
 
-import cn.xuyinyin.magic.cdc.capture.mysql.{DebeziumEngineFactory, SharedMySQLCapture}
 import cn.xuyinyin.magic.cdc.cluster.{
   CaptureLease,
   CaptureRuntimeControl,
@@ -9,15 +8,15 @@ import cn.xuyinyin.magic.cdc.cluster.{
   CdcRuntimeLeaseStore
 }
 import cn.xuyinyin.magic.cdc.config.{CdcCaptureSettings, CdcPlatformSettings}
-import cn.xuyinyin.magic.cdc.jdbc.{CdcConnectionPool, CdcPoolSettings}
+import cn.xuyinyin.magic.cdc.jdbc.{CdcBlockingExecutors, CdcConnectionPool, CdcPoolSettings}
 import cn.xuyinyin.magic.cdc.model.PushedCaptureGroup
 import cn.xuyinyin.magic.cdc.sharedlog.store.MySQLCaptureStore
+import cn.xuyinyin.magic.cdc.spi.SourceCaptureEngine
 
 import org.slf4j.LoggerFactory
 
 import java.sql.Connection
 import java.util.UUID
-import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import scala.collection.mutable
 import scala.concurrent.duration.Duration
@@ -28,7 +27,7 @@ object CdcCaptureRuntime {
       config: CdcCaptureSettings,
       lease: CaptureLease,
       store: MySQLCaptureStore,
-      reader: SharedMySQLCapture)
+      reader: SourceCaptureEngine)
 
   private[cdc] def requireIncarnation(current: CaptureLease, requested: String): CaptureLease = {
     require(requested.nonEmpty && requested == current.incarnation, "capture incarnation is stale")
@@ -59,17 +58,9 @@ final class CdcCaptureRuntime(
 
   def runtimeIncarnation: String = incarnation
 
-  private val domainBlockingExecutor = Executors.newFixedThreadPool(
-    4,
-    (r: Runnable) => {
-      val thread = new Thread(r, "cdc-capture-domain-io")
-      thread.setDaemon(true)
-      thread
-    }
-  )
-
-  private[capture] val domainBlockingEc: ExecutionContext =
-    ExecutionContext.fromExecutorService(domainBlockingExecutor)
+  private val domainBlockingPool     = CdcBlockingExecutors.create("cdc-capture-domain-io", fallbackThreads = 4)
+  private val domainBlockingExecutor = domainBlockingPool.executor
+  private[capture] val domainBlockingEc: ExecutionContext = domainBlockingPool.ec
 
   private val pools = new CdcConnectionPool(
     CdcPoolSettings(maxPoolSize = 4, minIdle = 1, poolNamePrefix = "cdc-capture"))
@@ -254,12 +245,10 @@ final class CdcCaptureRuntime(
         try {
           store.initialize()
           gc.runStartupGarbageCollection(config, store)
-          val reader = new SharedMySQLCapture(
-            config.source,
-            config.sdkState,
-            store,
-            DebeziumEngineFactory.real,
-            ownerLockName = Some(s"pekko_capture_${config.id}_${lease.ownerAttempt}"),
+          val reader = SourceCaptureEngineFactory.create(
+            config = config,
+            store = store,
+            ownerAttempt = lease.ownerAttempt,
             onGroupsAppended = onGroupsAppended)
           reader.start()
           require(leases.markCaptureActive(lease), "capture owner activation was fenced")

@@ -534,7 +534,7 @@ class SharedMySQLCapture(
   // 6. GC Lease Guard, Connection Helpers & Managed Resource Release
   // ===========================================================================
 
-  private[cdc] def withGcTransaction[A](body: => A): A = {
+  override def withGcTransaction[A](body: => A): A = {
     gcFlights.synchronized {
       require(!stopping.get() && failure.isEmpty && owner != null, "GC capture attempt is stopping or unhealthy")
       gcFlights.incrementAndGet()

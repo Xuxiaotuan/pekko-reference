@@ -129,4 +129,78 @@ class CdcSchemaEvolutionSpec extends AnyFlatSpec with Matchers {
       } finally s.close()
     } finally verify.close()
   }
+
+  it should "plan and idempotently execute explicit column renames with simultaneous type widening" in {
+    val url  = s"jdbc:h2:mem:cdc_rename_${UUID.randomUUID().toString.replace("-", "_")};DB_CLOSE_DELAY=-1"
+    val open = () => DriverManager.getConnection(url, "sa", "")
+
+    val init = open()
+    try {
+      val s = init.createStatement()
+      try {
+        s.execute("CREATE TABLE orders_ren(id INT PRIMARY KEY, note VARCHAR(32) NULL)")
+        s.execute("INSERT INTO orders_ren VALUES(1, 'hello')")
+      } finally s.close()
+    } finally init.close()
+
+    val v1 = schemaJson(Vector(idCol, noteCol32))
+    val memo128 =
+      s"""{"name":"memo","jdbcType":${Types.VARCHAR},"typeName":"VARCHAR","optional":true,"length":128,"charsetName":"utf8mb4"}"""
+    val v2 = schemaJson(Vector(idCol, memo128))
+
+    val policy = SchemaEvolutionPolicy(explicitRenames = Map("note" -> "memo"))
+    val plan = BootstrapSchemaCompatibility.planEvolution("orders_ren", v1, v2, policy, mysqlDialect = false) match {
+      case SchemaEvolutionResult.EvolutionPlanned(p) => p
+      case other                                     => fail(s"expected EvolutionPlanned, got $other")
+    }
+    plan.ddlStatements.head shouldBe "ALTER TABLE orders_ren RENAME COLUMN note TO memo"
+
+    val executor = new CdcSchemaEvolutionExecutor(open)
+    executor.initialize()
+    executor.applyPlan("cap-1", plan, now = 1000L).status shouldBe "APPLIED"
+    executor.applyPlan("cap-1", plan, now = 2000L).status shouldBe "APPLIED"
+
+    val verify = open()
+    try {
+      val rs = verify.createStatement().executeQuery("SELECT memo FROM orders_ren WHERE id = 1")
+      try {
+        rs.next() shouldBe true
+        rs.getString(1) shouldBe "hello"
+      } finally rs.close()
+    } finally verify.close()
+  }
+
+  "CdcColumnProjection" should "rewrite renamed, dropped, and default columns while protecting primary keys and groupId" in {
+    import cn.xuyinyin.magic.cdc.model._
+    import spray.json._
+
+    intercept[IllegalArgumentException] {
+      CdcColumnProjection(dropColumns = Set("id"), protectedPrimaryKeys = Set("id"))
+    }
+
+    val projection = CdcColumnProjection(
+      renameColumns = Map("note" -> "memo"),
+      dropColumns = Set("secret_pii"),
+      computedDefaults = Map("tenant" -> JsString("default")),
+      protectedPrimaryKeys = Set("id")
+    )
+
+    val proto = MySQLCdcGroupProtocol("sub-proj", "gen-1", "uuid-1")
+    val env = MySQLCdcEnvelope(
+      1,
+      CdcOperation.Update,
+      JsObject("id" -> JsNumber(7)),
+      Some(JsObject("id" -> JsNumber(7), "note" -> JsString("old"), "secret_pii" -> JsString("ssn-1"))),
+      Some(JsObject("id" -> JsNumber(7), "note" -> JsString("new"), "secret_pii" -> JsString("ssn-1"))),
+      MySQLCdcSourcePosition("c1", "db", "orders", snapshot = false, Some("bin.1"), Some(200L), Some(0), Some(1L))
+    )
+    val origGroup = MySQLCdcGroup(MySQLCdcGroup.id(proto, env), Vector("single.u" -> env))
+    val rewritten = projection.rewriteGroup(origGroup)
+
+    rewritten.groupId shouldBe origGroup.groupId
+    val afterFields = rewritten.members.head._2.after.get.fields
+    afterFields.contains("secret_pii") shouldBe false
+    afterFields("memo") shouldBe JsString("new")
+    afterFields("tenant") shouldBe JsString("default")
+  }
 }

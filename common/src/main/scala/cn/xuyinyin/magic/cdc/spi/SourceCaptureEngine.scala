@@ -1,6 +1,7 @@
 package cn.xuyinyin.magic.cdc.spi
 
-import cn.xuyinyin.magic.cdc.model.{CdcCapturedBatch, PushedCaptureGroup, TableGraphCapture}
+import cn.xuyinyin.magic.cdc.model.{CdcCapturedBatch, PushedCaptureGroup}
+import cn.xuyinyin.magic.cdc.sharedlog.client.CaptureControlClient
 
 import org.apache.pekko.{Done, NotUsed}
 import org.apache.pekko.stream.scaladsl.Source
@@ -10,10 +11,10 @@ import scala.concurrent.{ExecutionContext, Future}
 /**
  * Service Provider Interface (SPI) for a single-source database change-capture engine.
  *
- * A `SourceCaptureEngine` connects to one physical upstream database instance (e.g., MySQL Binlog,
- * PostgreSQL logical replication `pgoutput`, or Oracle LogMiner), assembles raw row events into
- * deterministic transaction groups, persists them into the shared capture log (`L`), and optionally
- * broadcasts fast-path push hints over Pekko Cluster.
+ * A `SourceCaptureEngine` connects to one physical upstream database instance (e.g., MySQL Binlog
+ * via [[cn.xuyinyin.magic.cdc.capture.mysql.SharedMySQLCapture]] or PostgreSQL logical replication WAL
+ * via `PostgresLogicalCaptureEngine`), assembles raw row events into deterministic transaction groups,
+ * persists them into the shared capture log (`L`), and broadcasts fast-path push hints over Pekko Artery.
  *
  * Implementations must uphold two safety invariants:
  *   1. **Single-writer fencing**: never append to `L` or advance upstream offset checkpoints (`D`)
@@ -21,25 +22,24 @@ import scala.concurrent.{ExecutionContext, Future}
  *   2. **Contiguous prefix acknowledgement**: upstream restart offsets (`D`) may only advance across
  *      the contiguous prefix of source callbacks whose records are 100% durably covered in `L`.
  */
-trait SourceCaptureEngine extends TableGraphCapture with AutoCloseable {
+trait SourceCaptureEngine extends CaptureControlClient {
 
   /**
    * Boots the capture engine asynchronously, acquiring domain ownership and verifying recovery preconditions.
-   *
-   * @return a `Future` that remains active for the lifetime of the capture loop and fails if the
-   *         underlying connector terminates unexpectedly.
    */
   def start(): Future[Done]
 
   /**
    * Emits a bounded, idempotent synthetic wake marker on an idle upstream database so the engine
    * can observe its first post-startup `ACK` and unlock `ADMISSION_READY` without waiting for user traffic.
-   *
-   * @param bootId unique identifier of the current runtime incarnation
-   * @param slot   bounded retry slot index
-   * @return `true` if a wake marker was written, `false` if skipped or already ready
    */
   def pulseStartupWake(bootId: String, slot: Int): Boolean
+
+  /**
+   * Guards three-tier shared-log GC transactions so `close()` / `CaptureReleaseGuard` never confirms
+   * local resource release while a background GC transaction is still mid-flight.
+   */
+  def withGcTransaction[A](body: => A): A = body
 
   /** Returns `true` once the engine has passed startup admission and can accept table subscriptions. */
   def bootstrapReady: Boolean

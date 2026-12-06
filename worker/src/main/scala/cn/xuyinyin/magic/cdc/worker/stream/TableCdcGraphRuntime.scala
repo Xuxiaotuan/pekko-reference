@@ -67,14 +67,17 @@ final private class TableGraphController(mode: TableGraphMode) {
       stop: () => Boolean,
       continuation: Option[BootstrapProgress]
     )(implicit ec: ExecutionContext): Future[BootstrapStepResult] = mode match {
-    case TableGraphMode.SnapshotWithTail(lifecycle, graph) if lifecycle.state.phase == "STREAMING" =>
-      Future(scala.concurrent.blocking(runStreamingStep(lifecycle, graph, stop)(ExecutionContext.parasitic)))(ec)
-    case TableGraphMode.SnapshotWithTail(lifecycle, _) =>
-      if (stop()) stopMaterialized()
-      lifecycle.stepAsync(stop, continuation)(ec)
+    case TableGraphMode.SnapshotWithTail(lifecycle, graph) =>
+      Future(scala.concurrent.blocking(lifecycle.state.phase == "STREAMING"))(ec).flatMap {
+        case true =>
+          runStreamingStepAsync(lifecycle, graph, stop)(ec)
+        case false =>
+          val init = if (stop()) stopMaterializedAsync()(ec) else Future.unit
+          init.flatMap(_ => lifecycle.stepAsync(stop, continuation)(ec))(ec)
+      }(ec)
     case TableGraphMode.SnapshotOnly(lifecycle) =>
-      if (stop()) stopMaterialized()
-      lifecycle.stepAsync(stop, continuation)(ec)
+      val init = if (stop()) stopMaterializedAsync()(ec) else Future.unit
+      init.flatMap(_ => lifecycle.stepAsync(stop, continuation)(ec))(ec)
     case TableGraphMode.GraphOnly(_) =>
       Future.failed(new IllegalStateException("table graph lifecycle is unavailable"))
   }
@@ -82,6 +85,12 @@ final private class TableGraphController(mode: TableGraphMode) {
   def run(stop: () => Boolean): Unit = requireLifecycle.run(stop)
 
   def materializedActive: Boolean = materialized.get().nonEmpty
+
+  def stopMaterializedAsync()(implicit ec: ExecutionContext): Future[Unit] =
+    materialized.getAndSet(None) match {
+      case Some(running) => running.stop().map(_ => ())(ec)
+      case None          => Future.unit
+    }
 
   def stopMaterialized(): Unit = materialized.getAndSet(None).foreach { running =>
     Await.result(running.stop(), 40.seconds)
@@ -91,6 +100,34 @@ final private class TableGraphController(mode: TableGraphMode) {
 
   def materializeRecovered()(implicit ec: ExecutionContext): Future[TableGraphMaterialized] =
     requireGraph.materializeRecovered()
+
+  private def runStreamingStepAsync(
+      activeLifecycle: TableGraphLifecycle,
+      graph: TableCdcGraph,
+      stop: () => Boolean
+    )(implicit ec: ExecutionContext): Future[BootstrapStepResult] = {
+    val actionFut: Future[Unit] =
+      if (stop()) stopMaterializedAsync()(ec)
+      else if (materialized.get().exists(_.failure().nonEmpty)) {
+        val failure = materialized.getAndSet(None).flatMap(_.failure()).get
+        Future.failed(failure)
+      } else if (materialized.get().isEmpty) {
+        graph
+          .materializeRecovered()(ec)
+          .map { running =>
+            require(materialized.compareAndSet(None, Some(running)), "table graph materialization raced")
+          }(ec)
+      } else Future.unit
+
+    actionFut.map { _ =>
+      BootstrapStepResult(
+        scala.concurrent.blocking(activeLifecycle.state),
+        didWork = false,
+        releaseConfirmed = true,
+        250,
+        validationComplete = true)
+    }(ec)
+  }
 
   private def runStreamingStep(
       activeLifecycle: TableGraphLifecycle,

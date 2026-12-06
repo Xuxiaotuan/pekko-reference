@@ -22,7 +22,9 @@ final case class CdcCaptureSettings(
     sourceControllerUsername: Option[String] = None,
     sourceControllerPassword: Option[String] = None,
     materialState: Option[MySQLCdcStateConfig] = None,
-    perTableMaxLogBytes: Long = 128L * 1024 * 1024) {
+    perTableMaxLogBytes: Long = 128L * 1024 * 1024,
+    sourceDialect: String = "mysql") {
+  require(Set("mysql", "postgres").contains(sourceDialect), s"unsupported source dialect: $sourceDialect")
   override def toString: String = s"CdcCaptureSettings($id,${source.database},<credentials-redacted>)"
   if (sourceObserverUsername.isDefined != sourceObserverPassword.isDefined || sourceObserverUsername.exists(
       _.isEmpty) || sourceObserverPassword
@@ -183,7 +185,8 @@ object CdcPlatformSettings {
           if (c.hasPath("source-controller-username")) Some(c.getString("source-controller-username")) else None,
           if (c.hasPath("source-controller-password")) Some(c.getString("source-controller-password")) else None,
           material,
-          long(c, "per-table-max-log-bytes", 128L * 1024 * 1024))
+          long(c, "per-table-max-log-bytes", 128L * 1024 * 1024),
+          if (c.hasPath("source-dialect")) c.getString("source-dialect").trim.toLowerCase(Locale.ROOT) else "mysql")
       }
       val targets: Vector[CdcTargetEndpointSettings] =
         if (!cfg.hasPath("targets")) Vector.empty

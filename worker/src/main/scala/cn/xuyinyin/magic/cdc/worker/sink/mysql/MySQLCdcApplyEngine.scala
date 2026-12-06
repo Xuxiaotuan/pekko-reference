@@ -23,8 +23,7 @@ import spray.json._
 import java.sql.{Connection, DriverManager, ResultSet, SQLException}
 import java.util.Locale
 import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
-import scala.concurrent.duration.Duration
-import scala.concurrent.{Await, ExecutionContext, Future}
+import scala.concurrent.{ExecutionContext, Future}
 
 /**
  * Idempotent MySQL CDC target apply engine (the `T` evidence layer in `T / J / D`).
@@ -128,6 +127,7 @@ class MySQLCdcApplyEngine {
       }
       val envelopes = groups.map(_.flatMap(_.members.map(_._2))).getOrElse(transformedRows.map(parseEnvelope))
       var connection: Connection = null
+      var handedOff              = false
       val cacheKey = s"${config.host}:${config.port}/${config.database}/${config.table}/${identity.schemaFingerprint}"
       try {
         connection = openTracked(config, closeTracker)
@@ -149,36 +149,38 @@ class MySQLCdcApplyEngine {
         connection.setAutoCommit(false)
         beforeTargetWrite(connection, config, workflowId, batch)
 
-        val result =
-          if (groups.nonEmpty) {
-            applyGroupedBatch(
-              connection,
-              config,
-              batch,
-              target,
-              cacheKey,
-              plannedGroups.get,
-              checkpoint,
-              onLog,
-              closeTracker)(blockingEc)
-          } else {
-            applyLegacyEnvelopeBatch(connection, batch, target, expected, planned, checkpoint)
-          }
-        safeLog(onLog, s"MySQL CDC delivery covered batchId=${batch.batchId} events=${envelopes.size}")
-        result
+        if (groups.nonEmpty) {
+          val fut = applyGroupedBatchAsync(
+            connection,
+            config,
+            batch,
+            target,
+            cacheKey,
+            plannedGroups.get,
+            checkpoint,
+            envelopes.size,
+            onLog,
+            closeTracker)(blockingEc)
+          handedOff = true
+          fut
+        } else {
+          val result = applyLegacyEnvelopeBatch(connection, batch, target, expected, planned, checkpoint)
+          safeLog(onLog, s"MySQL CDC delivery covered batchId=${batch.batchId} events=${envelopes.size}")
+          Future.successful(result)
+        }
       } catch {
         case error: IllegalStateException =>
           invalidateMetadataCache(cacheKey)
-          rollback(connection)
+          if (!handedOff) rollback(connection)
           throw error
         case NonFatal(error) =>
           invalidateMetadataCache(cacheKey)
-          rollback(connection)
+          if (!handedOff) rollback(connection)
           throw new IllegalStateException("MySQL CDC batch apply failed", error)
-      } finally closeTracked(connection, closeTracker)
-    }(blockingEc)
+      } finally if (!handedOff) closeTracked(connection, closeTracker)
+    }(blockingEc).flatten
 
-  private def applyGroupedBatch(
+  private def applyGroupedBatchAsync(
       connection: Connection,
       config: MySQLCdcApplyConfig,
       batch: SourceBatch,
@@ -186,42 +188,59 @@ class MySQLCdcApplyEngine {
       cacheKey: String,
       plannedList: Vector[(MySQLCdcGroup, Vector[PlannedEvent])],
       checkpoint: BatchCheckpoint,
+      totalEvents: Int,
       onLog: String => Unit,
       closeTracker: Option[ConnectionCloseTracker]
-    )(implicit blockingEc: ExecutionContext): BatchCommitResult = {
-    validateGroupLedgerCached(connection, target.name, cacheKey)
-    val canonicalIdentity = MySQLCdcGroup.canonical(batch.cursor.upperBound.parseJson)
-    val quotedTargetTable = JsString(target.name).compactPrint
-    val expectedByGroup: Vector[(MySQLCdcGroup, String, Vector[PlannedEvent])] = plannedList.map {
-      case (group, events) =>
-        (group, groupEvidenceCanonical(group.canonicalJson, canonicalIdentity, quotedTargetTable), events)
-    }
-
-    val existingMap = GroupLedgerStore.fetchExistingGroupLedger(connection, expectedByGroup.map(_._1.groupId))
-    val newGroups   = Vector.newBuilder[(MySQLCdcGroup, String, Vector[PlannedEvent])]
-    expectedByGroup.foreach { case item @ (group, evidence, _) =>
-      existingMap.get(group.groupId) match {
-        case Some(existingEv) =>
-          if (existingEv != evidence) {
-            throw new CdcExecutionException(
-              ExecutionFailure(ExecutionFailure.ProtocolConflict, "group-evidence", Some(batch.batchId)),
-              new IllegalStateException(s"conflicting CDC group evidence: ${group.groupId}"))
-          }
-        case None =>
-          newGroups += item
+    )(implicit blockingEc: ExecutionContext): Future[BatchCommitResult] = {
+    var connRef: Connection = connection
+    try {
+      validateGroupLedgerCached(connRef, target.name, cacheKey)
+      val canonicalIdentity = MySQLCdcGroup.canonical(batch.cursor.upperBound.parseJson)
+      val quotedTargetTable = JsString(target.name).compactPrint
+      val expectedByGroup: Vector[(MySQLCdcGroup, String, Vector[PlannedEvent])] = plannedList.map {
+        case (group, events) =>
+          (group, groupEvidenceCanonical(group.canonicalJson, canonicalIdentity, quotedTargetTable), events)
       }
-    }
 
-    val toApply = newGroups.result()
-    val appliedGroups =
+      val existingMap = GroupLedgerStore.fetchExistingGroupLedger(connRef, expectedByGroup.map(_._1.groupId))
+      val newGroups   = Vector.newBuilder[(MySQLCdcGroup, String, Vector[PlannedEvent])]
+      expectedByGroup.foreach { case item @ (group, evidence, _) =>
+        existingMap.get(group.groupId) match {
+          case Some(existingEv) =>
+            if (existingEv != evidence) {
+              throw new CdcExecutionException(
+                ExecutionFailure(ExecutionFailure.ProtocolConflict, "group-evidence", Some(batch.batchId)),
+                new IllegalStateException(s"conflicting CDC group evidence: ${group.groupId}"))
+            }
+          case None =>
+            newGroups += item
+        }
+      }
+
+      val toApply = newGroups.result()
+      def completeApplied(appliedGroups: Int): BatchCommitResult = {
+        safeLog(
+          onLog,
+          s"CDC complete groups covered batchId=${batch.batchId} newGroups=$appliedGroups replayedGroups=${plannedList.size - appliedGroups}")
+        maybeTrimGroupLedger(config, closeTracker)
+        safeLog(onLog, s"MySQL CDC delivery covered batchId=${batch.batchId} events=$totalEvents")
+        if (appliedGroups > 0) Committed(checkpoint) else AlreadyCommitted(checkpoint)
+      }
+
       if (toApply.isEmpty) {
-        commitOrUnknown(connection, batch.batchId, "target-commit")
-        0
+        commitOrUnknown(connRef, batch.batchId, "target-commit")
+        closeTracked(connRef, closeTracker)
+        connRef = null
+        Future.successful(completeApplied(0))
       } else if (config.applyParallelism > 1 && toApply.size >= 16 && toApply.forall(_._3.size == 1)) {
-        connection.commit()
+        // Release the primary JDBC connection BEFORE spawning PK-bucket futures onto `blockingEc`
+        // so parent threads never block on `Await.result` or starve the pool.
+        connRef.commit()
+        closeTracked(connRef, closeTracker)
+        connRef = null
         val buckets = partitionByPrimaryKeyHash(toApply, target, config.applyParallelism)
         val bucketFutures = buckets.map { bucket =>
-          Future {
+          Future(scala.concurrent.blocking {
             var bucketConn: Connection = null
             try {
               bucketConn = openTracked(config, closeTracker)
@@ -237,29 +256,42 @@ class MySQLCdcApplyEngine {
                 rollback(bucketConn)
                 throw err
             } finally closeTracked(bucketConn, closeTracker)
+          })(blockingEc)
+        }
+        Future
+          .sequence(bucketFutures)
+          .map(counts => completeApplied(counts.sum))(blockingEc)
+          .recoverWith { case NonFatal(error) =>
+            invalidateMetadataCache(cacheKey)
+            Future.failed(
+              new IllegalStateException(
+                "MySQL CDC batch apply failed",
+                new CdcExecutionException(
+                  ExecutionFailure(ExecutionFailure.CommitUnknown, "target-parallel-commit", Some(batch.batchId)),
+                  error)))
           }(blockingEc)
-        }
-        try Await.result(Future.sequence(bucketFutures), Duration(60, "seconds")).sum
-        catch {
-          case NonFatal(error) =>
-            throw new CdcExecutionException(
-              ExecutionFailure(ExecutionFailure.CommitUnknown, "target-parallel-commit", Some(batch.batchId)),
-              error)
-        }
       } else {
-        using(new JdbcStatementScope(connection)) { statements =>
+        using(new JdbcStatementScope(connRef)) { statements =>
           GroupLedgerStore.insertGroupLedgerBatch(statements, toApply)
           applyEventsBatched(statements, target, toApply.flatMap(_._3))
         }
-        commitOrUnknown(connection, batch.batchId, "target-commit")
-        toApply.size
+        commitOrUnknown(connRef, batch.batchId, "target-commit")
+        closeTracked(connRef, closeTracker)
+        connRef = null
+        Future.successful(completeApplied(toApply.size))
       }
-
-    safeLog(
-      onLog,
-      s"CDC complete groups covered batchId=${batch.batchId} newGroups=$appliedGroups replayedGroups=${plannedList.size - appliedGroups}")
-    maybeTrimGroupLedger(config, closeTracker)
-    if (appliedGroups > 0) Committed(checkpoint) else AlreadyCommitted(checkpoint)
+    } catch {
+      case error: IllegalStateException =>
+        invalidateMetadataCache(cacheKey)
+        rollback(connRef)
+        closeTracked(connRef, closeTracker)
+        throw error
+      case NonFatal(error) =>
+        invalidateMetadataCache(cacheKey)
+        rollback(connRef)
+        closeTracked(connRef, closeTracker)
+        throw new IllegalStateException("MySQL CDC batch apply failed", error)
+    }
   }
 
   private def applyLegacyEnvelopeBatch(
