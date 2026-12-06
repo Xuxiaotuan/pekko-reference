@@ -19,35 +19,76 @@ import java.util.concurrent.TimeoutException
 import scala.concurrent.duration._
 import scala.concurrent.{Await, ExecutionContext, Future}
 
+object BootstrapRunner {
+
+  /** Immutable subscription identity and canonical task contract for one table's bootstrap lifecycle. */
+  final case class SubscriptionSpec(
+      id: String,
+      generation: String,
+      definition: String,
+      database: String)
+
+  /** Storage and IO collaborators spanning Capture (`D/L`), Spool, Target (`T`), and Journal (`J`). */
+  final case class StorageDeps(
+      capture: CaptureControlClient,
+      logStore: MySQLCaptureStore,
+      spool: BootstrapStore,
+      target: BootstrapTarget,
+      journal: BootstrapJournalAccess,
+      source: BootstrapSnapshot,
+      sink: CdcReplaySink,
+      leaseOpen: () => Connection)
+
+  /** Admission concurrency budgets, batch limits, observability hooks, and optional cluster executors. */
+  final case class ExecutionOptions(
+      admission: BootstrapAdmission,
+      limits: BootstrapLimits = BootstrapLimits(),
+      observe: (String, JsObject) => Unit = (_, _) => (),
+      journalProgressVerifier: Option[BootstrapJournalProgressVerifier] = None,
+      distributedChunkExecutor: Option[BootstrapSnapshotStrategy.AsyncDistributedChunkExecutor] = None)
+}
+
 /**
- * Serial per-table initialization, bounded `(B, F]` replay, audit, and activation state machine.
+ * Per-table lockless initialization, bounded `(B, F]` right-overwrite replay, cryptographic audit,
+ * and `STREAMING` cutover state machine.
  *
- * Snapshot execution strategies are delegated to [[BootstrapSnapshotStrategy]] while admission
- * budgets and phase constants live in [[BootstrapAdmission]].
+ * Convergence & Crash-Determinism Invariants:
+ *   - **Pre-Closed Lower Boundary `B`**: Subscribes the table in `L` and seals binlog/WAL boundary `B`
+ *     *before* scanning any baseline row, ensuring every mutation concurrent with snapshot scanning
+ *     is captured inside `(B, F]`.
+ *   - **Lockless Parallel Snapshot + Bounded `(B, F]` Right-Overwrite**: Disjoint primary-key chunks
+ *     are scanned in short-lived `REPEATABLE READ` transactions (`table` derived directly from `deps.source.table`);
+ *     replaying `(B, F]` with full row images (`binlog_row_image = FULL`) right-overwrites any MVCC
+ *     read-skew across chunks so target `T` converges exactly to source state at cutover fence `F`.
+ *   - **Non-Blocking Async Step Progression (`stepAsync`)**: Guarded by an atomic `stepActive` CAS flag
+ *     and session-scoped `GET_LOCK` lease so Pekko dispatcher threads never block during multi-chunk scans.
  */
 final class BootstrapRunner(
-    val id: String,
-    val table: String,
-    val generation: String,
-    definition: String,
-    private[bootstrap] val capture: CaptureControlClient,
-    private[bootstrap] val logStore: MySQLCaptureStore,
-    private[bootstrap] val spool: BootstrapStore,
-    private[bootstrap] val target: BootstrapTarget,
-    journal: BootstrapJournalAccess,
-    private[bootstrap] val source: BootstrapSnapshot,
-    sink: CdcReplaySink,
-    database: String,
-    private[bootstrap] val leaseOpen: () => Connection,
-    private[bootstrap] val admission: BootstrapAdmission,
-    private[bootstrap] val limits: BootstrapLimits = BootstrapLimits(),
-    observe: (String, JsObject) => Unit = (_, _) => (),
-    journalProgressVerifier: Option[BootstrapJournalProgressVerifier] = None,
-    private[bootstrap] val distributedChunkExecutor: Option[BootstrapSnapshotStrategy.AsyncDistributedChunkExecutor] =
-      None
+    spec: BootstrapRunner.SubscriptionSpec,
+    deps: BootstrapRunner.StorageDeps,
+    options: BootstrapRunner.ExecutionOptions
   )(implicit sinkEc: ExecutionContext)
     extends TableGraphLifecycle {
+  val id: String         = spec.id
+  val table: String      = deps.source.table
+  val generation: String = spec.generation
   require(id.matches("[A-Za-z0-9_-]{1,96}"))
+
+  private val definition                               = spec.definition
+  private val database                                 = spec.database
+  private[bootstrap] val capture: CaptureControlClient = deps.capture
+  private[bootstrap] val logStore: MySQLCaptureStore   = deps.logStore
+  private[bootstrap] val spool: BootstrapStore         = deps.spool
+  private[bootstrap] val target: BootstrapTarget       = deps.target
+  private val journal: BootstrapJournalAccess          = deps.journal
+  private[bootstrap] val source: BootstrapSnapshot     = deps.source
+  private val sink: CdcReplaySink                      = deps.sink
+  private[bootstrap] val leaseOpen: () => Connection   = deps.leaseOpen
+  private[bootstrap] val admission: BootstrapAdmission = options.admission
+  private[bootstrap] val limits: BootstrapLimits       = options.limits
+  private val observe: (String, JsObject) => Unit      = options.observe
+  private val journalProgressVerifier                  = options.journalProgressVerifier
+  private[bootstrap] val distributedChunkExecutor      = options.distributedChunkExecutor
 
   private[bootstrap] val boundDefinition = MySQLCdcGroup.canonical(
     JsObject(
@@ -67,18 +108,7 @@ final class BootstrapRunner(
   @volatile private[bootstrap] var retentionRegistered = false
   private[bootstrap] val stepActive                    = new java.util.concurrent.atomic.AtomicBoolean(false)
 
-  private[bootstrap] lazy val auditor = new BootstrapAuditor(
-    id,
-    boundDefinition,
-    source.codec.schemaId,
-    logStore,
-    log,
-    spool,
-    target,
-    limits,
-    retentionConsumer,
-    context,
-    activationFence)
+  private[bootstrap] lazy val auditor = new BootstrapAuditor(this)
 
   private def waitFor[A](f: Future[A]): A = Await.result(f, 40.seconds)
 
@@ -172,7 +202,7 @@ final class BootstrapRunner(
     }
   }
 
-  private def fence(name: String, action: String, ctx: String): CaptureFence = {
+  private[bootstrap] def requestCoveredFence(name: String, action: String, ctx: String): CaptureFence = {
     capture.requestFence(name, id, action, ctx)
     poll(action) { logStore.fence(name).exists(_.covered) }
     val f = logStore.fence(name).get
@@ -184,14 +214,14 @@ final class BootstrapRunner(
     f
   }
 
-  private def context(window: String): String =
+  private[bootstrap] def windowContext(window: String): String =
     MySQLCdcGroup.canonical(
       JsObject("bootstrap" -> JsString(id), "window" -> JsString(window), "schema" -> JsString(source.codec.schemaId)))
 
   private[bootstrap] def activationFence(fenceId: Option[String], sub: CaptureSubscription): CaptureFence = {
     val fid = fenceId.getOrElse(throw new IllegalArgumentException("bootstrap activation fence missing"))
     val f   = logStore.fence(fid).getOrElse(throw new IllegalArgumentException("bootstrap activation fence not found"))
-    BootstrapActivationFence.verify(id, table, generation, source.codec.schemaId, context("F"), sub, f)
+    BootstrapActivationFence.verify(id, table, generation, source.codec.schemaId, windowContext("F"), sub, f)
     f
   }
 
@@ -215,7 +245,7 @@ final class BootstrapRunner(
       emit("BASELINE_PLANNED_AFTER_RESET", "upper" -> upper.map(JsString(_)).getOrElse(JsNull))
     } else if (s.window.isEmpty && s.planned && s.nextLower == s.upper) {
       emit("BEFORE_F")
-      val f = fence(id + "_F", "F", context("F"))
+      val f = requestCoveredFence(id + "_F", "F", windowContext("F"))
       emit("F_READY", "sequence" -> JsNumber(f.sequence.get))
       update(
         _.copy(
@@ -224,35 +254,9 @@ final class BootstrapRunner(
           deltaAfter = logStore.subscription(id).get.bSequence.get))
       ()
     } else if (s.window.isEmpty && s.planned && s.nextLower != s.upper && limits.fastSnapshot) {
-      BootstrapSnapshotStrategy.executeFastParallel(
-        bootstrapId = id,
-        current = s,
-        source = source,
-        target = target,
-        limits = limits,
-        canceled = () => canceled,
-        distributedChunkExecutor = distributedChunkExecutor,
-        emit = (k, kvs) => emit(k, kvs: _*),
-        updateProgress = update
-      )
+      BootstrapSnapshotStrategy.executeFastParallel(this, s)
     } else {
-      BootstrapSnapshotStrategy.executeWindowFold(
-        bootstrapId = id,
-        retentionConsumer = retentionConsumer,
-        readState = () => state,
-        source = source,
-        spool = spool,
-        target = target,
-        logStore = logStore,
-        admission = admission,
-        limits = limits,
-        canceled = () => canceled,
-        requestFence = fence,
-        windowContext = context,
-        verifyWindow = auditor.verifyWindow,
-        emit = (k, kvs) => emit(k, kvs: _*),
-        updateProgress = update
-      )
+      BootstrapSnapshotStrategy.executeWindowFold(this)
     }
   }
 
@@ -373,7 +377,7 @@ final class BootstrapRunner(
       logStore.fence(name) match {
         case None =>
           emit("BEFORE_F")
-          capture.requestFence(name, id, "F", context("F"))
+          capture.requestFence(name, id, "F", windowContext("F"))
           true
         case Some(f) if f.covered =>
           emit("F_READY", "sequence" -> JsNumber(f.sequence.get))

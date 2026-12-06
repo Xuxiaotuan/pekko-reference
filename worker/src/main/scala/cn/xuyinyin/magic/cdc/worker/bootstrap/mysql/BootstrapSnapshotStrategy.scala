@@ -1,11 +1,9 @@
 package cn.xuyinyin.magic.cdc.worker.bootstrap.mysql
 
-import cn.xuyinyin.magic.cdc.config.{BootstrapAdmission, BootstrapLimits}
 import cn.xuyinyin.magic.cdc.journal.{BootstrapFold, BootstrapProgress}
-import cn.xuyinyin.magic.cdc.model.MySQLCdcGroup
-import cn.xuyinyin.magic.cdc.sharedlog.store.{CaptureFence, MySQLCaptureStore}
-import cn.xuyinyin.magic.cdc.worker.bootstrap.{BootstrapStepContinuation, BootstrapStore, BootstrapTarget}
 import cn.xuyinyin.magic.cdc.model.JsonFields._
+import cn.xuyinyin.magic.cdc.model.MySQLCdcGroup
+import cn.xuyinyin.magic.cdc.worker.bootstrap.{BootstrapRunner, BootstrapStepContinuation}
 
 import spray.json._
 
@@ -16,42 +14,46 @@ import scala.concurrent.duration._
 import scala.util.control.NonFatal
 
 /**
- * Encapsulates the two baseline snapshot execution strategies driven by `BootstrapRunner`:
- *   1. `executeFastParallelAsync`: Non-blocking cluster-wide (`Routers.group`) or local parallel disjoint range scan.
- *   2. `executeWindowFold`       : Per-window `LOW/HIGH` fenced `RAW` spool + in-memory delta fold + `FINAL` seal.
+ * Encapsulates the two baseline snapshot execution strategies driven by [[BootstrapRunner]]:
+ *
+ *   1. **Lockless Fast Parallel Snapshot (`executeFastParallelAsync`)**:
+ *      Splits `(-inf, frozenUpper]` into disjoint primary-key chunks `(k_{i-1}, k_i]` and executes
+ *      short-lived `REPEATABLE READ` range scans across cluster `SnapshotChunkWorker` pools (or a
+ *      bounded local pool) in $O(\text{pageRows})$ heap. Even though chunks read at skewed MVCC
+ *      timestamps $t_1, \dots, t_m \in (t_B, t_F)$, the subsequent bounded `(B, F]` full-image
+ *      right-overwrite replay guarantees convergence to the exact cutover state at fence `F`
+ *      without `FTWRL`, long-lived InnoDB `ReadView`s, or auxiliary binlog connections.
+ *   2. **Windowed Spool Fold (`executeWindowFold`)**:
+ *      Per-window `LOW / HIGH` fenced `RAW` spool scan + deterministic in-memory delta fold +
+ *      `FINAL` page seal for strict page-by-page audited backfill.
  */
-private[cdc] object BootstrapSnapshotStrategy {
+private[bootstrap] object BootstrapSnapshotStrategy {
 
   type AsyncDistributedChunkExecutor =
     (Long, Vector[ChunkRange], () => Boolean) => Future[Option[(Vector[ChunkSealResult], Set[String])]]
 
   def executeFastParallelAsync(
-      bootstrapId: String,
+      runner: BootstrapRunner,
       current: BootstrapProgress,
-      source: BootstrapSnapshot,
-      target: BootstrapTarget,
-      limits: BootstrapLimits,
-      canceled: () => Boolean,
-      distributedChunkExecutor: Option[AsyncDistributedChunkExecutor],
-      emit: (String, Seq[(String, JsValue)]) => Unit,
-      updateProgress: (BootstrapProgress => BootstrapProgress) => BootstrapProgress
+      synchronizeUpdate: Boolean = false
     )(implicit ec: ExecutionContext): Future[Unit] = {
-    val ranges = ParallelChunkSnapshotExecutor.planRanges(current.upper.get, limits.chunkRows, source.nextUpper)
+    import runner.{distributedChunkExecutor, emit, id, limits, source, target}
+    val isCanceled = () => runner.canceled
+    val ranges     = ParallelChunkSnapshotExecutor.planRanges(current.upper.get, limits.chunkRows, source.nextUpper)
     emit(
       "PARALLEL_SNAPSHOT_START",
-      Seq(
-        "chunks"      -> JsNumber(ranges.size),
-        "parallelism" -> JsNumber(limits.snapshotParallelism),
-        "chunkRows"   -> JsNumber(limits.chunkRows),
-        "pageRows"    -> JsNumber(limits.pageRows)))
+      "chunks"      -> JsNumber(ranges.size),
+      "parallelism" -> JsNumber(limits.snapshotParallelism),
+      "chunkRows"   -> JsNumber(limits.chunkRows),
+      "pageRows"    -> JsNumber(limits.pageRows))
 
     val tDist0 = System.nanoTime()
 
     val distFut: Future[Option[(Vector[ChunkSealResult], Set[String])]] =
       distributedChunkExecutor match {
         case Some(exec) =>
-          exec(current.revision, ranges, canceled).recover {
-            case NonFatal(_) if !canceled() => None
+          exec(current.revision, ranges, isCanceled).recover {
+            case NonFatal(_) if !isCanceled() => None
           }
         case None =>
           Future.successful(None)
@@ -64,11 +66,10 @@ private[cdc] object BootstrapSnapshotStrategy {
         val elapsedMs = math.max(1L, (System.nanoTime() - tDist0) / 1000000L)
         emit(
           "DISTRIBUTED_SNAPSHOT_COMPLETE",
-          Seq(
-            "chunks"        -> JsNumber(completedChunks.size),
-            "totalRows"     -> JsNumber(totalRows),
-            "workerNodes"   -> JsArray(workerNodes.toVector.sorted.map(JsString(_))),
-            "elapsedMillis" -> JsNumber(elapsedMs)))
+          "chunks"        -> JsNumber(completedChunks.size),
+          "totalRows"     -> JsNumber(totalRows),
+          "workerNodes"   -> JsArray(workerNodes.toVector.sorted.map(JsString(_))),
+          "elapsedMillis" -> JsNumber(elapsedMs))
         Future.successful(ParallelSnapshotResult(completedChunks, root, totalRows, elapsedMs))
 
       case None =>
@@ -77,7 +78,7 @@ private[cdc] object BootstrapSnapshotStrategy {
           new ThreadFactory {
             private val seq = new AtomicInteger(0)
             override def newThread(r: Runnable): Thread = {
-              val t = new Thread(r, s"cdc-snapshot-chunk-${bootstrapId.take(8)}-${seq.incrementAndGet()}")
+              val t = new Thread(r, s"cdc-snapshot-chunk-${id.take(8)}-${seq.incrementAndGet()}")
               t.setDaemon(true)
               t
             }
@@ -90,9 +91,9 @@ private[cdc] object BootstrapSnapshotStrategy {
             initialRoot = current.completionRoot,
             runChunk = { range =>
               val t0 = System.nanoTime()
-              val w  = BootstrapStepContinuation.windowId(bootstrapId, current.revision, range.index, 0)
+              val w  = BootstrapStepContinuation.windowId(id, current.revision, range.index, 0)
               val scanned = target.withDirectWriter { writePage =>
-                source.scanDirect(w, range.lower, range.upper, limits.pageRows, canceled) { (_, rows) =>
+                source.scanDirect(w, range.lower, range.upper, limits.pageRows, isCanceled) { (_, rows) =>
                   writePage(rows)
                 }
               }
@@ -100,7 +101,7 @@ private[cdc] object BootstrapSnapshotStrategy {
               val digest    = MySQLCdcGroup.hash(s"$w|${range.lower.getOrElse("")}|${range.upper}|$scanned")
               ChunkSealResult(range, w, digest, scanned, elapsedMs)
             },
-            canceled = canceled
+            canceled = isCanceled
           )(chunkEc)
           .andThen { case _ => pool.shutdown() }(ec)
     }(ec)
@@ -113,14 +114,13 @@ private[cdc] object BootstrapSnapshotStrategy {
 
         emit(
           "PARALLEL_SNAPSHOT_COMPLETE",
-          Seq(
-            "chunks"        -> JsNumber(parallelResult.chunks.size),
-            "totalRows"     -> JsNumber(parallelResult.totalRows),
-            "parallelism"   -> JsNumber(limits.snapshotParallelism),
-            "elapsedMillis" -> JsNumber(parallelResult.elapsedMillis),
-            "rowsPerSec"    -> JsNumber(rowsPerSec)))
+          "chunks"        -> JsNumber(parallelResult.chunks.size),
+          "totalRows"     -> JsNumber(parallelResult.totalRows),
+          "parallelism"   -> JsNumber(limits.snapshotParallelism),
+          "elapsedMillis" -> JsNumber(parallelResult.elapsedMillis),
+          "rowsPerSec"    -> JsNumber(rowsPerSec))
 
-        updateProgress { x =>
+        val applyState: BootstrapProgress => BootstrapProgress = { x =>
           x.copy(
             index = parallelResult.chunks.size.toLong,
             nextLower = current.upper,
@@ -130,64 +130,45 @@ private[cdc] object BootstrapSnapshotStrategy {
             attempt = 0,
             completionRoot = parallelResult.completionRoot)
         }
+        if (synchronizeUpdate) runner.synchronized(runner.update(applyState))
+        else runner.update(applyState)
         ()
       }
     }(ec)
   }
 
-  def executeFastParallel(
-      bootstrapId: String,
-      current: BootstrapProgress,
-      source: BootstrapSnapshot,
-      target: BootstrapTarget,
-      limits: BootstrapLimits,
-      canceled: () => Boolean,
-      distributedChunkExecutor: Option[AsyncDistributedChunkExecutor],
-      emit: (String, Seq[(String, JsValue)]) => Unit,
-      updateProgress: (BootstrapProgress => BootstrapProgress) => BootstrapProgress): Unit = {
+  def executeFastParallel(runner: BootstrapRunner, current: BootstrapProgress): Unit = {
     val coordPool = Executors.newSingleThreadExecutor { (r: Runnable) =>
-      val t = new Thread(r, s"cdc-snapshot-coord-${bootstrapId.take(8)}")
+      val t = new Thread(r, s"cdc-snapshot-coord-${runner.id.take(8)}")
       t.setDaemon(true)
       t
     }
     val coordEc = ExecutionContext.fromExecutorService(coordPool)
-    try
-      Await.result(
-        executeFastParallelAsync(
-          bootstrapId,
-          current,
-          source,
-          target,
-          limits,
-          canceled,
-          distributedChunkExecutor,
-          emit,
-          updateProgress)(coordEc),
-        15.minutes
-      )
+    try Await.result(executeFastParallelAsync(runner, current)(coordEc), 15.minutes)
     finally coordPool.shutdown()
   }
 
-  def executeWindowFold(
-      bootstrapId: String,
-      retentionConsumer: String,
-      readState: () => BootstrapProgress,
-      source: BootstrapSnapshot,
-      spool: BootstrapStore,
-      target: BootstrapTarget,
-      logStore: MySQLCaptureStore,
-      admission: BootstrapAdmission,
-      limits: BootstrapLimits,
-      canceled: () => Boolean,
-      requestFence: (String, String, String) => CaptureFence,
-      windowContext: String => String,
-      verifyWindow: (String, String) => Unit,
-      emit: (String, Seq[(String, JsValue)]) => Unit,
-      updateProgress: (BootstrapProgress => BootstrapProgress) => BootstrapProgress): Unit = {
-    var s = readState()
+  def executeWindowFold(runner: BootstrapRunner): Unit = {
+    import runner.{
+      admission,
+      auditor,
+      emit,
+      id,
+      limits,
+      logStore,
+      requestCoveredFence,
+      retentionConsumer,
+      source,
+      spool,
+      target,
+      update,
+      windowContext
+    }
+    val isCanceled = () => runner.canceled
+    var s          = runner.state
     if (s.window.isEmpty) {
       val u = source.nextUpper(s.nextLower, s.upper.get, limits.chunkRows)
-      val w = BootstrapStepContinuation.windowId(bootstrapId, s.revision, s.index, s.attempt)
+      val w = BootstrapStepContinuation.windowId(id, s.revision, s.index, s.attempt)
       val spec = MySQLCdcGroup.canonical(
         JsObject(
           "index"  -> JsNumber(s.index),
@@ -195,8 +176,8 @@ private[cdc] object BootstrapSnapshotStrategy {
           "upper"  -> JsString(u),
           "schema" -> JsString(source.codec.schemaId)))
       spool.register(w, spec)
-      s = updateProgress(_.copy(window = Some(w), manifest = None, appliedPage = 0))
-      emit("WINDOW_REGISTERED", Seq("window" -> JsString(w), "spec" -> spec.parseJson))
+      s = update(_.copy(window = Some(w), manifest = None, appliedPage = 0))
+      emit("WINDOW_REGISTERED", "window" -> JsString(w), "spec" -> spec.parseJson)
     }
 
     val w       = s.window.get
@@ -207,15 +188,15 @@ private[cdc] object BootstrapSnapshotStrategy {
     var manifest = spool.manifest(w)
     var aborted  = false
     if (manifest.isEmpty) {
-      val low = requestFence(w + "_L", "LOW", windowContext(w))
+      val low = requestCoveredFence(w + "_L", "LOW", windowContext(w))
       admission.reading {
-        source.scan(w, lower, upper, limits.pageRows, spool, canceled)
+        source.scan(w, lower, upper, limits.pageRows, spool, isCanceled)
       }
-      emit("READ_CLOSED", Seq("window" -> JsString(w)))
-      if (canceled()) {
+      emit("READ_CLOSED", "window" -> JsString(w))
+      if (isCanceled()) {
         aborted = true
       } else {
-        val high      = requestFence(w + "_H", "HIGH", windowContext(w))
+        val high      = requestCoveredFence(w + "_H", "HIGH", windowContext(w))
         val fold      = new BootstrapFold(lower, upper, limits.windowBytes, source.codec.primaryKey)
         val rawHashes = Vector.newBuilder[JsValue]
         (0 until spool.pageCount(w, "RAW")).foreach { p =>
@@ -228,15 +209,14 @@ private[cdc] object BootstrapSnapshotStrategy {
         var count = 0L
         var root  = ""
         while (more) {
-          val entries =
-            logStore.readThroughForConsumer(bootstrapId, after, high.id, limits.groupBatch, retentionConsumer)
+          val entries = logStore.readThroughForConsumer(id, after, high.id, limits.groupBatch, retentionConsumer)
           more = entries.nonEmpty
           entries.foreach { r =>
             r.group.members.foreach { case (_, e) => fold.event(e.op.code, e.key, e.after) }
             root = MySQLCdcGroup.hash(root + r.group.canonicalJson)
             count += 1
             after = r.sequence
-            emit("FOLD_GROUP", Seq("window" -> JsString(w), "sequence" -> JsNumber(r.sequence)))
+            emit("FOLD_GROUP", "window" -> JsString(w), "sequence" -> JsNumber(r.sequence))
           }
         }
         val proof = MySQLCdcGroup.canonical(
@@ -249,34 +229,34 @@ private[cdc] object BootstrapSnapshotStrategy {
             "groups"       -> JsNumber(count),
             "groupRoot"    -> JsString(root)))
         manifest = Some(spool.seal(w, proof, fold.result, limits.pageRows))
-        emit("SEALED", Seq("window" -> JsString(w), "manifest" -> manifest.get.parseJson))
+        emit("SEALED", "window" -> JsString(w), "manifest" -> manifest.get.parseJson)
       }
     }
 
     if (!aborted) {
       val m = manifest.get
-      verifyWindow(w, m)
-      if (readState().manifest.isEmpty) {
-        updateProgress(_.copy(manifest = Some(MySQLCdcGroup.hash(m))))
+      auditor.verifyWindow(w, m)
+      if (runner.state.manifest.isEmpty) {
+        update(_.copy(manifest = Some(MySQLCdcGroup.hash(m))))
       }
-      require(readState().manifest.contains(MySQLCdcGroup.hash(m)), "Journal sealed output identity changed")
+      require(runner.state.manifest.contains(MySQLCdcGroup.hash(m)), "Journal sealed output identity changed")
       val pages = m.parseJson.asJsObject.arr("pages").size
-      (0 until readState().appliedPage).foreach { p =>
+      (0 until runner.state.appliedPage).foreach { p =>
         target.verifyPage(w, p, m, if (pages == 0) Vector.empty else spool.verifyFinal(w, p, m))
       }
-      while (readState().appliedPage < math.max(1, pages) && !canceled()) {
-        val p    = readState().appliedPage
+      while (runner.state.appliedPage < math.max(1, pages) && !isCanceled()) {
+        val p    = runner.state.appliedPage
         val rows = if (pages == 0) Vector.empty else spool.verifyFinal(w, p, m)
         admission.writing {
           val fresh = target.applyPage(w, p, m, rows)
-          emit("BASELINE_T", Seq("window" -> JsString(w), "page" -> JsNumber(p), "new" -> JsBoolean(fresh)))
+          emit("BASELINE_T", "window" -> JsString(w), "page" -> JsNumber(p), "new" -> JsBoolean(fresh))
         }
-        updateProgress(_.copy(appliedPage = p + 1))
+        update(_.copy(appliedPage = p + 1))
       }
-      if (!canceled()) {
-        val cur  = readState()
+      if (!isCanceled()) {
+        val cur  = runner.state
         val root = spool.complete(cur.index, w, cur.completionRoot)
-        updateProgress { x =>
+        update { x =>
           x.copy(
             index = x.index + 1,
             nextLower = Some(upper),
@@ -286,9 +266,9 @@ private[cdc] object BootstrapSnapshotStrategy {
             attempt = 0,
             completionRoot = root)
         }
-        emit("WINDOW_COMPLETE", Seq("window" -> JsString(w)))
-        if (readState().nextLower == readState().upper) {
-          emit("LAST_WINDOW_COMPLETE", Seq("window" -> JsString(w)))
+        emit("WINDOW_COMPLETE", "window" -> JsString(w))
+        if (runner.state.nextLower == runner.state.upper) {
+          emit("LAST_WINDOW_COMPLETE", "window" -> JsString(w))
         }
       }
     }

@@ -14,13 +14,15 @@ import java.sql.Connection
 import scala.collection.mutable
 
 /**
- * Durable append-only MySQL capture log (`L`: `pekko_capture_log`).
+ * Durable, `RANGE(seq)`-partitioned append-only shared capture log (`L`: `pekko_capture_log`).
  *
- * Composes focused collaborators so each protocol concern stays isolated and readable:
- *   - [[CaptureStoreSchema]]        : DDL initialization and InnoDB/lineage invariants.
- *   - [[CaptureSubscriptionStore]]  : Subscription lifecycles (`B` / `K`), routing, quotas, and bootstrap fences.
- *   - [[CaptureAckChainStore]]      : `ACK` ancestry proofs, checkpoint anchors, and online `GROUP`/`ACK` Purge.
- *   - [[CaptureConsumerStore]]      : Per-table consumer watermarks (`observed_floor` / `audit_floor`).
+ * Serves as the decoupling backbone between the single upstream binlog/WAL capture session (`D`)
+ * and independent per-table virtual-actor consumers (`TableActor`), upholding the four-domain
+ * recovery partial order (`T < J < L < D`) without distributed XA or cross-table barriers:
+ *   - [[CaptureStoreSchema]]        : DDL initialization, rolling `RANGE(seq)` sentinel partition, and lineage checks.
+ *   - [[CaptureSubscriptionStore]]  : Dynamic per-table intervals `[B, K)`, quotas, and snapshot fences (`LOW/HIGH/F`).
+ *   - [[CaptureAckChainStore]]      : Cryptographic `ACK` ancestry proofs, $O(1)$ startup anchor folding, and GC.
+ *   - [[CaptureConsumerStore]]      : Per-table watermarks (`observed_floor` / `journal_floor`) and Zombie-Worker fencing.
  */
 final class MySQLCaptureStore(
     open: () => Connection,
@@ -60,14 +62,12 @@ final class MySQLCaptureStore(
   )
 
   private val consumerStore: CaptureConsumerStore = new CaptureConsumerStore(
-    captureId,
-    lineage,
-    f => connection(f),
-    f => tx(f),
-    (c, sql, args) => jdbc.query(c, sql, args: _*),
-    (c, sql, args) => jdbc.update(c, sql, args: _*),
-    (c, id) => subscriptionStore.find(c, id),
-    frame
+    captureId = captureId,
+    lineage = lineage,
+    jdbc = jdbc,
+    lockReaderLineage = lockReaderLineage,
+    findSubscription = (c, id) => subscriptionStore.find(c, id),
+    frame = frame
   )
 
   private lazy val subscriptionStore: CaptureSubscriptionStore = new CaptureSubscriptionStore(

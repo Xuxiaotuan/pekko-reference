@@ -256,15 +256,9 @@ private[bootstrap] object BootstrapRunLoop {
           val snapFut =
             try {
               BootstrapSnapshotStrategy.executeFastParallelAsync(
-                bootstrapId = id,
+                runner = runner,
                 current = scanStartState,
-                source = source,
-                target = target,
-                limits = limits,
-                canceled = () => canceled,
-                distributedChunkExecutor = distributedChunkExecutor,
-                emit = (k, kvs) => emit(k, kvs: _*),
-                updateProgress = fn => runner.synchronized(update(fn))
+                synchronizeUpdate = true
               )(ec)
             } catch {
               case NonFatal(syncErr) => Future.failed(syncErr)

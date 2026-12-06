@@ -3,15 +3,17 @@ package cn.xuyinyin.magic.cdc.worker.stream
 import cn.xuyinyin.magic.cdc.cluster.TablePushProtocol
 import cn.xuyinyin.magic.cdc.model.{ExecutionFailure, TablePhase}
 
+import org.apache.pekko.Done
 import org.apache.pekko.actor.typed.{ActorRef, Behavior, BehaviorInterceptor, TypedActorContext}
 import org.apache.pekko.actor.typed.scaladsl.ActorContext
 import org.apache.pekko.cluster.typed.Cluster
 
+import scala.concurrent.Future
 import scala.concurrent.duration.FiniteDuration
 import scala.util.Try
 import scala.util.control.NonFatal
 
-/** Re-exports `TablePushProtocol` wire types and constructors for ergonomic callers on [[TableActor]]. */
+/** Re-exports `TablePushProtocol` wire types, constructors, and `Policy` for ergonomic callers on [[TableActor]]. */
 private[stream] trait TableActorProtocolAliases {
   type Command              = TablePushProtocol.Command
   type Start                = TablePushProtocol.Start
@@ -34,6 +36,7 @@ private[stream] trait TableActorProtocolAliases {
   type Failed               = TablePushProtocol.Failed
   type PhaseReply           = TablePushProtocol.PhaseReply
   type ActorInspectionReply = TablePushProtocol.ActorInspectionReply
+  type Policy               = TableActorSupport.TableActorPolicy
 
   val Start                = TablePushProtocol.Start
   val StartRecovered       = TablePushProtocol.StartRecovered
@@ -57,15 +60,31 @@ private[stream] trait TableActorProtocolAliases {
   val Failed               = TablePushProtocol.Failed
   val PhaseReply           = TablePushProtocol.PhaseReply
   val ActorInspectionReply = TablePushProtocol.ActorInspectionReply
+  val Policy               = TableActorSupport.TableActorPolicy
 }
 
 /**
- * Immutable telemetry value class and inspection DTO builder extracted from [[TableActor]]
- * so `TableActor` remains a concise, pure state-transition specification.
+ * Immutable lifecycle policy, per-incarnation telemetry state, failure classifier, and inspection
+ * builder extracted from [[TableActor]] so `TableActor` remains a concise, pure state-transition FSM.
  */
 private[stream] object TableActorSupport {
 
-  /** Immutable per-incarnation telemetry & retry state threaded across pure Behavior transitions. */
+  /**
+   * Cohesive lifecycle, passivation, auto-wake, and retry policy for a single [[TableActor]] entity.
+   *
+   * Consolidates optional hooks and retry budgets into one immutable value object rather than
+   * threading 7 separate parameters across `TableActor`, `Kernel`, and `TableActorSupport`.
+   */
+  final case class TableActorPolicy(
+      idlePassivateAfter: Option[FiniteDuration] = None,
+      runSnapshot: Option[() => Future[Done]] = None,
+      runCatchUp: Option[() => Future[Done]] = None,
+      autoRecoverOnPush: Option[() => Future[Boolean]] = None,
+      maxTransientRetries: Int = 8,
+      onTransientRetry: (Int, String, String) => Unit = (_, _, _) => (),
+      onPermanentPause: (String, String) => Unit = (_, _) => ())
+
+  /** Immutable per-incarnation telemetry and retry state threaded across pure `Behavior` transitions. */
   final case class ActorTelemetry(
       createdAtMs: Long,
       lastActivityAtMs: Long,
@@ -130,37 +149,40 @@ private[stream] object TableActorSupport {
       extends FailureDecision
   final case class PermanentPause(finalCode: String, reason: String) extends FailureDecision
 
+  /**
+   * Classifies a stream/bootstrap exception into either bounded exponential backoff (`ScheduleRetry`,
+   * e.g., `SQLState 08S01` `commit_outcome_unknown` or deadlocks) or fail-closed isolation (`PermanentPause`,
+   * e.g., incompatible Online DDL or exhausted retry budget), isolating blast radius strictly to this table.
+   */
   def classifyFailure(
       error: Throwable,
       stage: String,
       retryAttempt: Int,
-      maxTransientRetries: Int,
       context: ActorContext[_],
-      onTransientRetry: (Int, String, String) => Unit,
-      onPermanentPause: (String, String) => Unit): FailureDecision = {
+      policy: TableActorPolicy): FailureDecision = {
     val structured = ExecutionFailure.from(error, stage)
     val summary    = errorSummary(error)
     val reason     = structured.detail.getOrElse(summary)
     val code       = structured.code
-    if (retryAttempt < maxTransientRetries && ExecutionFailure.Retryable.contains(code)) {
+    if (retryAttempt < policy.maxTransientRetries && ExecutionFailure.Retryable.contains(code)) {
       val nextAttempt = retryAttempt + 1
       val backoffSec  = math.min(30L, 1L << math.min(nextAttempt - 1, 5))
       context.log.warn(
         "TableActor scheduling transient self-heal retry={}/{} in {}s code={} reason={}",
         Int.box(nextAttempt),
-        Int.box(maxTransientRetries),
+        Int.box(policy.maxTransientRetries),
         Long.box(backoffSec),
         code,
         reason.take(240))
-      try onTransientRetry(nextAttempt, code, reason)
+      try policy.onTransientRetry(nextAttempt, code, reason)
       catch { case NonFatal(_) => () }
       ScheduleRetry(nextAttempt, backoffSec, code, reason)
     } else {
       val finalCode =
-        if (retryAttempt >= maxTransientRetries && ExecutionFailure.Retryable.contains(code))
+        if (retryAttempt >= policy.maxTransientRetries && ExecutionFailure.Retryable.contains(code))
           ExecutionFailure.BudgetExhausted
         else code
-      try onPermanentPause(finalCode, reason)
+      try policy.onPermanentPause(finalCode, reason)
       catch { case NonFatal(_) => () }
       PermanentPause(finalCode, reason)
     }
@@ -171,8 +193,7 @@ private[stream] object TableActorSupport {
       context: ActorContext[_],
       behaviorState: String,
       tel: ActorTelemetry,
-      idlePassivateAfter: Option[FiniteDuration],
-      maxTransientRetries: Int,
+      policy: TableActorPolicy,
       materializedOpt: Option[TableGraphMaterialized],
       diagOverride: Option[String] = None): TablePushProtocol.ActorInspectionReply = {
     val st = materializedOpt.map(_.runtimeStats()).getOrElse(TableStreamRuntimeStats())
@@ -204,7 +225,7 @@ private[stream] object TableActorSupport {
       dispatcherId = "pekko.actor.default-dispatcher",
       createdAtMs = tel.createdAtMs,
       lastActivityAtMs = tel.lastActivityAtMs,
-      passivateIdleAfterMs = idlePassivateAfter.map(_.toMillis).getOrElse(0L),
+      passivateIdleAfterMs = policy.idlePassivateAfter.map(_.toMillis).getOrElse(0L),
       messagesProcessed = tel.messagesProcessed,
       arteryPushBatches = tel.arteryPushBatches,
       arteryCompressedBytes = tel.arteryCompressedBytes,
@@ -217,7 +238,7 @@ private[stream] object TableActorSupport {
       lastCommitDurationMs = st.lastCommitDurationMs,
       lastCommitAtMs = st.lastCommitAtMs,
       retryAttempt = tel.retryAttempt,
-      maxTransientRetries = maxTransientRetries,
+      maxTransientRetries = policy.maxTransientRetries,
       lastDiagnostic = diagOverride.orElse(tel.lastDiagnostic),
       childActors = children,
       lastTraceparent = tel.lastTraceparent
@@ -232,8 +253,7 @@ private[stream] object TableActorSupport {
       reason: Option[String],
       busyLabel: String,
       tel: ActorTelemetry,
-      idlePassivateAfter: Option[FiniteDuration],
-      maxTransientRetries: Int): Boolean = cmd match {
+      policy: TableActorPolicy): Boolean = cmd match {
     case TablePushProtocol.Start(replyTo) =>
       replyTo ! TablePushProtocol.Failed(s"table graph is $busyLabel")
       false
@@ -261,15 +281,7 @@ private[stream] object TableActorSupport {
       replyTo ! TablePushProtocol.PhaseReply(phase, reason)
       false
     case TablePushProtocol.InspectActor(replyTo) =>
-      replyTo ! buildInspection(
-        entitySelf,
-        context,
-        s"Transitional($busyLabel)",
-        tel,
-        idlePassivateAfter,
-        maxTransientRetries,
-        None,
-        reason)
+      replyTo ! buildInspection(entitySelf, context, s"Transitional($busyLabel)", tel, policy, None, reason)
       false
     case TablePushProtocol.Passivate =>
       true

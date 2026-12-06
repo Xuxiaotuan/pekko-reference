@@ -65,7 +65,20 @@ final private[cdc] case class CdcTableSession(
     journal: ActorRef[BootstrapJournal.Command],
     target: BootstrapTarget)
 
-/** Builds one table's Journal, snapshot runner and materialized tail graph. */
+/** Immutable bundle of supervised Worker-cluster actor references published atomically after startup. */
+final private[cdc] case class WorkerClusterRefs(
+    journalGuardian: ActorRef[JournalGuardian.Command],
+    chunkGroupRouter: ActorRef[SnapshotChunkWorker.Command],
+    slotCounter: ActorRef[CdcSnapshotSlotCounter.Command])
+
+/**
+ * Per-table runtime session assembler on `pekko-cdc-worker`.
+ *
+ * Wires together a table's supervised `BootstrapJournal` (`J`), lockless `BootstrapRunner`
+ * (with optional cluster-wide `Routers.group` parallel chunk execution), dialect-specific
+ * `SinkApplyEngine` (`MySQLCdcApplyEngine` or `PostgresSinkApplyEngine`), declarative
+ * `ProjectedSinkApplyEngine` column rewrite decorator, and fail-closed `OnlineDdlTableGraphEvolver`.
+ */
 final private[cdc] class CdcTableSessionFactory(
     system: ActorSystem[_],
     jdbc: CdcJdbcConnections,
@@ -73,30 +86,26 @@ final private[cdc] class CdcTableSessionFactory(
     graphBlockingEc: ExecutionContext,
     observe: (String, JsObject) => Unit,
     resolveTargetEndpoint: String => CdcTargetEndpointSettings = id =>
-      throw new CdcPlatformException(s"TARGET_NOT_CONFIGURED:$id"),
-    @volatile private var journalGuardianOpt: Option[ActorRef[JournalGuardian.Command]] = None,
-    @volatile private var chunkGroupRouterOpt: Option[ActorRef[SnapshotChunkWorker.Command]] = None,
-    @volatile private var slotCounterOpt: Option[ActorRef[CdcSnapshotSlotCounter.Command]] = None) {
+      throw new CdcPlatformException(s"TARGET_NOT_CONFIGURED:$id")) {
 
   implicit private val actorEc: ExecutionContext = system.executionContext
   implicit private val scheduler: Scheduler      = system.scheduler
   implicit private val spawnTimeout: Timeout     = Timeout(10.seconds)
   private val verifierCache                      = new ConcurrentHashMap[String, BootstrapJournalProgressVerifier]()
+  @volatile private var clusterRefsOpt: Option[WorkerClusterRefs] = None
 
   def bindGuardianRefs(
       journalGuardian: ActorRef[JournalGuardian.Command],
       chunkGroupRouter: ActorRef[SnapshotChunkWorker.Command],
       slotCounter: ActorRef[CdcSnapshotSlotCounter.Command]): Unit = {
-    journalGuardianOpt = Some(journalGuardian)
-    chunkGroupRouterOpt = Some(chunkGroupRouter)
-    slotCounterOpt = Some(slotCounter)
+    clusterRefsOpt = Some(WorkerClusterRefs(journalGuardian, chunkGroupRouter, slotCounter))
   }
 
   private def spawnSupervisedJournalAsync(
       persistenceId: String): scala.concurrent.Future[ActorRef[BootstrapJournal.Command]] =
-    journalGuardianOpt match {
-      case Some(guardian) =>
-        guardian.ask[ActorRef[BootstrapJournal.Command]](replyTo =>
+    clusterRefsOpt match {
+      case Some(refs) =>
+        refs.journalGuardian.ask[ActorRef[BootstrapJournal.Command]](replyTo =>
           JournalGuardian.SpawnJournal(persistenceId, replyTo))
       case None =>
         // Standalone non-guardian unit test fallback
@@ -257,13 +266,13 @@ final private[cdc] class CdcTableSessionFactory(
         if (!isCluster || !capture.settings.bootstrapLimits.fastSnapshot) None
         else
           Some { (rev, ranges, canceled) =>
-            chunkGroupRouterOpt match {
-              case Some(router) =>
+            clusterRefsOpt match {
+              case Some(refs) =>
                 SnapshotChunkWorker
                   .executeViaGroupRouterAsync(
                     system = system,
-                    groupRouter = router,
-                    slotCounterOpt = slotCounterOpt,
+                    groupRouter = refs.chunkGroupRouter,
+                    slotCounterOpt = Some(refs.slotCounter),
                     taskId = id,
                     revision = rev,
                     ranges = ranges,
@@ -277,24 +286,30 @@ final private[cdc] class CdcTableSessionFactory(
             }
           }
       val runner = new BootstrapRunner(
-        id,
-        task.table,
-        task.generation,
-        task.canonical,
-        capture.reader,
-        capture.store,
-        spool,
-        target,
-        access,
-        source,
-        replaySink,
-        capture.settings.source.database,
-        openTargetConn,
-        admission,
-        capture.settings.bootstrapLimits,
-        onEvent,
-        progressVerifier,
-        distExecutor)(ExecutionContext.parasitic)
+        spec = BootstrapRunner.SubscriptionSpec(
+          id = id,
+          generation = task.generation,
+          definition = task.canonical,
+          database = capture.settings.source.database
+        ),
+        deps = BootstrapRunner.StorageDeps(
+          capture = capture.reader,
+          logStore = capture.store,
+          spool = spool,
+          target = target,
+          journal = access,
+          source = source,
+          sink = replaySink,
+          leaseOpen = openTargetConn
+        ),
+        options = BootstrapRunner.ExecutionOptions(
+          admission = admission,
+          limits = capture.settings.bootstrapLimits,
+          observe = onEvent,
+          journalProgressVerifier = progressVerifier,
+          distributedChunkExecutor = distExecutor
+        )
+      )(ExecutionContext.parasitic)
       val consumerId = CaptureConsumerIdentity.bootstrap(capture.store.captureId, id, task.generation)
       val graphJournal = new BootstrapJournalTableGraph(
         access,

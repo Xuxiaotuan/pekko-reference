@@ -1,29 +1,39 @@
 package cn.xuyinyin.magic.cdc.worker.bootstrap
 
-import cn.xuyinyin.magic.cdc.config.BootstrapLimits
 import cn.xuyinyin.magic.cdc.journal.BootstrapProgress
 import cn.xuyinyin.magic.cdc.model.MySQLCdcGroup
-import cn.xuyinyin.magic.cdc.sharedlog.client.CapturedLogReader
-import cn.xuyinyin.magic.cdc.sharedlog.store.{CaptureFence, CaptureSubscription, MySQLCaptureStore}
+import cn.xuyinyin.magic.cdc.sharedlog.store.{CaptureFence, CaptureSubscription}
 
 import spray.json._
 
 /**
- * Verifies sealed LOW/HIGH snapshot windows, completed baseline chains,
- * finite B->F replay coverage, and streaming Journal proofs for BootstrapRunner.
+ * Cryptographic baseline and bounded-delta auditor for [[BootstrapRunner]].
+ *
+ * Verifies four end-to-end invariants before certifying a table subscription as `STREAMING`:
+ *   1. **Window Seal Integrity (`verifyWindow`)**: Confirms both `LOW` and `HIGH` fences are durably
+ *      covered in `L`, hashes every `RAW` spool page against its sealed manifest, and recomputes the
+ *      `groupRoot` Merkle chain across `(LOW, HIGH]`.
+ *   2. **Contiguous Range Coverage (`verifyCompletedWindow`)**: Proves completed primary-key windows
+ *      have zero ordinal gaps, zero key-range gaps/overlaps, and intact target page digests.
+ *   3. **Bounded `(B, F]` Right-Overwrite Proof (`auditAll` / `BootstrapStepAudit`)**: Verifies every
+ *      mutation group in `(B, F]` has been durably applied to target `T` (`pekko_sync_cdc_group_ledger`).
+ *   4. **Streaming Retention Continuity**: Confirms `L` still retains the Journal's `deltaAfter` cursor.
  */
-final private[cdc] class BootstrapAuditor(
-    id: String,
-    boundDefinition: String,
-    schemaId: String,
-    logStore: MySQLCaptureStore,
-    log: CapturedLogReader,
-    spool: BootstrapStore,
-    target: BootstrapTarget,
-    limits: BootstrapLimits,
-    retentionConsumer: String,
-    windowContext: String => String,
-    activationFence: (Option[String], CaptureSubscription) => CaptureFence) {
+final private[bootstrap] class BootstrapAuditor(runner: BootstrapRunner) {
+  import runner.{
+    activationFence,
+    boundDefinition,
+    id,
+    limits,
+    log,
+    logStore,
+    retentionConsumer,
+    spool,
+    target,
+    windowContext
+  }
+
+  private def schemaId: String = runner.source.codec.schemaId
 
   private def canonical(v: JsValue): String = MySQLCdcGroup.canonical(v)
 
@@ -158,7 +168,7 @@ final private[cdc] class BootstrapAuditor(
     private var finite                = true
     private var proof: Option[String] = None
 
-    /** One completed window or one group batch; never a table-wide loop in one step. */
+    /** Advances exactly one completed window or one group batch; never blocks on a table-wide loop in one step. */
     def advance(): Option[String] = {
       if (baseline) {
         val rows = spool.completed(ordinal - 1, 1)

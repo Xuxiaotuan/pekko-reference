@@ -25,10 +25,11 @@ import spray.json._
 
 /** Real Runner + real in-memory Actor Journal; JDBC must remain unopened at these gates. */
 class BootstrapStepAdmissionSpec extends AnyWordSpec with Matchers {
-  "the legacy bootstrap constructor" should {
-    "retain the Workflow sink parameter for previously compiled callers" in {
-      classOf[BootstrapRunner].getConstructors.exists(
-        _.getParameterTypes.contains(classOf[CdcReplaySink])) shouldBe true
+  "the BootstrapRunner constructor contract" should {
+    "group cohesive domain records without redundant positional parameter sprawl while retaining CdcReplaySink" in {
+      classOf[BootstrapRunner].getConstructors.forall(_.getParameterCount == 4) shouldBe true
+      classOf[BootstrapRunner.StorageDeps].getConstructors
+        .exists(_.getParameterTypes.contains(classOf[CdcReplaySink])) shouldBe true
     }
   }
   "an activation fence" should {
@@ -90,28 +91,32 @@ pekko.persistence.snapshot-store.local.dir="target/bootstrap-step-snapshots"""")
     val codec = new BootstrapRowCodec("""{"primaryKeyColumnNames":["id"],"columns":[{"name":"id","jdbcType":-5}]}""")
     val admission = new BootstrapAdmission(runners = 2)
     val runner = new BootstrapRunner(
-      "step-unit",
-      "rows",
-      "generation",
-      "definition",
-      capture,
-      store,
-      new BootstrapStore(() => forbidden(), "step-unit", 1048576),
-      new BootstrapTarget(() => forbidden(), "target_rows", codec, "step-unit"),
-      access,
-      new BootstrapSnapshot(() => forbidden(), "rows", codec, 32, 1048576),
-      new cn.xuyinyin.magic.cdc.model.CdcReplaySink {
-        def commitBatch(
-            subscriptionId: String,
-            executionId: String,
-            batch: CdcCapturedBatch,
-            log: String => Unit
-          )(implicit ec: scala.concurrent.ExecutionContext): Future[Unit] =
-          Future.failed(new AssertionError("step gate invoked sink"))
-      },
-      "source",
-      () => forbidden(),
-      admission)
+      spec = BootstrapRunner.SubscriptionSpec(
+        id = "step-unit",
+        generation = "generation",
+        definition = "definition",
+        database = "source"
+      ),
+      deps = BootstrapRunner.StorageDeps(
+        capture = capture,
+        logStore = store,
+        spool = new BootstrapStore(() => forbidden(), "step-unit", 1048576),
+        target = new BootstrapTarget(() => forbidden(), "target_rows", codec, "step-unit"),
+        journal = access,
+        source = new BootstrapSnapshot(() => forbidden(), "rows", codec, 32, 1048576),
+        sink = new cn.xuyinyin.magic.cdc.model.CdcReplaySink {
+          def commitBatch(
+              subscriptionId: String,
+              executionId: String,
+              batch: CdcCapturedBatch,
+              log: String => Unit
+            )(implicit ec: scala.concurrent.ExecutionContext): Future[Unit] =
+            Future.failed(new AssertionError("step gate invoked sink"))
+        },
+        leaseOpen = () => forbidden()
+      ),
+      options = BootstrapRunner.ExecutionOptions(admission = admission)
+    )
     try body(runner, access, admission, opened, readiness)
     finally kit.shutdownTestKit()
   }

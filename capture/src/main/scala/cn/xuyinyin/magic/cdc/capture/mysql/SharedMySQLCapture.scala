@@ -66,13 +66,20 @@ class SharedMySQLCapture(
   // 1. Internal State & Callback Data Structures
   // ===========================================================================
 
-  import SharedCaptureCallbackRouter.{Marker, Pending}
+  import SharedCaptureCallbackRouter.Pending
   import SharedCaptureStartupSupport.releaseUnknown
 
   private val captureOwnerLock      = ownerLockName.getOrElse("pekko_capture_" + store.captureId)
   private val startup               = new CaptureStartupState(UUID.randomUUID().toString)
   private val snapshots             = snapshotMonitor.getOrElse(CaptureSnapshotMonitor.platform(store.captureId))
   private lazy val tableGraphAccess = new CaptureTableGraphAccess(store, source.database)
+  private lazy val callbackRouter = new SharedCaptureCallbackRouter(
+    source = source,
+    store = store,
+    ignoreInternalSchema = ignoreInternalSchema,
+    observe = observe,
+    onGroupsAppended = onGroupsAppended
+  )
 
   private val started                = new AtomicBoolean(false)
   private val stopping               = new AtomicBoolean(false)
@@ -100,11 +107,7 @@ class SharedMySQLCapture(
   private var profileSequence              = 0L
   private var nextCallback                 = 0L
 
-  private val pending            = mutable.Queue.empty[Pending]
-  private val assemblers         = mutable.Map.empty[String, MySQLCdcGroupAssembler]
-  private val markers            = mutable.Map.empty[String, Marker]
-  private val stagedBuffer       = mutable.Map.empty[String, MySQLCdcGroup]
-  private val lastPushedSeqBySub = mutable.Map.empty[String, Long]
+  private val pending = mutable.Queue.empty[Pending]
 
   // ===========================================================================
   // 2. Table Stream & Startup Readiness Facade
@@ -332,34 +335,7 @@ class SharedMySQLCapture(
             "records" -> JsNumber(records.size),
             "offset"  -> callbackEntry.offset.parseJson))
 
-        val stagedGroups = mutable.ArrayBuffer.empty[(MySQLCdcGroup, () => Unit)]
-        val routeCache   = mutable.Map.empty[String, Vector[CaptureSubscription]]
-
-        def flushStagedGroups(): Unit =
-          SharedCaptureCallbackRouter.flushStagedGroups(
-            stagedGroups,
-            store,
-            lastPushedSeqBySub,
-            callbackEntry,
-            onGroupsAppended)
-
-        records.foreach { r =>
-          SharedCaptureCallbackRouter.processCallbackRecord(
-            record = r,
-            callback = callbackEntry,
-            source = source,
-            store = store,
-            assemblers = assemblers,
-            markers = markers,
-            stagedBuffer = stagedBuffer,
-            stagedGroups = stagedGroups,
-            routeCache = routeCache,
-            ignoreInternalSchema = ignoreInternalSchema,
-            observe = observe,
-            flushStaged = () => flushStagedGroups()
-          )
-        }
-        flushStagedGroups()
+        callbackRouter.routeCallbackBatch(records, callbackEntry)
         acknowledgeCoveredCallbacks()
       } catch {
         case e: Throwable =>
@@ -600,10 +576,8 @@ class SharedMySQLCapture(
               Await.ready(completion, Duration(5, "seconds"))
             }
             if (engine != null) engine.closeManaged()
-            assemblers.values.foreach(_.close())
-            assemblers.clear()
+            callbackRouter.closeAndClear()
             pending.clear()
-            markers.clear()
             if (resourceObserver.isEmpty && !sourceReleaseUncertain.get()) closeOwner()
             localCloseFinished.set(true)
           }

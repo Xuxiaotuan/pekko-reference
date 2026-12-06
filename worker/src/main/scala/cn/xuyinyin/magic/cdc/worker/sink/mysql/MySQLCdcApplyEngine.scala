@@ -26,9 +26,23 @@ import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
 import scala.concurrent.{ExecutionContext, Future}
 
 /**
- * Idempotent MySQL CDC target apply engine (the `T` evidence layer in `T / J / D`).
+ * Idempotent, XA-free MySQL CDC target apply engine (the `T` evidence domain in `T < J < L < D`).
  *
- * Delegates specialized responsibilities to cohesive collaborators:
+ * Crash-determinism & concurrency invariants:
+ *   1. **Co-Located Cryptographic Group Ledger (`pekko_sync_cdc_group_ledger`)**:
+ *      Every mutation group's deterministic SHA-256 receipt (`I_g` + canonical `evidence`) is inserted
+ *      inside the SAME local InnoDB ACID transaction as the business-row DML. If a network drop strikes
+ *      during `COMMIT` (`SQLState 08S01` -> `CommitUnknown`), replaying from `J` queries `existing`
+ *      receipts first: already-committed groups short-circuit as `AlreadyCommitted` with zero duplicate
+ *      side effects, while rolled-back groups apply cleanly.
+ *   2. **Disjoint Primary-Key Hash Bucket Parallelism (`applyGroupedBatchAsync`)**:
+ *      When a batch contains multiple single-key groups (`all(|g.members| == 1)`), mutations are
+ *      partitioned across up to 4 concurrent JDBC connections by `hash(primaryKey)`, preserving per-key
+ *      program order ($B_u \cap B_v = \varnothing$). Whenever any cross-key primary-key migration group
+ *      (`pk.d + pk.c`, `|g.members| == 2`) is present, execution falls back to a single serial ACID
+ *      transaction so `DELETE(oldPk)` and `UPSERT(newPk)` remain strictly atomic.
+ *
+ * Collaborators:
  *   - [[TargetTableMetadata]] : JDBC metadata caching, `StreamIdentity` parsing, and compatibility rules.
  *   - [[MySQLRowValueBinder]] : Lossless JSON-to-JDBC value decoding and parameter binding.
  *   - [[GroupLedgerStore]]    : Atomic `pekko_sync_cdc_group_ledger` verification, inserts, and window trimming.

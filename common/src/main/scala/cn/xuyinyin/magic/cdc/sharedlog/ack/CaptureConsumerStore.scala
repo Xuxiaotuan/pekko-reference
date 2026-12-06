@@ -1,76 +1,107 @@
 package cn.xuyinyin.magic.cdc.sharedlog.ack
 
+import cn.xuyinyin.magic.cdc.jdbc.FencedJdbc
 import cn.xuyinyin.magic.cdc.journal.{BootstrapJournal, BootstrapJournalProgressVerifier}
 import cn.xuyinyin.magic.cdc.sharedlog.store.CaptureSubscription
 
 import java.sql.Connection
 
 /**
- * Manages capture consumer registration, Journal/Bootstrap retention floor
- * projection, and GC admission pin protection for MySQLCaptureStore.
+ * Per-subscription consumer watermark and garbage-collection safety store for `pekko_capture_log` (`L`).
+ *
+ * Enforces the `J -> L` leg of the XA-free four-domain recovery partial order (`T < J < L < D`):
+ *   - **Pin-before-materialize (`protectGcAdmission`)**: Acquires the `pekko_capture_readers FOR UPDATE`
+ *     head lock, records a consumer pin in `pekko_capture_gc_pins_v1`, and increments `epoch` in
+ *     `pekko_capture_gc_retention_v1` so concurrent `DROP PARTITION` plans abort rather than race a
+ *     newly admitted stream.
+ *   - **Observation vs. Verified Retention (`projectConsumerJournal` vs. `projectBootstrapVerified`)**:
+ *     Ordinary streaming ACK callbacks advance `observed_floor`, whereas physical partition reclamation
+ *     relies on `journal_floor`, which is advanced ONLY inside a `REPEATABLE READ` transaction after
+ *     [[BootstrapJournalProgressVerifier]] range-locks `event_journal` (`LIMIT 2 FOR SHARE` Zombie-Worker Fence)
+ *     to prove no newer shard incarnation has superseded this worker.
  */
 final private[cdc] class CaptureConsumerStore(
     captureId: String,
     lineage: String,
-    connection: (Connection => Any) => Any,
-    tx: (Connection => Any) => Any,
-    rows: (Connection, String, Seq[Any]) => Vector[Map[String, String]],
-    update: (Connection, String, Seq[Any]) => Int,
+    jdbc: FencedJdbc,
+    lockReaderLineage: Connection => Unit,
     findSubscription: (Connection, String) => Option[CaptureSubscription],
     frame: (Connection, Long) => Map[String, String]) {
 
-  /** Same head lock as append/admission/GC: newly admitted work cannot race a deletion plan. */
+  private def tx[A](f: Connection => A): A = jdbc.transactionWithGuard(lockReaderLineage)(f)
+
+  /**
+   * Acquires a GC admission pin under the same reader head lock used by log appends and GC planning
+   * so newly admitted consumers or subscriptions can never have their starting log frames reclaimed.
+   */
   def protectGcAdmission(c: Connection, id: String, kind: String): Unit = {
-    if (rows(
-        c,
-        "SELECT 1 AS n FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name='pekko_capture_gc_pins_v1'",
-        Nil).nonEmpty) {
-      val head =
-        rows(c, "SELECT next_seq FROM pekko_capture_readers WHERE capture_id=?", Seq(captureId)).head("next_seq").toLong
-      if (update(
+    if (jdbc
+        .query(c, "SELECT 1 AS n FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name='pekko_capture_gc_pins_v1'")
+        .nonEmpty) {
+      val head = jdbc
+        .query(c, "SELECT next_seq FROM pekko_capture_readers WHERE capture_id=?", captureId)
+        .head("next_seq")
+        .toLong
+      if (jdbc.update(
           c,
           "INSERT IGNORE INTO pekko_capture_gc_pins_v1 VALUES(?,?,?,?,0)",
-          Seq(captureId, id, kind, head)) == 1)
-        update(c, "UPDATE pekko_capture_gc_retention_v1 SET epoch=epoch+1 WHERE capture_id=?", Seq(captureId))
+          captureId,
+          id,
+          kind,
+          head) == 1) {
+        jdbc.update(c, "UPDATE pekko_capture_gc_retention_v1 SET epoch=epoch+1 WHERE capture_id=?", captureId)
+        ()
+      }
     }
   }
 
-  /** Registration is durable before materialization. UNKNOWN history never enables GC. */
-  def registerConsumer(consumer: String, kind: String, subscription: String, node: String, resume: Long): Unit = {
+  /**
+   * Durably registers a consumer (`WORKFLOW` or `BOOTSTRAP`) before stream materialization, verifying
+   * that its requested `resume` cursor has not already fallen behind `reclaimed_before`.
+   */
+  def registerConsumer(consumer: String, kind: String, subscription: String, node: String, resume: Long): Unit =
     tx { c =>
       require(
         consumer.matches("[a-f0-9]{64}") && Set("WORKFLOW", "BOOTSTRAP")(kind) && subscription.nonEmpty &&
           subscription.length <= 128 && node.nonEmpty && node.length <= 128 && resume >= 0,
         "invalid capture consumer")
-      val barrier = rows(
-        c,
-        "SELECT discovery_status,barrier_status FROM pekko_capture_gc_state_v1 WHERE capture_id=? FOR UPDATE",
-        Seq(captureId)).head
+      val barrier = jdbc
+        .query(
+          c,
+          "SELECT discovery_status,barrier_status FROM pekko_capture_gc_state_v1 WHERE capture_id=? FOR UPDATE",
+          captureId)
+        .head
       require(
         Set("UNKNOWN", "COMPLETE")(barrier("discovery_status")) && barrier("barrier_status") == "OPEN",
         "capture consumer admission fenced")
-      val existing = rows(
-        c,
-        "SELECT * FROM pekko_capture_consumers_v1 WHERE capture_id=? AND consumer_id=? FOR UPDATE",
-        Seq(captureId, consumer)).headOption
+      val existing = jdbc
+        .query(
+          c,
+          "SELECT * FROM pekko_capture_consumers_v1 WHERE capture_id=? AND consumer_id=? FOR UPDATE",
+          captureId,
+          consumer)
+        .headOption
       existing match {
         case None =>
-          if (rows(
-              c,
-              "SELECT 1 AS n FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name='pekko_capture_gc_retention_v1'",
-              Nil).nonEmpty) {
-            val reclaimed =
-              rows(c, "SELECT reclaimed_before FROM pekko_capture_gc_retention_v1 WHERE capture_id=?", Seq(captureId))
-                .head("reclaimed_before")
-                .toLong
+          if (jdbc
+              .query(c, "SELECT 1 AS n FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name='pekko_capture_gc_retention_v1'")
+              .nonEmpty) {
+            val reclaimed = jdbc
+              .query(c, "SELECT reclaimed_before FROM pekko_capture_gc_retention_v1 WHERE capture_id=?", captureId)
+              .head("reclaimed_before")
+              .toLong
             require(
               findSubscription(c, subscription).flatMap(_.bSequence).forall(_ >= reclaimed) || resume >= reclaimed,
               "new consumer precedes protected recovery floor")
           }
-          update(
+          jdbc.update(
             c,
             "INSERT INTO pekko_capture_consumers_v1 VALUES(?,?,?,?,?,0,0,0,0,'')",
-            Seq(captureId, consumer, kind, subscription, node))
+            captureId,
+            consumer,
+            kind,
+            subscription,
+            node)
           protectGcAdmission(c, "consumer:" + consumer, "CONSUMER")
         case Some(r) =>
           require(
@@ -79,10 +110,11 @@ final private[cdc] class CaptureConsumerStore(
             "consumer identity or persisted Journal cursor changed")
       }
     }
-    ()
-  }
 
-  /** Invoke only after the corresponding Actor Journal write has acknowledged persistence. */
+  /**
+   * Projects monotonic `observed_floor` and `journal_revision` after an Actor `EventSourcedBehavior`
+   * checkpoint has persisted. Rejects any regressed sequence or conflicting revision/checkpointId.
+   */
   def projectConsumerJournal(
       consumer: String,
       kind: String,
@@ -90,20 +122,22 @@ final private[cdc] class CaptureConsumerStore(
       node: String,
       floor: Long,
       revision: Long,
-      checkpointId: String): Unit = {
+      checkpointId: String): Unit =
     tx { c =>
       require(
         floor >= 0 && revision >= 0 && checkpointId != null && checkpointId.length <= 128,
         "invalid consumer Journal projection")
-      val barrier = rows(
-        c,
-        "SELECT barrier_status FROM pekko_capture_gc_state_v1 WHERE capture_id=? FOR UPDATE",
-        Seq(captureId)).head
+      val barrier = jdbc
+        .query(c, "SELECT barrier_status FROM pekko_capture_gc_state_v1 WHERE capture_id=? FOR UPDATE", captureId)
+        .head
       require(barrier("barrier_status") == "OPEN", "capture consumer projection fenced")
-      val r = rows(
-        c,
-        "SELECT * FROM pekko_capture_consumers_v1 WHERE capture_id=? AND consumer_id=? FOR UPDATE",
-        Seq(captureId, consumer)).headOption
+      val r = jdbc
+        .query(
+          c,
+          "SELECT * FROM pekko_capture_consumers_v1 WHERE capture_id=? AND consumer_id=? FOR UPDATE",
+          captureId,
+          consumer)
+        .headOption
         .getOrElse(throw new IllegalArgumentException("capture consumer not registered"))
       require(
         r("consumer_kind") == kind && r("subscription_id") == subscription && r("source_node") == node &&
@@ -118,57 +152,70 @@ final private[cdc] class CaptureConsumerStore(
         require(f("kind") == "GROUP" && f("subscription_id") == subscription, "consumer checkpoint frame conflict")
       }
       require(
-        floor < rows(c, "SELECT next_seq FROM pekko_capture_readers WHERE capture_id=?", Seq(captureId))
+        floor < jdbc
+          .query(c, "SELECT next_seq FROM pekko_capture_readers WHERE capture_id=?", captureId)
           .head("next_seq")
           .toLong || floor == 0,
         "consumer checkpoint beyond L")
-      update(
+      jdbc.update(
         c,
         "UPDATE pekko_capture_consumers_v1 SET observed_floor=?,journal_revision=?,checkpoint_id=? WHERE capture_id=? AND consumer_id=?",
-        Seq(floor, revision, checkpointId, captureId, consumer))
-    // Observation is not a Journal proof: retention floors remain zero until verified from persisted events.
+        floor,
+        revision,
+        checkpointId,
+        captureId,
+        consumer)
+      ()
     }
-    ()
+
+  def discoveryComplete: Boolean = jdbc.connection { c =>
+    jdbc
+      .query(c, "SELECT discovery_status FROM pekko_capture_gc_state_v1 WHERE capture_id=?", captureId)
+      .headOption
+      .exists(_("discovery_status") == "COMPLETE")
   }
 
-  def discoveryComplete: Boolean = connection { c =>
-    rows(c, "SELECT discovery_status FROM pekko_capture_gc_state_v1 WHERE capture_id=?", Seq(captureId)).headOption
-      .exists(_("discovery_status") == "COMPLETE")
-  }.asInstanceOf[Boolean]
-
-  /** The event is read and range-locked in this same transaction before moving a retention floor. */
+  /**
+   * Advances `journal_floor` for physical log GC only after verifying the persisted `EventSourcedBehavior`
+   * receipt inside the SAME `REPEATABLE READ` transaction (`LIMIT 2 FOR SHARE` Zombie-Worker Fence),
+   * guaranteeing a stale/rebalanced worker can never advance GC past an active shard incarnation's cursor.
+   */
   def projectBootstrapVerified(
       consumer: String,
       subscription: String,
       generation: String,
       definition: String,
       receipt: BootstrapJournal.PersistedProgress,
-      verifier: BootstrapJournalProgressVerifier): Unit = {
-    connection { c =>
+      verifier: BootstrapJournalProgressVerifier): Unit =
+    jdbc.connection { c =>
       c.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ)
       c.setAutoCommit(false)
       try {
-        val head = rows(
-          c,
-          "SELECT lineage,next_seq FROM pekko_capture_readers WHERE capture_id=? FOR UPDATE",
-          Seq(captureId)).head
+        val head = jdbc
+          .query(c, "SELECT lineage,next_seq FROM pekko_capture_readers WHERE capture_id=? FOR UPDATE", captureId)
+          .head
         require(
           head("lineage") == lineage && consumer == CaptureConsumerIdentity.bootstrap(
             captureId,
             subscription,
             generation),
           "bootstrap consumer identity conflict")
-        val state = rows(
-          c,
-          "SELECT discovery_status,barrier_status FROM pekko_capture_gc_state_v1 WHERE capture_id=? FOR UPDATE",
-          Seq(captureId)).head
+        val state = jdbc
+          .query(
+            c,
+            "SELECT discovery_status,barrier_status FROM pekko_capture_gc_state_v1 WHERE capture_id=? FOR UPDATE",
+            captureId)
+          .head
         require(
           state("discovery_status") == "COMPLETE" && state("barrier_status") == "OPEN",
           "verified bootstrap projection is not admitted")
-        val r = rows(
-          c,
-          "SELECT * FROM pekko_capture_consumers_v1 WHERE capture_id=? AND consumer_id=? FOR UPDATE",
-          Seq(captureId, consumer)).headOption
+        val r = jdbc
+          .query(
+            c,
+            "SELECT * FROM pekko_capture_consumers_v1 WHERE capture_id=? AND consumer_id=? FOR UPDATE",
+            captureId,
+            consumer)
+          .headOption
           .getOrElse(throw new IllegalArgumentException("bootstrap consumer missing"))
         require(
           r("consumer_kind") == "BOOTSTRAP" && r("subscription_id") == subscription && r("source_node") == "bootstrap",
@@ -178,10 +225,12 @@ final private[cdc] class CaptureConsumerStore(
         require(
           floor >= r("journal_floor").toLong && floor <= r("observed_floor").toLong && floor < head("next_seq").toLong,
           "verified bootstrap Journal floor conflict")
-        update(
+        jdbc.update(
           c,
           "UPDATE pekko_capture_consumers_v1 SET journal_floor=? WHERE capture_id=? AND consumer_id=?",
-          Seq(floor, captureId, consumer))
+          floor,
+          captureId,
+          consumer)
         c.commit()
       } catch {
         case e: Throwable =>
@@ -190,6 +239,4 @@ final private[cdc] class CaptureConsumerStore(
           throw e
       }
     }
-    ()
-  }
 }

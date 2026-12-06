@@ -14,14 +14,29 @@ import scala.util.control.NonFatal
 import scala.util.{Failure, Success}
 
 /**
- * Pure functional, exhaustively `sealed` Pekko Typed Actor owning one table's lifecycle:
- *   - **Zero blocking IO / zero `var`**: async transitions via `pipeToSelf` and immutable [[TableActorSupport.ActorTelemetry]].
- *   - **100% `sealed` exhaustivity**: wire messages bridged via zero-overhead `BehaviorInterceptor` with `StashBuffer(256)`.
- *   - **Cold-table elasticity**: auto-recovers on Artery push arrival and passivates cleanly without waking on status probes.
+ * Sharded Virtual-Actor state machine (`TableActor`) owning one subscribed table's execution lifecycle.
+ *
+ * Core architectural invariants:
+ *   1. **Pure Functional FSM (`0 var`, `0 Await.result`, `0 Thread.sleep`)**:
+ *      All asynchronous side effects (`runSnapshot`, `runCatchUp`, `materializeRecovered`, `stop`,
+ *      `autoRecoverOnPush`) bridge back onto the actor mailbox via `context.pipeToSelf`, threading
+ *      immutable [[TableActorSupport.ActorTelemetry]] across 9 explicit behavior states:
+ *      `idle` -> `awaitingPushAutoRecover` / `initializing` -> `catchingUp` -> `recovering` ->
+ *      `streaming` -> `stoppingToPaused` / `suspended` -> `stopping`.
+ *   2. **Zero-Overhead Cold-Table Elasticity ($O(|A(t)|)$ Heap)**:
+ *      `IdleTimerKey` is armed on `enterIdle` and reset ONLY by actual data arrivals (`PushCapturedGroups` /
+ *      `PushCompressedBatch`), NEVER by read-only `Status`, `GetPhase`, or `InspectActor` UI probes.
+ *      When `IdleTimeout` fires, `ClusterSharding.Passivate` drains the stream and reclaims 100% of
+ *      per-table JVM heap (`0 B` residency); subsequent Artery pushes automatically re-materialize
+ *      streaming tables via `autoRecoverOnPush` + `StashBuffer(256)`.
+ *   3. **Per-Table Blast-Radius Isolation**:
+ *      Transient target errors (`08S01` `CommitUnknown`, deadlocks) schedule bounded exponential backoff
+ *      via `AutoRetryTimerKey` while preserving `wasStreaming`, whereas non-recoverable schema/constraint
+ *      rejections enter fail-closed `Paused` without affecting any sibling `TableActor` shard entity.
  */
 object TableActor extends TableActorProtocolAliases {
 
-  import TableActorSupport.ActorTelemetry
+  import TableActorSupport.{ActorTelemetry, TableActorPolicy}
 
   /** Exhaustively sealed private message algebra combining external wire commands and async completions. */
   sealed private trait InternalMsg
@@ -46,7 +61,17 @@ object TableActor extends TableActorProtocolAliases {
 
   def apply(graph: () => TableCdcGraph): Behavior[Command] =
     spawnKernel { (outerSelf, context, timers, stash) =>
-      new Kernel(outerSelf, context, timers, stash, graph, None, None, None, None)
+      new Kernel(outerSelf, context, timers, stash, graph, None, TableActorPolicy(maxTransientRetries = 0))
+    }
+
+  def shardedWithPolicy(
+      tableId: String,
+      shard: ActorRef[ClusterSharding.ShardCommand],
+      graph: () => TableCdcGraph,
+      policy: Policy): Behavior[Command] =
+    spawnKernel { (outerSelf, context, timers, stash) =>
+      context.log.debug("Starting sharded TableActor entity tableId={}", tableId)
+      new Kernel(outerSelf, context, timers, stash, graph, Some(shard), policy)
     }
 
   def sharded(
@@ -60,23 +85,18 @@ object TableActor extends TableActorProtocolAliases {
       maxTransientRetries: Int = 8,
       onTransientRetry: (Int, String, String) => Unit = (_, _, _) => (),
       onPermanentPause: (String, String) => Unit = (_, _) => ()): Behavior[Command] =
-    spawnKernel { (outerSelf, context, timers, stash) =>
-      context.log.debug("Starting sharded TableActor entity tableId={}", tableId)
-      new Kernel(
-        outerSelf,
-        context,
-        timers,
-        stash,
-        graph,
-        runSnapshot,
-        runCatchUp,
-        Some(shard),
-        idlePassivateAfter,
-        autoRecoverOnPush,
-        maxTransientRetries,
-        onTransientRetry,
-        onPermanentPause)
-    }
+    shardedWithPolicy(
+      tableId,
+      shard,
+      graph,
+      Policy(
+        idlePassivateAfter = idlePassivateAfter,
+        runSnapshot = runSnapshot,
+        runCatchUp = runCatchUp,
+        autoRecoverOnPush = autoRecoverOnPush,
+        maxTransientRetries = maxTransientRetries,
+        onTransientRetry = onTransientRetry,
+        onPermanentPause = onPermanentPause))
 
   private def spawnKernel(
       build: (
@@ -98,21 +118,17 @@ object TableActor extends TableActorProtocolAliases {
       )
     }
 
-  /** Stateless transition kernel capturing immutable configuration dependencies only (zero `var` fields). */
+  /** Stateless transition kernel capturing immutable actor references, graph factory, and [[TableActorPolicy]]. */
   final private class Kernel(
       entitySelf: ActorRef[Command],
       context: ActorContext[InternalMsg],
       timers: TimerScheduler[InternalMsg],
       stash: StashBuffer[InternalMsg],
       graph: () => TableCdcGraph,
-      runSnapshot: Option[() => Future[Done]],
-      runCatchUp: Option[() => Future[Done]],
       shard: Option[ActorRef[ClusterSharding.ShardCommand]],
-      idlePassivateAfter: Option[FiniteDuration],
-      autoRecoverOnPush: Option[() => Future[Boolean]] = None,
-      maxTransientRetries: Int = 0,
-      onTransientRetry: (Int, String, String) => Unit = (_, _, _) => (),
-      onPermanentPause: (String, String) => Unit = (_, _) => ()) {
+      policy: TableActorPolicy) {
+
+    import policy.{autoRecoverOnPush, idlePassivateAfter, maxTransientRetries, runCatchUp, runSnapshot}
 
     private val ignoreReply: ActorRef[Reply] = context.system.ignoreRef[Reply]
 
@@ -135,15 +151,7 @@ object TableActor extends TableActorProtocolAliases {
         tel: ActorTelemetry,
         materializedOpt: Option[TableGraphMaterialized],
         diagOverride: Option[String] = None): ActorInspectionReply =
-      TableActorSupport.buildInspection(
-        entitySelf,
-        context,
-        behaviorState,
-        tel,
-        idlePassivateAfter,
-        maxTransientRetries,
-        materializedOpt,
-        diagOverride)
+      TableActorSupport.buildInspection(entitySelf, context, behaviorState, tel, policy, materializedOpt, diagOverride)
 
     private def handleFailureOrRetry(
         error: Throwable,
@@ -151,14 +159,7 @@ object TableActor extends TableActorProtocolAliases {
         wasStreaming: Boolean,
         replyTo: Option[ActorRef[Reply]],
         tel: ActorTelemetry): Behavior[InternalMsg] =
-      TableActorSupport.classifyFailure(
-        error,
-        stage,
-        tel.retryAttempt,
-        maxTransientRetries,
-        context,
-        onTransientRetry,
-        onPermanentPause) match {
+      TableActorSupport.classifyFailure(error, stage, tel.retryAttempt, context, policy) match {
         case TableActorSupport.ScheduleRetry(nextAttempt, backoffSec, _, reason) =>
           replyTo.foreach(_ ! Failed(reason))
           timers.startSingleTimer(AutoRetryTimerKey, AutoRetryTick(wasStreaming), backoffSec.seconds)
@@ -176,16 +177,8 @@ object TableActor extends TableActorProtocolAliases {
         busyLabel: String,
         tel: ActorTelemetry,
         allowPassivateStop: Boolean = true): Behavior[InternalMsg] = {
-      val passivateRequested = TableActorSupport.replyTransitionalCommand(
-        cmd,
-        entitySelf,
-        context,
-        phase,
-        reason,
-        busyLabel,
-        tel,
-        idlePassivateAfter,
-        maxTransientRetries)
+      val passivateRequested =
+        TableActorSupport.replyTransitionalCommand(cmd, entitySelf, context, phase, reason, busyLabel, tel, policy)
       if (passivateRequested && allowPassivateStop) Behaviors.stopped else Behaviors.same
     }
 

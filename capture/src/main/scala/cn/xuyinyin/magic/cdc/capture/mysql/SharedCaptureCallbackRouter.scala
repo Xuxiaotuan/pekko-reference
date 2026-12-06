@@ -11,36 +11,62 @@ import spray.json._
 
 import scala.collection.mutable
 import scala.jdk.CollectionConverters._
+import scala.util.control.NonFatal
 
 /**
- * Ordered Debezium `SourceRecord` callback router, cross-callback primary-key update assembler
- * wiring, DDL schema history recorder, and control-marker (`SUBSCRIBE / STOP / LOW / HIGH / F / WAKE`)
- * binder extracted from [[SharedMySQLCapture]].
+ * Stateful, session-scoped Debezium `SourceRecord` callback router owned by [[SharedMySQLCapture]].
+ *
+ * Encapsulates per-table cross-callback primary-key update assemblers (`assemblers`), in-flight
+ * control-marker transactions (`markers`), staged group buffers (`stagedBuffer`), and per-subscription
+ * causal sequence pointers (`lastPushedSeqBySub`) so callback routing requires only `(records, callback)`
+ * rather than threading 12 mutable parameters per record.
+ *
+ * Protocol invariants:
+ *   - **DDL & Control Flush**: Any `SchemaChangeValue`, `TransactionMetadataValue`, `pekko_capture_control`
+ *     row, or `TRUNCATE` immediately flushes staged row groups into `L` and invalidates `routeCache`
+ *     so schema versions and `[B, K)` / `LOW / HIGH / F` fences bind at exact binlog boundaries.
+ *   - **Cross-Callback PK Update Pairing**: `MySQLCdcGroupAssembler` pairs split `DELETE(oldPk) + CREATE(newPk)`
+ *     events into an atomic `pk.d + pk.c` group even when Debezium splits them across adjacent callbacks;
+ *     `callback.remaining` is decremented only when the completed group is durably appended to `L`.
+ *   - **Dedicated Control Transactions**: Control markers (`SUBSCRIBE / STOP / LOW / HIGH / F`) require
+ *     `event_count == 1` on transaction `END`, preventing user DML from mixing with fence boundaries.
  */
-private[mysql] object SharedCaptureCallbackRouter {
+final private[mysql] class SharedCaptureCallbackRouter(
+    source: MySQLCdcSourceConfig,
+    store: MySQLCaptureStore,
+    ignoreInternalSchema: String => Boolean,
+    observe: (String, JsObject) => Unit,
+    onGroupsAppended: Vector[PushedCaptureGroup] => Unit) {
 
-  final case class Pending(
-      id: Long,
-      offset: String,
-      handle: CdcBatchCommitHandle,
-      var remaining: Int,
-      bytes: Long,
-      references: mutable.Set[Long])
+  import SharedCaptureCallbackRouter.{Marker, Pending}
 
-  final case class Marker(
-      id: String,
-      table: String,
-      generation: String,
-      action: String,
-      point: CapturePoint,
-      done: Long => Unit)
+  private val assemblers         = mutable.Map.empty[String, MySQLCdcGroupAssembler]
+  private val markers            = mutable.Map.empty[String, Marker]
+  private val stagedBuffer       = mutable.Map.empty[String, MySQLCdcGroup]
+  private val lastPushedSeqBySub = mutable.Map.empty[String, Long]
 
-  def flushStagedGroups(
+  /** Routes an ordered Debezium callback batch into `L` and emits Artery fast-path push hints. */
+  def routeCallbackBatch(records: Vector[SourceRecord], callback: Pending): Unit = {
+    val stagedGroups = mutable.ArrayBuffer.empty[(MySQLCdcGroup, () => Unit)]
+    val routeCache   = mutable.Map.empty[String, Vector[CaptureSubscription]]
+
+    records.foreach { record =>
+      processRecord(record, callback, stagedGroups, routeCache)
+    }
+    flushStagedGroups(stagedGroups, callback)
+  }
+
+  /** Closes all per-table PK assemblers and clears transient callback state during engine shutdown. */
+  def closeAndClear(): Unit = {
+    assemblers.values.foreach(_.close())
+    assemblers.clear()
+    markers.clear()
+    stagedBuffer.clear()
+  }
+
+  private def flushStagedGroups(
       stagedGroups: mutable.ArrayBuffer[(MySQLCdcGroup, () => Unit)],
-      store: MySQLCaptureStore,
-      lastPushedSeqBySub: mutable.Map[String, Long],
-      callback: Pending,
-      onGroupsAppended: Vector[PushedCaptureGroup] => Unit): Unit =
+      callback: Pending): Unit =
     if (stagedGroups.nonEmpty) {
       val batch = stagedGroups.toVector
       stagedGroups.clear()
@@ -58,23 +84,15 @@ private[mysql] object SharedCaptureCallbackRouter {
       val toPush = pushed.result()
       if (toPush.nonEmpty) {
         try onGroupsAppended(toPush)
-        catch { case scala.util.control.NonFatal(_) => () }
+        catch { case NonFatal(_) => () }
       }
     }
 
-  def processCallbackRecord(
+  private def processRecord(
       record: SourceRecord,
       callback: Pending,
-      source: MySQLCdcSourceConfig,
-      store: MySQLCaptureStore,
-      assemblers: mutable.Map[String, MySQLCdcGroupAssembler],
-      markers: mutable.Map[String, Marker],
-      stagedBuffer: mutable.Map[String, MySQLCdcGroup],
       stagedGroups: mutable.ArrayBuffer[(MySQLCdcGroup, () => Unit)],
-      routeCache: mutable.Map[String, Vector[CaptureSubscription]],
-      ignoreInternalSchema: String => Boolean,
-      observe: (String, JsObject) => Unit,
-      flushStaged: () => Unit): Unit = {
+      routeCache: mutable.Map[String, Vector[CaptureSubscription]]): Unit = {
     require(record.sourcePartition().asScala.toMap == Map("server" -> source.connectorId), "source partition changed")
     val markDone = () => {
       callback.remaining -= 1
@@ -90,39 +108,33 @@ private[mysql] object SharedCaptureCallbackRouter {
     if (structOpt.isEmpty || schemaName == "io.debezium.connector.common.Heartbeat") {
       markDone()
     } else if (schemaName == "io.debezium.connector.mysql.SchemaChangeValue") {
-      flushStaged()
+      flushStagedGroups(stagedGroups, callback)
       routeCache.clear()
-      callback.references ++= rememberSchemas(structOpt.get, source.database, store, ignoreInternalSchema)
+      callback.references ++= SharedCaptureCallbackRouter.rememberSchemas(
+        structOpt.get,
+        source.database,
+        store,
+        ignoreInternalSchema)
       markDone()
     } else if (schemaName == "io.debezium.connector.common.TransactionMetadataValue") {
-      flushStaged()
+      flushStagedGroups(stagedGroups, callback)
       routeCache.clear()
-      processTransactionMetadata(record, callback, structOpt.get, store, assemblers, markers, observe, markDone)
+      processTransactionMetadata(record, callback, structOpt.get, markDone)
     } else {
       val value = structOpt.get
       val src   = value.getStruct("source")
       require(src.getString("db") == source.database, "unexpected captured database")
       val table = src.getString("table")
       if (table == "pekko_capture_control") {
-        flushStaged()
+        flushStagedGroups(stagedGroups, callback)
         routeCache.clear()
-        processControlRecord(record, callback, value, source, store, markers, markDone)
+        processControlRecord(record, callback, value, markDone)
       } else if (value.getString("op") == "t") {
-        flushStaged()
+        flushStagedGroups(stagedGroups, callback)
         require(!store.hasActive(table), "TRUNCATE requires explicit reinitialization; capture paused")
         markDone()
       } else {
-        processDataRecord(
-          record,
-          src,
-          table,
-          source,
-          store,
-          assemblers,
-          stagedBuffer,
-          stagedGroups,
-          routeCache,
-          markDone)
+        processDataRecord(record, src, table, stagedGroups, routeCache, markDone)
       }
     }
   }
@@ -131,10 +143,6 @@ private[mysql] object SharedCaptureCallbackRouter {
       record: SourceRecord,
       src: Struct,
       table: String,
-      source: MySQLCdcSourceConfig,
-      store: MySQLCaptureStore,
-      assemblers: mutable.Map[String, MySQLCdcGroupAssembler],
-      stagedBuffer: mutable.Map[String, MySQLCdcGroup],
       stagedGroups: mutable.ArrayBuffer[(MySQLCdcGroup, () => Unit)],
       routeCache: mutable.Map[String, Vector[CaptureSubscription]],
       markDone: () => Unit): Unit = {
@@ -197,10 +205,6 @@ private[mysql] object SharedCaptureCallbackRouter {
       record: SourceRecord,
       callback: Pending,
       value: Struct,
-      store: MySQLCaptureStore,
-      assemblers: mutable.Map[String, MySQLCdcGroupAssembler],
-      markers: mutable.Map[String, Marker],
-      observe: (String, JsObject) => Unit,
       markDone: () => Unit): Unit = {
     if (value.getString("status") == "END") {
       markers.remove(value.getString("id")).foreach { marker =>
@@ -235,9 +239,6 @@ private[mysql] object SharedCaptureCallbackRouter {
       record: SourceRecord,
       callback: Pending,
       value: Struct,
-      source: MySQLCdcSourceConfig,
-      store: MySQLCaptureStore,
-      markers: mutable.Map[String, Marker],
       markDone: () => Unit): Unit = {
     val envelope = MySQLSourceRecordDecoder
       .decode(record, source.connectorId)
@@ -285,8 +286,27 @@ private[mysql] object SharedCaptureCallbackRouter {
       }
     }
   }
+}
 
-  private def rememberSchemas(
+private[mysql] object SharedCaptureCallbackRouter {
+
+  final case class Pending(
+      id: Long,
+      offset: String,
+      handle: CdcBatchCommitHandle,
+      var remaining: Int,
+      bytes: Long,
+      references: mutable.Set[Long])
+
+  final case class Marker(
+      id: String,
+      table: String,
+      generation: String,
+      action: String,
+      point: CapturePoint,
+      done: Long => Unit)
+
+  def rememberSchemas(
       ddlStruct: Struct,
       database: String,
       store: MySQLCaptureStore,

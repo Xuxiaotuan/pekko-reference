@@ -37,16 +37,18 @@ object TableCdcSharding {
     val sharding = ClusterSharding(system)
     val baseEntity = Entity(TypeKey) { entityContext =>
       val tableId = entityContext.entityId
-      TableActor.sharded(
+      TableActor.shardedWithPolicy(
         tableId = tableId,
         shard = entityContext.shard,
         graph = () => graphForTable(tableId),
-        idlePassivateAfter = idlePassivateAfter,
-        runSnapshot = snapshotForTable(tableId),
-        runCatchUp = catchUpForTable(tableId),
-        autoRecoverOnPush = autoRecoverOnPush(tableId),
-        onTransientRetry = (attempt, code, detail) => onTransientRetry(tableId, attempt, code, detail),
-        onPermanentPause = (code, detail) => onPermanentPause(tableId, code, detail))
+        policy = TableActor.Policy(
+          idlePassivateAfter = idlePassivateAfter,
+          runSnapshot = snapshotForTable(tableId),
+          runCatchUp = catchUpForTable(tableId),
+          autoRecoverOnPush = autoRecoverOnPush(tableId),
+          onTransientRetry = (attempt, code, detail) => onTransientRetry(tableId, attempt, code, detail),
+          onPermanentPause = (code, detail) => onPermanentPause(tableId, code, detail)
+        ))
     }.withStopMessage(TableActor.Passivate)
 
     val configured = role.fold(baseEntity)(baseEntity.withRole)
