@@ -63,6 +63,22 @@ final private class TableGraphController(mode: TableGraphMode) {
     }
   }
 
+  def stepAsync(
+      stop: () => Boolean,
+      continuation: Option[BootstrapProgress]
+    )(implicit ec: ExecutionContext): Future[BootstrapStepResult] = mode match {
+    case TableGraphMode.SnapshotWithTail(lifecycle, graph) if lifecycle.state.phase == "STREAMING" =>
+      Future(scala.concurrent.blocking(runStreamingStep(lifecycle, graph, stop)(ExecutionContext.parasitic)))(ec)
+    case TableGraphMode.SnapshotWithTail(lifecycle, _) =>
+      if (stop()) stopMaterialized()
+      lifecycle.stepAsync(stop, continuation)(ec)
+    case TableGraphMode.SnapshotOnly(lifecycle) =>
+      if (stop()) stopMaterialized()
+      lifecycle.stepAsync(stop, continuation)(ec)
+    case TableGraphMode.GraphOnly(_) =>
+      Future.failed(new IllegalStateException("table graph lifecycle is unavailable"))
+  }
+
   def run(stop: () => Boolean): Unit = requireLifecycle.run(stop)
 
   def materializedActive: Boolean = materialized.get().nonEmpty
@@ -101,6 +117,12 @@ final class TableCdcGraphRuntime private (controller: TableGraphController) {
 
   def step(stop: () => Boolean = () => false, continuation: Option[BootstrapProgress] = None): BootstrapStepResult =
     controller.step(stop, continuation)
+
+  def stepAsync(
+      stop: () => Boolean = () => false,
+      continuation: Option[BootstrapProgress] = None
+    )(implicit ec: ExecutionContext): Future[BootstrapStepResult] =
+    controller.stepAsync(stop, continuation)
 
   def run(stop: () => Boolean = () => false): Unit = controller.run(stop)
 

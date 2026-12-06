@@ -52,6 +52,12 @@ trait TableGraphLifecycle {
 
   def step(stop: () => Boolean, continuation: Option[BootstrapProgress]): BootstrapStepResult
 
+  def stepAsync(
+      stop: () => Boolean,
+      continuation: Option[BootstrapProgress]
+    )(implicit ec: scala.concurrent.ExecutionContext): scala.concurrent.Future[BootstrapStepResult] =
+    scala.concurrent.Future(scala.concurrent.blocking(step(stop, continuation)))(ec)
+
   def run(stop: () => Boolean): Unit
 }
 

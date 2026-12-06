@@ -1,6 +1,5 @@
 package cn.xuyinyin.magic.cdc.worker.stream
 
-import cn.xuyinyin.magic.cdc.cluster.TablePushProtocol
 import cn.xuyinyin.magic.cdc.model.{ExecutionFailure, TablePhase}
 import cn.xuyinyin.magic.cdc.sharedlog.codec.CapturePayloadCodec
 
@@ -8,12 +7,11 @@ import org.apache.pekko.Done
 import org.apache.pekko.actor.typed._
 import org.apache.pekko.actor.typed.scaladsl.{ActorContext, Behaviors, StashBuffer, TimerScheduler}
 import org.apache.pekko.cluster.sharding.typed.scaladsl.ClusterSharding
-import org.apache.pekko.cluster.typed.Cluster
 
 import scala.concurrent.Future
 import scala.concurrent.duration._
 import scala.util.control.NonFatal
-import scala.util.{Failure, Success, Try}
+import scala.util.{Failure, Success}
 
 /**
  * Pure functional, exhaustively `sealed` Pekko Typed Actor owning one table's lifecycle.
@@ -29,88 +27,9 @@ import scala.util.{Failure, Success, Try}
  *   - **Typed failure preservation**: `Throwable` causes (including `CdcExecutionException(failure)`) flow
  *     directly into `ExecutionFailure.from(error, stage)` without premature flattening to `String`.
  */
-object TableActor {
+object TableActor extends TableActorProtocolAliases {
 
-  // Re-export wire protocol types & constructors for ergonomic callers within `worker`
-  type Command              = TablePushProtocol.Command
-  type Start                = TablePushProtocol.Start
-  type StartRecovered       = TablePushProtocol.StartRecovered
-  type Stop                 = TablePushProtocol.Stop
-  type Status               = TablePushProtocol.Status
-  type GetPhase             = TablePushProtocol.GetPhase
-  type Pause                = TablePushProtocol.Pause
-  type Resume               = TablePushProtocol.Resume
-  type PushCapturedGroups   = TablePushProtocol.PushCapturedGroups
-  type PushCompressedBatch  = TablePushProtocol.PushCompressedBatch
-  type WakeStart            = TablePushProtocol.WakeStart
-  type RemotePause          = TablePushProtocol.RemotePause
-  type RemoteResume         = TablePushProtocol.RemoteResume
-  type RemoteStop           = TablePushProtocol.RemoteStop
-  type InspectActor         = TablePushProtocol.InspectActor
-  type Reply                = TablePushProtocol.Reply
-  type Running              = TablePushProtocol.Running
-  type PausedReply          = TablePushProtocol.PausedReply
-  type Failed               = TablePushProtocol.Failed
-  type PhaseReply           = TablePushProtocol.PhaseReply
-  type ActorInspectionReply = TablePushProtocol.ActorInspectionReply
-
-  val Start                = TablePushProtocol.Start
-  val StartRecovered       = TablePushProtocol.StartRecovered
-  val Stop                 = TablePushProtocol.Stop
-  val Status               = TablePushProtocol.Status
-  val GetPhase             = TablePushProtocol.GetPhase
-  val Pause                = TablePushProtocol.Pause
-  val Resume               = TablePushProtocol.Resume
-  val PushCapturedGroups   = TablePushProtocol.PushCapturedGroups
-  val Passivate            = TablePushProtocol.Passivate
-  val PushCompressedBatch  = TablePushProtocol.PushCompressedBatch
-  val WakeStart            = TablePushProtocol.WakeStart
-  val RemotePause          = TablePushProtocol.RemotePause
-  val RemoteResume         = TablePushProtocol.RemoteResume
-  val RemoteStop           = TablePushProtocol.RemoteStop
-  val InspectActor         = TablePushProtocol.InspectActor
-  val Started              = TablePushProtocol.Started
-  val Stopped              = TablePushProtocol.Stopped
-  val Running              = TablePushProtocol.Running
-  val PausedReply          = TablePushProtocol.PausedReply
-  val Failed               = TablePushProtocol.Failed
-  val PhaseReply           = TablePushProtocol.PhaseReply
-  val ActorInspectionReply = TablePushProtocol.ActorInspectionReply
-
-  /** Immutable per-incarnation telemetry & retry state threaded across pure Behavior transitions. */
-  final private case class ActorTelemetry(
-      createdAtMs: Long,
-      lastActivityAtMs: Long,
-      retryAttempt: Int = 0,
-      messagesProcessed: Long = 0L,
-      arteryPushBatches: Long = 0L,
-      arteryCompressedBytes: Long = 0L,
-      pushedGroupsOffered: Long = 0L,
-      lastDiagnostic: Option[String] = None) {
-
-    def onMessage(nowMs: Long = System.currentTimeMillis()): ActorTelemetry =
-      copy(messagesProcessed = messagesProcessed + 1L, lastActivityAtMs = nowMs)
-
-    def onGroupsPushed(groupCount: Int, compressedBytes: Long = 0L, isArteryBatch: Boolean = false): ActorTelemetry = {
-      val now = System.currentTimeMillis()
-      copy(
-        messagesProcessed = messagesProcessed + 1L,
-        lastActivityAtMs = now,
-        arteryPushBatches = arteryPushBatches + (if (isArteryBatch) 1L else 0L),
-        arteryCompressedBytes = arteryCompressedBytes + compressedBytes,
-        pushedGroupsOffered = pushedGroupsOffered + groupCount.toLong
-      )
-    }
-
-    def clearFailure: ActorTelemetry =
-      copy(retryAttempt = 0, lastDiagnostic = None, lastActivityAtMs = System.currentTimeMillis())
-
-    def withRetry(nextAttempt: Int, diag: String): ActorTelemetry =
-      copy(retryAttempt = nextAttempt, lastDiagnostic = Some(diag.take(512)))
-
-    def withDiagnostic(diag: String): ActorTelemetry =
-      copy(lastDiagnostic = Some(diag.take(512)))
-  }
+  import TableActorSupport.ActorTelemetry
 
   /** Exhaustively sealed private message algebra combining external wire commands and async completions. */
   sealed private trait InternalMsg
@@ -140,27 +59,8 @@ object TableActor {
     }
 
   def apply(graph: () => TableCdcGraph): Behavior[Command] =
-    Behaviors.setup[Command] { outerCtx =>
-      Behaviors.intercept(() => wireInterceptor)(
-        Behaviors.withStash[InternalMsg](256) { stash =>
-          Behaviors.setup[InternalMsg] { context =>
-            Behaviors.withTimers { timers =>
-              val now = System.currentTimeMillis()
-              new Kernel(
-                entitySelf = outerCtx.self,
-                context = context,
-                timers = timers,
-                stash = stash,
-                graph = graph,
-                runSnapshot = None,
-                runCatchUp = None,
-                shard = None,
-                idlePassivateAfter = None
-              ).idle(ActorTelemetry(createdAtMs = now, lastActivityAtMs = now))
-            }
-          }
-        }
-      )
+    spawnKernel { (outerSelf, context, timers, stash) =>
+      new Kernel(outerSelf, context, timers, stash, graph, None, None, None, None)
     }
 
   def sharded(
@@ -173,27 +73,37 @@ object TableActor {
       maxTransientRetries: Int = 8,
       onTransientRetry: (Int, String, String) => Unit = (_, _, _) => (),
       onPermanentPause: (String, String) => Unit = (_, _) => ()): Behavior[Command] =
+    spawnKernel { (outerSelf, context, timers, stash) =>
+      context.log.debug("Starting sharded TableActor entity tableId={}", tableId)
+      new Kernel(
+        outerSelf,
+        context,
+        timers,
+        stash,
+        graph,
+        runSnapshot,
+        runCatchUp,
+        Some(shard),
+        idlePassivateAfter,
+        maxTransientRetries,
+        onTransientRetry,
+        onPermanentPause)
+    }
+
+  private def spawnKernel(
+      build: (
+          ActorRef[Command],
+          ActorContext[InternalMsg],
+          TimerScheduler[InternalMsg],
+          StashBuffer[InternalMsg]) => Kernel): Behavior[Command] =
     Behaviors.setup[Command] { outerCtx =>
       Behaviors.intercept(() => wireInterceptor)(
         Behaviors.withStash[InternalMsg](256) { stash =>
           Behaviors.setup[InternalMsg] { context =>
             Behaviors.withTimers { timers =>
-              context.log.debug("Starting sharded TableActor entity tableId={}", tableId)
               val now = System.currentTimeMillis()
-              new Kernel(
-                entitySelf = outerCtx.self,
-                context = context,
-                timers = timers,
-                stash = stash,
-                graph = graph,
-                runSnapshot = runSnapshot,
-                runCatchUp = runCatchUp,
-                shard = Some(shard),
-                idlePassivateAfter = idlePassivateAfter,
-                maxTransientRetries = maxTransientRetries,
-                onTransientRetry = onTransientRetry,
-                onPermanentPause = onPermanentPause
-              ).idle(ActorTelemetry(createdAtMs = now, lastActivityAtMs = now))
+              build(outerCtx.self, context, timers, stash).idle(
+                ActorTelemetry(createdAtMs = now, lastActivityAtMs = now))
             }
           }
         }
@@ -236,54 +146,17 @@ object TableActor {
         behaviorState: String,
         tel: ActorTelemetry,
         materializedOpt: Option[TableGraphMaterialized],
-        diagOverride: Option[String] = None): ActorInspectionReply = {
-      val st = materializedOpt.map(_.runtimeStats()).getOrElse(TableStreamRuntimeStats())
-      val fullPath =
-        try {
-          val addr = Cluster(context.system).selfMember.address
-          entitySelf.path.toSerializationFormatWithAddress(addr)
-        } catch {
-          case NonFatal(_) => entitySelf.path.toString
-        }
-      val selfSer = entitySelf.path.toSerializationFormat
-      val parsedUid = selfSer.lastIndexOf('#') match {
-        case idx if idx >= 0 => Try(selfSer.substring(idx + 1).toLong).getOrElse(0L)
-        case _               => 0L
-      }
-      val children = context.children.map { c =>
-        val cs = c.path.toSerializationFormat
-        val suffix = cs.lastIndexOf('#') match {
-          case idx if idx >= 0 => cs.substring(idx)
-          case _               => ""
-        }
-        s"${c.path.name}$suffix"
-      }.toVector
-
-      ActorInspectionReply(
-        actorPath = fullPath,
-        actorUid = parsedUid,
+        diagOverride: Option[String] = None): ActorInspectionReply =
+      TableActorSupport.buildInspection(
+        entitySelf = entitySelf,
+        context = context,
         behaviorState = behaviorState,
-        dispatcherId = "pekko.actor.default-dispatcher",
-        createdAtMs = tel.createdAtMs,
-        lastActivityAtMs = tel.lastActivityAtMs,
-        passivateIdleAfterMs = idlePassivateAfter.map(_.toMillis).getOrElse(0L),
-        messagesProcessed = tel.messagesProcessed,
-        arteryPushBatches = tel.arteryPushBatches,
-        arteryCompressedBytes = tel.arteryCompressedBytes,
-        pushedGroupsOffered = tel.pushedGroupsOffered,
-        batchesCommitted = st.batchesCommitted,
-        groupsCommitted = st.groupsCommitted,
-        coalescedJournalSaves = st.coalescedJournalSaves,
-        lastBatchSeq = st.lastBatchSeq,
-        lastCursorBound = st.lastCursorBound,
-        lastCommitDurationMs = st.lastCommitDurationMs,
-        lastCommitAtMs = st.lastCommitAtMs,
-        retryAttempt = tel.retryAttempt,
+        tel = tel,
+        idlePassivateAfter = idlePassivateAfter,
         maxTransientRetries = maxTransientRetries,
-        lastDiagnostic = diagOverride.orElse(tel.lastDiagnostic),
-        childActors = children
+        materializedOpt = materializedOpt,
+        diagOverride = diagOverride
       )
-    }
 
     private def handleFailureOrRetry(
         error: Throwable,
@@ -328,41 +201,19 @@ object TableActor {
         reason: Option[String],
         busyLabel: String,
         tel: ActorTelemetry,
-        allowPassivateStop: Boolean = true): Behavior[InternalMsg] = cmd match {
-      case Start(replyTo) =>
-        replyTo ! Failed(s"table graph is $busyLabel")
-        Behaviors.same
-      case StartRecovered(replyTo) =>
-        val detail =
-          if (busyLabel == "recovering") "already recovering"
-          else if (busyLabel == "stopping") "stopping"
-          else busyLabel
-        replyTo ! Failed(s"table graph is $detail")
-        Behaviors.same
-      case Stop(replyTo) =>
-        val detail = if (busyLabel == "stopping") "already stopping" else busyLabel
-        replyTo ! Failed(s"table graph is $detail")
-        Behaviors.same
-      case Pause(_, replyTo) =>
-        replyTo ! Failed(s"table graph is $busyLabel")
-        Behaviors.same
-      case Resume(replyTo) =>
-        replyTo ! Failed(s"table graph is $busyLabel")
-        Behaviors.same
-      case Status(replyTo) =>
-        replyTo ! Running(false)
-        Behaviors.same
-      case GetPhase(replyTo) =>
-        replyTo ! PhaseReply(phase, reason)
-        Behaviors.same
-      case InspectActor(replyTo) =>
-        replyTo ! buildInspection(s"Transitional($busyLabel)", tel, None, reason)
-        Behaviors.same
-      case Passivate =>
-        if (allowPassivateStop) Behaviors.stopped else Behaviors.same
-      case PushCapturedGroups(_, _) | PushCompressedBatch(_) | WakeStart(_) | RemotePause(_) | RemoteResume(_) |
-          RemoteStop(_) =>
-        Behaviors.same
+        allowPassivateStop: Boolean = true): Behavior[InternalMsg] = {
+      val passivateRequested = TableActorSupport.replyTransitionalCommand(
+        cmd = cmd,
+        entitySelf = entitySelf,
+        context = context,
+        phase = phase,
+        reason = reason,
+        busyLabel = busyLabel,
+        tel = tel,
+        idlePassivateAfter = idlePassivateAfter,
+        maxTransientRetries = maxTransientRetries
+      )
+      if (passivateRequested && allowPassivateStop) Behaviors.stopped else Behaviors.same
     }
 
     def idle(tel: ActorTelemetry): Behavior[InternalMsg] = {

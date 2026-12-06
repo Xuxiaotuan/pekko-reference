@@ -18,7 +18,7 @@ import org.apache.pekko.stream.{Materializer, SystemMaterializer}
 import org.apache.pekko.util.Timeout
 
 import scala.concurrent.duration._
-import scala.concurrent.{Await, ExecutionContext, Future}
+import scala.concurrent.{ExecutionContext, Future}
 import scala.util.{Failure, Success}
 
 /**
@@ -196,44 +196,4 @@ object SnapshotChunkWorker {
         }(actorEc)
     }(actorEc)
   }
-
-  /**
-   * Executes `ranges` across the cluster's declarative `Routers.group` router (when provided by
-   * [[cn.xuyinyin.magic.cdc.worker.cluster.WorkerGuardian]]) with bounded parallelism and failover retry.
-   */
-  def executeAcrossCluster(
-      system: ActorSystem[_],
-      taskId: String,
-      revision: Long,
-      ranges: Vector[ChunkRange],
-      pageRows: Int,
-      clusterParallelism: Int,
-      canceled: () => Boolean,
-      groupRouterOpt: Option[ActorRef[Command]] = None,
-      slotCounterOpt: Option[ActorRef[CdcSnapshotSlotCounter.Command]] = None
-    )(implicit @scala.annotation.unused ec: ExecutionContext): Option[(Vector[ChunkSealResult], Set[String])] =
-    groupRouterOpt match {
-      case Some(router) =>
-        try {
-          Some(
-            Await.result(
-              executeViaGroupRouterAsync(
-                system = system,
-                groupRouter = router,
-                slotCounterOpt = slotCounterOpt,
-                taskId = taskId,
-                revision = revision,
-                ranges = ranges,
-                pageRows = pageRows,
-                clusterParallelism = clusterParallelism,
-                canceled = canceled
-              ),
-              Duration.Inf
-            )
-          )
-        } catch {
-          case NonFatal(_) if !canceled() => None
-        }
-      case None => None
-    }
 }

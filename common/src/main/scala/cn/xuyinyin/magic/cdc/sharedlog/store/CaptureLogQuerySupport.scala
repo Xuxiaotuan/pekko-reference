@@ -1,0 +1,223 @@
+package cn.xuyinyin.magic.cdc.sharedlog.store
+
+import cn.xuyinyin.magic.cdc.jdbc.FencedJdbc
+import cn.xuyinyin.magic.cdc.model.{CdcFastJson, MySQLCdcGroup, MySQLCdcGroupProtocol}
+import cn.xuyinyin.magic.cdc.sharedlog.ack.CaptureAckChainStore
+import cn.xuyinyin.magic.cdc.sharedlog.codec.CapturePayloadCodec
+
+import spray.json._
+
+import java.sql.Connection
+
+/**
+ * Recovery inventory, bounded consumer log reads, offset verification, and JSON audit
+ * evidence queries extracted from [[MySQLCaptureStore]] so `MySQLCaptureStore` focuses on
+ * hot-path frame writes and collaborator wiring.
+ */
+final private[store] class CaptureLogQuerySupport(
+    captureId: String,
+    lineage: String,
+    protocol: MySQLCdcGroupProtocol,
+    jdbc: FencedJdbc,
+    lockReaderLineage: Connection => Unit,
+    ackChainStore: CaptureAckChainStore,
+    subscriptionStore: => CaptureSubscriptionStore,
+    findFence: String => Option[CaptureFence]) {
+
+  private def connection[A](f: Connection => A): A = jdbc.connection(f)
+  private def tx[A](f: Connection => A): A         = jdbc.transactionWithGuard(lockReaderLineage)(f)
+
+  def frontier: Option[String] = connection { c =>
+    jdbc
+      .query(c, "SELECT frontier FROM pekko_capture_readers WHERE capture_id = ?", captureId)
+      .headOption
+      .flatMap(r => Option(r("frontier")))
+  }
+
+  def nextCaptureEpoch(): Long = tx { c =>
+    val current = jdbc
+      .query(c, "SELECT next_epoch FROM pekko_capture_epochs_v1 WHERE capture_id = ? FOR UPDATE", captureId)
+      .head("next_epoch")
+      .toLong
+    val next = Math.addExact(current, 1L)
+    jdbc.update(c, "UPDATE pekko_capture_epochs_v1 SET next_epoch = ? WHERE capture_id = ?", next, captureId)
+    next
+  }
+
+  def verifiedOffsetSequence(offset: String): Long = connection { c =>
+    val unionSql =
+      """SELECT table_name FROM pekko_capture_subscriptions WHERE capture_id = ?
+        |UNION
+        |SELECT table_name FROM pekko_capture_log WHERE capture_id = ? AND kind = 'BARRIER'
+        |UNION
+        |SELECT table_name FROM pekko_capture_log_pinned WHERE capture_id = ? AND kind = 'BARRIER'""".stripMargin
+    jdbc
+      .query(c, unionSql, captureId, captureId, captureId)
+      .map(_("table_name"))
+      .foreach(subscriptionStore.routes(c, _))
+    val offsetHash = MySQLCdcGroup.hash(ackChainStore.offsetKey(offset))
+    val ackSql =
+      """SELECT seq FROM (
+        |  SELECT seq FROM pekko_capture_log WHERE capture_id = ? AND kind = 'ACK' AND table_name = ?
+        |  UNION ALL
+        |  SELECT seq FROM pekko_capture_log_pinned WHERE capture_id = ? AND kind = 'ACK' AND table_name = ?
+        |) acks ORDER BY seq DESC LIMIT 1""".stripMargin
+    val proof = jdbc
+      .query(c, ackSql, captureId, offsetHash, captureId, offsetHash)
+      .headOption
+      .getOrElse(throw new IllegalArgumentException("D has no durable capture coverage"))
+    val seq = proof("seq").toLong
+    ackChainStore.verifyChain(c, seq)
+    seq
+  }
+
+  def lastAckSequence: Long = connection { c =>
+    jdbc
+      .query(
+        c,
+        """SELECT GREATEST(
+          |  (SELECT COALESCE(MAX(seq), 0) FROM pekko_capture_log WHERE capture_id = ? AND kind = 'ACK'),
+          |  (SELECT COALESCE(MAX(seq), 0) FROM pekko_capture_log_pinned WHERE capture_id = ? AND kind = 'ACK')
+          |) AS n""".stripMargin,
+        captureId,
+        captureId)
+      .head("n")
+      .toLong
+  }
+
+  def routeDigest: String = connection { c =>
+    val sql =
+      "SELECT request_id, table_name, generation, status, schema_id, b_point, k_point, b_seq FROM pekko_capture_subscriptions WHERE capture_id = ? ORDER BY request_id"
+    val values = jdbc.query(c, sql, captureId)
+    MySQLCdcGroup.hash(values.map(r => r.toVector.sortBy(_._1).mkString("|", "=", "|")).mkString("[", ",", "]"))
+  }
+
+  def tableSetDigest: String = connection { c =>
+    val sql =
+      "SELECT request_id, table_name, generation FROM pekko_capture_subscriptions WHERE capture_id = ? AND status <> 'CANCELED' ORDER BY request_id"
+    val values = jdbc.query(c, sql, captureId)
+    MySQLCdcGroup.hash(
+      values.map(r => s"${r("request_id")}|${r("table_name")}|${r("generation")}").mkString("[", ",", "]"))
+  }
+
+  def recoveryInventory: (Boolean, Boolean, Boolean, Boolean) = connection { c =>
+    def any(sql: String): Boolean = jdbc.query(c, sql, captureId).nonEmpty
+
+    val head = jdbc
+      .query(c, "SELECT next_seq, used_bytes, frontier FROM pekko_capture_readers WHERE capture_id = ?", captureId)
+      .head
+    val maxSql =
+      """SELECT GREATEST(
+        |  (SELECT COALESCE(MAX(seq), 0) FROM pekko_capture_log WHERE capture_id = ?),
+        |  (SELECT COALESCE(MAX(seq), 0) FROM pekko_capture_log_pinned WHERE capture_id = ?)
+        |) AS maximum""".stripMargin
+    val maxSeq  = jdbc.query(c, maxSql, captureId, captureId).head("maximum").toLong
+    val nextSeq = head("next_seq").toLong
+    if ((maxSeq > 0L && nextSeq != maxSeq + 1L) || (maxSeq == 0L && nextSeq < 1L)) {
+      throw new CaptureAdmissionException("CAPTURE_LOG_HEAD_INCONSISTENT")
+    }
+    val priorHead = nextSeq > 1 || head("used_bytes").toLong > 0 || head("frontier") != null
+    val domain =
+      priorHead ||
+        any("SELECT 1 FROM pekko_capture_log WHERE capture_id = ? LIMIT 1") ||
+        any("SELECT 1 FROM pekko_capture_subscriptions WHERE capture_id = ? LIMIT 1") ||
+        any("SELECT 1 FROM pekko_capture_fences WHERE capture_id = ? LIMIT 1") ||
+        any("SELECT 1 FROM pekko_capture_schemas WHERE capture_id = ? LIMIT 1")
+    val hasEv =
+      head("frontier") != null ||
+        any("SELECT 1 FROM pekko_capture_log WHERE capture_id = ? AND kind IN ('ACK', 'BARRIER', 'GROUP') LIMIT 1")
+    val bound =
+      any("SELECT 1 FROM pekko_capture_subscriptions WHERE capture_id = ? AND b_point IS NOT NULL LIMIT 1") ||
+        any("SELECT 1 FROM pekko_capture_log WHERE capture_id = ? AND kind IN ('BARRIER', 'GROUP') LIMIT 1")
+    val pending =
+      any("SELECT 1 FROM pekko_capture_subscriptions WHERE capture_id = ? AND status = 'B_PENDING' LIMIT 1") ||
+        any("SELECT 1 FROM pekko_capture_fences WHERE capture_id = ? AND seq IS NULL LIMIT 1")
+    (domain, hasEv, bound, pending)
+  }
+
+  def readInternal(id: String, after: Long, limit: Int, consumer: Option[String]): Vector[CaptureLogEntry] = {
+    require(limit > 0 && limit <= 1000)
+    connection { c =>
+      c.setAutoCommit(false)
+      try {
+        val shareLock = if (CaptureLogPartitionManager.isMySql(c)) " FOR SHARE" else ""
+        val head =
+          jdbc.query(c, s"SELECT lineage FROM pekko_capture_readers WHERE capture_id = ?$shareLock", captureId).head
+        require(head("lineage") == lineage, "capture source lineage conflict")
+        val state = jdbc
+          .query(
+            c,
+            "SELECT discovery_status, barrier_status FROM pekko_capture_gc_state_v1 WHERE capture_id = ?",
+            captureId)
+          .head
+        require(
+          Set("UNKNOWN", "COMPLETE")(state("discovery_status")) && state("barrier_status") == "OPEN",
+          "capture read fenced")
+        require(state("discovery_status") != "COMPLETE" || consumer.nonEmpty, "capture consumer registration required")
+        consumer.foreach { key =>
+          val registered = jdbc.query(
+            c,
+            "SELECT subscription_id, audit_floor FROM pekko_capture_consumers_v1 WHERE capture_id = ? AND consumer_id = ?",
+            captureId,
+            key)
+          require(
+            registered.size == 1 && registered
+              .head("subscription_id") == id && after >= registered.head("audit_floor").toLong,
+            "capture consumer missing or below retained floor")
+        }
+        require(subscriptionStore.find(c, id).exists(_.b.nonEmpty), "subscription not capture-ready")
+        val sql =
+          """SELECT * FROM pekko_capture_log
+            |WHERE capture_id = ? AND subscription_id = ? AND kind = 'GROUP' AND seq > ?
+            |ORDER BY seq LIMIT ?""".stripMargin
+        jdbc.query(c, sql, captureId, id, after, limit).map { r =>
+          val decoded = CapturePayloadCodec.decodeStoredPayload(r("payload"))
+          val actual = CdcFastJson.computeFrameDigest(
+            r("kind"),
+            r("table_name"),
+            r("subscription_id"),
+            r("schema_id"),
+            decoded,
+            Option(r("point_json")))
+          require(actual == r("digest"), "capture frame corrupted")
+          CaptureLogEntry(r("seq").toLong, id, r("schema_id"), MySQLCdcGroup.parse(decoded, protocol))
+        }
+      } finally c.rollback()
+    }
+  }
+
+  def readThroughInternal(
+      id: String,
+      after: Long,
+      fenceId: String,
+      limit: Int,
+      consumer: Option[String]): Vector[CaptureLogEntry] = {
+    val f = findFence(fenceId).getOrElse(throw new IllegalArgumentException("unknown read fence"))
+    require(f.subscriptionId == id && f.covered, "bootstrap fence not covered")
+    readInternal(id, after, limit, consumer).takeWhile(_.sequence < f.sequence.get).map { entry =>
+      require(!CapturePoint.from(entry.group.members.head._2).after(f.point.get), "L order exceeds bootstrap fence")
+      entry
+    }
+  }
+
+  def evidence: JsObject = connection { c =>
+    def json(sql: String): JsArray =
+      JsArray(
+        jdbc
+          .query(c, sql, captureId)
+          .map(r => JsObject(r.map { case (k, v) => k -> Option(v).fold[JsValue](JsNull)(JsString(_)) })))
+    val log = JsArray(
+      jdbc
+        .query(c, "SELECT * FROM pekko_capture_log WHERE capture_id = ? ORDER BY seq", captureId)
+        .map { raw =>
+          val r = raw.updated("payload", CapturePayloadCodec.decodeStoredPayload(raw("payload")))
+          JsObject(r.map { case (k, v) => k -> Option(v).fold[JsValue](JsNull)(JsString(_)) })
+        })
+    JsObject(
+      "reader"        -> json("SELECT * FROM pekko_capture_readers WHERE capture_id = ?"),
+      "subscriptions" -> json("SELECT * FROM pekko_capture_subscriptions WHERE capture_id = ?"),
+      "schemas"       -> json("SELECT * FROM pekko_capture_schemas WHERE capture_id = ?"),
+      "fences"        -> json("SELECT * FROM pekko_capture_fences WHERE capture_id = ?"),
+      "log"           -> log)
+  }
+}

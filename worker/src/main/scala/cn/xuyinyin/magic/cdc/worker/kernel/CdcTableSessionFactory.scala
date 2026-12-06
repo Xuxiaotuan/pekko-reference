@@ -183,21 +183,29 @@ final private[cdc] class CdcTableSessionFactory(
       val isCluster =
         system.settings.config.hasPath("pekko.actor.provider") &&
           system.settings.config.getString("pekko.actor.provider") == "cluster"
-      val distExecutor
-          : Option[(Long, Vector[ChunkRange], () => Boolean) => Option[(Vector[ChunkSealResult], Set[String])]] =
+      val distExecutor: Option[(Long, Vector[ChunkRange], () => Boolean) => scala.concurrent.Future[Option[
+        (Vector[ChunkSealResult], Set[String])]]] =
         if (!isCluster || !capture.settings.bootstrapLimits.fastSnapshot) None
         else
           Some { (rev, ranges, canceled) =>
-            SnapshotChunkWorker.executeAcrossCluster(
-              system = system,
-              taskId = id,
-              revision = rev,
-              ranges = ranges,
-              pageRows = capture.settings.bootstrapLimits.pageRows,
-              clusterParallelism = capture.settings.bootstrapLimits.snapshotParallelism,
-              canceled = canceled,
-              groupRouterOpt = chunkGroupRouterOpt,
-              slotCounterOpt = slotCounterOpt)(graphBlockingEc)
+            chunkGroupRouterOpt match {
+              case Some(router) =>
+                SnapshotChunkWorker
+                  .executeViaGroupRouterAsync(
+                    system = system,
+                    groupRouter = router,
+                    slotCounterOpt = slotCounterOpt,
+                    taskId = id,
+                    revision = rev,
+                    ranges = ranges,
+                    pageRows = capture.settings.bootstrapLimits.pageRows,
+                    clusterParallelism = capture.settings.bootstrapLimits.snapshotParallelism,
+                    canceled = canceled
+                  )
+                  .map(Some(_))(actorEc)
+              case None =>
+                scala.concurrent.Future.successful(None)
+            }
           }
       val runner = new BootstrapRunner(
         id,

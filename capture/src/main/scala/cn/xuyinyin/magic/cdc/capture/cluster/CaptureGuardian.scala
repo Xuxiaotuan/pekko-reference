@@ -39,8 +39,12 @@ object CaptureGuardian {
   sealed trait Command
   final case class GetNodeRoles(replyTo: ActorRef[Set[String]]) extends Command
   private case object HealthWatchTick                           extends Command
+  private case object StandaloneHeartbeatTick                   extends Command
+  private case object StandaloneGcTick                          extends Command
 
   private case object HealthWatchTimerKey
+  private case object StandaloneHbTimerKey
+  private case object StandaloneGcTimerKey
 
   final case object FatalCaptureExitReason extends CoordinatedShutdown.Reason
 
@@ -105,6 +109,8 @@ object CaptureGuardian {
             } else {
               ctx.log.info("CaptureGuardian launching standalone capture runtime nodeId={}", nodeId)
               runtime.start()
+              timers.startTimerAtFixedRate(StandaloneHbTimerKey, StandaloneHeartbeatTick, 1.second)
+              timers.startTimerAtFixedRate(StandaloneGcTimerKey, StandaloneGcTick, 15.seconds)
               Set.empty[String]
             }
 
@@ -116,6 +122,15 @@ object CaptureGuardian {
           Behaviors.receiveMessage {
             case GetNodeRoles(replyTo) =>
               replyTo ! selfRoles
+              Behaviors.same
+
+            case StandaloneHeartbeatTick =>
+              scala.concurrent.Future(scala.concurrent.blocking(runtime.tickAllDomainsHeartbeat()))(
+                runtime.domainBlockingEc)
+              Behaviors.same
+
+            case StandaloneGcTick =>
+              scala.concurrent.Future(scala.concurrent.blocking(runtime.tickAllDomainsGc()))(runtime.domainBlockingEc)
               Behaviors.same
 
             case HealthWatchTick =>

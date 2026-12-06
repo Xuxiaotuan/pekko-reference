@@ -22,11 +22,13 @@ import cn.xuyinyin.magic.cdc.worker.stream.{SnapshotChunkWorker, TableCdcGraph, 
 
 import org.apache.pekko.Done
 import org.apache.pekko.actor.typed.{ActorRef, ActorSystem}
+import org.apache.pekko.pattern.after
 import spray.json._
 
 import java.util.concurrent.{Executors, ThreadFactory}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
-import scala.concurrent.{ExecutionContext, Future}
+import scala.concurrent.{ExecutionContext, Future, blocking}
+import scala.concurrent.duration._
 
 /**
  * Kernel factory assembling per-table `TableCdcGraph` sessions and capture log access.
@@ -155,108 +157,136 @@ final class CdcBootstrapKernel(
 
   /**
    * Drives a table's BootstrapRunner (`B -> LOW/HIGH snapshot windows -> F finite replay -> ACTIVATING -> STREAMING`)
-   * on the dedicated blocking executor pool before handing off to the materialized `TableCdcGraph` tail stream.
+   * via a non-blocking tail-recursive `Future` + Pekko `after(...)` scheduler pipeline (zero `Thread.sleep` loops)
+   * before handing off to the materialized `TableCdcGraph` tail stream.
    */
   def runBootstrapUntilStreaming(
       task: CdcTaskRequest,
       taskId: String,
       onPhase: (String, Option[String]) => Unit = (_, _) => (),
-      onPhaseDetail: (String, Option[String], Option[String]) => Unit = (_, _, _) => ()): Future[Done] = Future {
-    val handle = captureRegistry.handle(task.captureId)
-    // Wait up to 30s for pekko-cdc-capture to discover schema and register subscription B
+      onPhaseDetail: (String, Option[String], Option[String]) => Unit = (_, _, _) => ()): Future[Done] = {
+    val handle         = captureRegistry.handle(task.captureId)
     val schemaDeadline = System.nanoTime() + 30000000000L
-    while (!stopping.get() && handle.store.schema(task.table).isEmpty && System.nanoTime() < schemaDeadline) {
-      Thread.sleep(250L)
-    }
-    var lastErrorSummary: Option[String] = None
-    val session = tableSessionFactory.create(
-      task,
-      taskId,
-      handle,
-      stopJournal = _ ! BootstrapJournal.Stop,
-      extraObserve = (ev: String, payload: JsObject) => {
-        if (ev == "FAILURE") {
-          payload.fields.get("error").collect { case JsString(err) => err }.foreach(err => lastErrorSummary = Some(err))
-        }
-      })
-    try {
-      val runtime: TableCdcGraphRuntime = session.graph
-      var current                       = runtime.state
-      if (current.phase == "STREAMING") {
-        logger.info(
-          "Bootstrap already STREAMING taskId={} table={} target={} deltaAfter={}",
-          taskId.take(12),
-          task.table,
-          task.targetTable,
-          Long.box(current.deltaAfter))
-        onPhase("STREAMING", None)
-        onPhaseDetail("STREAMING", None, None)
-        Done
-      } else {
-        logger.info(
-          "Bootstrap starting taskId={} table={} target={} initialPhase={}",
-          taskId.take(12),
-          task.table,
-          task.targetTable,
-          current.phase)
-        var continuation: Option[BootstrapProgress] = None
-        var lastPhase                               = current.phase
-        while (!stopping
-            .get() && current.phase != "STREAMING" && current.phase != "PAUSED" && current.phase != "CANCELED") {
-          val result = runtime.step(() => stopping.get(), continuation)
-          current = result.progress
-          if (result.releaseConfirmed) continuation = Some(current)
-          if (current.phase != lastPhase) {
+
+    def awaitSchemaReady(): Future[Unit] =
+      Future(blocking(handle.store.schema(task.table).nonEmpty))(graphBlockingEc).flatMap { ready =>
+        if (ready || stopping.get() || System.nanoTime() >= schemaDeadline) Future.successful(())
+        else after(250.millis, system.classicSystem.scheduler)(awaitSchemaReady())(system.executionContext)
+      }(system.executionContext)
+
+    awaitSchemaReady().flatMap { _ =>
+      @volatile var lastErrorSummary: Option[String] = None
+      val sessionFut = Future(blocking {
+        tableSessionFactory.create(
+          task,
+          taskId,
+          handle,
+          stopJournal = _ ! BootstrapJournal.Stop,
+          extraObserve = (ev: String, payload: JsObject) => {
+            if (ev == "FAILURE") {
+              payload.fields.get("error").collect { case JsString(err) => err }.foreach { err =>
+                lastErrorSummary = Some(err)
+              }
+            }
+          }
+        )
+      })(graphBlockingEc)
+
+      sessionFut.flatMap { session =>
+        val runtime: TableCdcGraphRuntime = session.graph
+
+        def finishWithProgress(current: BootstrapProgress): Future[Done] =
+          if (current.phase == "STREAMING") {
             logger.info(
-              "Bootstrap phase transition taskId={} table={} {} -> {} windowIndex={} deltaAfter={}",
+              "Bootstrap completed -> STREAMING taskId={} table={} target={} windows={} deltaAfter={}",
               taskId.take(12),
               task.table,
-              lastPhase,
-              current.phase,
+              task.targetTable,
               Long.box(current.index),
               Long.box(current.deltaAfter))
-            lastPhase = current.phase
-            onPhase(current.phase, current.failure)
+            onPhase("STREAMING", None)
+            onPhaseDetail("STREAMING", None, None)
+            Future.successful(Done)
+          } else {
+            val reason = current.failure.getOrElse(s"bootstrap ended in phase=${current.phase}")
+            val detail = lastErrorSummary.getOrElse(reason)
+            val richCode =
+              if (reason == ExecutionFailure.Unclassified) ExecutionFailure.classifyMessage(detail)
+              else reason
+            logger.warn(
+              "Bootstrap halted taskId={} table={} phase={} code={} detail={}",
+              taskId.take(12),
+              task.table,
+              current.phase,
+              richCode,
+              detail)
+            onPhase(current.phase, Some(richCode))
+            onPhaseDetail(current.phase, Some(richCode), Some(detail))
+            Future.failed(
+              new IllegalStateException(s"bootstrap halted in phase=${current.phase} code=$richCode: $detail"))
           }
-          if (!result.didWork && current.phase != "STREAMING" && current.phase != "PAUSED" && current.phase != "CANCELED") {
-            Thread.sleep(math.max(50L, math.min(result.nextDelayMillis, 250L)))
+
+        def driveStepsAsync(continuation: Option[BootstrapProgress], lastPhase: String): Future[Done] =
+          runtime
+            .stepAsync(() => stopping.get(), continuation)(graphBlockingEc)
+            .flatMap { result =>
+              val current  = result.progress
+              val nextCont = if (result.releaseConfirmed) Some(current) else continuation
+              val nextLast =
+                if (current.phase != lastPhase) {
+                  logger.info(
+                    "Bootstrap phase transition taskId={} table={} {} -> {} windowIndex={} deltaAfter={}",
+                    taskId.take(12),
+                    task.table,
+                    lastPhase,
+                    current.phase,
+                    Long.box(current.index),
+                    Long.box(current.deltaAfter))
+                  onPhase(current.phase, current.failure)
+                  current.phase
+                } else lastPhase
+
+              if (stopping
+                  .get() || current.phase == "STREAMING" || current.phase == "PAUSED" || current.phase == "CANCELED") {
+                finishWithProgress(current)
+              } else if (!result.didWork) {
+                val delayMs = math.max(50L, math.min(result.nextDelayMillis, 250L)).millis
+                after(delayMs, system.classicSystem.scheduler)(driveStepsAsync(nextCont, nextLast))(
+                  system.executionContext)
+              } else {
+                driveStepsAsync(nextCont, nextLast)
+              }
+            }(graphBlockingEc)
+
+        val initFut = Future(blocking(runtime.state))(graphBlockingEc).flatMap { initial =>
+          if (initial.phase == "STREAMING") {
+            logger.info(
+              "Bootstrap already STREAMING taskId={} table={} target={} deltaAfter={}",
+              taskId.take(12),
+              task.table,
+              task.targetTable,
+              Long.box(initial.deltaAfter))
+            onPhase("STREAMING", None)
+            onPhaseDetail("STREAMING", None, None)
+            Future.successful(Done)
+          } else {
+            logger.info(
+              "Bootstrap starting taskId={} table={} target={} initialPhase={}",
+              taskId.take(12),
+              task.table,
+              task.targetTable,
+              initial.phase)
+            driveStepsAsync(None, initial.phase)
           }
-        }
-        if (current.phase == "STREAMING") {
-          logger.info(
-            "Bootstrap completed -> STREAMING taskId={} table={} target={} windows={} deltaAfter={}",
-            taskId.take(12),
-            task.table,
-            task.targetTable,
-            Long.box(current.index),
-            Long.box(current.deltaAfter))
-          onPhase("STREAMING", None)
-          onPhaseDetail("STREAMING", None, None)
-          Done
-        } else {
-          val reason = current.failure.getOrElse(s"bootstrap ended in phase=${current.phase}")
-          val detail = lastErrorSummary.getOrElse(reason)
-          val richCode =
-            if (reason == ExecutionFailure.Unclassified)
-              ExecutionFailure.classifyMessage(detail)
-            else reason
-          logger.warn(
-            "Bootstrap halted taskId={} table={} phase={} code={} detail={}",
-            taskId.take(12),
-            task.table,
-            current.phase,
-            richCode,
-            detail)
-          onPhase(current.phase, Some(richCode))
-          onPhaseDetail(current.phase, Some(richCode), Some(detail))
-          throw new IllegalStateException(s"bootstrap halted in phase=${current.phase} code=$richCode: $detail")
-        }
-      }
-    } finally {
-      // Stop the temporary bootstrap EventSourced actor immediately so `tableGraphFor` never coexists on the same persistenceId.
-      session.journal ! BootstrapJournal.Stop
-    }
-  }(graphBlockingEc)
+        }(graphBlockingEc)
+
+        initFut.andThen { case _ =>
+          // Stop the temporary bootstrap EventSourced actor immediately so `tableGraphFor` never coexists on the same persistenceId.
+          session.journal ! BootstrapJournal.Stop
+        }(system.executionContext)
+      }(system.executionContext)
+    }(system.executionContext)
+  }
 
   def requestStop(): Unit = {
     stopping.set(true)

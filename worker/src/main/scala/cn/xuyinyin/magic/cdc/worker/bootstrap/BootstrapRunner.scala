@@ -7,12 +7,7 @@ import cn.xuyinyin.magic.cdc.model.{CdcExecutionException, CdcReplaySink, Execut
 import cn.xuyinyin.magic.cdc.sharedlog.ack.CaptureConsumerIdentity
 import cn.xuyinyin.magic.cdc.sharedlog.client.{CaptureControlClient, CapturedLogReader}
 import cn.xuyinyin.magic.cdc.sharedlog.store.{CaptureFence, CaptureSubscription, MySQLCaptureStore}
-import cn.xuyinyin.magic.cdc.worker.bootstrap.mysql.{
-  BootstrapSnapshot,
-  BootstrapSnapshotStrategy,
-  ChunkRange,
-  ChunkSealResult
-}
+import cn.xuyinyin.magic.cdc.worker.bootstrap.mysql.{BootstrapSnapshot, BootstrapSnapshotStrategy}
 
 import scala.util.control.NonFatal
 
@@ -35,26 +30,25 @@ final class BootstrapRunner(
     val table: String,
     val generation: String,
     definition: String,
-    capture: CaptureControlClient,
-    logStore: MySQLCaptureStore,
-    spool: BootstrapStore,
-    target: BootstrapTarget,
+    private[bootstrap] val capture: CaptureControlClient,
+    private[bootstrap] val logStore: MySQLCaptureStore,
+    private[bootstrap] val spool: BootstrapStore,
+    private[bootstrap] val target: BootstrapTarget,
     journal: BootstrapJournalAccess,
-    source: BootstrapSnapshot,
+    private[bootstrap] val source: BootstrapSnapshot,
     sink: CdcReplaySink,
     database: String,
-    leaseOpen: () => Connection,
-    admission: BootstrapAdmission,
-    limits: BootstrapLimits = BootstrapLimits(),
+    private[bootstrap] val leaseOpen: () => Connection,
+    private[bootstrap] val admission: BootstrapAdmission,
+    private[bootstrap] val limits: BootstrapLimits = BootstrapLimits(),
     observe: (String, JsObject) => Unit = (_, _) => (),
     journalProgressVerifier: Option[BootstrapJournalProgressVerifier] = None,
-    distributedChunkExecutor: Option[
-      (Long, Vector[ChunkRange], () => Boolean) => Option[(Vector[ChunkSealResult], Set[String])]] = None
+    distributedChunkExecutor: Option[BootstrapSnapshotStrategy.AsyncDistributedChunkExecutor] = None
   )(implicit sinkEc: ExecutionContext)
     extends TableGraphLifecycle {
   require(id.matches("[A-Za-z0-9_-]{1,96}"))
 
-  private val boundDefinition = MySQLCdcGroup.canonical(
+  private[bootstrap] val boundDefinition = MySQLCdcGroup.canonical(
     JsObject(
       "version"    -> JsNumber(1),
       "definition" -> JsString(definition),
@@ -67,9 +61,9 @@ final class BootstrapRunner(
       "schema"     -> JsString(source.codec.schemaId)
     ))
 
-  private val log                 = new CapturedLogReader(logStore, database)
-  private val retentionConsumer   = CaptureConsumerIdentity.bootstrap(logStore.captureId, id, generation)
-  private var retentionRegistered = false
+  private[bootstrap] val log               = new CapturedLogReader(logStore, database)
+  private[bootstrap] val retentionConsumer = CaptureConsumerIdentity.bootstrap(logStore.captureId, id, generation)
+  private var retentionRegistered          = false
 
   private lazy val auditor = new BootstrapAuditor(
     id,
@@ -97,13 +91,13 @@ final class BootstrapRunner(
 
   def state: BootstrapProgress = waitFor(journal.read())
 
-  private def registerRetention(current: BootstrapProgress): Unit =
+  private[bootstrap] def registerRetention(current: BootstrapProgress): Unit =
     if (!retentionRegistered) {
       logStore.registerConsumer(retentionConsumer, "BOOTSTRAP", id, "bootstrap", current.deltaAfter)
       retentionRegistered = true
     }
 
-  private def update(f: BootstrapProgress => BootstrapProgress): BootstrapProgress =
+  private[bootstrap] def update(f: BootstrapProgress => BootstrapProgress): BootstrapProgress =
     recordProgress(waitFor(journal.update(f)))
 
   private def recordProgress(n: BootstrapProgress): BootstrapProgress = {
@@ -161,13 +155,13 @@ final class BootstrapRunner(
     "recoveryPermit"   -> s.recoveryPermit.map(JsString(_)).getOrElse(JsNull)
   )
 
-  private def healthy(): Unit   = capture.failure.foreach(throw _)
-  private def canceled: Boolean = state.cancelRequested
+  private[bootstrap] def healthy(): Unit   = capture.failure.foreach(throw _)
+  private[bootstrap] def canceled: Boolean = state.cancelRequested
 
-  private def emit(kind: String, fields: (String, JsValue)*): Unit =
+  private[bootstrap] def emit(kind: String, fields: (String, JsValue)*): Unit =
     observe(kind, JsObject(fields.toMap))
 
-  private def poll(label: String)(ready: => Boolean): Unit = {
+  private[bootstrap] def poll(label: String)(ready: => Boolean): Unit = {
     val deadline = System.nanoTime() + 30000000000L
     while (!ready) {
       healthy()
@@ -192,14 +186,14 @@ final class BootstrapRunner(
     MySQLCdcGroup.canonical(
       JsObject("bootstrap" -> JsString(id), "window" -> JsString(window), "schema" -> JsString(source.codec.schemaId)))
 
-  private def activationFence(fenceId: Option[String], sub: CaptureSubscription): CaptureFence = {
+  private[bootstrap] def activationFence(fenceId: Option[String], sub: CaptureSubscription): CaptureFence = {
     val fid = fenceId.getOrElse(throw new IllegalArgumentException("bootstrap activation fence missing"))
     val f   = logStore.fence(fid).getOrElse(throw new IllegalArgumentException("bootstrap activation fence not found"))
     BootstrapActivationFence.verify(id, table, generation, source.codec.schemaId, context("F"), sub, f)
     f
   }
 
-  private def recover(reason: String): Unit = {
+  private[bootstrap] def recover(reason: String): Unit = {
     val s = state
     if (s.recoveryAttempts >= 3) {
       update(_.copy(phase = BootstrapPhase.Paused, failure = Some(ExecutionFailure.BudgetExhausted)))
@@ -209,9 +203,9 @@ final class BootstrapRunner(
     ()
   }
 
-  private def audit(): String = auditor.auditAll(state)
+  private[bootstrap] def audit(): String = auditor.auditAll(state)
 
-  private def scanStep(): Unit = {
+  private[bootstrap] def scanStep(): Unit = {
     val s = state
     if (s.window.isEmpty && !s.planned) {
       val upper = source.maximum()
@@ -260,7 +254,7 @@ final class BootstrapRunner(
     }
   }
 
-  private def replay(tail: Boolean): Boolean = {
+  private[bootstrap] def replay(tail: Boolean): Boolean = {
     val s = state
     val entries =
       if (tail) logStore.readForConsumer(id, s.deltaAfter, limits.groupBatch, retentionConsumer)
@@ -286,7 +280,7 @@ final class BootstrapRunner(
     } else false
   }
 
-  private def resetBaselineAfterRestart(before: BootstrapProgress): Unit = {
+  private[bootstrap] def resetBaselineAfterRestart(before: BootstrapProgress): Unit = {
     require(
       before.phase != BootstrapPhase.Streaming &&
         before.phase != BootstrapPhase.Canceled &&
@@ -313,7 +307,7 @@ final class BootstrapRunner(
     emit("BASELINE_RESET_AFTER_RESTART", "epoch" -> JsNumber(epoch))
   }
 
-  private def cancelStep(): Unit = {
+  private[bootstrap] def cancelStep(): Unit = {
     logStore.subscription(id).foreach { sub =>
       if (sub.status == BootstrapPhase.BPending) {
         capture.cancelPending(id)
@@ -586,169 +580,118 @@ final class BootstrapRunner(
       }
     }
 
+  override def stepAsync(
+      stop: () => Boolean = () => false,
+      continuation: Option[BootstrapProgress] = None
+    )(implicit ec: ExecutionContext): Future[BootstrapStepResult] = {
+    val cur = state
+    val canRunAsyncFastScan =
+      !stepReleaseUnknown &&
+        !stop() &&
+        capture.bootstrapReady &&
+        stepPrepared &&
+        !stepRestoring &&
+        !cur.cancelRequested &&
+        cur.phase == BootstrapPhase.Scanning &&
+        cur.window.isEmpty &&
+        cur.planned &&
+        cur.nextLower != cur.upper &&
+        limits.fastSnapshot
+
+    if (!canRunAsyncFastScan) {
+      Future(scala.concurrent.blocking(step(stop, continuation)))(ec)
+    } else {
+      Future(scala.concurrent.blocking {
+        admission.reserveRun()
+        val conn      = leaseOpen()
+        val leaseJdbc = new BootstrapJdbc(() => conn, 1)
+        val lockName  = "bootstrap-" + MySQLCdcGroup.hash(logStore.captureId + "|" + id).take(40)
+        val acquired =
+          try leaseJdbc.query(conn, "SELECT GET_LOCK(?, 0) AS acquired", lockName).head("acquired") == "1"
+          catch {
+            case e: Throwable =>
+              try conn.close()
+              catch { case NonFatal(_) => () }
+              admission.releaseRun()
+              throw e
+          }
+        if (!acquired) {
+          try conn.close()
+          catch { case NonFatal(_) => () }
+          admission.releaseRun()
+          throw new IllegalArgumentException("bootstrap already running")
+        }
+        (conn, leaseJdbc, lockName)
+      })(ec).flatMap { case (conn, leaseJdbc, lockName) =>
+        val snapFut =
+          try {
+            registerRetention(cur)
+            prepareStep(continuation)
+            BootstrapSnapshotStrategy.executeFastParallelAsync(
+              bootstrapId = id,
+              current = state,
+              source = source,
+              target = target,
+              limits = limits,
+              canceled = () => canceled,
+              distributedChunkExecutor = distributedChunkExecutor,
+              emit = (k, kvs) => emit(k, kvs: _*),
+              updateProgress = update
+            )(ec)
+          } catch {
+            case NonFatal(syncErr) => Future.failed(syncErr)
+          }
+
+        snapFut.transform { outcome =>
+          var release = true
+          try {
+            outcome match {
+              case scala.util.Success(_) => ()
+              case scala.util.Failure(e) if NonFatal(e) =>
+                val failure = ExecutionFailure.from(e, "bootstrap-step")
+                emit("FAILURE", "code" -> JsString(failure.code), "error" -> JsString(e.toString))
+                stepAudit = None
+                if (failure.releaseConfirmed && ExecutionFailure.Retryable(failure.code) && capture.failure.isEmpty) {
+                  recover(failure.code)
+                  stepRestoring = true
+                } else {
+                  release = failure.releaseConfirmed
+                  update(_.copy(phase = BootstrapPhase.Paused, failure = Some(failure.code)))
+                }
+              case scala.util.Failure(fatal) =>
+                throw fatal
+            }
+          } finally {
+            try {
+              if (leaseJdbc.query(conn, "SELECT RELEASE_LOCK(?) AS released", lockName).head("released") != "1") {
+                release = false
+                stepReleaseUnknown = true
+                throw new CdcExecutionException(
+                  ExecutionFailure(ExecutionFailure.ReleaseUnknown, "bootstrap-step-lease", releaseConfirmed = false),
+                  new IllegalStateException("bootstrap lease release unconfirmed"))
+              }
+            } finally {
+              try conn.close()
+              catch { case NonFatal(_) => () }
+              if (release) admission.releaseRun()
+            }
+          }
+          val accepted = state
+          stepLastObserved = Some(accepted)
+          if (!release) stepReleaseUnknown = true
+          if (release) stepLastClean = Some(accepted)
+          scala.util.Success(
+            BootstrapStepResult(accepted, didWork = true, release, 0, validationComplete = !stepRestoring)
+          )
+        }(ec)
+      }(ec)
+    }
+  }
+
   /**
    * Executes the full lockless table-initialization protocol (`B -> Snapshot -> F -> Replay(B, F] -> Audit -> STREAMING`)
    * under an exclusive per-table MySQL advisory lease (`GET_LOCK`) and bounded `BootstrapAdmission` permit.
-   *
-   * @param stop cooperative cancellation/shutdown predicate polled between bounded phases
    */
   def run(stop: () => Boolean = () => false): Unit =
-    if (state.phase != BootstrapPhase.RecoveryPending) {
-      admission.reserveRun()
-      val leaseJdbc = new BootstrapJdbc(leaseOpen, 1)
-      var release   = true
-      try {
-        leaseJdbc.connection { connection =>
-          val lockName = "bootstrap-" + MySQLCdcGroup.hash(logStore.captureId + "|" + id).take(40)
-          val acquired =
-            leaseJdbc.query(connection, "SELECT GET_LOCK(?, 0) AS acquired", lockName).head("acquired") == "1"
-          require(acquired, "bootstrap already running")
-          try {
-            if (prepareRun(stop)) release = release && runUntilStopped(stop)
-          } catch {
-            case NonFatal(e) => release = handleRunPreparationFailure(e)
-          } finally {
-            require(
-              leaseJdbc.query(connection, "SELECT RELEASE_LOCK(?) AS released", lockName).head("released") == "1",
-              "bootstrap lease release unconfirmed")
-          }
-        }
-      } catch {
-        case NonFatal(e) =>
-          if (!ExecutionFailure.from(e, "bootstrap-session-close").releaseConfirmed) release = false
-          throw e
-      } finally if (release) admission.releaseRun()
-    }
-
-  private def prepareRun(stop: () => Boolean): Boolean = {
-    registerRetention(state)
-    spool.initialize(boundDefinition, state.definition.nonEmpty)
-    source.validate(Some(logStore.lineage))
-    target.claim()
-    val current = state
-    if (current.phase == BootstrapPhase.Canceled || current.phase == BootstrapPhase.Paused) false
-    else {
-      if (current.definition.isEmpty) {
-        update(_.copy(definition = MySQLCdcGroup.hash(boundDefinition), executionId = UUID.randomUUID().toString))
-      } else {
-        require(current.definition == MySQLCdcGroup.hash(boundDefinition), "bootstrap definition changed")
-        recover(ExecutionFailure.Interrupted)
-      }
-      if (state.phase == BootstrapPhase.Paused) false
-      else {
-        if (state.phase == BootstrapPhase.Streaming) verifyRecoveredStreaming()
-        emit("BOOTSTRAP_REGISTERED", "executionId" -> JsString(state.executionId))
-        if (canceled) true
-        else {
-          val readyDeadline = System.nanoTime() + 90000000000L
-          while (!canceled && !stop() && capture.startupEvidence.phase != "ADMISSION_READY") {
-            healthy()
-            require(System.nanoTime() < readyDeadline, "capture admission wait expired")
-            Thread.sleep(250)
-          }
-          if (stop()) false
-          else {
-            if (!canceled) capture.subscribe(id, table, generation)
-            if (!canceled) poll("B") { logStore.subscription(id).exists(_.b.nonEmpty) }
-            if (!canceled && !state.planned) {
-              val upper = source.maximum()
-              update(_.copy(phase = BootstrapPhase.Scanning, upper = upper, planned = true))
-            }
-            true
-          }
-        }
-      }
-    }
-  }
-
-  private def verifyRecoveredStreaming(): Unit = {
-    val proof = audit()
-    require(target.activation.contains(proof), "durable STREAMING has no target activation proof")
-    var after = activationFence(state.fence, logStore.subscription(id).get).sequence.get
-    val last  = state.deltaAfter
-    var more  = true
-    while (more) {
-      val entries =
-        logStore.readForConsumer(id, after, limits.groupBatch, retentionConsumer).takeWhile(_.sequence <= last)
-      more = entries.nonEmpty
-      if (entries.nonEmpty) {
-        val batch = log.readBatch(id, after, entries.size, "source", state.executionId, 0, Some(retentionConsumer)).get
-        batch.rows.foreach(group => target.verifyGroup(group, batch.cursor.upperBound))
-        after = entries.last.sequence
-      }
-    }
-    require(after == last, "streaming Journal cursor is not retained in L")
-  }
-
-  private def runUntilStopped(stop: () => Boolean): Boolean = {
-    var recovering       = true
-    var releaseConfirmed = true
-    while (!stop() && !Set(BootstrapPhase.Paused, BootstrapPhase.Canceled).contains(state.phase)) {
-      try {
-        healthy()
-        if (canceled) cancelStep()
-        else {
-          if (recovering) {
-            val current = state
-            if (BootstrapStepContinuation.requiresBaselineReset(current, hasContinuation = false)) {
-              resetBaselineAfterRestart(current)
-            }
-            recovering = false
-          }
-          advanceRunPhase()
-        }
-      } catch {
-        case NonFatal(e) =>
-          releaseConfirmed = releaseConfirmed && handleRunFailure(e, () => recovering = true)
-      }
-    }
-    releaseConfirmed
-  }
-
-  private def advanceRunPhase(): Unit = state.phase match {
-    case BootstrapPhase.Scanning =>
-      scanStep()
-    case BootstrapPhase.Replaying =>
-      if (!replay(tail = false)) {
-        val fSeq = activationFence(state.fence, logStore.subscription(id).get).sequence.get
-        update(_.copy(phase = BootstrapPhase.Activating, deltaAfter = fSeq))
-      }
-      ()
-    case BootstrapPhase.Activating =>
-      val proof = audit()
-      emit("BEFORE_ACTIVATE", "proof" -> proof.parseJson)
-      if (!canceled) {
-        target.activate(proof)
-        emit("ACTIVATION_T", "proof" -> proof.parseJson)
-        if (!canceled) {
-          val accepted = update(_.copy(phase = BootstrapPhase.Streaming))
-          if (accepted.phase == BootstrapPhase.Streaming) emit(BootstrapPhase.Streaming, "proof" -> proof.parseJson)
-        }
-      }
-    case BootstrapPhase.Streaming =>
-      if (!replay(tail = true)) Thread.sleep(50)
-    case other =>
-      throw new IllegalArgumentException("unexpected bootstrap phase: " + other)
-  }
-
-  private def handleRunFailure(error: Throwable, markRecovering: () => Unit): Boolean = {
-    val failure = ExecutionFailure.from(error, "bootstrap")
-    emit("FAILURE", "code" -> JsString(failure.code), "error" -> JsString(error.toString))
-    if (canceled && failure.releaseConfirmed && capture.failure.isEmpty) {
-      cancelStep()
-    } else if (failure.releaseConfirmed && ExecutionFailure.Retryable(failure.code) && capture.failure.isEmpty) {
-      recover(failure.code)
-      markRecovering()
-    } else {
-      update(_.copy(phase = BootstrapPhase.Paused, failure = Some(failure.code)))
-    }
-    failure.releaseConfirmed
-  }
-
-  private def handleRunPreparationFailure(error: Throwable): Boolean = {
-    val failure = ExecutionFailure.from(error, "bootstrap-prepare")
-    emit("FAILURE", "code" -> JsString(failure.code), "error" -> JsString(error.toString))
-    update(_.copy(phase = BootstrapPhase.Paused, failure = Some(failure.code)))
-    failure.releaseConfirmed
-  }
+    BootstrapRunLoop.execute(this, stop)
 }

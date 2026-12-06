@@ -17,10 +17,10 @@ import scala.util.{Failure, Success}
  * Non-blocking Pekko Cluster Sharding coordinator for capture domains (`captureId`).
  *
  * Design invariants:
- *   - **Zero JDBC on Actor Dispatcher**: `startDomain` (`GET_LOCK` + Debezium boot) and `stopDomain`
- *     execute strictly on `runtime.domainBlockingEc` and report back via `context.pipeToSelf`.
- *   - **Typed protocols everywhere**: both the sharded entity and the `ClusterSingleton` activator
- *     use exhaustively `sealed` message algebras (never raw `Behavior[String]`).
+ *   - **Zero JDBC on Actor Dispatcher**: `startDomain`, `tickDomainHeartbeat`, `tickDomainGc`, and
+ *     `stopDomain` execute strictly on `runtime.domainBlockingEc` and report back via `context.pipeToSelf`.
+ *   - **Pure Actor Timers (`Behaviors.withTimers`)**: 1s lease renewal & subscription reconciliation plus
+ *     15s three-tier log GC are owned directly by each active `CaptureDomainActor` (zero Java `ScheduledExecutorService`).
  */
 object CaptureDomainSharding {
 
@@ -33,12 +33,18 @@ object CaptureDomainSharding {
   final private case class Wire(cmd: Command)                     extends InternalCmd
   final private case class ActivationCompleted(acquired: Boolean) extends InternalCmd
   final private case class ActivationFailed(reason: String)       extends InternalCmd
+  private case object HeartbeatTick                               extends InternalCmd
+  private case object HeartbeatDone                               extends InternalCmd
+  private case object GcTick                                      extends InternalCmd
+  private case object GcDone                                      extends InternalCmd
   private case object StopCompleted                               extends InternalCmd
 
   sealed private trait ActivatorCommand
   private case object ReconcileDomainsTick extends ActivatorCommand
 
   private case object RetryTimerKey
+  private case object HeartbeatTimerKey
+  private case object GcTimerKey
   private case object InitTickKey
   private case object PeriodicTickKey
 
@@ -57,7 +63,19 @@ object CaptureDomainSharding {
     Behaviors.intercept(() => wireInterceptor)(
       Behaviors.setup[InternalCmd] { context =>
         Behaviors.withTimers { timers =>
+          def startActiveDomainTimers(): Unit = {
+            timers.cancel(RetryTimerKey)
+            timers.startTimerAtFixedRate(HeartbeatTimerKey, HeartbeatTick, 1.second)
+            timers.startTimerAtFixedRate(GcTimerKey, GcTick, 15.seconds)
+          }
+
+          def cancelActiveDomainTimers(): Unit = {
+            timers.cancel(HeartbeatTimerKey)
+            timers.cancel(GcTimerKey)
+          }
+
           def launchAsyncActivation(): Behavior[InternalCmd] = {
+            cancelActiveDomainTimers()
             val fut = Future(blocking(runtime.startDomain(captureId)))(runtime.domainBlockingEc)
             context.pipeToSelf(fut) {
               case Success(acquired) => ActivationCompleted(acquired)
@@ -75,13 +93,16 @@ object CaptureDomainSharding {
 
           def standby(): Behavior[InternalCmd] = Behaviors.receiveMessage {
             case Wire(EnsureActive) | Wire(RetryAcquire) =>
-              if (runtime.isDomainActive(captureId)) active()
-              else launchAsyncActivation()
+              if (runtime.isDomainActive(captureId)) {
+                startActiveDomainTimers()
+                active(hbInFlight = false, gcInFlight = false)
+              } else launchAsyncActivation()
 
             case Wire(StopDomain) =>
               launchAsyncStop()
 
-            case ActivationCompleted(_) | ActivationFailed(_) | StopCompleted =>
+            case ActivationCompleted(_) | ActivationFailed(_) | HeartbeatTick | HeartbeatDone | GcTick | GcDone |
+                StopCompleted =>
               Behaviors.same
           }
 
@@ -90,8 +111,8 @@ object CaptureDomainSharding {
               if (stopRequested) launchAsyncStop()
               else {
                 context.log.info("Sharded CaptureDomainActor activated captureId={} on this Capture Pod", captureId)
-                timers.cancel(RetryTimerKey)
-                active()
+                startActiveDomainTimers()
+                active(hbInFlight = false, gcInFlight = false)
               }
 
             case ActivationCompleted(false) =>
@@ -113,13 +134,37 @@ object CaptureDomainSharding {
             case Wire(StopDomain) =>
               activating(stopRequested = true)
 
-            case Wire(EnsureActive) | Wire(RetryAcquire) | StopCompleted =>
+            case Wire(EnsureActive) | Wire(RetryAcquire) | HeartbeatTick | HeartbeatDone | GcTick | GcDone |
+                StopCompleted =>
               Behaviors.same
           }
 
-          def active(): Behavior[InternalCmd] =
+          def active(hbInFlight: Boolean, gcInFlight: Boolean): Behavior[InternalCmd] =
             Behaviors
               .receiveMessage[InternalCmd] {
+                case HeartbeatTick =>
+                  if (hbInFlight) Behaviors.same
+                  else {
+                    val fut = Future(blocking(runtime.tickDomainHeartbeat(captureId)))(runtime.domainBlockingEc)
+                    context.pipeToSelf(fut)(_ => HeartbeatDone)
+                    active(hbInFlight = true, gcInFlight = gcInFlight)
+                  }
+
+                case HeartbeatDone =>
+                  if (!runtime.isDomainActive(captureId)) launchAsyncActivation()
+                  else active(hbInFlight = false, gcInFlight = gcInFlight)
+
+                case GcTick =>
+                  if (gcInFlight) Behaviors.same
+                  else {
+                    val fut = Future(blocking(runtime.tickDomainGc(captureId)))(runtime.domainBlockingEc)
+                    context.pipeToSelf(fut)(_ => GcDone)
+                    active(hbInFlight = hbInFlight, gcInFlight = true)
+                  }
+
+                case GcDone =>
+                  active(hbInFlight = hbInFlight, gcInFlight = false)
+
                 case Wire(EnsureActive) | Wire(RetryAcquire) =>
                   if (!runtime.isDomainActive(captureId)) launchAsyncActivation()
                   else Behaviors.same
@@ -138,7 +183,8 @@ object CaptureDomainSharding {
           def stopping(): Behavior[InternalCmd] = Behaviors.receiveMessage {
             case StopCompleted =>
               Behaviors.stopped
-            case Wire(_) | ActivationCompleted(_) | ActivationFailed(_) =>
+            case Wire(_) | ActivationCompleted(_) | ActivationFailed(_) | HeartbeatTick | HeartbeatDone | GcTick |
+                GcDone =>
               Behaviors.same
           }
 
@@ -151,7 +197,7 @@ object CaptureDomainSharding {
       system: ActorSystem[_],
       settings: CdcPlatformSettings,
       runtime: CdcCaptureRuntime): ActorRef[ShardingEnvelope[Command]] = {
-    runtime.startSchedulerOnly()
+    runtime.ensureInitialized()
     val region = ClusterSharding(system).init(
       Entity(TypeKey)(entityCtx => domainBehavior(entityCtx.entityId, runtime))
         .withRole("capture")
