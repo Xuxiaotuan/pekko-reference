@@ -20,9 +20,7 @@ import cn.xuyinyin.magic.cdc.worker.kernel.CdcBootstrapKernel
 
 import com.typesafe.scalalogging.Logger
 import org.apache.pekko.Done
-import org.apache.pekko.actor.typed.scaladsl.Behaviors
-import org.apache.pekko.actor.typed.{ActorRef, ActorSystem, Behavior}
-import org.apache.pekko.cluster.typed.{ClusterSingleton, ClusterSingletonSettings, SingletonActor}
+import org.apache.pekko.actor.typed.{ActorRef, ActorSystem}
 import org.apache.pekko.util.Timeout
 
 import java.util.concurrent.ConcurrentHashMap
@@ -61,41 +59,27 @@ final class ShardedCdcWorkerService(
 
   def activeLocalEntityIds: Vector[String] = activeLocalEntitySet.asScala.toVector.sorted
 
-  initializeRuntime()
+  initializeStores()
 
   // ===========================================================================
-  // 1. Cluster Worker Initialization
+  // 1. Domain Execution Callbacks Invoked by `WorkerGuardian` Supervision Tree
   // ===========================================================================
 
-  private def initializeRuntime(): Unit = {
+  private def initializeStores(): Unit = {
     store.initialize()
     kernel.start()
-    registerSnapshotWorker()
-    initTableSharding()
-    startTaskReconcilerSingleton()
-    logger.info("ShardedCdcWorkerService started (mode=cluster-sharding, role=worker, passivate=30m)")
   }
 
-  private def registerSnapshotWorker(): Unit = {
-    val workerBehavior = SnapshotChunkWorker { (taskId, windowId, _, lower, upper, pageRows) =>
-      val record = store.getRecord(taskId).getOrElse(throw new CdcPlatformException("NOT_FOUND"))
-      kernel.executeSnapshotChunk(record.definition, taskId, windowId, lower, upper, pageRows)
-    }
-    system.systemActorOf(workerBehavior, "pekko-cdc-snapshot-chunk-worker")
-    ()
-  }
-
-  private def initTableSharding(): Unit = {
-    TableCdcSharding.init(
-      system = system,
-      graphForTable = buildTableGraph,
-      idlePassivateAfter = Some(30.minutes),
-      snapshotForTable = taskId => Some(() => runTableBootstrap(taskId)),
-      role = Some("worker"),
-      onTransientRetry = recordTransientRetry,
-      onPermanentPause = recordPermanentPause
-    )
-    ()
+  private[worker] def executeSnapshotChunkLocal(
+      taskId: String,
+      windowId: String,
+      rangeIndex: Long,
+      lower: Option[String],
+      upper: String,
+      pageRows: Int): Future[(String, Int, Long)] = {
+    val _      = rangeIndex
+    val record = store.getRecord(taskId).getOrElse(throw new CdcPlatformException("NOT_FOUND"))
+    kernel.executeSnapshotChunk(record.definition, taskId, windowId, lower, upper, pageRows)
   }
 
   private def markEntityHot(taskId: String): Unit = {
@@ -112,7 +96,7 @@ final class ShardedCdcWorkerService(
     cn.xuyinyin.magic.cdc.model.CdcMetrics.updateWorkerActiveEntities(sz)
   }
 
-  private def buildTableGraph(taskId: String): TableCdcGraph = {
+  private[worker] def buildTableGraph(taskId: String): TableCdcGraph = {
     val record = store.getRecord(taskId).getOrElse(throw new CdcPlatformException("NOT_FOUND"))
     markEntityHot(taskId)
     logger.info(
@@ -143,7 +127,7 @@ final class ShardedCdcWorkerService(
     }
   }
 
-  private def runTableBootstrap(taskId: String): Future[Done] = {
+  private[worker] def runTableBootstrap(taskId: String): Future[Done] = {
     val record = store.getRecord(taskId).getOrElse(throw new CdcPlatformException("NOT_FOUND"))
     markEntityHot(taskId)
     val fut = kernel.runBootstrapUntilStreaming(
@@ -158,7 +142,7 @@ final class ShardedCdcWorkerService(
     fut
   }
 
-  private def recordTransientRetry(taskId: String, attempt: Int, code: String, detail: String): Unit =
+  private[worker] def recordTransientRetry(taskId: String, attempt: Int, code: String, detail: String): Unit =
     try {
       CdcMetricsRegistry.recordTransientRetry()
       store.incrementRetry(taskId, code, detail, System.currentTimeMillis())
@@ -180,35 +164,13 @@ final class ShardedCdcWorkerService(
         logger.debug("Failed to record retry for taskId={}: {}", taskId, e.getMessage)
     }
 
-  private def recordPermanentPause(taskId: String, code: String, detail: String): Unit =
+  private[worker] def recordPermanentPause(taskId: String, code: String, detail: String): Unit =
     try {
       store.updatePhase(taskId, "PAUSED", "PAUSED", Some(code), System.currentTimeMillis(), Some(detail))
     } catch {
       case NonFatal(e) =>
         logger.debug("Failed to record permanent pause for taskId={}: {}", taskId, e.getMessage)
     }
-
-  sealed private trait ReconcilerCommand
-  private case object ReconcileActiveTasksTick extends ReconcilerCommand
-
-  private def startTaskReconcilerSingleton(): Unit = {
-    val activatorBehavior: Behavior[ReconcilerCommand] = Behaviors.setup { ctx =>
-      Behaviors.withTimers { timers =>
-        timers.startSingleTimer("initial-reconcile", ReconcileActiveTasksTick, 12.seconds)
-        timers.startTimerAtFixedRate("periodic-reconcile", ReconcileActiveTasksTick, 30.seconds)
-
-        Behaviors.receiveMessage { case ReconcileActiveTasksTick =>
-          Future(scala.concurrent.blocking(reconcileRunningTasks(ctx.log)))(ec)
-          Behaviors.same
-        }
-      }
-    }
-
-    ClusterSingleton(system).init(
-      SingletonActor(activatorBehavior, "pekko-cdc-sharded-activator")
-        .withSettings(ClusterSingletonSettings(system).withRole("worker")))
-    ()
-  }
 
   private def isEligibleToWake(t: CdcTaskView): Boolean = {
     val desired   = DesiredState.fromWire(t.desiredState)
@@ -220,7 +182,7 @@ final class ShardedCdcWorkerService(
     (!phase.contains(TaskPhase.Queued) || readiness == CaptureReadiness.Ready)
   }
 
-  private def reconcileRunningTasks(log: org.slf4j.Logger): Unit =
+  private[worker] def reconcileRunningTasks(log: org.slf4j.Logger): Unit =
     try {
       var after: Option[String] = None
       var routed                = 0

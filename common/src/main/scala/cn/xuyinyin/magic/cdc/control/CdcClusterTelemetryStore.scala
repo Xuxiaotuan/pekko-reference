@@ -21,10 +21,16 @@ import DefaultJsonProtocol._
  * to present accurate, cluster-wide Pekko Actor, JVM, and shared-log telemetry across all
  * `Capture` and `Worker` pods.
  */
-final class CdcClusterTelemetryStore(val open: () => Connection) {
+final class CdcClusterTelemetryStore(
+    val open: () => Connection,
+    @volatile private var ddataNodesProvider: Option[Long => Vector[CdcNodeHeartbeat]] = None) {
 
   private val jdbc = new BootstrapJdbc(open, 2)
   import jdbc._
+
+  /** Binds a Pekko Distributed Data (`LWWMap` CRDT) local read view so cluster telemetry avoids SQL polling. */
+  def bindLiveNodesProvider(provider: Long => Vector[CdcNodeHeartbeat]): Unit =
+    ddataNodesProvider = Some(provider)
 
   def initialize(): Unit = connection { c =>
     val mysql  = c.getMetaData.getDatabaseProductName.toLowerCase(Locale.ROOT).contains("mysql")
@@ -248,24 +254,32 @@ final class CdcClusterTelemetryStore(val open: () => Connection) {
     )
   }
 
-  def listActiveNodes(nowMillis: Long, activeWindowMillis: Long = 15000L): Vector[CdcNodeHeartbeat] = connection { c =>
-    val minUpdated = nowMillis - math.max(1000L, activeWindowMillis)
-    query(
-      c,
-      "SELECT * FROM pekko_cdc_cluster_nodes_v1 WHERE updated_at >= ? ORDER BY role ASC, node_id ASC",
-      minUpdated).map(decodeNodeRow)
-  }
+  def listActiveNodes(nowMillis: Long, activeWindowMillis: Long = 15000L): Vector[CdcNodeHeartbeat] =
+    ddataNodesProvider.map(_(nowMillis)).filter(_.nonEmpty).getOrElse {
+      connection { c =>
+        val minUpdated = nowMillis - math.max(1000L, activeWindowMillis)
+        query(
+          c,
+          "SELECT * FROM pekko_cdc_cluster_nodes_v1 WHERE updated_at >= ? ORDER BY role ASC, node_id ASC",
+          minUpdated).map(decodeNodeRow)
+      }
+    }
 
   def aggregate(
       nowMillis: Long,
       captureMaxBytes: Map[String, Long] = Map.empty,
       phaseCounts: Map[String, Long] = Map.empty,
       activeWindowMillis: Long = 7500L): CdcClusterSummary = connection { c =>
-    val minUpdated = nowMillis - math.max(1000L, activeWindowMillis)
-    val nodes = query(
-      c,
-      "SELECT * FROM pekko_cdc_cluster_nodes_v1 WHERE updated_at >= ? ORDER BY role ASC, node_id ASC",
-      minUpdated).map(decodeNodeRow)
+    val ddataNodes = ddataNodesProvider.map(_(nowMillis)).getOrElse(Vector.empty)
+    val nodes =
+      if (ddataNodes.nonEmpty) ddataNodes
+      else {
+        val minUpdated = nowMillis - math.max(1000L, activeWindowMillis)
+        query(
+          c,
+          "SELECT * FROM pekko_cdc_cluster_nodes_v1 WHERE updated_at >= ? ORDER BY role ASC, node_id ASC",
+          minUpdated).map(decodeNodeRow)
+      }
 
     val ownersByCapture: Map[String, (String, String, Long, String)] =
       try {

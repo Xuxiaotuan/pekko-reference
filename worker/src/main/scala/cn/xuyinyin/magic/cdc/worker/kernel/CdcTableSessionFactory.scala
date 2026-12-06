@@ -1,5 +1,6 @@
 package cn.xuyinyin.magic.cdc.worker.kernel
 
+import cn.xuyinyin.magic.cdc.cluster.ddata.CdcSnapshotSlotCounter
 import cn.xuyinyin.magic.cdc.config.{
   BootstrapAdmission,
   CdcCaptureSettings,
@@ -23,6 +24,7 @@ import cn.xuyinyin.magic.cdc.worker.bootstrap.mysql.{
   ChunkSealResult,
   OnlineDdlTableGraphEvolver
 }
+import cn.xuyinyin.magic.cdc.worker.cluster.JournalGuardian
 import cn.xuyinyin.magic.cdc.worker.sink.mysql.{BootstrapReplaySink, CdcTargetConfig}
 import cn.xuyinyin.magic.cdc.worker.sink.postgres.{PostgresSinkApplyEngine, PostgresSinkConfig}
 import cn.xuyinyin.magic.cdc.worker.stream.{
@@ -36,12 +38,15 @@ import cn.xuyinyin.magic.cdc.worker.stream.{
 
 import java.util.concurrent.ConcurrentHashMap
 
+import org.apache.pekko.actor.typed.scaladsl.AskPattern._
 import org.apache.pekko.actor.typed.{ActorRef, ActorSystem, Scheduler}
 import org.apache.pekko.stream.{Materializer, SystemMaterializer}
+import org.apache.pekko.util.Timeout
 import spray.json._
 
 import java.util.UUID
-import scala.concurrent.ExecutionContext
+import scala.concurrent.{Await, ExecutionContext}
+import scala.concurrent.duration._
 import scala.util.Try
 
 final private[cdc] case class CdcCaptureHandle(
@@ -62,11 +67,37 @@ final private[cdc] class CdcTableSessionFactory(
     graphBlockingEc: ExecutionContext,
     observe: (String, JsObject) => Unit,
     resolveTargetEndpoint: String => CdcTargetEndpointSettings = id =>
-      throw new CdcPlatformException(s"TARGET_NOT_CONFIGURED:$id")) {
+      throw new CdcPlatformException(s"TARGET_NOT_CONFIGURED:$id"),
+    @volatile private var journalGuardianOpt: Option[ActorRef[JournalGuardian.Command]] = None,
+    @volatile private var chunkGroupRouterOpt: Option[ActorRef[SnapshotChunkWorker.Command]] = None,
+    @volatile private var slotCounterOpt: Option[ActorRef[CdcSnapshotSlotCounter.Command]] = None) {
 
   implicit private val actorEc: ExecutionContext = system.executionContext
   implicit private val scheduler: Scheduler      = system.scheduler
+  implicit private val spawnTimeout: Timeout     = Timeout(10.seconds)
   private val verifierCache                      = new ConcurrentHashMap[String, BootstrapJournalProgressVerifier]()
+
+  def bindGuardianRefs(
+      journalGuardian: ActorRef[JournalGuardian.Command],
+      chunkGroupRouter: ActorRef[SnapshotChunkWorker.Command],
+      slotCounter: ActorRef[CdcSnapshotSlotCounter.Command]): Unit = {
+    journalGuardianOpt = Some(journalGuardian)
+    chunkGroupRouterOpt = Some(chunkGroupRouter)
+    slotCounterOpt = Some(slotCounter)
+  }
+
+  private def spawnSupervisedJournal(persistenceId: String): ActorRef[BootstrapJournal.Command] =
+    journalGuardianOpt match {
+      case Some(guardian) =>
+        Await.result(
+          guardian.ask[ActorRef[BootstrapJournal.Command]](replyTo =>
+            JournalGuardian.SpawnJournal(persistenceId, replyTo)),
+          10.seconds
+        )
+      case None =>
+        // Standalone non-guardian unit test fallback
+        system.systemActorOf(BootstrapJournal(persistenceId), "cdc-journal-" + UUID.randomUUID().toString)
+    }
 
   def create(
       task: CdcTaskRequest,
@@ -77,8 +108,7 @@ final private[cdc] class CdcTableSessionFactory(
       onGraphClosed: () => Unit = () => ()): CdcTableSession = {
     val codec = new BootstrapRowCodec(
       capture.store.schema(task.table).getOrElse(throw new CdcPlatformException("SCHEMA_NOT_READY")).definition)
-    val journal =
-      system.systemActorOf(BootstrapJournal(task.captureId + "-" + id), "cdc-journal-" + UUID.randomUUID().toString)
+    val journal = spawnSupervisedJournal(task.captureId + "-" + id)
 
     try {
       val access         = new BootstrapJournalAccess(journal)
@@ -165,7 +195,9 @@ final private[cdc] class CdcTableSessionFactory(
               ranges = ranges,
               pageRows = capture.settings.bootstrapLimits.pageRows,
               clusterParallelism = capture.settings.bootstrapLimits.snapshotParallelism,
-              canceled = canceled)(graphBlockingEc)
+              canceled = canceled,
+              groupRouterOpt = chunkGroupRouterOpt,
+              slotCounterOpt = slotCounterOpt)(graphBlockingEc)
           }
       val runner = new BootstrapRunner(
         id,

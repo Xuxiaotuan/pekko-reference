@@ -127,31 +127,31 @@ lazy val cdcCommon = Project(id = "pekko-cdc-common", base = file("common"))
     commonSettings,
     name := "pekko-cdc-common",
     libraryDependencies ++= Seq(
-      "org.apache.pekko" %% "pekko-actor-typed"            % pekkoVersion,
-      "org.apache.pekko" %% "pekko-cluster-typed"          % pekkoVersion,
-      "org.apache.pekko" %% "pekko-cluster-sharding-typed" % pekkoVersion,
-      "org.apache.pekko" %% "pekko-cluster-tools"          % pekkoVersion,
-      "org.apache.pekko" %% "pekko-discovery"              % pekkoVersion,
-      "org.apache.pekko" %% "pekko-serialization-jackson"  % pekkoVersion,
-      "org.apache.pekko" %% "pekko-stream"                 % pekkoVersion,
-      "org.apache.pekko" %% "pekko-persistence-typed"      % pekkoVersion,
-      "org.apache.pekko" %% "pekko-persistence-query"      % pekkoVersion,
-      "org.apache.pekko" %% "pekko-persistence-jdbc"       % pekkoPersistenceJdbcVersion,
-      "com.mysql"         % "mysql-connector-j"            % mysqlConnectorVersion,
-      "com.zaxxer"        % "HikariCP"                     % hikariVersion,
-      "io.spray"         %% "spray-json"                   % sprayJsonVersion,
-      "com.fasterxml.jackson.core"    % "jackson-databind"     % jacksonVersion,
-      "com.fasterxml.jackson.core"    % "jackson-core"         % jacksonVersion,
-      "com.fasterxml.jackson.core"    % "jackson-annotations"  % jacksonAnnotationsVersion,
-      "com.fasterxml.jackson.module" %% "jackson-module-scala" % jacksonVersion,
-      "com.h2database"    % "h2"                           % h2Version            % Runtime,
-      "com.h2database"    % "h2"                           % h2Version            % Test,
-      "org.apache.pekko" %% "pekko-stream-testkit"         % pekkoVersion         % Test,
-      "org.apache.pekko" %% "pekko-multi-node-testkit"     % pekkoVersion         % Test,
-      "org.apache.pekko" %% "pekko-actor-testkit-typed"    % pekkoVersion         % Test,
-      "org.apache.pekko" %% "pekko-persistence-testkit"    % pekkoVersion         % Test,
-      "org.scalatestplus" %% "scalacheck-1-17"             % scalatestPlusVersion % Test,
-      "org.scalacheck"   %% "scalacheck"                   % scalacheckVersion    % Test
+      "org.apache.pekko"             %% "pekko-actor-typed"            % pekkoVersion,
+      "org.apache.pekko"             %% "pekko-cluster-typed"          % pekkoVersion,
+      "org.apache.pekko"             %% "pekko-cluster-sharding-typed" % pekkoVersion,
+      "org.apache.pekko"             %% "pekko-cluster-tools"          % pekkoVersion,
+      "org.apache.pekko"             %% "pekko-discovery"              % pekkoVersion,
+      "org.apache.pekko"             %% "pekko-serialization-jackson"  % pekkoVersion,
+      "org.apache.pekko"             %% "pekko-stream"                 % pekkoVersion,
+      "org.apache.pekko"             %% "pekko-persistence-typed"      % pekkoVersion,
+      "org.apache.pekko"             %% "pekko-persistence-query"      % pekkoVersion,
+      "org.apache.pekko"             %% "pekko-persistence-jdbc"       % pekkoPersistenceJdbcVersion,
+      "com.mysql"                     % "mysql-connector-j"            % mysqlConnectorVersion,
+      "com.zaxxer"                    % "HikariCP"                     % hikariVersion,
+      "io.spray"                     %% "spray-json"                   % sprayJsonVersion,
+      "com.fasterxml.jackson.core"    % "jackson-databind"             % jacksonVersion,
+      "com.fasterxml.jackson.core"    % "jackson-core"                 % jacksonVersion,
+      "com.fasterxml.jackson.core"    % "jackson-annotations"          % jacksonAnnotationsVersion,
+      "com.fasterxml.jackson.module" %% "jackson-module-scala"         % jacksonVersion,
+      "com.h2database"                % "h2"                           % h2Version            % Runtime,
+      "com.h2database"                % "h2"                           % h2Version            % Test,
+      "org.apache.pekko"             %% "pekko-stream-testkit"         % pekkoVersion         % Test,
+      "org.apache.pekko"             %% "pekko-multi-node-testkit"     % pekkoVersion         % Test,
+      "org.apache.pekko"             %% "pekko-actor-testkit-typed"    % pekkoVersion         % Test,
+      "org.apache.pekko"             %% "pekko-persistence-testkit"    % pekkoVersion         % Test,
+      "org.scalatestplus"            %% "scalacheck-1-17"              % scalatestPlusVersion % Test,
+      "org.scalacheck"               %% "scalacheck"                   % scalacheckVersion    % Test
     )
   )
 
@@ -216,5 +216,7 @@ addCommandAlias("runCdcWorker", "pekko-cdc-worker/run")
 addCommandAlias("testAll", "test")
 addCommandAlias("dockerBuild", "pekko-cdc-capture/Docker/publishLocal; pekko-cdc-worker/Docker/publishLocal")
 addCommandAlias("dockerPublish", "pekko-cdc-capture/Docker/publish; pekko-cdc-worker/Docker/publish")
-addCommandAlias("checkDeps", "pekko-cdc-common/dependencyTree; pekko-cdc-capture/dependencyTree; pekko-cdc-worker/dependencyTree")
+addCommandAlias(
+  "checkDeps",
+  "pekko-cdc-common/dependencyTree; pekko-cdc-capture/dependencyTree; pekko-cdc-worker/dependencyTree")
 addCommandAlias("cleanAll", "clean")

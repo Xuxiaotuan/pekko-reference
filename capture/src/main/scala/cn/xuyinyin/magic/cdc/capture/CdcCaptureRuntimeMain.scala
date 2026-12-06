@@ -1,10 +1,11 @@
 package cn.xuyinyin.magic.cdc.capture
 
 import cn.xuyinyin.magic.cdc.capture.api.{CdcCaptureControlService, CdcTaskRoutes}
-import cn.xuyinyin.magic.cdc.capture.runtime.{CaptureDomainSharding, CdcCaptureRuntime}
+import cn.xuyinyin.magic.cdc.capture.cluster.CaptureGuardian
+import cn.xuyinyin.magic.cdc.capture.runtime.CdcCaptureRuntime
 import cn.xuyinyin.magic.cdc.cluster.{CdcRuntimeLeaseStore, TablePushProtocol}
 import cn.xuyinyin.magic.cdc.config.{CdcCaptureSettings, CdcPlatformSettings, CdcTaskService}
-import cn.xuyinyin.magic.cdc.control.{CdcClusterNodeReporter, CdcClusterTelemetryStore, CdcTaskStore}
+import cn.xuyinyin.magic.cdc.control.{CdcClusterTelemetryStore, CdcTaskStore}
 import cn.xuyinyin.magic.cdc.jdbc.{CdcConnectionPool, CdcJdbc, CdcPoolSettings}
 import cn.xuyinyin.magic.cdc.model.{CdcMetrics, CompressedPushBatch, PushedCaptureGroup}
 import cn.xuyinyin.magic.cdc.sharedlog.codec.CapturePayloadCodec
@@ -14,28 +15,23 @@ import java.net.{InetAddress, InetSocketAddress}
 import java.nio.charset.StandardCharsets
 import java.sql.Connection
 import scala.concurrent.duration._
-import scala.concurrent.{Await, ExecutionContext}
+import scala.concurrent.{Await, ExecutionContext, Promise}
 import scala.util.control.NonFatal
 
 import com.typesafe.config.{Config, ConfigFactory}
+import org.apache.pekko.Done
 import org.apache.pekko.actor.{ActorSystem => ClassicActorSystem, CoordinatedShutdown}
 import org.apache.pekko.actor.typed.ActorSystem
-import org.apache.pekko.actor.typed.scaladsl.Behaviors
-import org.apache.pekko.cluster.sharding.typed.scaladsl.{ClusterSharding, Entity}
+import org.apache.pekko.cluster.sharding.typed.scaladsl.ClusterSharding
 import org.apache.pekko.http.scaladsl.Http
 import org.apache.pekko.http.scaladsl.server.Route
-import org.apache.pekko.management.cluster.bootstrap.ClusterBootstrap
-import org.apache.pekko.management.scaladsl.PekkoManagement
 
 /**
  * Global Master / Coordinator & Shared Binlog Capture entry point (`pekko-cdc-capture`).
  *
- * Aligns with Flink JobManager / Spark Master architecture:
- *   - Hosts global REST Control Plane (`/api/v1/cdc-*`), Cluster-Aggregated Runtime Web UI (`:8080/ui`),
- *     and Prometheus `/metrics`.
- *   - Hosts warm-standby sharded Binlog Capture (`D`) + Range-Partitioned Shared Log (`L`).
- *   - Dispatches control commands and Artery compressed push batches to headless `pekko-cdc-worker`
- *     TaskManager pods over Pekko Cluster Sharding.
+ * Boots `ActorSystem[CaptureGuardian.Command](CaptureGuardian(...))` directly (modeled after
+ * `Prism-Pekko`'s `PrismServer` + `PrismGuardian`), binding the HTTP Control Plane & Runtime UI
+ * onto the same typed ActorSystem.
  */
 object CdcCaptureRuntimeMain {
 
@@ -111,23 +107,13 @@ object CdcCaptureRuntimeMain {
       ConfigFactory.parseString("pekko.coordinated-shutdown.phases.before-actor-system-terminate.timeout = 20s")
     val config  = rawConf.withFallback(phaseDefault).resolve()
     val sysName = if (config.hasPath("pekko.pekko-sys")) config.getString("pekko.pekko-sys") else "pekko-cdc-master"
-    val system  = ActorSystem[Nothing](Behaviors.empty, sysName, config)
-
-    implicit val ec: ExecutionContext        = system.executionContext
-    implicit val classic: ClassicActorSystem = system.classicSystem
-
     val clusterActive = isClusterMode(config)
-    if (clusterActive) {
-      PekkoManagement(system).start()
-      if (config.hasPath("pekko.cdc.cluster-bootstrap.enabled") && config.getBoolean(
-          "pekko.cdc.cluster-bootstrap.enabled")) {
-        ClusterBootstrap(system).start()
-      }
-      // Initialize Sharding proxy (role="worker") for both Artery direct push and Master lifecycle control commands.
-      ClusterSharding(system).init(
-        Entity(TablePushProtocol.TypeKey)(_ => Behaviors.empty[TablePushProtocol.Command]).withRole("worker"))
-      logger.info("Capture Master initialized ClusterSharding proxy (system={}, targetRole=worker)", sysName)
-    }
+    val bootstrapEnabled =
+      config.hasPath("pekko.cdc.cluster-bootstrap.enabled") &&
+        config.getBoolean("pekko.cdc.cluster-bootstrap.enabled")
+    val clusterPushEnabled =
+      clusterActive && config.hasPath("pekko.cdc.cluster-push.enabled") &&
+        config.getBoolean("pekko.cdc.cluster-push.enabled")
 
     val state = settings.captures.head.controlState
     val masterPool = new CdcConnectionPool(
@@ -135,33 +121,46 @@ object CdcCaptureRuntimeMain {
     val openControl =
       masterPool.provider("control", CdcJdbc.withTimeouts(state.jdbcUrl), state.username, state.password)
     val leases = new CdcRuntimeLeaseStore(openControl)
-
-    val store = new CdcTaskStore(openControl, settings.limits, requireCaptureReadiness = true)
+    val store  = new CdcTaskStore(openControl, settings.limits, requireCaptureReadiness = true)
     store.initialize()
-
     val telemetryStore = new CdcClusterTelemetryStore(openControl)
     telemetryStore.initialize()
 
     val (nodeId, nodeAddress) = resolveNodeIdentity(config, "capture")
+    val readyPromise          = Promise[CdcCaptureRuntime]()
 
-    val clusterPushEnabled =
-      clusterActive && config.hasPath("pekko.cdc.cluster-push.enabled") && config.getBoolean(
-        "pekko.cdc.cluster-push.enabled")
-
-    val onGroupsAppended: Vector[PushedCaptureGroup] => Unit =
-      if (!clusterPushEnabled) _ => ()
-      else { groups =>
-        try {
-          groups.groupBy(_.subscriptionId).foreach { case (subId, subGroups) =>
-            val packed = CompressedPushBatch(subId, CapturePayloadCodec.packPushBatch(subGroups))
-            ClusterSharding(system).entityRefFor(TablePushProtocol.TypeKey, subId) !
-            TablePushProtocol.PushCompressedBatch(packed)
+    val guardian = CaptureGuardian(
+      clusterActive = clusterActive,
+      bootstrapEnabled = bootstrapEnabled,
+      nodeId = nodeId,
+      nodeAddress = nodeAddress,
+      settings = settings,
+      telemetryStore = telemetryStore,
+      buildRuntime = sys => {
+        val onGroupsAppended: Vector[PushedCaptureGroup] => Unit =
+          if (!clusterPushEnabled) _ => ()
+          else { groups =>
+            try {
+              groups.groupBy(_.subscriptionId).foreach { case (subId, subGroups) =>
+                val packed = CompressedPushBatch(subId, CapturePayloadCodec.packPushBatch(subGroups))
+                ClusterSharding(sys).entityRefFor(TablePushProtocol.TypeKey, subId) !
+                TablePushProtocol.PushCompressedBatch(packed)
+              }
+            } catch {
+              case NonFatal(e) =>
+                logger.debug("Cluster push skipped (durable log fallback active): {}", e.getMessage)
+            }
           }
-        } catch {
-          case NonFatal(e) =>
-            logger.debug("Cluster push skipped (durable log fallback active): {}", e.getMessage)
-        }
-      }
+        new CdcCaptureRuntime(settings, leases, onGroupsAppended = onGroupsAppended)(sys.executionContext)
+      },
+      readyPromise = readyPromise
+    )
+
+    val system: ActorSystem[CaptureGuardian.Command] = ActorSystem(guardian, sysName, config)
+    implicit val ec: ExecutionContext                = system.executionContext
+    implicit val classic: ClassicActorSystem         = system.classicSystem
+
+    val runtime = Await.result(readyPromise.future, 30.seconds)
 
     val openSourceForCapture: CdcCaptureSettings => Connection = { cap =>
       val sourceUrl =
@@ -169,24 +168,6 @@ object CdcCaptureRuntimeMain {
           "?useSSL=false&allowPublicKeyRetrieval=true&connectionTimeZone=UTC&connectTimeout=5000&socketTimeout=5000"
       masterPool.open("source-catalog", sourceUrl, cap.source.username, cap.source.password, maxPoolSize = 2)
     }
-
-    val runtime = new CdcCaptureRuntime(settings, leases, onGroupsAppended = onGroupsAppended)
-    if (clusterActive) {
-      CaptureDomainSharding.init(system, settings, runtime)
-      logger.info("CaptureDomainSharding initialized (sharded multi-pod HA active, role=capture)")
-    } else {
-      runtime.start()
-    }
-
-    val nodeReporter = new CdcClusterNodeReporter(
-      store = telemetryStore,
-      nodeId = nodeId,
-      role = "capture",
-      address = nodeAddress,
-      activeEntitiesFn = () => settings.captures.size,
-      hostedShardsFn = () => settings.captures.size,
-      incarnationFn = () => runtime.runtimeIncarnation
-    ).start()
 
     val controlService = new CdcCaptureControlService(
       settings = settings,
@@ -209,7 +190,7 @@ object CdcCaptureRuntimeMain {
       30.seconds
     )
     logger.info(
-      "CDC Master Control Plane & Runtime Web UI bound at {}/ui (API: /api/v1/cdc-status, /api/v1/cdc-cluster, /metrics)",
+      "CDC Capture Guardian & Runtime Web UI bound at {}/ui (API: /api/v1/cdc-status, /api/v1/cdc-cluster, /metrics)",
       httpBinding.localAddress)
 
     val metricsPort =
@@ -220,19 +201,13 @@ object CdcCaptureRuntimeMain {
       CoordinatedShutdown.PhaseBeforeActorSystemTerminate,
       "stop-cdc-capture-master") { () =>
       controlService.close()
-      nodeReporter.close()
       auxMetricsServerOpt.foreach(_.stop(0))
-      runtime.stop().map(_ => org.apache.pekko.Done).andThen { case _ => masterPool.close() }
+      runtime.stop().map(_ => Done).andThen { case _ => masterPool.close() }
     }
 
-    while (runtime.failedCaptures.isEmpty) {
-      Thread.sleep(5000L)
+    Await.result(system.whenTerminated, Duration.Inf)
+    if (runtime.failedCaptures.nonEmpty) {
+      System.exit(1)
     }
-    runtime.failedCaptures.foreach { case (id, err) =>
-      logger.error("Capture engine entered fatal state; exiting for K8s restart capture={}", id, err)
-    }
-    nodeReporter.close()
-    system.terminate()
-    System.exit(1)
   }
 }

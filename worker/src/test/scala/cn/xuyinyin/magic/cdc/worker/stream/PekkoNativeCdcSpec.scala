@@ -1,5 +1,6 @@
 package cn.xuyinyin.magic.cdc.worker.stream
 
+import cn.xuyinyin.magic.cdc.cluster.ddata.{CdcClusterStateCache, CdcNodeTelemetryActor, CdcSnapshotSlotCounter}
 import cn.xuyinyin.magic.cdc.model.{
   BatchCheckpoint,
   BatchCommitResult,
@@ -7,12 +8,14 @@ import cn.xuyinyin.magic.cdc.model.{
   CdcCapturedBatch,
   Committed,
   MySQLCdcGroup,
+  PushedCaptureGroup,
   SourceCursor,
   TableGraphCapture,
   TablePhase
 }
 import cn.xuyinyin.magic.cdc.schema.{CdcSchemaEvolutionExecutor, CdcTableSchema}
 import cn.xuyinyin.magic.cdc.worker.bootstrap.mysql.{ChunkRange, ChunkSealResult, OnlineDdlTableGraphEvolver}
+import cn.xuyinyin.magic.cdc.worker.cluster.JournalGuardian
 
 import com.typesafe.config.ConfigFactory
 import org.apache.pekko.{Done, NotUsed}
@@ -343,6 +346,173 @@ class PekkoNativeCdcSpec extends AnyFlatSpec with Matchers {
     } finally {
       system.terminate()
       Await.result(system.whenTerminated, 20.seconds)
+    }
+  }
+
+  "Pekko Distributed Data CRDTs & Routers.group" should "replicate node telemetry via LWWMap and route snapshot chunks via Receptionist group router + PNCounter" in {
+    val system = clusterActorSystem("cdc-ddata-router-spec")
+    try {
+      val cluster = Cluster(system)
+      val upProbe = TestProbe[ClusterEvent.MemberEvent]()(system)
+      cluster.subscriptions ! Subscribe(upProbe.ref, classOf[ClusterEvent.MemberUp])
+      cluster.manager ! Join(cluster.selfMember.address)
+      upProbe.expectMessageType[ClusterEvent.MemberUp](10.seconds)
+
+      val readView    = new CdcClusterStateCache.LocalReadView
+      val stateCache  = system.systemActorOf(CdcClusterStateCache(readView), "spec-state-cache")
+      val slotCounter = system.systemActorOf(CdcSnapshotSlotCounter(), "spec-slot-counter")
+      val _ = system.systemActorOf(
+        CdcNodeTelemetryActor(
+          nodeId = "worker-spec-1",
+          role = "worker",
+          address = "127.0.0.1:2551",
+          stateCache = stateCache,
+          activeEntitiesFn = () => 3,
+          hostedShardsFn = () => 2,
+          activeEntityIdsFn = () => Vector("t1", "t2", "t3"),
+          pulseInterval = 200.millis
+        ),
+        "spec-telemetry-actor"
+      )
+
+      val snapProbe = TestProbe[CdcClusterStateCache.NodesSnapshot]()(system)
+      val deadline  = System.nanoTime() + 5.seconds.toNanos
+      var observed  = Vector.empty[cn.xuyinyin.magic.cdc.config.CdcNodeHeartbeat]
+      while (observed.isEmpty && System.nanoTime() < deadline) {
+        stateCache ! CdcClusterStateCache.GetActiveNodes(System.currentTimeMillis(), snapProbe.ref)
+        observed = snapProbe.receiveMessage(1.second).nodes
+        if (observed.isEmpty) Thread.sleep(50L)
+      }
+      observed.map(_.nodeId) should contain("worker-spec-1")
+      observed.head.activeEntities shouldBe 3
+
+      // Spawn supervised SnapshotChunkWorker pool + declarative Routers.group
+      system.systemActorOf(
+        SnapshotChunkWorker.poolBehavior(
+          poolSize = 2,
+          executeLocal =
+            (_, windowId, idx, _, _, _) => Future.successful((MySQLCdcGroup.hash(s"$windowId-$idx"), 50, 2L))
+        ),
+        "spec-chunk-pool"
+      )
+      // Spawn groupRouter after Receptionist confirms pool registration so GroupRouter receives initial Listing
+      val groupRouter = system.systemActorOf(SnapshotChunkWorker.groupRouterBehavior(), "spec-chunk-group")
+      Thread.sleep(500L)
+
+      val ranges = Vector(ChunkRange(0L, None, "100"), ChunkRange(1L, Some("100"), "200"))
+      val (sealedChunks, workerNodes) = Await.result(
+        SnapshotChunkWorker.executeViaGroupRouterAsync(
+          system = system,
+          groupRouter = groupRouter,
+          slotCounterOpt = Some(slotCounter),
+          taskId = "task-ddata",
+          revision = 1L,
+          ranges = ranges,
+          pageRows = 50,
+          clusterParallelism = 2,
+          canceled = () => false
+        ),
+        10.seconds
+      )
+      sealedChunks.map(_.rowCount) shouldBe Vector(50, 50)
+      workerNodes.nonEmpty shouldBe true
+
+      // Verify PNCounter returns to 0 after chunks complete
+      val slotProbe = TestProbe[CdcSnapshotSlotCounter.InFlightReply]()(system)
+      slotCounter ! CdcSnapshotSlotCounter.GetInFlight(slotProbe.ref)
+      slotProbe.receiveMessage(2.seconds).inFlightChunks shouldBe 0L
+
+      // Verify JournalGuardian supervised spawn
+      val jg = system.systemActorOf(JournalGuardian(), "spec-journal-guardian")
+      val jProb =
+        TestProbe[org.apache.pekko.actor.typed.ActorRef[cn.xuyinyin.magic.cdc.journal.BootstrapJournal.Command]]()(
+          system)
+      jg ! JournalGuardian.SpawnJournal("spec-pid-1", jProb.ref)
+      val spawnedJournal = jProb.receiveMessage(3.seconds)
+      spawnedJournal ! cn.xuyinyin.magic.cdc.journal.BootstrapJournal.Stop
+    } finally {
+      system.terminate()
+      Await.result(system.whenTerminated, 20.seconds)
+    }
+  }
+
+  "TableActor StashBuffer" should "stash Artery push batches arriving during async recovery and unstash into streaming" in {
+    val system                        = localActorSystem("table-actor-stash-spec")
+    implicit val ec: ExecutionContext = system.executionContext
+    implicit val mat                  = SystemMaterializer(system).materializer
+    val recoveryGate                  = Promise[TableGraphSettings]()
+    try {
+      val settings = TableGraphSettings("orders_stash", "src", "exec-1", "c" * 64)
+      val capture = new TableGraphCapture {
+        override def tableSource(
+            s: String,
+            n: String,
+            e: String,
+            a: Long,
+            q: Long,
+            b: Int,
+            c: String
+          )(implicit ec: ExecutionContext) =
+          Source.maybe[CdcCapturedBatch].mapMaterializedValue(_ => NotUsed)
+        override def acknowledgeTableBatch(
+            s: String,
+            n: String,
+            c: String,
+            b: CdcCapturedBatch,
+            r: Long
+          )(implicit ec: ExecutionContext) =
+          Future.successful(Done)
+      }
+      val sink = new TableGraphSink {
+        override def commit(
+            sub: String,
+            execId: String,
+            b: CdcCapturedBatch
+          )(implicit ec: ExecutionContext): Future[BatchCommitResult] =
+          Future.successful(
+            Committed(
+              BatchCheckpoint(
+                b.sourceNodeId,
+                b.partitionId,
+                b.batchSequence,
+                b.batchId,
+                SourceCursor("L", "1", "{}"),
+                1,
+                1)))
+      }
+      val gatedJournal = new TableGraphJournal {
+        override def persist(cp: BatchCheckpoint)(implicit ec: ExecutionContext) = Future.successful(1L)
+        override def latest                                                      = None
+        override def recover(s: TableGraphSettings)(implicit ec: ExecutionContext): Future[TableGraphSettings] =
+          recoveryGate.future
+      }
+      val slowRecoveringGraph = new TableCdcGraph(capture, settings, sink, gatedJournal)
+
+      val actor      = system.systemActorOf(TableActor(() => slowRecoveringGraph), "stash-table-actor")
+      val replyProbe = TestProbe[TableActor.Reply]()(system)
+      val inspProbe  = TestProbe[TableActor.ActorInspectionReply]()(system)
+
+      actor ! TableActor.StartRecovered(replyProbe.ref)
+      // Push Artery groups while actor is still in `recovering`
+      actor ! TableActor.PushCapturedGroups(
+        "orders_stash",
+        Vector(PushedCaptureGroup("orders_stash", "orders_stash", "s1", 10L, 0L, "{\"id\":10}")))
+
+      recoveryGate.success(settings)
+      replyProbe.expectMessage(5.seconds, TableActor.Started)
+
+      // Unstashed batch should be recorded in ActorTelemetry immediately upon entering `streaming`
+      val deadline = System.nanoTime() + 3.seconds.toNanos
+      var offered  = 0L
+      while (offered < 1L && System.nanoTime() < deadline) {
+        actor ! TableActor.InspectActor(inspProbe.ref)
+        offered = inspProbe.receiveMessage(1.second).pushedGroupsOffered
+        if (offered < 1L) Thread.sleep(20L)
+      }
+      offered shouldBe 1L
+    } finally {
+      system.terminate()
+      Await.result(system.whenTerminated, 10.seconds)
     }
   }
 

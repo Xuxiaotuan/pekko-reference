@@ -141,7 +141,7 @@ final case class CdcBatchTaskResult(
     skippedNoPrimaryKey: Vector[String],
     tasks: Vector[CdcTaskAcceptance])
 
-/** Live telemetry pulse reported by a single Capture or Worker node. */
+/** Live telemetry pulse reported by a single Capture or Worker node (replicated via Pekko DData LWWMap). */
 final case class CdcNodeHeartbeat(
     nodeId: String,
     role: String,
@@ -175,6 +175,7 @@ final case class CdcNodeHeartbeat(
     sinkP50Ms: Double = 0.0,
     sinkP95Ms: Double = 0.0,
     sinkP99Ms: Double = 0.0)
+    extends cn.xuyinyin.magic.cdc.model.CborSerializable
 
 /** Authoritative shared-log (`L`) capacity and owner lease state per upstream capture domain. */
 final case class CdcCaptureLedgerSummary(

@@ -1,5 +1,6 @@
 package cn.xuyinyin.magic.cdc.worker.kernel
 
+import cn.xuyinyin.magic.cdc.cluster.ddata.CdcSnapshotSlotCounter
 import cn.xuyinyin.magic.cdc.config.{
   BootstrapAdmission,
   CdcCaptureSettings,
@@ -16,10 +17,11 @@ import cn.xuyinyin.magic.cdc.sharedlog.store.MySQLCaptureStore
 import cn.xuyinyin.magic.cdc.control.{CdcMetricsRegistry, CdcSourceCatalogDiscovery}
 import cn.xuyinyin.magic.cdc.worker.bootstrap.BootstrapTarget
 import cn.xuyinyin.magic.cdc.worker.bootstrap.mysql.{BootstrapRowCodec, BootstrapSnapshot}
-import cn.xuyinyin.magic.cdc.worker.stream.{TableCdcGraph, TableCdcGraphRuntime}
+import cn.xuyinyin.magic.cdc.worker.cluster.JournalGuardian
+import cn.xuyinyin.magic.cdc.worker.stream.{SnapshotChunkWorker, TableCdcGraph, TableCdcGraphRuntime}
 
 import org.apache.pekko.Done
-import org.apache.pekko.actor.typed.ActorSystem
+import org.apache.pekko.actor.typed.{ActorRef, ActorSystem}
 import spray.json._
 
 import java.util.concurrent.{Executors, ThreadFactory}
@@ -73,6 +75,12 @@ final class CdcBootstrapKernel(
   def captures: Vector[CdcCaptureView] = captureRegistry.captures
 
   def start(): Unit = captureRegistry.start()
+
+  def bindGuardianRefs(
+      journalGuardian: ActorRef[JournalGuardian.Command],
+      chunkGroupRouter: ActorRef[SnapshotChunkWorker.Command],
+      slotCounter: ActorRef[CdcSnapshotSlotCounter.Command]): Unit =
+    tableSessionFactory.bindGuardianRefs(journalGuardian, chunkGroupRouter, slotCounter)
 
   /**
    * Discovers user base tables and their ordered primary-key columns from the upstream source catalog,

@@ -6,7 +6,7 @@ import cn.xuyinyin.magic.cdc.sharedlog.codec.CapturePayloadCodec
 
 import org.apache.pekko.Done
 import org.apache.pekko.actor.typed._
-import org.apache.pekko.actor.typed.scaladsl.{ActorContext, Behaviors, TimerScheduler}
+import org.apache.pekko.actor.typed.scaladsl.{ActorContext, Behaviors, StashBuffer, TimerScheduler}
 import org.apache.pekko.cluster.sharding.typed.scaladsl.ClusterSharding
 import org.apache.pekko.cluster.typed.Cluster
 
@@ -142,19 +142,22 @@ object TableActor {
   def apply(graph: () => TableCdcGraph): Behavior[Command] =
     Behaviors.setup[Command] { outerCtx =>
       Behaviors.intercept(() => wireInterceptor)(
-        Behaviors.setup[InternalMsg] { context =>
-          Behaviors.withTimers { timers =>
-            val now = System.currentTimeMillis()
-            new Kernel(
-              entitySelf = outerCtx.self,
-              context = context,
-              timers = timers,
-              graph = graph,
-              runSnapshot = None,
-              runCatchUp = None,
-              shard = None,
-              idlePassivateAfter = None
-            ).idle(ActorTelemetry(createdAtMs = now, lastActivityAtMs = now))
+        Behaviors.withStash[InternalMsg](256) { stash =>
+          Behaviors.setup[InternalMsg] { context =>
+            Behaviors.withTimers { timers =>
+              val now = System.currentTimeMillis()
+              new Kernel(
+                entitySelf = outerCtx.self,
+                context = context,
+                timers = timers,
+                stash = stash,
+                graph = graph,
+                runSnapshot = None,
+                runCatchUp = None,
+                shard = None,
+                idlePassivateAfter = None
+              ).idle(ActorTelemetry(createdAtMs = now, lastActivityAtMs = now))
+            }
           }
         }
       )
@@ -172,23 +175,26 @@ object TableActor {
       onPermanentPause: (String, String) => Unit = (_, _) => ()): Behavior[Command] =
     Behaviors.setup[Command] { outerCtx =>
       Behaviors.intercept(() => wireInterceptor)(
-        Behaviors.setup[InternalMsg] { context =>
-          Behaviors.withTimers { timers =>
-            context.log.debug("Starting sharded TableActor entity tableId={}", tableId)
-            val now = System.currentTimeMillis()
-            new Kernel(
-              entitySelf = outerCtx.self,
-              context = context,
-              timers = timers,
-              graph = graph,
-              runSnapshot = runSnapshot,
-              runCatchUp = runCatchUp,
-              shard = Some(shard),
-              idlePassivateAfter = idlePassivateAfter,
-              maxTransientRetries = maxTransientRetries,
-              onTransientRetry = onTransientRetry,
-              onPermanentPause = onPermanentPause
-            ).idle(ActorTelemetry(createdAtMs = now, lastActivityAtMs = now))
+        Behaviors.withStash[InternalMsg](256) { stash =>
+          Behaviors.setup[InternalMsg] { context =>
+            Behaviors.withTimers { timers =>
+              context.log.debug("Starting sharded TableActor entity tableId={}", tableId)
+              val now = System.currentTimeMillis()
+              new Kernel(
+                entitySelf = outerCtx.self,
+                context = context,
+                timers = timers,
+                stash = stash,
+                graph = graph,
+                runSnapshot = runSnapshot,
+                runCatchUp = runCatchUp,
+                shard = Some(shard),
+                idlePassivateAfter = idlePassivateAfter,
+                maxTransientRetries = maxTransientRetries,
+                onTransientRetry = onTransientRetry,
+                onPermanentPause = onPermanentPause
+              ).idle(ActorTelemetry(createdAtMs = now, lastActivityAtMs = now))
+            }
           }
         }
       )
@@ -199,6 +205,7 @@ object TableActor {
       entitySelf: ActorRef[Command],
       context: ActorContext[InternalMsg],
       timers: TimerScheduler[InternalMsg],
+      stash: StashBuffer[InternalMsg],
       graph: () => TableCdcGraph,
       runSnapshot: Option[() => Future[Done]],
       runCatchUp: Option[() => Future[Done]],
@@ -515,9 +522,10 @@ object TableActor {
       case RecoveryStarted(materialized, replyTo) =>
         watchCompletion(materialized)
         replyTo ! Started
-        streaming(materialized, tel.clearFailure)
+        stash.unstashAll(streaming(materialized, tel.clearFailure))
 
       case RecoveryFailed(replyTo, error) =>
+        stash.clear()
         if (maxTransientRetries > 0)
           handleFailureOrRetry(error, "recover-stream", wasStreaming = true, Some(replyTo), tel)
         else {
@@ -525,6 +533,11 @@ object TableActor {
           replyTo ! Failed(msg)
           idle(tel.withDiagnostic(msg))
         }
+
+      case msg @ External(PushCapturedGroups(_, _) | PushCompressedBatch(_)) =>
+        // Stash Artery fast-path batches arriving during async journal recovery so zero push batches are dropped
+        if (!stash.isFull) stash.stash(msg)
+        Behaviors.same
 
       case External(cmd) =>
         transitionalWireFallback(
@@ -807,7 +820,16 @@ object TableActor {
     private def stopping(tel: ActorTelemetry): Behavior[InternalMsg] = Behaviors.receiveMessage {
       case StopCompleted(replyTo, terminate) =>
         replyTo.foreach(_ ! Stopped)
-        if (terminate) Behaviors.stopped else idle(tel.onMessage())
+        if (terminate) {
+          stash.clear()
+          Behaviors.stopped
+        } else {
+          stash.unstashAll(idle(tel.onMessage()))
+        }
+
+      case msg @ External(WakeStart(_) | RemoteResume(_)) =>
+        if (!stash.isFull) stash.stash(msg)
+        Behaviors.same
 
       case External(cmd) =>
         transitionalWireFallback(
