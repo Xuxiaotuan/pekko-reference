@@ -1,5 +1,6 @@
 package cn.xuyinyin.magic.cdc.capture.api
 
+import cn.xuyinyin.magic.cdc.cluster.ddata.CdcNodeTelemetryActor
 import cn.xuyinyin.magic.cdc.config.{
   CdcCaptureSettings,
   CdcPlatformLimits,
@@ -7,7 +8,7 @@ import cn.xuyinyin.magic.cdc.config.{
   MySQLCdcSourceConfig,
   MySQLCdcStateConfig
 }
-import cn.xuyinyin.magic.cdc.control.{CdcClusterNodeReporter, CdcClusterTelemetryStore, CdcTaskStore}
+import cn.xuyinyin.magic.cdc.control.{CdcClusterTelemetryStore, CdcTaskStore}
 import cn.xuyinyin.magic.cdc.model.CdcMetrics
 
 import java.sql.{Connection, DriverManager}
@@ -103,89 +104,100 @@ class CdcClusterTelemetrySpec extends AnyWordSpecLike with Matchers with Scalate
         } finally st.close()
       } finally conn.close()
 
-      val masterReporter = new CdcClusterNodeReporter(
-        store = telemetry,
-        nodeId = "capture-pod-0",
-        role = "capture",
-        address = "10.0.0.11:2551",
-        activeEntitiesFn = () => 1,
-        countersFn = () =>
-          CdcMetrics.NodeCounterSnapshot(
-            rowsAppliedTotal = 0L,
-            snapshotRowsTotal = 0L,
-            directPushBatchesTotal = 0L,
-            logPollBatchesTotal = 0L,
-            journalWritesCoalesced = 0L,
-            transientRetriesTotal = 0L,
-            onlineDdlEvolutionsTotal = 0L,
-            quotaEvictionsTotal = 0L,
-            partitionsDroppedTotal = 14L,
-            controlFramesArchivedTotal = 3L,
-            workerActiveEntities = 0,
-            sinkCommitCount = 0L
-          )
-      )
-
-      val worker1Reporter = new CdcClusterNodeReporter(
-        store = telemetry,
-        nodeId = "worker-pod-0",
-        role = "worker",
-        address = "10.0.0.21:2551",
-        activeEntitiesFn = () => 12,
-        countersFn = () =>
-          CdcMetrics.NodeCounterSnapshot(
-            rowsAppliedTotal = 15000L,
-            snapshotRowsTotal = 50000L,
-            directPushBatchesTotal = 900L,
-            logPollBatchesTotal = 100L,
-            journalWritesCoalesced = 720L,
-            transientRetriesTotal = 1L,
-            onlineDdlEvolutionsTotal = 2L,
-            quotaEvictionsTotal = 0L,
-            partitionsDroppedTotal = 0L,
-            controlFramesArchivedTotal = 0L,
-            workerActiveEntities = 12,
-            sinkCommitCount = 1000L
-          )
-      )
-
-      val worker2Reporter = new CdcClusterNodeReporter(
-        store = telemetry,
-        nodeId = "worker-pod-1",
-        role = "worker",
-        address = "10.0.0.22:2551",
-        activeEntitiesFn = () => 8,
-        countersFn = () =>
-          CdcMetrics.NodeCounterSnapshot(
-            rowsAppliedTotal = 10000L,
-            snapshotRowsTotal = 30000L,
-            directPushBatchesTotal = 700L,
-            logPollBatchesTotal = 300L,
-            journalWritesCoalesced = 600L,
-            transientRetriesTotal = 2L,
-            onlineDdlEvolutionsTotal = 1L,
-            quotaEvictionsTotal = 0L,
-            partitionsDroppedTotal = 0L,
-            controlFramesArchivedTotal = 0L,
-            workerActiveEntities = 8,
-            sinkCommitCount = 800L
-          )
-      )
-
-      val staleWorkerReporter = new CdcClusterNodeReporter(
-        store = telemetry,
-        nodeId = "worker-dead-9",
-        role = "worker",
-        address = "10.0.0.99:2551",
-        activeEntitiesFn = () => 99,
-        countersFn = () => CdcMetrics.NodeCounterSnapshot(999999L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 99, 0L)
-      )
-
       val now = System.currentTimeMillis()
-      staleWorkerReporter.reportOnce(now - 30000L) // 30s old -> must be excluded from active window!
-      masterReporter.reportOnce(now)
-      worker1Reporter.reportOnce(now)
-      worker2Reporter.reportOnce(now)
+      def emitPulse(
+          nodeId: String,
+          role: String,
+          address: String,
+          ts: Long,
+          activeEntities: Int,
+          snap: CdcMetrics.NodeCounterSnapshot): Unit =
+        telemetry.upsertHeartbeat(
+          CdcNodeTelemetryActor.sampleHeartbeat(
+            nodeId = nodeId,
+            role = role,
+            address = address,
+            startedAt = now - 60000L,
+            nowMillis = ts,
+            activeEntitiesFn = () => activeEntities,
+            hostedShardsFn = () => activeEntities,
+            activeEntityIdsFn = () => Vector.empty,
+            incarnationFn = () => "",
+            countersFn = () => snap
+          )
+        )
+
+      // 30s old -> must be excluded from active window!
+      emitPulse(
+        "worker-dead-9",
+        "worker",
+        "10.0.0.99:2551",
+        now - 30000L,
+        99,
+        CdcMetrics.NodeCounterSnapshot(999999L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 99, 0L))
+
+      emitPulse(
+        "capture-pod-0",
+        "capture",
+        "10.0.0.11:2551",
+        now,
+        1,
+        CdcMetrics.NodeCounterSnapshot(
+          rowsAppliedTotal = 0L,
+          snapshotRowsTotal = 0L,
+          directPushBatchesTotal = 0L,
+          logPollBatchesTotal = 0L,
+          journalWritesCoalesced = 0L,
+          transientRetriesTotal = 0L,
+          onlineDdlEvolutionsTotal = 0L,
+          quotaEvictionsTotal = 0L,
+          partitionsDroppedTotal = 14L,
+          controlFramesArchivedTotal = 3L,
+          workerActiveEntities = 0,
+          sinkCommitCount = 0L
+        ))
+
+      emitPulse(
+        "worker-pod-0",
+        "worker",
+        "10.0.0.21:2551",
+        now,
+        12,
+        CdcMetrics.NodeCounterSnapshot(
+          rowsAppliedTotal = 15000L,
+          snapshotRowsTotal = 50000L,
+          directPushBatchesTotal = 900L,
+          logPollBatchesTotal = 100L,
+          journalWritesCoalesced = 720L,
+          transientRetriesTotal = 1L,
+          onlineDdlEvolutionsTotal = 2L,
+          quotaEvictionsTotal = 0L,
+          partitionsDroppedTotal = 0L,
+          controlFramesArchivedTotal = 0L,
+          workerActiveEntities = 12,
+          sinkCommitCount = 1000L
+        ))
+
+      emitPulse(
+        "worker-pod-1",
+        "worker",
+        "10.0.0.22:2551",
+        now,
+        8,
+        CdcMetrics.NodeCounterSnapshot(
+          rowsAppliedTotal = 10000L,
+          snapshotRowsTotal = 30000L,
+          directPushBatchesTotal = 700L,
+          logPollBatchesTotal = 300L,
+          journalWritesCoalesced = 600L,
+          transientRetriesTotal = 2L,
+          onlineDdlEvolutionsTotal = 1L,
+          quotaEvictionsTotal = 0L,
+          partitionsDroppedTotal = 0L,
+          controlFramesArchivedTotal = 0L,
+          workerActiveEntities = 8,
+          sinkCommitCount = 800L
+        ))
 
       // Seed upstream source H2 table for Master discoverTables & submitBatch
       val srcDbName = "cdc_master_src_" + UUID.randomUUID().toString.replace("-", "")
@@ -283,7 +295,7 @@ class CdcClusterTelemetrySpec extends AnyWordSpecLike with Matchers with Scalate
       }
 
       // Clean node shutdown immediately removes worker-pod-1 from cluster summary
-      worker2Reporter.close()
+      telemetry.removeNode("worker-pod-1")
       Get("/api/v1/cdc-cluster") ~> route ~> check {
         status shouldBe StatusCodes.OK
         val cl = responseAs[String].parseJson.asJsObject.fields

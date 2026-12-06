@@ -14,7 +14,7 @@ import cn.xuyinyin.magic.cdc.config.{
   CdcTaskService,
   CdcTaskView
 }
-import cn.xuyinyin.magic.cdc.control.{CdcLegacySchemaReclaimer, CdcMetricsRegistry, CdcTaskStore}
+import cn.xuyinyin.magic.cdc.control.{CdcMetricsRegistry, CdcTaskStore}
 import cn.xuyinyin.magic.cdc.model.CdcLifecycleTypes.{CaptureReadiness, DesiredState, TaskPhase}
 import cn.xuyinyin.magic.cdc.worker.kernel.CdcBootstrapKernel
 
@@ -350,9 +350,6 @@ final class ShardedCdcWorkerService(
 
   override def phaseCounts(): Future[Map[String, Long]] =
     Future(store.counts)
-
-  override def reclaimLegacyTables(): Future[Vector[String]] =
-    Future(CdcLegacySchemaReclaimer.reclaimRetiredTables(store.open))
 
   def stop(): Future[Done] = Future {
     stopping = true

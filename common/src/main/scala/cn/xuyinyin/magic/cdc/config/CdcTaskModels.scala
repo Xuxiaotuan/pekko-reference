@@ -266,9 +266,6 @@ trait CdcTaskService {
 
   def phaseCounts(): Future[Map[String, Long]] =
     Future.successful(Map.empty)
-
-  def reclaimLegacyTables(): Future[Vector[String]] =
-    Future.successful(Vector.empty)
 }
 final case class CdcPlatformLimits(
     snapshotSteps: Int = 2,

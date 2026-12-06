@@ -134,7 +134,7 @@ object CdcRuntime {
       settings = settings,
       telemetryStore = telemetryStore,
       buildServices = sys => {
-        val kernel  = new CdcBootstrapKernel(settings, sys, observe = observe, captureEnabled = false)
+        val kernel  = new CdcBootstrapKernel(settings, sys, observe = observe)
         val service = new ShardedCdcWorkerService(sys, store, kernel, settings)
         (kernel, service)
       },

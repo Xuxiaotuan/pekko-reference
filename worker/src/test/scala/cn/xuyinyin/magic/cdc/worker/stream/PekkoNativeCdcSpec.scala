@@ -14,7 +14,7 @@ import cn.xuyinyin.magic.cdc.model.{
   TablePhase
 }
 import cn.xuyinyin.magic.cdc.schema.{CdcSchemaEvolutionExecutor, CdcTableSchema}
-import cn.xuyinyin.magic.cdc.worker.bootstrap.mysql.{ChunkRange, ChunkSealResult, OnlineDdlTableGraphEvolver}
+import cn.xuyinyin.magic.cdc.worker.bootstrap.mysql.{ChunkRange, OnlineDdlTableGraphEvolver}
 import cn.xuyinyin.magic.cdc.worker.cluster.JournalGuardian
 
 import com.typesafe.config.ConfigFactory
@@ -169,8 +169,8 @@ class PekkoNativeCdcSpec extends AnyFlatSpec with Matchers {
     }
   }
 
-  "UnifiedTableCdcStream" should "execute ParallelSnapshot ++ FiniteReplay(B..F) ++ LiveTail(F..) with online DDL and T->J->ACK order" in {
-    val system                        = localActorSystem("unified-cdc-stream")
+  "TableCdcGraph" should "execute multi-batch replay & live tail with online DDL and strict T->J->ACK order" in {
+    val system                        = localActorSystem("table-graph-ddl-order")
     implicit val ec: ExecutionContext = system.executionContext
     implicit val mat                  = SystemMaterializer(system).materializer
     val url  = s"jdbc:h2:mem:unified_stream_${UUID.randomUUID().toString.replace("-", "_")};DB_CLOSE_DELAY=-1"
@@ -193,8 +193,7 @@ class PekkoNativeCdcSpec extends AnyFlatSpec with Matchers {
 
       val executor = new CdcSchemaEvolutionExecutor(open)
       executor.initialize()
-      val phases = new ArrayBuffer[TablePhase]()
-      val order  = new ArrayBuffer[String]()
+      val order = new ArrayBuffer[String]()
 
       val evolver = new OnlineDdlTableGraphEvolver(
         "cap-1",
@@ -205,9 +204,6 @@ class PekkoNativeCdcSpec extends AnyFlatSpec with Matchers {
         mysqlDialect = false,
         onEvolved = (_, _, _) => order.synchronized { order += "DDL"; () })
 
-      val ranges = (0L until 8L)
-        .map(i => ChunkRange(i, if (i == 0) None else Some((i * 100).toString), ((i + 1) * 100).toString))
-        .toVector
       val replayBatch = CdcCapturedBatch(
         "src",
         "p0",
@@ -233,7 +229,7 @@ class PekkoNativeCdcSpec extends AnyFlatSpec with Matchers {
             bs: Int,
             cid: String
           )(implicit ec: ExecutionContext): Source[CdcCapturedBatch, NotUsed] =
-          Source.empty
+          Source(Vector(replayBatch, tailBatch))
         override def acknowledgeTableBatch(
             sub: String,
             node: String,
@@ -276,24 +272,16 @@ class PekkoNativeCdcSpec extends AnyFlatSpec with Matchers {
         override def latest: Option[BatchCheckpoint] = latestCp.get()
       }
 
-      val matStream = UnifiedTableCdcStream.materialize(
-        settings = TableGraphSettings("sub-1", "src", "exec-1", "a" * 64),
-        snapshotRanges = ranges,
-        snapshotParallelism = 4,
-        runSnapshotChunk =
-          r => Future(ChunkSealResult(r, s"w-${r.index}", MySQLCdcGroup.hash(s"chunk-${r.index}"), 100, 1L)),
-        finiteReplaySource = () => Source.single(replayBatch),
-        liveTailSource = () => Source.single(tailBatch),
+      val graph = new TableCdcGraph(
         capture = capture,
+        settings = TableGraphSettings("sub-1", "src", "exec-1", "a" * 64),
         sink = sink,
         journal = journal,
         schemaEvolver = evolver,
-        blockingEc = ec,
-        onPhaseChange = p => phases.synchronized { phases += p; () })
-
+        blockingEc = ec
+      )
+      val matStream = graph.materialize()
       Await.result(matStream.completion, 15.seconds)
-      phases.toVector shouldBe Vector(TablePhase.Initializing, TablePhase.CatchingUp, TablePhase.Streaming)
-      matStream.completionRoot().nonEmpty shouldBe true
       order.toVector shouldBe Vector(
         "T:replay-1",
         "J:replay-1",

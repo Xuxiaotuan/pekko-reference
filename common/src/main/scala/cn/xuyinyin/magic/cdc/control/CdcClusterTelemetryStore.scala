@@ -4,13 +4,9 @@ import scala.util.control.NonFatal
 
 import cn.xuyinyin.magic.cdc.config.{CdcCaptureLedgerSummary, CdcClusterSummary, CdcNodeHeartbeat}
 import cn.xuyinyin.magic.cdc.jdbc.BootstrapJdbc
-import cn.xuyinyin.magic.cdc.model.CdcMetrics
 
-import java.lang.management.ManagementFactory
 import java.sql.{Connection, SQLException}
 import java.util.Locale
-import java.util.concurrent.{Executors, ScheduledExecutorService, TimeUnit}
-import scala.jdk.CollectionConverters._
 
 import spray.json._
 import DefaultJsonProtocol._
@@ -406,121 +402,5 @@ final class CdcClusterTelemetryStore(
       sinkP99Ms = p99,
       consumerFloors = consumerFloors
     )
-  }
-}
-
-/**
- * Background daemon pulsing a single JVM node's Pekko, JVM, GC, and CDC counters to `CdcClusterTelemetryStore`.
- */
-final class CdcClusterNodeReporter(
-    store: CdcClusterTelemetryStore,
-    val nodeId: String,
-    val role: String,
-    val address: String,
-    activeEntitiesFn: () => Int,
-    countersFn: () => CdcMetrics.NodeCounterSnapshot = () => CdcMetrics.snapshotCounters(),
-    intervalMillis: Long = 2000L,
-    hostedShardsFn: () => Int = () => 0,
-    activeEntityIdsFn: () => Vector[String] = () => Vector.empty,
-    incarnationFn: () => String = () => "")
-    extends AutoCloseable {
-
-  private val logger    = org.slf4j.LoggerFactory.getLogger(classOf[CdcClusterNodeReporter])
-  private val startedAt = System.currentTimeMillis()
-  @volatile private var schedulerOpt: Option[ScheduledExecutorService] = None
-
-  def reportOnce(nowMillis: Long = System.currentTimeMillis()): CdcNodeHeartbeat = {
-    val rt       = Runtime.getRuntime
-    val heapUsed = math.max(0L, rt.totalMemory() - rt.freeMemory())
-    val heapMax  = math.max(heapUsed, rt.maxMemory())
-    val cores    = math.max(1, rt.availableProcessors())
-    val nonHeap =
-      scala.util.Try(math.max(0L, ManagementFactory.getMemoryMXBean.getNonHeapMemoryUsage.getUsed)).getOrElse(0L)
-    val threads  = scala.util.Try(math.max(1, ManagementFactory.getThreadMXBean.getThreadCount)).getOrElse(1)
-    val gcBeans  = scala.util.Try(ManagementFactory.getGarbageCollectorMXBeans.asScala.toVector).getOrElse(Vector.empty)
-    val gcCount  = gcBeans.map(b => math.max(0L, b.getCollectionCount)).sum
-    val gcTimeMs = gcBeans.map(b => math.max(0L, b.getCollectionTime)).sum
-    val snap     = countersFn()
-    val ids      = scala.util.Try(activeEntityIdsFn().take(256)).getOrElse(Vector.empty)
-
-    val hb = CdcNodeHeartbeat(
-      nodeId = nodeId,
-      role = role,
-      address = address,
-      startedAt = startedAt,
-      updatedAt = nowMillis,
-      heapUsedBytes = heapUsed,
-      heapMaxBytes = heapMax,
-      cpuCores = cores,
-      activeEntities = math.max(0, activeEntitiesFn()),
-      rowsAppliedTotal = snap.rowsAppliedTotal,
-      snapshotRowsTotal = snap.snapshotRowsTotal,
-      directPushBatchesTotal = snap.directPushBatchesTotal,
-      logPollBatchesTotal = snap.logPollBatchesTotal,
-      journalWritesCoalesced = snap.journalWritesCoalesced,
-      transientRetriesTotal = snap.transientRetriesTotal,
-      onlineDdlEvolutionsTotal = snap.onlineDdlEvolutionsTotal,
-      quotaEvictionsTotal = snap.quotaEvictionsTotal,
-      partitionsDroppedTotal = snap.partitionsDroppedTotal,
-      controlFramesArchivedTotal = snap.controlFramesArchivedTotal,
-      sinkCommitCount = snap.sinkCommitCount,
-      nonHeapUsedBytes = nonHeap,
-      liveThreads = threads,
-      gcCount = gcCount,
-      gcTimeMs = gcTimeMs,
-      hostedShards = math.max(0, scala.util.Try(hostedShardsFn()).getOrElse(0)),
-      incarnation = scala.util.Try(incarnationFn()).getOrElse(""),
-      activeEntityIds = ids,
-      captureGroupsAppendedTotal = snap.captureGroupsAppendedTotal,
-      captureGcFreedBytesTotal = snap.captureGcFreedBytesTotal,
-      sinkP50Ms = snap.sinkP50Ms,
-      sinkP95Ms = snap.sinkP95Ms,
-      sinkP99Ms = snap.sinkP99Ms
-    )
-    store.upsertHeartbeat(hb)
-    hb
-  }
-
-  def start(): CdcClusterNodeReporter = synchronized {
-    if (schedulerOpt.isEmpty) {
-      try reportOnce()
-      catch {
-        case NonFatal(e) =>
-          logger.warn("Initial cluster node heartbeat failed for nodeId={}: {}", nodeId, e.getMessage)
-      }
-      val exec = Executors.newSingleThreadScheduledExecutor { r =>
-        val t = new Thread(r, s"cdc-node-reporter-$role")
-        t.setDaemon(true)
-        t
-      }
-      val safeInterval = math.max(500L, intervalMillis)
-      exec.scheduleWithFixedDelay(
-        () => {
-          try {
-            val now = System.currentTimeMillis()
-            reportOnce(now)
-            if (role == "capture") {
-              store.pruneStaleNodes(now - 60000L)
-            }
-          } catch {
-            case NonFatal(e) =>
-              logger.debug("Cluster node heartbeat tick skipped for nodeId={}: {}", nodeId, e.getMessage)
-          }
-        },
-        safeInterval,
-        safeInterval,
-        TimeUnit.MILLISECONDS
-      )
-      schedulerOpt = Some(exec)
-    }
-    this
-  }
-
-  override def close(): Unit = synchronized {
-    schedulerOpt.foreach { exec =>
-      exec.shutdownNow()
-    }
-    schedulerOpt = None
-    store.removeNode(nodeId)
   }
 }

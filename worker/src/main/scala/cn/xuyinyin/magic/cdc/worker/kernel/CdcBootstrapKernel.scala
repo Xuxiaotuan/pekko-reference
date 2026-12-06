@@ -38,7 +38,6 @@ final class CdcBootstrapKernel(
     settings: CdcPlatformSettings,
     system: ActorSystem[_],
     observe: (String, JsObject) => Unit = (_, _) => (),
-    private[cdc] val captureEnabled: Boolean = false,
     captureClientFactory: Option[(CdcCaptureSettings, MySQLCaptureStore) => CaptureControlClient] = None) {
 
   private val logger   = org.slf4j.LoggerFactory.getLogger(getClass)
@@ -70,7 +69,7 @@ final class CdcBootstrapKernel(
       observe,
       targetId => settings.target(targetId))
   private val captureRegistry =
-    new CdcCaptureRegistry(settings, jdbcConnections, observe, captureEnabled, stopping, captureClientFactory)
+    new CdcCaptureRegistry(settings, jdbcConnections, stopping, captureClientFactory)
 
   def captures: Vector[CdcCaptureView] = captureRegistry.captures
 

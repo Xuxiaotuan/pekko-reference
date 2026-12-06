@@ -65,8 +65,8 @@ private[api] object CdcRuntimeConfigView {
         "singleton.task-activator.name"           -> "pekko-cdc-sharded-activator",
         "pekko.cluster.sharding.number-of-shards" -> numberOfShards.toString,
         "pekko.cluster.sharding.state-store-mode" -> cfgStr("pekko.cluster.sharding.state-store-mode", "ddata"),
-        "pekko.cluster.sharding.passivate-idle-entity-after" -> cfgStr(
-          "pekko.cluster.sharding.passivate-idle-entity-after",
+        "pekko.cluster.sharding.passivation.default-idle-strategy.idle-entity.timeout" -> cfgStr(
+          "pekko.cluster.sharding.passivation.default-idle-strategy.idle-entity.timeout",
           "30m"),
         "pekko.cluster.sharding.least-shard-allocation-strategy.rebalance-threshold" ->
           cfgStr("pekko.cluster.sharding.least-shard-allocation-strategy.rebalance-threshold", "1"),

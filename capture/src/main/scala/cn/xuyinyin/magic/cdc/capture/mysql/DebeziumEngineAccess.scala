@@ -22,6 +22,10 @@ import java.util.concurrent.{CountDownLatch, Executors, ThreadFactory, TimeUnit}
 import scala.concurrent.{Future, Promise}
 import scala.jdk.CollectionConverters._
 
+trait CdcBatchCommitHandle {
+  def markProcessedAndFinished(): Unit
+}
+
 trait DebeziumBatchConsumer {
   def handleBatch(records: Vector[SourceRecord], commitHandle: CdcBatchCommitHandle): Unit
 }

@@ -17,12 +17,7 @@ import cn.xuyinyin.magic.cdc.config.{
   CdcTaskService,
   CdcTaskView
 }
-import cn.xuyinyin.magic.cdc.control.{
-  CdcClusterTelemetryStore,
-  CdcLegacySchemaReclaimer,
-  CdcSourceCatalogDiscovery,
-  CdcTaskStore
-}
+import cn.xuyinyin.magic.cdc.control.{CdcClusterTelemetryStore, CdcSourceCatalogDiscovery, CdcTaskStore}
 import cn.xuyinyin.magic.cdc.model.CdcLifecycleTypes.{BatchLifecycleAction, CaptureReadiness, DesiredState, TaskPhase}
 
 import java.sql.Connection
@@ -357,9 +352,6 @@ final class CdcCaptureControlService(
 
   override def phaseCounts(): Future[Map[String, Long]] =
     blockingFuture(store.counts)
-
-  override def reclaimLegacyTables(): Future[Vector[String]] =
-    blockingFuture(CdcLegacySchemaReclaimer.reclaimRetiredTables(store.open))
 
   override def close(): Unit = {
     stopping = true

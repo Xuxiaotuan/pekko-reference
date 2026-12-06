@@ -126,21 +126,28 @@ class MySQLCdcGroupAssemblerSpec extends STSpec {
     }
 
     "cancel a blocked delivery without invoking retained SDK handles" in {
-      val bridge   = new DebeziumBatchBridge
       val ack      = new AtomicInteger()
+      val entered  = new CountDownLatch(1)
+      val release  = new CountDownLatch(1)
       val finished = new CountDownLatch(1)
-      val assembler =
-        new MySQLCdcGroupAssembler(config, (rows, cursor, h) => bridge.publish("delivery", rows, cursor, h), _ => ())
+      val assembler = new MySQLCdcGroupAssembler(
+        config,
+        (_, _, _) => {
+          entered.countDown()
+          release.await(5, TimeUnit.SECONDS)
+        },
+        _ => ()
+      )
       val worker = new Thread(() => {
         try assembler.accept(Vector(record("u", 1, 100)), handle { ack.incrementAndGet() })
         catch { case _: IllegalStateException => () }
         finally finished.countDown()
       })
       worker.start()
-      val batch = bridge.take()
-      assembler.close(); bridge.close()
+      entered.await(2, TimeUnit.SECONDS) shouldBe true
+      assembler.close()
+      release.countDown()
       finished.await(2, TimeUnit.SECONDS) shouldBe true
-      intercept[IllegalStateException](bridge.acknowledge(batch.deliveryToken, batch.batchId))
       ack.get() shouldBe 0
     }
 

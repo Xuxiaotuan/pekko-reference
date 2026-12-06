@@ -6,7 +6,6 @@ import cn.xuyinyin.magic.cdc.journal.{BootstrapJournal, BootstrapJournalAccess}
 import cn.xuyinyin.magic.cdc.model.{
   AlreadyCommitted,
   BatchCheckpoint,
-  BatchCommitResult,
   CdcCapturedBatch,
   CdcMetrics,
   Committed,
@@ -14,7 +13,6 @@ import cn.xuyinyin.magic.cdc.model.{
   TableGraphCapture
 }
 import cn.xuyinyin.magic.cdc.spi.{SinkApplyEngine, TargetSchemaEvolver}
-import cn.xuyinyin.magic.cdc.worker.sink.mysql.{MySQLCdcApplyConfig, MySQLCdcApplyEngine}
 import cn.xuyinyin.magic.cdc.model.JsonFields._
 
 import org.apache.pekko.Done
@@ -252,18 +250,6 @@ final class TableCdcGraph(
         )
     )
   }
-}
-
-/** Adapter for the existing transactional MySQL ledger and DML engine. */
-final class MySQLTableGraphSink(config: MySQLCdcApplyConfig) extends TableGraphSink {
-  private val engine = new MySQLCdcApplyEngine
-
-  override def commit(
-      subscriptionId: String,
-      executionId: String,
-      batch: CdcCapturedBatch
-    )(implicit ec: ExecutionContext): Future[BatchCommitResult] =
-    engine.commitBatchConfigured(config, subscriptionId, executionId, batch.toSourceBatch, batch.rows, _ => ())
 }
 
 /** Adapter that keeps the existing EventSourcedBehavior and its CAS protocol. */

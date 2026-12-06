@@ -128,19 +128,6 @@ final class CdcTaskRoutes(service: Option[CdcTaskService])(implicit ec: Executio
               }
             }
           },
-          path("cdc-admin" / "reclaim-legacy-tables") {
-            post {
-              withService { s =>
-                completeResult {
-                  s.reclaimLegacyTables().map { dropped =>
-                    StatusCodes.OK -> JsObject(
-                      "droppedCount"  -> JsNumber(dropped.size),
-                      "droppedTables" -> JsArray(dropped.map(JsString(_))))
-                  }
-                }
-              }
-            }
-          },
           pathPrefix("cdc-captures") {
             withService { s =>
               concat(

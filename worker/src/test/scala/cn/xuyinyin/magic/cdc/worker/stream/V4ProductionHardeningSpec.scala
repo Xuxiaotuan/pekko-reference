@@ -20,7 +20,7 @@ import cn.xuyinyin.magic.cdc.model.{
   TableGraphCapture
 }
 import cn.xuyinyin.magic.cdc.capture.api.CdcTaskRoutes
-import cn.xuyinyin.magic.cdc.control.{CdcLegacySchemaReclaimer, CdcMetricsRegistry}
+import cn.xuyinyin.magic.cdc.control.CdcMetricsRegistry
 import cn.xuyinyin.magic.cdc.worker.bootstrap.mysql.{BootstrapRowCodec, BootstrapSnapshot}
 
 import org.apache.pekko.http.scaladsl.model.StatusCodes
@@ -133,8 +133,8 @@ final class V4ProductionHardeningSpec extends AnyWordSpec with Matchers with Sca
     }
   }
 
-  "V4-2 & V4-7 CdcTaskRoutes resume, metrics, and legacy table reclaim endpoints" should {
-    "expose /metrics, /api/v1/cdc-metrics, /resume, and /cdc-admin/reclaim-legacy-tables" in {
+  "V4-2 CdcTaskRoutes resume and metrics endpoints" should {
+    "expose /metrics, /api/v1/cdc-metrics, and /resume" in {
       val sampleTask = CdcTaskView(
         taskId = "a" * 64,
         requestId = "req-v4",
@@ -171,8 +171,7 @@ final class V4ProductionHardeningSpec extends AnyWordSpec with Matchers with Sca
           Future.successful(sampleTask.copy(phase = "CANCELED"))
         override def resume(taskId: String): Future[CdcTaskView] =
           Future.successful(sampleTask.copy(phase = "QUEUED", retryCount = 0))
-        override def phaseCounts(): Future[Map[String, Long]]      = Future.successful(Map("STREAMING" -> 2L))
-        override def reclaimLegacyTables(): Future[Vector[String]] = Future.successful(Vector("pekko_cdc_worker_v1"))
+        override def phaseCounts(): Future[Map[String, Long]] = Future.successful(Map("STREAMING" -> 2L))
       }
 
       CdcMetricsRegistry.recordRowsApplied("sub-test-v4", 42, 15L)
@@ -198,42 +197,6 @@ final class V4ProductionHardeningSpec extends AnyWordSpec with Matchers with Sca
         json should contain key "rowsAppliedTotal"
         json should contain key "directPushHitRatio"
       }
-
-      Post("/api/v1/cdc-admin/reclaim-legacy-tables") ~> route ~> check {
-        status shouldBe StatusCodes.OK
-        val json = responseAs[String].parseJson.asJsObject.fields
-        json("droppedCount") shouldBe JsNumber(1)
-      }
-    }
-  }
-
-  "V4-7 CdcLegacySchemaReclaimer" should {
-    "drop only allowlisted retired legacy tables while leaving active and business tables intact" in {
-      val dbName = "v4_reclaim_" + UUID.randomUUID().toString.replace("-", "")
-      val open   = h2Open(dbName)
-      val c      = open()
-      try {
-        val st = c.createStatement()
-        try {
-          st.executeUpdate("CREATE TABLE pekko_cdc_worker_v1(id INT PRIMARY KEY)")
-          st.executeUpdate("CREATE TABLE pekko_capture_ack_pages_v1(id INT PRIMARY KEY)")
-          st.executeUpdate("CREATE TABLE pekko_cdc_tasks_v1(id INT PRIMARY KEY)")
-          st.executeUpdate("CREATE TABLE business_orders(id INT PRIMARY KEY)")
-        } finally st.close()
-      } finally c.close()
-
-      val dropped = CdcLegacySchemaReclaimer.reclaimRetiredTables(open)
-      dropped.toSet shouldBe Set("pekko_cdc_worker_v1", "pekko_capture_ack_pages_v1")
-
-      val verifyConn = open()
-      try {
-        val rs   = verifyConn.getMetaData.getTables(verifyConn.getCatalog, null, "%", Array("TABLE"))
-        val kept = Iterator.continually(rs).takeWhile(_.next()).map(_.getString("TABLE_NAME").toLowerCase).toSet
-        rs.close()
-        kept should contain("pekko_cdc_tasks_v1")
-        kept should contain("business_orders")
-        kept should not contain "pekko_cdc_worker_v1"
-      } finally verifyConn.close()
     }
   }
 
