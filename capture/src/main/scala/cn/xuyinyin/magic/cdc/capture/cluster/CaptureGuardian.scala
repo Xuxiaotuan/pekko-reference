@@ -2,7 +2,7 @@ package cn.xuyinyin.magic.cdc.capture.cluster
 
 import cn.xuyinyin.magic.cdc.capture.runtime.{CaptureDomainSharding, CdcCaptureRuntime}
 import cn.xuyinyin.magic.cdc.cluster.TablePushProtocol
-import cn.xuyinyin.magic.cdc.cluster.ddata.{CdcClusterStateCache, CdcNodeTelemetryActor}
+import cn.xuyinyin.magic.cdc.cluster.ddata.{CdcClusterStateCache, CdcNodeTelemetryActor, CdcQosStateCache}
 import cn.xuyinyin.magic.cdc.config.CdcPlatformSettings
 import cn.xuyinyin.magic.cdc.control.CdcClusterTelemetryStore
 
@@ -56,7 +56,8 @@ object CaptureGuardian {
       settings: CdcPlatformSettings,
       telemetryStore: CdcClusterTelemetryStore,
       buildRuntime: ActorSystem[Nothing] => CdcCaptureRuntime,
-      readyPromise: Promise[CdcCaptureRuntime]): Behavior[Command] =
+      readyPromise: Promise[CdcCaptureRuntime],
+      qosCachePromiseOpt: Option[Promise[Option[ActorRef[CdcQosStateCache.Command]]]] = None): Behavior[Command] =
     Behaviors.setup { ctx =>
       Behaviors.withTimers { timers =>
         try {
@@ -86,6 +87,8 @@ object CaptureGuardian {
               val ddataReadView = new CdcClusterStateCache.LocalReadView
               telemetryStore.bindLiveNodesProvider(now => ddataReadView.activeNodes(now))
               val stateCache = ctx.spawn(CdcClusterStateCache(ddataReadView), "ClusterStateCache")
+              val qosCache   = ctx.spawn(CdcQosStateCache(), "QosStateCache")
+              qosCachePromiseOpt.foreach(_.trySuccess(Some(qosCache)))
 
               // 2. Sharded CaptureDomainActor Region + ClusterSingleton Domain Activator
               CaptureDomainSharding.init(ctx.system, settings, runtime)
@@ -108,6 +111,7 @@ object CaptureGuardian {
               roles
             } else {
               ctx.log.info("CaptureGuardian launching standalone capture runtime nodeId={}", nodeId)
+              qosCachePromiseOpt.foreach(_.trySuccess(None))
               runtime.start()
               timers.startTimerAtFixedRate(StandaloneHbTimerKey, StandaloneHeartbeatTick, 1.second)
               timers.startTimerAtFixedRate(StandaloneGcTimerKey, StandaloneGcTick, 15.seconds)

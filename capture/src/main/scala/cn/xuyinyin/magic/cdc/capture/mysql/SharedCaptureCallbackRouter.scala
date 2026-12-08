@@ -1,7 +1,8 @@
 package cn.xuyinyin.magic.cdc.capture.mysql
 
 import cn.xuyinyin.magic.cdc.config.MySQLCdcSourceConfig
-import cn.xuyinyin.magic.cdc.model.{MySQLCdcGroup, PushedCaptureGroup}
+import cn.xuyinyin.magic.cdc.model.{CdcMetrics, MySQLCdcGroup, PushedCaptureGroup}
+import cn.xuyinyin.magic.cdc.telemetry.WormholeHeartbeatDatamarker
 import cn.xuyinyin.magic.cdc.sharedlog.store.{CapturePoint, CaptureSubscription, MySQLCaptureStore}
 import cn.xuyinyin.magic.cdc.telemetry.CdcTraceContext
 
@@ -36,24 +37,26 @@ final private[mysql] class SharedCaptureCallbackRouter(
     store: MySQLCaptureStore,
     ignoreInternalSchema: String => Boolean,
     observe: (String, JsObject) => Unit,
-    onGroupsAppended: Vector[PushedCaptureGroup] => Unit) {
+    onGroupsAppended: Vector[PushedCaptureGroup] => Unit,
+    onSubscriptionDecodeError: Option[(String, String, String) => Unit] = None,
+    onSchemaDiscovered: (String, String) => Unit = (_, _) => ()) {
 
-  import SharedCaptureCallbackRouter.{Marker, Pending}
+  import SharedCaptureCallbackRouter.{Marker, Pending, StagedGroup}
 
   private val assemblers         = mutable.Map.empty[String, MySQLCdcGroupAssembler]
   private val markers            = mutable.Map.empty[String, Marker]
-  private val stagedBuffer       = mutable.Map.empty[String, MySQLCdcGroup]
+  private val stagedGroups       = mutable.LinkedHashMap.empty[String, StagedGroup]
   private val lastPushedSeqBySub = mutable.Map.empty[String, Long]
+  private val quarantinedSubs    = mutable.Set.empty[String]
 
   /** Routes an ordered Debezium callback batch into `L` and emits Artery fast-path push hints. */
   def routeCallbackBatch(records: Vector[SourceRecord], callback: Pending): Unit = {
-    val stagedGroups = mutable.ArrayBuffer.empty[(MySQLCdcGroup, () => Unit)]
-    val routeCache   = mutable.Map.empty[String, Vector[CaptureSubscription]]
+    val routeCache = mutable.Map.empty[String, Vector[CaptureSubscription]]
 
     records.foreach { record =>
-      processRecord(record, callback, stagedGroups, routeCache)
+      processRecord(record, callback, routeCache)
     }
-    flushStagedGroups(stagedGroups, callback)
+    flushStagedGroups()
   }
 
   /** Closes all per-table PK assemblers and clears transient callback state during engine shutdown. */
@@ -61,25 +64,22 @@ final private[mysql] class SharedCaptureCallbackRouter(
     assemblers.values.foreach(_.close())
     assemblers.clear()
     markers.clear()
-    stagedBuffer.clear()
+    stagedGroups.clear()
   }
 
-  private def flushStagedGroups(
-      stagedGroups: mutable.ArrayBuffer[(MySQLCdcGroup, () => Unit)],
-      callback: Pending): Unit =
+  private def flushStagedGroups(): Unit =
     if (stagedGroups.nonEmpty) {
-      val batch = stagedGroups.toVector
+      val batch = stagedGroups.values.toVector
       stagedGroups.clear()
-      val appended = store.appendBatchWithMeta(batch.map(_._1))
+      val appended = store.appendBatchWithMeta(batch.map(_.group))
       val traceTp  = Some(CdcTraceContext.newTraceparent())
       val pushed   = Vector.newBuilder[PushedCaptureGroup]
-      batch.zip(appended).foreach { case ((_, onCovered), (_, metaOpt)) =>
+      batch.zip(appended).foreach { case (staged, (_, metaOpt)) =>
         val meta = metaOpt.getOrElse(throw new IllegalArgumentException("group lost its durable route"))
         val prev = lastPushedSeqBySub.getOrElse(meta.subscriptionId, 0L)
         lastPushedSeqBySub.update(meta.subscriptionId, meta.sequence)
         pushed += meta.copy(prevSubscriptionSeq = prev, traceparent = traceTp)
-        callback.references += meta.sequence
-        onCovered()
+        staged.onDurable.foreach(hook => hook(meta.sequence))
       }
       val toPush = pushed.result()
       if (toPush.nonEmpty) {
@@ -91,7 +91,6 @@ final private[mysql] class SharedCaptureCallbackRouter(
   private def processRecord(
       record: SourceRecord,
       callback: Pending,
-      stagedGroups: mutable.ArrayBuffer[(MySQLCdcGroup, () => Unit)],
       routeCache: mutable.Map[String, Vector[CaptureSubscription]]): Unit = {
     require(record.sourcePartition().asScala.toMap == Map("server" -> source.connectorId), "source partition changed")
     val markDone = () => {
@@ -108,16 +107,21 @@ final private[mysql] class SharedCaptureCallbackRouter(
     if (structOpt.isEmpty || schemaName == "io.debezium.connector.common.Heartbeat") {
       markDone()
     } else if (schemaName == "io.debezium.connector.mysql.SchemaChangeValue") {
-      flushStagedGroups(stagedGroups, callback)
+      flushStagedGroups()
       routeCache.clear()
-      callback.references ++= SharedCaptureCallbackRouter.rememberSchemas(
+      val (refs, droppedTables) = SharedCaptureCallbackRouter.rememberSchemasWithDrops(
         structOpt.get,
         source.database,
         store,
-        ignoreInternalSchema)
+        ignoreInternalSchema,
+        scala.util.Try(MySQLDebeziumConnector.cursorValue(record)).toOption.getOrElse(""),
+        onSchemaDiscovered
+      )
+      droppedTables.foreach(t => assemblers.remove(t).foreach(_.close()))
+      callback.references ++= refs
       markDone()
     } else if (schemaName == "io.debezium.connector.common.TransactionMetadataValue") {
-      flushStagedGroups(stagedGroups, callback)
+      flushStagedGroups()
       routeCache.clear()
       processTransactionMetadata(record, callback, structOpt.get, markDone)
     } else {
@@ -126,33 +130,39 @@ final private[mysql] class SharedCaptureCallbackRouter(
       require(src.getString("db") == source.database, "unexpected captured database")
       val table = src.getString("table")
       if (table == "pekko_capture_control") {
-        flushStagedGroups(stagedGroups, callback)
+        flushStagedGroups()
         routeCache.clear()
         processControlRecord(record, callback, value, markDone)
       } else if (value.getString("op") == "t") {
-        flushStagedGroups(stagedGroups, callback)
-        require(!store.hasActive(table), "TRUNCATE requires explicit reinitialization; capture paused")
+        flushStagedGroups()
+        routeCache.clear()
+        assemblers.remove(table).foreach(_.close())
+        val point  = CapturePoint(src.getString("file"), src.getInt64("pos"), src.getInt32("row"))
+        val resume = MySQLDebeziumConnector.cursorValue(record)
+        val seq    = store.truncateTable(table, point, resume)
+        if (seq > 0L) callback.references += seq
         markDone()
       } else {
-        processDataRecord(record, src, table, stagedGroups, routeCache, markDone)
+        processDataRecord(record, callback, src, table, routeCache, markDone)
       }
     }
   }
 
   private def processDataRecord(
       record: SourceRecord,
+      callback: Pending,
       src: Struct,
       table: String,
-      stagedGroups: mutable.ArrayBuffer[(MySQLCdcGroup, () => Unit)],
       routeCache: mutable.Map[String, Vector[CaptureSubscription]],
       markDone: () => Unit): Unit = {
     val point         = CapturePoint(src.getString("file"), src.getInt64("pos"), src.getInt32("row"))
     val matchedRoutes = routeCache.getOrElseUpdate(table, store.routesFor(table)).filter(_.accepts(point))
     require(matchedRoutes.size <= 1, "overlapping routing intervals")
 
-    if (matchedRoutes.isEmpty) {
+    if (matchedRoutes.isEmpty || matchedRoutes.forall(s => quarantinedSubs.contains(s.requestId))) {
       markDone()
     } else {
+      val targetSub = matchedRoutes.head
       val normalizedOffset = record
         .sourceOffset()
         .asScala
@@ -171,33 +181,49 @@ final private[mysql] class SharedCaptureCallbackRouter(
         record.timestamp(),
         record.headers())
 
-      val envelope = MySQLSourceRecordDecoder
-        .decode(normalizedRecord, source.connectorId)
-        .fold(err => throw new IllegalArgumentException(err.message), _.get)
-      val groupId = MySQLCdcGroup.id(store.protocol, envelope)
+      MySQLSourceRecordDecoder.decode(normalizedRecord, source.connectorId) match {
+        case Left(err) if onSubscriptionDecodeError.isDefined =>
+          quarantinedSubs += targetSub.requestId
+          assemblers.remove(table).foreach(_.close())
+          routeCache.remove(table)
+          try onSubscriptionDecodeError.get(targetSub.requestId, table, err.message)
+          catch { case NonFatal(_) => () }
+          markDone()
+        case Left(err) =>
+          throw new IllegalArgumentException(err.message)
+        case Right(None) =>
+          markDone()
+        case Right(Some(envelope)) =>
+          val groupId = MySQLCdcGroup.id(store.protocol, envelope)
 
-      val assembler = assemblers.getOrElseUpdate(
-        table,
-        new MySQLCdcGroupAssembler(
-          source.copy(table = table, groupProtocol = Some(store.protocol)),
-          (groups, _, _) =>
-            groups.foreach { g =>
-              val parsed = MySQLCdcGroup.parse(g, store.protocol)
-              stagedBuffer(parsed.groupId) = parsed
-            },
-          _ => ()
-        ))
+          val assembler = assemblers.getOrElseUpdate(
+            table,
+            new MySQLCdcGroupAssembler(
+              source.copy(table = table, groupProtocol = Some(store.protocol)),
+              (groups, _, _) =>
+                groups.foreach { g =>
+                  val parsed = MySQLCdcGroup.parse(g, store.protocol)
+                  stagedGroups.put(parsed.groupId, StagedGroup(parsed, mutable.ArrayBuffer.empty))
+                },
+              _ => ()
+            ))
 
-      assembler.accept(
-        Vector(normalizedRecord),
-        new CdcBatchCommitHandle {
-          override def markProcessedAndFinished(): Unit = {
-            val group = stagedBuffer
-              .remove(groupId)
-              .getOrElse(throw new IllegalStateException("staged capture group missing: " + groupId))
-            stagedGroups += (group -> markDone)
+          val onGroupDurable: Long => Unit = { seq =>
+            callback.references += seq
+            markDone()
           }
-        })
+
+          assembler.accept(
+            Vector(normalizedRecord),
+            new CdcBatchCommitHandle {
+              override def markProcessedAndFinished(): Unit = {
+                val staged = stagedGroups.getOrElse(
+                  groupId,
+                  throw new IllegalStateException("staged capture group missing: " + groupId))
+                staged.onDurable += onGroupDurable
+              }
+            })
+      }
     }
   }
 
@@ -250,10 +276,19 @@ final private[mysql] class SharedCaptureCallbackRouter(
     val action      = afterStruct.getString("action")
     val tableName   = afterStruct.getString("table_name")
     val generation  = afterStruct.getString("generation")
-    require(Set("SUBSCRIBE", "STOP", "LOW", "HIGH", "F", "WAKE").contains(action), "unknown control action")
+    require(
+      Set("SUBSCRIBE", "STOP", "LOW", "HIGH", "F", "WAKE", "HEARTBEAT", "V_BEGIN", "V_END").contains(action),
+      "unknown control action")
 
     if (action == "WAKE") {
       require(store.validWake(operationId, tableName, generation), "invalid wake marker")
+      markDone()
+    } else if (action == "HEARTBEAT") {
+      val decoded = WormholeHeartbeatDatamarker
+        .decodeEpochMs(operationId, tableName, generation)
+        .getOrElse(throw new IllegalArgumentException("invalid heartbeat datamarker"))
+      CdcMetrics.recordFreshnessWatermark(decoded._1, decoded._2)
+      observe("HEARTBEAT_DATAMARKER", JsObject("captureId" -> JsString(decoded._1), "sourceEpochMs" -> JsNumber(decoded._2)))
       markDone()
     } else {
       val resolvedIntentId =
@@ -298,6 +333,10 @@ private[mysql] object SharedCaptureCallbackRouter {
       bytes: Long,
       references: mutable.Set[Long])
 
+  final case class StagedGroup(
+      group: MySQLCdcGroup,
+      onDurable: mutable.ArrayBuffer[Long => Unit])
+
   final case class Marker(
       id: String,
       table: String,
@@ -311,22 +350,45 @@ private[mysql] object SharedCaptureCallbackRouter {
       database: String,
       store: MySQLCaptureStore,
       ignoreInternalSchema: String => Boolean): Vector[Long] =
-    if (ddlStruct.getString("databaseName") != database) Vector.empty
+    rememberSchemasWithDrops(ddlStruct, database, store, ignoreInternalSchema, "")._1
+
+  def rememberSchemasWithDrops(
+      ddlStruct: Struct,
+      database: String,
+      store: MySQLCaptureStore,
+      ignoreInternalSchema: String => Boolean,
+      resumeCursor: String,
+      onSchemaDiscovered: (String, String) => Unit = (_, _) => ()): (Vector[Long], Vector[String]) =
+    if (ddlStruct.getString("databaseName") != database) (Vector.empty, Vector.empty)
     else {
       val references = Vector.newBuilder[Long]
+      val dropped    = Vector.newBuilder[String]
+      val srcOpt     = Option(ddlStruct.getStruct("source"))
+      val fenceOpt = for {
+        src  <- srcOpt
+        file <- Option(src.get("file")).map(_.toString).filter(_.nonEmpty)
+        pos  <- Option(src.get("pos")).flatMap(v => scala.util.Try(v.toString.toLong).toOption)
+      } yield (CapturePoint(file, pos, 0), resumeCursor)
+
       ddlStruct.getArray[Struct]("tableChanges").asScala.foreach { change =>
         val rawId = change.getString("id")
         val table = rawId.split("\\.").last.replace("\"", "").replace("`", "")
         if (!ignoreInternalSchema(table)) {
-          if (change.getString("type") != "DROP") {
+          val changeType = change.getString("type")
+          if (changeType != "DROP") {
             val schemaJson = SourceMetadataValidator.structToJson(change.getStruct("table")).compactPrint
             val schema     = store.rememberSchema(table, schemaJson)
             references += store.schemaSequence(table, schema.id)
-          } else if (Option(ddlStruct.getStruct("source").get("snapshot")).forall(_.toString == "false")) {
-            references += store.dropSchema(table)
+            if (changeType == "CREATE") {
+              try onSchemaDiscovered(table, schemaJson)
+              catch { case NonFatal(_) => () }
+            }
+          } else if (srcOpt.flatMap(s => Option(s.get("snapshot"))).forall(_.toString == "false")) {
+            dropped += table
+            references += store.dropSchema(table, fenceOpt)
           }
         }
       }
-      references.result()
+      (references.result(), dropped.result())
     }
 }

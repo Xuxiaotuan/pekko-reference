@@ -18,7 +18,8 @@ import scala.util.control.NonFatal
  */
 final private[runtime] class CaptureSubscriptionReconciler(
     incarnation: String,
-    openControl: CdcCaptureSettings => Connection
+    openControl: CdcCaptureSettings => Connection,
+    openExternalTarget: String => Option[Connection] = _ => None
   )(implicit ec: ExecutionContext) {
 
   private val logger                  = LoggerFactory.getLogger(getClass)
@@ -81,6 +82,67 @@ final private[runtime] class CaptureSubscriptionReconciler(
         syncTask.executeUpdate()
       } catch { case NonFatal(_) => () }
       finally syncTask.close()
+
+      if (subscription.status == "CAPTURE_STOPPED" || subscription.status == "CANCELED") {
+        val finalizeCancel = connection.prepareStatement(
+          """UPDATE pekko_cdc_tasks_v1
+            |SET phase = 'CANCELED',
+            |    runtime_health = 'PAUSED',
+            |    cancel_evidence = COALESCE(cancel_evidence, 'K_SEALED_CANCEL'),
+            |    schedulable = FALSE,
+            |    observed_at = ?
+            |WHERE task_id = ?
+            |  AND desired_state = 'CANCELED'
+            |  AND phase = 'CANCELING'
+            |  AND release_status = 'RELEASED'""".stripMargin
+        )
+        try {
+          finalizeCancel.setLong(1, System.currentTimeMillis())
+          finalizeCancel.setString(2, subscription.requestId)
+          finalizeCancel.executeUpdate()
+        } catch { case NonFatal(_) => () }
+        finally finalizeCancel.close()
+
+        var preInitCanceled = false
+        var extTargetIdOpt  = Option.empty[String]
+        val taskCheck = connection.prepareStatement(
+          "SELECT target_id FROM pekko_cdc_tasks_v1 WHERE task_id = ? AND desired_state = 'CANCELED' AND initialization_evidence IS NULL"
+        )
+        try {
+          taskCheck.setString(1, subscription.requestId)
+          val rs = taskCheck.executeQuery()
+          try if (rs.next()) {
+            preInitCanceled = true
+            extTargetIdOpt = Option(rs.getString(1)).map(_.trim).filter(_.nonEmpty)
+          } finally rs.close()
+        } catch { case NonFatal(_) => () }
+        finally taskCheck.close()
+
+        if (preInitCanceled) {
+          extTargetIdOpt match {
+            case None =>
+              val releaseTarget =
+                connection.prepareStatement("DELETE FROM pekko_bootstrap_targets WHERE bootstrap_id = ?")
+              try {
+                releaseTarget.setString(1, subscription.requestId)
+                releaseTarget.executeUpdate()
+              } catch { case NonFatal(_) => () }
+              finally releaseTarget.close()
+            case Some(tid) =>
+              try {
+                openExternalTarget(tid).foreach { targetConn =>
+                  try {
+                    val ps = targetConn.prepareStatement("DELETE FROM pekko_bootstrap_targets WHERE bootstrap_id = ?")
+                    try {
+                      ps.setString(1, subscription.requestId)
+                      ps.executeUpdate()
+                    } finally ps.close()
+                  } finally targetConn.close()
+                }
+              } catch { case NonFatal(_) => () }
+          }
+        }
+      }
     } finally connection.close()
   }
 

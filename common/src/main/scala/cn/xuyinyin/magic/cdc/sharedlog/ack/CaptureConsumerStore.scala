@@ -2,7 +2,7 @@ package cn.xuyinyin.magic.cdc.sharedlog.ack
 
 import cn.xuyinyin.magic.cdc.jdbc.FencedJdbc
 import cn.xuyinyin.magic.cdc.journal.{BootstrapJournal, BootstrapJournalProgressVerifier}
-import cn.xuyinyin.magic.cdc.sharedlog.store.CaptureSubscription
+import cn.xuyinyin.magic.cdc.sharedlog.store.{CaptureLogPartitionManager, CaptureSubscription}
 
 import java.sql.Connection
 
@@ -123,12 +123,17 @@ final private[cdc] class CaptureConsumerStore(
       floor: Long,
       revision: Long,
       checkpointId: String): Unit =
-    tx { c =>
+    jdbc.transactionWithGuard { c =>
+      val head =
+        jdbc.query(c, "SELECT lineage FROM pekko_capture_readers WHERE capture_id = ?", captureId).head
+      require(head("lineage") == lineage, "capture source lineage conflict")
+    } { c =>
       require(
         floor >= 0 && revision >= 0 && checkpointId != null && checkpointId.length <= 128,
         "invalid consumer Journal projection")
+      val shareClause = if (CaptureLogPartitionManager.isMySql(c)) " FOR SHARE" else ""
       val barrier = jdbc
-        .query(c, "SELECT barrier_status FROM pekko_capture_gc_state_v1 WHERE capture_id=? FOR UPDATE", captureId)
+        .query(c, s"SELECT barrier_status FROM pekko_capture_gc_state_v1 WHERE capture_id=?$shareClause", captureId)
         .head
       require(barrier("barrier_status") == "OPEN", "capture consumer projection fenced")
       val r = jdbc
@@ -148,8 +153,25 @@ final private[cdc] class CaptureConsumerStore(
           floor == r("observed_floor").toLong && checkpointId == r("checkpoint_id"),
           "consumer Journal revision conflict")
       if (floor > 0 && kind == "WORKFLOW") {
-        val f = frame(c, floor)
-        require(f("kind") == "GROUP" && f("subscription_id") == subscription, "consumer checkpoint frame conflict")
+        val metaRow = jdbc
+          .query(
+            c,
+            "SELECT kind, subscription_id FROM pekko_capture_log WHERE capture_id = ? AND seq = ?",
+            captureId,
+            floor)
+          .headOption
+          .orElse(
+            jdbc
+              .query(
+                c,
+                "SELECT kind, subscription_id FROM pekko_capture_log_pinned WHERE capture_id = ? AND seq = ?",
+                captureId,
+                floor)
+              .headOption)
+          .getOrElse(throw new IllegalArgumentException("capture proof references a missing frame"))
+        require(
+          metaRow("kind") == "GROUP" && metaRow("subscription_id") == subscription,
+          "consumer checkpoint frame conflict")
       }
       require(
         floor < jdbc

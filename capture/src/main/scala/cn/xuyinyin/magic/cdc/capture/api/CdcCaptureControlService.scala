@@ -1,7 +1,10 @@
 package cn.xuyinyin.magic.cdc.capture.api
 
+import cn.xuyinyin.magic.cdc.capture.runtime.CdcAutoRouteEvaluator
 import cn.xuyinyin.magic.cdc.cluster.TablePushProtocol
+import cn.xuyinyin.magic.cdc.cluster.ddata.CdcQosStateCache
 import cn.xuyinyin.magic.cdc.config.{
+  CdcAutoRouteRule,
   CdcBatchTaskRequest,
   CdcBatchTaskResult,
   CdcCaptureSettings,
@@ -10,6 +13,7 @@ import cn.xuyinyin.magic.cdc.config.{
   CdcPlatformException,
   CdcPlatformSettings,
   CdcPlatformStatus,
+  CdcQosPolicy,
   CdcSourceTableInfo,
   CdcTaskAcceptance,
   CdcTaskPage,
@@ -17,10 +21,17 @@ import cn.xuyinyin.magic.cdc.config.{
   CdcTaskService,
   CdcTaskView
 }
-import cn.xuyinyin.magic.cdc.control.{CdcClusterTelemetryStore, CdcSourceCatalogDiscovery, CdcTaskStore}
+import cn.xuyinyin.magic.cdc.control.{
+  CdcAutoRouteStore,
+  CdcClusterTelemetryStore,
+  CdcQosStore,
+  CdcSourceCatalogDiscovery,
+  CdcTaskStore
+}
 import cn.xuyinyin.magic.cdc.model.CdcLifecycleTypes.{BatchLifecycleAction, CaptureReadiness, DesiredState, TaskPhase}
+import cn.xuyinyin.magic.cdc.verify.LiveXorHashVerifier
 
-import java.sql.Connection
+import java.sql.{Connection, DriverManager}
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import scala.concurrent.duration._
@@ -28,7 +39,7 @@ import scala.concurrent.{ExecutionContext, Future, blocking}
 import scala.util.control.NonFatal
 
 import com.typesafe.config.Config
-import org.apache.pekko.actor.typed.ActorSystem
+import org.apache.pekko.actor.typed.{ActorRef, ActorSystem}
 import org.apache.pekko.cluster.sharding.typed.scaladsl.ClusterSharding
 import org.slf4j.LoggerFactory
 import spray.json._
@@ -50,7 +61,12 @@ final class CdcCaptureControlService(
     openSourceForCapture: CdcCaptureSettings => Connection,
     shardingSystemOpt: Option[ActorSystem[_]] = None,
     failedCapturesFn: () => Map[String, Throwable] = () => Map.empty,
-    runtimeConfigOpt: Option[Config] = None
+    runtimeConfigOpt: Option[Config] = None,
+    qosStoreOpt: Option[CdcQosStore] = None,
+    qosCacheRefOpt: Option[ActorRef[CdcQosStateCache.Command]] = None,
+    autoRouteStoreOpt: Option[CdcAutoRouteStore] = None,
+    autoRouteEvaluatorOpt: Option[CdcAutoRouteEvaluator] = None,
+    resolveCaptureStoreFn: String => Option[cn.xuyinyin.magic.cdc.sharedlog.store.MySQLCaptureStore] = _ => None
   )(implicit ec: ExecutionContext)
     extends CdcTaskService with AutoCloseable {
 
@@ -288,6 +304,7 @@ final class CdcCaptureControlService(
   override def resume(taskId: String): Future[CdcTaskView] = blockingFuture {
     val view = store.resume(taskId, System.currentTimeMillis())
     sendToWorkerEntity(taskId, TablePushProtocol.RemoteResume())
+    dispatchWakeWhenReady(taskId, 0)
     view
   }
 
@@ -352,6 +369,95 @@ final class CdcCaptureControlService(
 
   override def phaseCounts(): Future[Map[String, Long]] =
     blockingFuture(store.counts)
+
+  override def listQosPolicies(): Future[Vector[CdcQosPolicy]] = blockingFuture {
+    qosStoreOpt.map(_.list()).getOrElse(CdcQosStateCache.globalReadView.all)
+  }
+
+  override def upsertQosPolicy(policy: CdcQosPolicy): Future[CdcQosPolicy] = blockingFuture {
+    policy.validate()
+    val saved = qosStoreOpt.map(_.upsert(policy)).getOrElse(policy.copy(updatedAt = System.currentTimeMillis()))
+    CdcQosStateCache.globalReadView.putLocal(saved)
+    qosCacheRefOpt.foreach(_ ! CdcQosStateCache.UpsertPolicy(saved))
+    saved
+  }
+
+  override def deleteQosPolicy(scope: String): Future[Boolean] = blockingFuture {
+    val deleted = qosStoreOpt.map(_.delete(scope)).getOrElse(CdcQosStateCache.globalReadView.get(scope).isDefined)
+    CdcQosStateCache.globalReadView.removeLocal(scope)
+    CdcQosStateCache.globalLimiter.clearBucket(scope)
+    qosCacheRefOpt.foreach(_ ! CdcQosStateCache.RemovePolicy(scope))
+    deleted
+  }
+
+  override def listAutoRoutes(captureId: Option[String]): Future[Vector[CdcAutoRouteRule]] = blockingFuture {
+    val routeStore = autoRouteStoreOpt.getOrElse(throw new CdcPlatformException("CDC_PLATFORM_DISABLED"))
+    routeStore.list(captureId)
+  }
+
+  override def upsertAutoRoute(
+      rule: CdcAutoRouteRule,
+      onboardExisting: Boolean): Future[(CdcAutoRouteRule, Vector[CdcTaskAcceptance])] = {
+    try {
+      rule.validate()
+      if (!settings.captures.exists(_.id == rule.captureId))
+        throw new CdcPlatformException("CAPTURE_NOT_CONFIGURED")
+      rule.targetId.foreach(settings.target)
+    } catch { case NonFatal(e) => return Future.failed(e) }
+
+    val saveFut = blockingFuture {
+      val routeStore = autoRouteStoreOpt.getOrElse(throw new CdcPlatformException("CDC_PLATFORM_DISABLED"))
+      routeStore.upsert(rule)
+    }
+
+    if (!onboardExisting) saveFut.map(saved => (saved, Vector.empty))
+    else {
+      for {
+        saved  <- saveFut
+        tables <- discoverTables(rule.captureId, Some(rule.tablePattern))
+        onboarded <- blockingFuture {
+          val pkTableNames = tables.filter(_.hasPrimaryKey).map(_.table)
+          (autoRouteEvaluatorOpt, resolveCaptureStoreFn(rule.captureId)) match {
+            case (Some(ev), Some(capStore)) =>
+              val accs = ev.evaluateExistingSchemas(rule.captureId, capStore, pkTableNames)
+              accs.filter(_.created).foreach(a => dispatchWakeWhenReady(a.task.taskId, 0))
+              accs
+            case _ =>
+              Vector.empty[CdcTaskAcceptance]
+          }
+        }
+      } yield (saved, onboarded)
+    }
+  }
+
+  override def deleteAutoRoute(routeId: String): Future[Boolean] = blockingFuture {
+    val routeStore = autoRouteStoreOpt.getOrElse(throw new CdcPlatformException("CDC_PLATFORM_DISABLED"))
+    routeStore.delete(routeId)
+  }
+
+  override def verifyTaskChecksum(taskId: String): Future[JsObject] = blockingFuture {
+    val taskView = store.get(taskId).getOrElse(throw new CdcPlatformException("NOT_FOUND"))
+    val capCfg   = settings.captures.find(_.id == taskView.captureId).getOrElse(throw new CdcPlatformException("CAPTURE_NOT_CONFIGURED"))
+    val openSrc  = () => openSourceForCapture(capCfg)
+    val openTgt: () => Connection = taskView.targetId match {
+      case Some(tid) =>
+        val ep = settings.target(tid)
+        () => DriverManager.getConnection(ep.jdbcUrl, ep.username, ep.password)
+      case None =>
+        val s = capCfg.sdkState
+        () => DriverManager.getConnection(s.jdbcUrl, s.username, s.password)
+    }
+    LiveXorHashVerifier
+      .verifyOnline(
+        taskId = taskView.taskId,
+        openSource = openSrc,
+        sourceTable = taskView.table,
+        openTarget = openTgt,
+        targetTable = taskView.targetTable,
+        projectionOpt = taskView.columnProjection
+      )
+      .toJson
+  }
 
   override def close(): Unit = {
     stopping = true

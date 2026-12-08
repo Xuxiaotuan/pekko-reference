@@ -15,13 +15,15 @@ final case class CdcTaskRequest(
     generation: String,
     targetTable: String,
     targetId: Option[String] = None,
-    columnProjection: Option[CdcColumnProjection] = None) {
+    columnProjection: Option[CdcColumnProjection] = None,
+    replacesTaskId: Option[String] = None) {
   def validate(): Unit = {
     def valid(value: String, pattern: String) = value != null && value.matches(pattern)
     if (!valid(requestId, "[A-Za-z0-9_-]{1,128}") || !valid(captureId, "[A-Za-z0-9_-]{1,64}") ||
       !valid(generation, "[A-Za-z0-9_-]{1,128}") || !valid(table, "[A-Za-z_][A-Za-z0-9_]{0,127}") ||
       !valid(targetTable, "[A-Za-z_][A-Za-z0-9_]{0,127}") ||
-      targetId.exists(tid => !valid(tid, "[A-Za-z0-9_-]{1,64}"))) throw new CdcPlatformException("INVALID_DEFINITION")
+      targetId.exists(tid => !valid(tid, "[A-Za-z0-9_-]{1,64}")) ||
+      replacesTaskId.exists(rid => !valid(rid, "[a-f0-9]{64}"))) throw new CdcPlatformException("INVALID_DEFINITION")
   }
 
   def canonical: String = {
@@ -69,7 +71,8 @@ final case class CdcTaskView(
     failureDetail: Option[String] = None,
     retryCount: Int = 0,
     targetId: Option[String] = None,
-    columnProjection: Option[CdcColumnProjection] = None)
+    columnProjection: Option[CdcColumnProjection] = None,
+    replacesTaskId: Option[String] = None)
 final case class CdcTaskAcceptance(task: CdcTaskView, created: Boolean)
 final case class CdcTaskPage(items: Vector[CdcTaskView], nextAfter: Option[String])
 final case class CdcPlatformStatus(
@@ -272,6 +275,29 @@ trait CdcTaskService {
 
   def phaseCounts(): Future[Map[String, Long]] =
     Future.successful(Map.empty)
+
+  def listQosPolicies(): Future[Vector[CdcQosPolicy]] =
+    Future.successful(Vector.empty)
+
+  def upsertQosPolicy(@scala.annotation.unused policy: CdcQosPolicy): Future[CdcQosPolicy] =
+    Future.failed(new CdcPlatformException("CDC_PLATFORM_DISABLED"))
+
+  def deleteQosPolicy(@scala.annotation.unused scope: String): Future[Boolean] =
+    Future.failed(new CdcPlatformException("CDC_PLATFORM_DISABLED"))
+
+  def listAutoRoutes(@scala.annotation.unused captureId: Option[String] = None): Future[Vector[CdcAutoRouteRule]] =
+    Future.successful(Vector.empty)
+
+  def upsertAutoRoute(
+      @scala.annotation.unused rule: CdcAutoRouteRule,
+      @scala.annotation.unused onboardExisting: Boolean = false): Future[(CdcAutoRouteRule, Vector[CdcTaskAcceptance])] =
+    Future.failed(new CdcPlatformException("CDC_PLATFORM_DISABLED"))
+
+  def deleteAutoRoute(@scala.annotation.unused routeId: String): Future[Boolean] =
+    Future.failed(new CdcPlatformException("CDC_PLATFORM_DISABLED"))
+
+  def verifyTaskChecksum(@scala.annotation.unused taskId: String): Future[JsObject] =
+    Future.failed(new CdcPlatformException("CDC_PLATFORM_DISABLED"))
 }
 final case class CdcPlatformLimits(
     snapshotSteps: Int = 2,

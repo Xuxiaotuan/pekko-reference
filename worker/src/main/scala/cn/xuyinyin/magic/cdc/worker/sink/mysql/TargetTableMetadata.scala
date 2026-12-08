@@ -52,13 +52,15 @@ final private[cdc] case class TargetTable(
  */
 private[cdc] object TargetTableMetadata {
 
-  private val IntegralRanks = Map(Types.TINYINT -> 1, Types.SMALLINT -> 2, Types.INTEGER -> 3, Types.BIGINT -> 4)
-  private val IntegralTypes = IntegralRanks.keySet
-  private val BooleanTypes  = Set(Types.BOOLEAN, Types.BIT)
-  private val DecimalTypes  = Set(Types.NUMERIC, Types.DECIMAL)
-  private val TextTypeNames = Set("TINYTEXT", "TEXT", "MEDIUMTEXT", "LONGTEXT")
+  private val IntegralRanks  = Map(Types.TINYINT -> 1, Types.SMALLINT -> 2, Types.INTEGER -> 3, Types.BIGINT -> 4)
+  private val IntegralTypes  = IntegralRanks.keySet
+  private val BooleanTypes   = Set(Types.BOOLEAN, Types.BIT)
+  private val DecimalTypes   = Set(Types.NUMERIC, Types.DECIMAL)
+  private val BinaryTypes    = Set(Types.BINARY, Types.VARBINARY, Types.LONGVARBINARY, Types.BLOB)
+  private val TimestampTypes = Set(Types.TIMESTAMP, Types.TIMESTAMP_WITH_TIMEZONE)
+  private val TextTypeNames  = Set("TINYTEXT", "TEXT", "MEDIUMTEXT", "LONGTEXT")
 
-  private val SupportedSourceTypes: Set[Int] = BooleanTypes ++ IntegralTypes ++ DecimalTypes ++ Set(
+  private val SupportedSourceTypes: Set[Int] = BooleanTypes ++ IntegralTypes ++ DecimalTypes ++ BinaryTypes ++ Set(
     Types.REAL,
     Types.FLOAT,
     Types.DOUBLE,
@@ -84,19 +86,42 @@ private[cdc] object TargetTableMetadata {
     val schema    = Option(connection.getSchema).filter(_.nonEmpty)
     val tableName = metadataIdentifier(metadata, config.table)
 
+    val mysqlFspByCol: Map[String, Int] =
+      if (Option(metadata.getDatabaseProductName).exists(_.toLowerCase(Locale.ROOT).contains("mysql"))) {
+        try {
+          val ps = connection.prepareStatement(
+            "SELECT column_name, datetime_precision FROM information_schema.columns WHERE table_schema = ? AND table_name = ? AND datetime_precision IS NOT NULL"
+          )
+          try {
+            ps.setString(1, catalog)
+            ps.setString(2, tableName)
+            val rs  = ps.executeQuery()
+            val out = Map.newBuilder[String, Int]
+            try while (rs.next()) out += rs.getString(1).toLowerCase(Locale.ROOT) -> rs.getInt(2)
+            finally rs.close()
+            out.result()
+          } finally ps.close()
+        } catch { case NonFatal(_) => Map.empty }
+      } else Map.empty
+
     val columns = using(metadata.getColumns(catalog, schema.orNull, escapePattern(metadata, tableName), null)) { rows =>
       val builder = Vector.newBuilder[TargetColumn]
       while (rows.next()) {
         if (matches(rows, catalog, schema, tableName)) {
+          val colName  = requiredMetadata(rows, "COLUMN_NAME")
+          val rawScale = rows.getInt("DECIMAL_DIGITS")
+          val fspScale =
+            if (rawScale == 0) mysqlFspByCol.getOrElse(colName.toLowerCase(Locale.ROOT), 0)
+            else rawScale
           builder += TargetColumn(
-            name = requiredMetadata(rows, "COLUMN_NAME"),
+            name = colName,
             jdbcType = rows.getInt("DATA_TYPE"),
             typeName = readTypeName(rows),
             nullable = rows.getInt("NULLABLE") != DatabaseMetaData.columnNoNulls,
             defaultValue = Option(rows.getString("COLUMN_DEF")),
             ordinal = rows.getInt("ORDINAL_POSITION"),
             size = rows.getInt("COLUMN_SIZE"),
-            scale = rows.getInt("DECIMAL_DIGITS")
+            scale = fspScale
           )
         }
       }
@@ -204,7 +229,7 @@ private[cdc] object TargetTableMetadata {
     val baseExpected =
       Set("version", "connectorId", "database", "table", "primaryKey", "columns", "schemaFingerprint") ++
         (if (grouped) Set("groupProtocol") else Set.empty[String])
-    val allowed = baseExpected + "primaryKeys"
+    val allowed = baseExpected + "primaryKeys" + "sourceSchemaFingerprint"
     if (!baseExpected.subsetOf(fields.keySet) || !(fields.keySet subsetOf allowed) || (!grouped && fields.get(
         "version") != Some(JsNumber(1)))) {
       throw new IllegalStateException("CDC stream identity version or fields are invalid")
@@ -223,13 +248,16 @@ private[cdc] object TargetTableMetadata {
               case Some(JsString(v)) => requireIdentifier(v, "source column")
               case _                 => throw new IllegalStateException("CDC stream identity column name is invalid")
             }
-            val jdbcType = col.get("jdbcType") match {
-              case Some(JsNumber(v)) if v.isValidInt && SupportedSourceTypes.contains(v.toInt) => v.toInt
-              case _ => throw new IllegalStateException("CDC stream identity column type is invalid")
-            }
             val typeName = col.get("typeName") match {
               case Some(JsString(v)) if v.nonEmpty => v
               case _ => throw new IllegalStateException("CDC stream identity column type name is invalid")
+            }
+            val jdbcType = col.get("jdbcType") match {
+              case Some(JsNumber(v))
+                  if v.isValidInt && (SupportedSourceTypes.contains(v.toInt) ||
+                    (v.toInt == Types.OTHER && typeName.equalsIgnoreCase("JSON"))) =>
+                v.toInt
+              case _ => throw new IllegalStateException("CDC stream identity column type is invalid")
             }
             SourceColumn(name, jdbcType, typeName)
           case _ => throw new IllegalStateException("CDC stream identity columns are invalid")
@@ -283,8 +311,9 @@ private[cdc] object TargetTableMetadata {
   private def supportedTarget(column: TargetColumn): Boolean = column.jdbcType match {
     case Types.BOOLEAN | Types.BIT | Types.TINYINT | Types.SMALLINT | Types.INTEGER | Types.BIGINT | Types.NUMERIC |
         Types.DECIMAL | Types.REAL | Types.FLOAT | Types.DOUBLE | Types.CHAR | Types.VARCHAR | Types.LONGVARCHAR |
-        Types.NCHAR | Types.NVARCHAR | Types.LONGNVARCHAR | Types.DATE | Types.TIME | Types.TIME_WITH_TIMEZONE |
-        Types.TIMESTAMP | Types.TIMESTAMP_WITH_TIMEZONE =>
+        Types.NCHAR | Types.NVARCHAR | Types.LONGNVARCHAR | Types.BINARY | Types.VARBINARY | Types.LONGVARBINARY |
+        Types.BLOB | Types.DATE | Types.TIME | Types.TIME_WITH_TIMEZONE | Types.TIMESTAMP |
+        Types.TIMESTAMP_WITH_TIMEZONE =>
       true
     case Types.OTHER if column.typeName.equalsIgnoreCase("JSON") => true
     case _                                                       => false
@@ -292,10 +321,14 @@ private[cdc] object TargetTableMetadata {
 
   private def compatibleType(source: SourceColumn, target: TargetColumn): Boolean =
     (IntegralRanks.get(source.jdbcType), IntegralRanks.get(target.jdbcType)) match {
-      case (Some(sourceRank), Some(targetRank))                   => targetRank >= sourceRank
-      case (Some(_), None) | (None, Some(_))                      => false
-      case (None, None) if BooleanTypes.contains(source.jdbcType) => BooleanTypes.contains(target.jdbcType)
-      case (None, None) if DecimalTypes.contains(source.jdbcType) => DecimalTypes.contains(target.jdbcType)
+      case (Some(sourceRank), Some(targetRank)) => targetRank >= sourceRank
+      case (Some(_), None) | (None, Some(_))    => false
+      case (None, None) if source.typeName.equalsIgnoreCase("JSON") && target.typeName.equalsIgnoreCase("JSON") =>
+        true
+      case (None, None) if BooleanTypes.contains(source.jdbcType)   => BooleanTypes.contains(target.jdbcType)
+      case (None, None) if DecimalTypes.contains(source.jdbcType)   => DecimalTypes.contains(target.jdbcType)
+      case (None, None) if BinaryTypes.contains(source.jdbcType)    => BinaryTypes.contains(target.jdbcType)
+      case (None, None) if TimestampTypes.contains(source.jdbcType) => TimestampTypes.contains(target.jdbcType)
       case (None, None)
           if TextTypeNames(source.typeName.toUpperCase(Locale.ROOT)) &&
             TextTypeNames(target.typeName.toUpperCase(Locale.ROOT)) =>

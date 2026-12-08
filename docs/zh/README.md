@@ -59,15 +59,16 @@
 
 ---
 
-## 三模块编译期物理隔离（`common` / `capture` / `worker`）
+## 四模块编译期物理隔离（`common` / `capture` / `worker` / `iceberg`）
 
-工程采用严格的 3 模块 SBT 编译隔离（零跨模块同名包拆分），并通过 `cn.xuyinyin.magic.cdc.spi` 暴露源端采集与目标端方言扩展契约：
+工程采用严格的 4 模块 SBT 编译隔离（零跨模块同名包拆分），并通过 `cn.xuyinyin.magic.cdc.spi` 暴露源端采集与目标端数据库/湖仓扩展契约：
 
 | 模块目录 | SBT 工程 ID | 运行角色与交付镜像 | 核心职责与运行期依赖边界 |
 | :--- | :--- | :--- | :--- |
-| [`common/`](../../common/src/main/scala/cn/xuyinyin/magic/cdc) | `pekko-cdc-common` | 公共内核库 | 核心领域代数与 `CdcFastJson` 零 AST 编码（`model`）、插件化方言契约（`spi`）、任务目录与集群遥测（`control`）、带租约围栏的 JDBC 连接池（`jdbc`）、分区共享日志 `L`（`sharedlog.*`）、表级事件溯源与兼容性迁移（`journal`）、Schema AST（`schema`）及 Artery 集群协议（`cluster`）。**零 `io.debezium`、零 `pekko-http` 依赖。** |
-| [`capture/`](../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture) | `pekko-cdc-capture` | 镜像 `pekko-cdc-capture`<br/>（`CaptureMain`, `role=capture`） | **上游 Binlog 采集与全局控制面**。全仓唯一依赖 `io.debezium` 与 `pekko-http` 的模块：承载 REST API、Prometheus `/metrics` 与双层 Actor 控制台（`:8080/ui`）、`CaptureDomainSharding` 主备租约运行时、启动/位点安全门禁（`guard`）、$O(1)$ 滚动分区回收（`gc`）及 MySQL Debezium 采集内核。 |
-| [`worker/`](../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker) | `pekko-cdc-worker` | 镜像 `pekko-cdc-worker`<br/>（`WorkerMain`, `role=worker`） | **纯计算分片执行引擎（Headless Worker）**。承载 `ShardedTaskActivator` 集群单例、100 分片 `TableActor` 状态机与 `TableCdcGraph` 流图、无锁 `SnapshotChunkWorker` 并行快照池、MySQL 主键哈希分桶写入引擎（`sink.mysql`）与 PostgreSQL `UNNEST` 批量写入引擎（`sink.postgres`）。**运行期零 `io.debezium`、零 `pekko-http` JAR。** |
+| [`common/`](../../common/src/main/scala/cn/xuyinyin/magic/cdc) | `pekko-cdc-common` | 公共内核库 | 核心领域代数与 `CdcFastJson` 零 AST 编码（`model`）、DBSP $\mathbb{Z}$-Set 相位感知折叠（`algebra`）、128 位同态 XOR-Hash 在线对账（`verify`）、三级 CRDT 令牌桶 QoS 与心跳信标（`telemetry`）、方言契约（`spi`）、任务/路由/QoS 目录（`control`）、分区共享日志 `L`（`sharedlog.*`）、表级事件溯源（`journal`）、异构建表与 Schema 演进（`schema`）及 Artery 协议（`cluster`）。**零 `io.debezium`、零 `pekko-http` 依赖。** |
+| [`capture/`](../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture) | `pekko-cdc-capture` | 镜像 `pekko-cdc-capture`<br/>（`CaptureMain`, `role=capture`） | **上游日志采集与全局控制面**。全仓唯一依赖 `io.debezium` 与 `pekko-http` 的模块：承载 REST API（含 `/cdc-qos`、`/cdc-auto-routes`、`/verify`）、Prometheus `/metrics` 与双层 Actor 控制台（`:8080/ui`）、`CaptureDomainSharding` 主备运行时、正则自动建表入流（`CdcAutoRouteEvaluator`）、$O(1)$ 滚动分区回收及 MySQL / PostgreSQL 双引擎采集内核。 |
+| [`worker/`](../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker) | `pekko-cdc-worker` | 镜像 `pekko-cdc-worker`<br/>（`WorkerMain`, `role=worker`） | **纯计算分片执行引擎（Headless Worker）**。承载 `ShardedTaskActivator` 集群单例、100 分片 `TableActor` 状态机、$K=4$ `SubSpanBatchPipeline` 与 `CausalitySlotDetector` 多唯一键调度、无锁 `SnapshotChunkWorker`（MySQL 行构造器与 PostgreSQL `ctid` 物理块切分）、MySQL 批量重写引擎与 PostgreSQL `UNNEST` 列数组引擎。**运行期零 `io.debezium`、零 `pekko-http` JAR。** |
+| [`iceberg/`](../../iceberg/src/main/scala/cn/xuyinyin/magic/cdc/sink/iceberg) | `pekko-cdc-sink-iceberg` | 可选开放湖仓模块 | 零 Hadoop 依赖的 Apache Iceberg v2 `SinkApplyEngine` 插件，直写标准 `PAR1` Parquet Data / Equality-Delete 文件并基于 Snapshot Summary 原子提交 `group_ledger` 收据。 |
 
 ---
 

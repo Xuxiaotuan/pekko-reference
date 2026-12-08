@@ -3,11 +3,9 @@ package cn.xuyinyin.magic.cdc.worker.bootstrap.mysql
 import cn.xuyinyin.magic.cdc.jdbc.BootstrapJdbc
 import cn.xuyinyin.magic.cdc.model.MySQLCdcGroup
 
-import java.util.Locale
-
-import java.sql.{Date, PreparedStatement, ResultSet, Time, Timestamp, Types}
+import java.sql.{Date, PreparedStatement, ResultSet, Timestamp, Types}
 import java.time.{Instant, LocalDate, LocalDateTime, LocalTime}
-import java.util.Base64
+import java.util.{Base64, Calendar, Locale, TimeZone}
 import spray.json._
 
 /**
@@ -68,11 +66,14 @@ final class BootstrapRowCodec(val schema: String) {
     },
     "bootstrap primary key columns must be integral, decimal, or character types")
 
+  private def isJsonColumn(colName: String, jdbcType: Int): Boolean =
+    jdbcType == Types.OTHER && typeNamesByCol.get(colName).contains("JSON")
+
   require(
     columns.forall { case (n, t) =>
       n.matches("[A-Za-z_][A-Za-z0-9_]*") &&
       (integers.contains(t) || floats.contains(t) || strings.contains(t) || binaries.contains(t) || temporals.contains(
-        t) ||
+        t) || isJsonColumn(n, t) ||
         Set(Types.DECIMAL, Types.NUMERIC, Types.BOOLEAN, Types.BIT).contains(t))
     },
     "unsupported bootstrap schema type")
@@ -128,6 +129,21 @@ final class BootstrapRowCodec(val schema: String) {
 
   def validateTable(c: java.sql.Connection, table: String): Unit = {
     val jdbc = new BootstrapJdbc(() => throw new IllegalStateException("existing connection only"))
+    if (c.getMetaData.getDatabaseProductName.toLowerCase(Locale.ROOT).contains("postgresql")) {
+      val pgColsSql =
+        """SELECT column_name AS name, is_nullable AS nullable
+          |FROM information_schema.columns
+          |WHERE table_schema = current_schema() AND table_name = ?
+          |ORDER BY ordinal_position""".stripMargin
+      val actual = jdbc.query(c, pgColsSql, table)
+      require(actual.map(_("name")) == columns.map(_._1), "bootstrap PostgreSQL columns changed")
+      descriptors.zip(actual).foreach { case (d, a) =>
+        d.fields.get("optional").foreach { v =>
+          require(v == JsBoolean(a("nullable") == "YES"), "bootstrap PostgreSQL nullability differs")
+        }
+      }
+      return
+    }
     val colsSql =
       """SELECT column_name              AS name,
         |       is_nullable              AS nullable,
@@ -183,6 +199,8 @@ final class BootstrapRowCodec(val schema: String) {
     }
   }
 
+  private val utcTimeZone = TimeZone.getTimeZone("UTC")
+
   private def isTimestampZoneType(colName: String, jdbcType: Int): Boolean =
     jdbcType == Types.TIMESTAMP_WITH_TIMEZONE ||
       (jdbcType == Types.TIMESTAMP && typeNamesByCol.get(colName).exists(_.startsWith("TIMESTAMP")))
@@ -192,7 +210,7 @@ final class BootstrapRowCodec(val schema: String) {
       if (r.getObject(i + 1) == null) JsNull
       else if (integers(t)) JsNumber(BigDecimal(r.getBigDecimal(i + 1)))
       else if (floats(t)) JsNumber(BigDecimal.decimal(r.getDouble(i + 1)))
-      else if (strings(t)) JsString(r.getString(i + 1))
+      else if (strings(t) || isJsonColumn(n, t)) JsString(r.getString(i + 1))
       else if (binaries(t)) JsString(Base64.getEncoder.encodeToString(r.getBytes(i + 1)))
       else
         t match {
@@ -200,7 +218,8 @@ final class BootstrapRowCodec(val schema: String) {
           case Types.DATE                    => JsString(r.getObject(i + 1, classOf[LocalDate]).toString)
           case Types.TIME                    => JsString(r.getObject(i + 1, classOf[LocalTime]).toString)
           case Types.TIMESTAMP | Types.TIMESTAMP_WITH_TIMEZONE =>
-            if (isTimestampZoneType(n, t)) JsString(r.getTimestamp(i + 1).toInstant.toString)
+            if (isTimestampZoneType(n, t))
+              JsString(r.getTimestamp(i + 1, Calendar.getInstance(utcTimeZone)).toInstant.toString)
             else JsString(r.getObject(i + 1, classOf[LocalDateTime]).toString)
           case Types.BOOLEAN | Types.BIT => JsBoolean(r.getBoolean(i + 1))
         }
@@ -226,14 +245,15 @@ final class BootstrapRowCodec(val schema: String) {
             case _           => throw new IllegalArgumentException("invalid floating value")
           }
           q.setDouble(i + 1, d)
-        case JsString(s) if strings(t)  => q.setString(i + 1, s)
-        case JsString(s) if binaries(t) => q.setBytes(i + 1, Base64.getDecoder.decode(s))
+        case JsString(s) if strings(t) || isJsonColumn(name, t) => q.setString(i + 1, s)
+        case JsString(s) if binaries(t)                         => q.setBytes(i + 1, Base64.getDecoder.decode(s))
         case JsString(s) if t == Types.DECIMAL || t == Types.NUMERIC =>
           q.setBigDecimal(i + 1, new java.math.BigDecimal(s))
         case JsString(s) if t == Types.DATE => q.setDate(i + 1, Date.valueOf(LocalDate.parse(s)))
-        case JsString(s) if t == Types.TIME => q.setTime(i + 1, Time.valueOf(LocalTime.parse(s)))
+        case JsString(s) if t == Types.TIME => q.setObject(i + 1, LocalTime.parse(s))
         case JsString(s) if t == Types.TIMESTAMP || t == Types.TIMESTAMP_WITH_TIMEZONE =>
-          if (isTimestampZoneType(name, t)) q.setTimestamp(i + 1, Timestamp.from(Instant.parse(s)))
+          if (isTimestampZoneType(name, t))
+            q.setTimestamp(i + 1, Timestamp.from(Instant.parse(s)), Calendar.getInstance(utcTimeZone))
           else q.setObject(i + 1, LocalDateTime.parse(s))
         case JsBoolean(v) if t == Types.BOOLEAN || t == Types.BIT => q.setBoolean(i + 1, v)
         case _ => throw new IllegalArgumentException("bootstrap value does not match sealed schema")

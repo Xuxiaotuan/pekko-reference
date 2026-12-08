@@ -15,10 +15,11 @@ import org.apache.kafka.connect.source.SourceRecord
 import spray.json._
 
 import java.math.{BigDecimal => JBigDecimal}
+import java.nio.ByteBuffer
 import java.time.format.{DateTimeFormatter, DateTimeFormatterBuilder, DateTimeParseException}
 import java.time.temporal.ChronoField
 import java.time.{Instant, LocalDate, LocalDateTime, LocalTime, OffsetDateTime, OffsetTime, ZoneOffset}
-import java.util.Date
+import java.util.{Base64, Date}
 import scala.jdk.CollectionConverters._
 
 /**
@@ -43,7 +44,11 @@ object MySQLSourceRecordDecoder {
   private val DbzNanoTimestamp     = "io.debezium.time.NanoTimestamp"
   private val DbzZonedTime         = "io.debezium.time.ZonedTime"
   private val DbzZonedTimestamp    = "io.debezium.time.ZonedTimestamp"
+  private val DbzYear              = "io.debezium.time.Year"
   private val DbzJson              = "io.debezium.data.Json"
+  private val DbzEnum              = "io.debezium.data.Enum"
+  private val DbzEnumSet           = "io.debezium.data.EnumSet"
+  private val DbzBits              = "io.debezium.data.Bits"
 
   private val time3      = timeFormatter(3)
   private val time6      = timeFormatter(6)
@@ -115,7 +120,16 @@ object MySQLSourceRecordDecoder {
             case decimal: JBigDecimal => JsString(decimal.toPlainString)
             case _                    => fail(s"$path must be a BigDecimal")
           }
-        case Some(DbzJson)              => stringValue(schema, value, path)
+        case Some(DbzJson | DbzEnum | DbzEnumSet) => stringValue(schema, value, path)
+        case Some(DbzYear) =>
+          requireType(schema, Schema.Type.INT32, path)
+          value match {
+            case v: java.lang.Integer => JsNumber(v.longValue())
+            case _                    => wrong(path, schema, value)
+          }
+        case Some(DbzBits) =>
+          requireType(schema, Schema.Type.BYTES, path)
+          primitive(schema, value, path)
         case Some(ConnectDateName)      => connectDate(schema, value, path)
         case Some(ConnectTimeName)      => connectTime(schema, value, path)
         case Some(ConnectTimestampName) => connectTimestamp(schema, value, path)
@@ -157,7 +171,17 @@ object MySQLSourceRecordDecoder {
         case _                                                   => wrong(path, schema, value)
       }
     case Schema.Type.STRING => value match { case v: String => JsString(v); case _ => wrong(path, schema, value) }
-    case other              => fail(s"unsupported Connect schema type at $path: $other")
+    case Schema.Type.BYTES =>
+      value match {
+        case bytes: Array[Byte] => JsString(Base64.getEncoder.encodeToString(bytes))
+        case buf: ByteBuffer =>
+          val dup = buf.duplicate()
+          val arr = new Array[Byte](dup.remaining())
+          dup.get(arr)
+          JsString(Base64.getEncoder.encodeToString(arr))
+        case _ => wrong(path, schema, value)
+      }
+    case other => fail(s"unsupported Connect schema type at $path: $other")
   }
 
   private def connectDate(s: Schema, value: Any, path: String): JsString = {

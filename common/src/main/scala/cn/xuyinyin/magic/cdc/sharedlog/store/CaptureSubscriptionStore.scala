@@ -249,42 +249,45 @@ final private[cdc] class CaptureSubscriptionStore(
         .headOption
         .map(_("schema_id"))
         .getOrElse(s.schemaId)
-      if (!stop) require(currentSchemaId == s.schemaId, "barrier schema changed")
-
-      val payload = MySQLCdcGroup.canonical(
-        JsObject(
-          "requestId"  -> JsString(id),
-          "generation" -> JsString(s.generation),
-          "point"      -> point.json.parseJson,
-          "stop"       -> JsBoolean(stop)))
-      val effectiveSchema = if (stop) currentSchemaId else s.schemaId
-      val seq = appendRaw(
-        conn,
-        (if (stop) "K:" else "B:") + id,
-        "BARRIER",
-        s.table,
-        id,
-        effectiveSchema,
-        payload,
-        Some(point),
-        resume)
-      if (stop) {
-        jdbc.update(
-          conn,
-          "UPDATE pekko_capture_subscriptions SET status = 'CAPTURE_STOPPED', k_point = ? WHERE capture_id = ? AND request_id = ?",
-          point.json,
-          captureId,
-          id)
+      if (!stop && currentSchemaId != s.schemaId) {
+        cancelPending(conn, id)
+        find(conn, id).get
       } else {
-        jdbc.update(
+        val payload = MySQLCdcGroup.canonical(
+          JsObject(
+            "requestId"  -> JsString(id),
+            "generation" -> JsString(s.generation),
+            "point"      -> point.json.parseJson,
+            "stop"       -> JsBoolean(stop)))
+        val effectiveSchema = if (stop) currentSchemaId else s.schemaId
+        val seq = appendRaw(
           conn,
-          "UPDATE pekko_capture_subscriptions SET status = 'CAPTURE_READY', b_point = ?, b_seq = ? WHERE capture_id = ? AND request_id = ?",
-          point.json,
-          seq,
-          captureId,
-          id)
+          (if (stop) "K:" else "B:") + id,
+          "BARRIER",
+          s.table,
+          id,
+          effectiveSchema,
+          payload,
+          Some(point),
+          resume)
+        if (stop) {
+          jdbc.update(
+            conn,
+            "UPDATE pekko_capture_subscriptions SET status = 'CAPTURE_STOPPED', k_point = ? WHERE capture_id = ? AND request_id = ?",
+            point.json,
+            captureId,
+            id)
+        } else {
+          jdbc.update(
+            conn,
+            "UPDATE pekko_capture_subscriptions SET status = 'CAPTURE_READY', b_point = ?, b_seq = ? WHERE capture_id = ? AND request_id = ?",
+            point.json,
+            seq,
+            captureId,
+            id)
+        }
+        find(conn, id).get
       }
-      find(conn, id).get
     }
   }
 
@@ -393,7 +396,16 @@ final private[cdc] class CaptureSubscriptionStore(
         |    FROM pekko_capture_subscriptions WHERE capture_id = ? AND b_point IS NOT NULL
         |  UNION ALL
         |  SELECT CONCAT('K:', request_id), request_id, 'STOP', table_name, generation
-        |    FROM pekko_capture_subscriptions WHERE capture_id = ? AND k_point IS NOT NULL
+        |    FROM pekko_capture_subscriptions
+        |    WHERE capture_id = ? AND k_point IS NOT NULL
+        |      AND request_id NOT IN (
+        |        SELECT subscription_id FROM pekko_capture_log
+        |        WHERE capture_id = ? AND kind = 'SCHEMA_DROP' AND subscription_id <> ''
+        |      )
+        |      AND request_id NOT IN (
+        |        SELECT subscription_id FROM pekko_capture_log_pinned
+        |        WHERE capture_id = ? AND kind = 'SCHEMA_DROP' AND subscription_id <> ''
+        |      )
         |  UNION ALL
         |  SELECT CONCAT('F:', f.fence_id), f.fence_id, f.action, s.table_name, s.generation
         |    FROM pekko_capture_fences f
@@ -403,7 +415,7 @@ final private[cdc] class CaptureSubscriptionStore(
         |WHERE cursor_key > ?
         |ORDER BY cursor_key
         |LIMIT ?""".stripMargin
-    jdbc.query(conn, sql, captureId, captureId, captureId, after, limit).map { r =>
+    jdbc.query(conn, sql, captureId, captureId, captureId, captureId, captureId, after, limit).map { r =>
       val action = r("action")
       val operation =
         if (action == "SUBSCRIBE" || action == "STOP") markerId(r("identity_key"), action == "STOP")
@@ -418,7 +430,9 @@ final private[cdc] class CaptureSubscriptionStore(
       subscriptionId: String,
       action: String,
       context: String): CaptureFence = {
-    require(id.matches("[A-Za-z0-9_-]{1,128}") && Set("LOW", "HIGH", "F").contains(action), "invalid bootstrap fence")
+    require(
+      id.matches("[A-Za-z0-9_-]{1,128}") && Set("LOW", "HIGH", "F", "V_BEGIN", "V_END").contains(action),
+      "invalid bootstrap fence")
     val sub = find(conn, subscriptionId).getOrElse(throw new IllegalArgumentException("unknown fence subscription"))
     require(sub.status == "CAPTURE_READY", "fence requires active capture")
     val payload = MySQLCdcGroup.canonical(context.parseJson)
@@ -523,5 +537,76 @@ final private[cdc] class CaptureSubscriptionStore(
           id)
         n
     }
+  }
+
+  /**
+   * Isolates an active single-table subscription on upstream `DROP TABLE` or `TRUNCATE TABLE`
+   * so `SharedMySQLCapture` never crashes with blast radius across sibling tables:
+   *   - `B_PENDING` subscriptions are canceled immediately (`CANCELED`).
+   *   - `CAPTURE_READY` subscriptions are sealed with a `K` barrier (`CAPTURE_STOPPED`) at the
+   *     destructive DDL position, preserving all pre-DDL `[B, K)` frames while detaching future routes.
+   */
+  def isolateDestructiveDdl(
+      conn: Connection,
+      table: String,
+      fenceAt: Option[(CapturePoint, String)]): String =
+    activeSubscription(conn, table) match {
+      case Some(s) if s.status == "B_PENDING" =>
+        cancelPending(conn, s.requestId)
+        s.requestId
+      case Some(s) if s.status == "CAPTURE_READY" =>
+        val b            = s.b.get
+        val (pt, resume) = fenceAt.getOrElse((b.copy(row = b.row + 1), ""))
+        val safePoint    = if (pt.after(b)) pt else b.copy(row = b.row + 1)
+        bind(conn, s.requestId, safePoint, resume, stop = true)
+        s.requestId
+      case _ => ""
+    }
+
+  def isDestructivelyFenced(conn: Connection, subscriptionId: String): Boolean = {
+    val activeSql =
+      "SELECT 1 FROM pekko_capture_log WHERE capture_id = ? AND subscription_id = ? AND kind = 'SCHEMA_DROP' LIMIT 1"
+    val pinnedSql =
+      "SELECT 1 FROM pekko_capture_log_pinned WHERE capture_id = ? AND subscription_id = ? AND kind = 'SCHEMA_DROP' LIMIT 1"
+    jdbc.query(conn, activeSql, captureId, subscriptionId).nonEmpty ||
+    jdbc.query(conn, pinnedSql, captureId, subscriptionId).nonEmpty
+  }
+
+  /**
+   * Prunes orphaned unbound fences (`seq IS NULL`) belonging to non-active subscriptions and
+   * returns `(operationId, action, tableName, generation)` tuples for all in-flight `B_PENDING`
+   * subscriptions and active unbound fences (`LOW` / `HIGH` / `F`) so startup recovery can
+   * idempotently guarantee their presence in `pekko_capture_control` before resuming binlog read.
+   */
+  def reconcileUnboundControls(conn: Connection): Vector[(String, String, String, String)] = {
+    val pruneStaleFencesSql =
+      """DELETE FROM pekko_capture_fences
+        |WHERE capture_id = ? AND seq IS NULL
+        |  AND subscription_id NOT IN (
+        |    SELECT request_id FROM pekko_capture_subscriptions
+        |    WHERE capture_id = ? AND status = 'CAPTURE_READY'
+        |  )""".stripMargin
+    jdbc.update(conn, pruneStaleFencesSql, captureId, captureId)
+
+    val pendingSubs = jdbc
+      .query(
+        conn,
+        "SELECT request_id, table_name, generation FROM pekko_capture_subscriptions WHERE capture_id = ? AND status = 'B_PENDING' ORDER BY request_id",
+        captureId)
+      .map(r => (markerId(r("request_id"), stop = false), "SUBSCRIBE", r("table_name"), r("generation")))
+
+    val pendingFences = jdbc
+      .query(
+        conn,
+        """SELECT f.operation_id, f.action, s.table_name, s.generation
+          |FROM pekko_capture_fences f
+          |JOIN pekko_capture_subscriptions s
+          |  ON f.capture_id = s.capture_id AND f.subscription_id = s.request_id
+          |WHERE f.capture_id = ? AND f.seq IS NULL AND s.status = 'CAPTURE_READY'
+          |ORDER BY f.fence_id""".stripMargin,
+        captureId)
+      .map(r => (r("operation_id"), r("action"), r("table_name"), r("generation")))
+
+    pendingSubs ++ pendingFences
   }
 }

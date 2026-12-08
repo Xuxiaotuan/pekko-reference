@@ -2,6 +2,7 @@ package cn.xuyinyin.magic.cdc.worker.stream
 
 import scala.util.control.NonFatal
 
+import cn.xuyinyin.magic.cdc.cluster.ddata.CdcQosStateCache
 import cn.xuyinyin.magic.cdc.journal.{BootstrapJournal, BootstrapJournalAccess}
 import cn.xuyinyin.magic.cdc.model.{
   AlreadyCommitted,
@@ -19,7 +20,7 @@ import cn.xuyinyin.magic.cdc.model.JsonFields._
 import org.apache.pekko.Done
 import org.apache.pekko.stream.{KillSwitches, Materializer, UniqueKillSwitch}
 import org.apache.pekko.stream.scaladsl.{Keep, Sink}
-import scala.concurrent.{ExecutionContext, Future}
+import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.util.{Failure, Success}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong, AtomicReference}
 import org.slf4j.LoggerFactory
@@ -68,7 +69,9 @@ final case class TableGraphSettings(
     after: Long = 0L,
     nextBatchSequence: Long = 0L,
     batchSize: Int = 128,
-    coalesceAckBatches: Int = 1)
+    coalesceAckBatches: Int = 1,
+    pipelineWindow: Int = 1,
+    captureId: String = "")
 
 final case class TableStreamRuntimeStats(
     batchesCommitted: Long = 0L,
@@ -147,6 +150,10 @@ final class TableCdcGraph(
     }
 
   private def materialize(activeSettings: TableGraphSettings): TableGraphMaterialized = {
+    sink match {
+      case p: SubSpanBatchPipeline => p.resetStreamEpoch()
+      case _                       => ()
+    }
     val (source, offerPushed) = capture.tableSourceWithPush(
       activeSettings.subscriptionId,
       activeSettings.sourceNodeId,
@@ -190,49 +197,96 @@ final class TableCdcGraph(
       }
     }
 
-    val (kill, rawDone) = source
+    val effectiveWindow = math.max(1, math.min(8, activeSettings.pipelineWindow))
+    val scheduler       = materializer.system.scheduler
+
+    def finalizeBatch(batch: CdcCapturedBatch, result: cn.xuyinyin.magic.cdc.model.BatchCommitResult, durNanos: Long): Future[Done] = {
+      CdcMetrics.recordSinkCommitDurationNanos(durNanos)
+      val checkpoint = result match {
+        case Committed(value)        => value
+        case AlreadyCommitted(value) => value
+      }
+      CdcMetrics.recordRowsApplied(activeSettings.subscriptionId, batch.rows.size)
+      val now = System.currentTimeMillis()
+      batch.traceparent.foreach(tp =>
+        CdcTraceContext.recordCompletedE2ESpan(activeSettings.subscriptionId, tp, now))
+      batchesCommittedCnt.incrementAndGet()
+      groupsCommittedCnt.addAndGet(batch.rows.size.toLong)
+      lastBatchSeqRef.set(checkpoint.batchSequence)
+      lastCursorBoundRef.set(Option(checkpoint.cursor.upperBound).getOrElse(""))
+      lastCommitDurNanosRef.set(durNanos)
+      lastCommitAtMsRef.set(now)
+      batchesSinceAck += 1
+      val isTailBatch = coalesceEvery > 1 && batch.rows.size < math.max(2, activeSettings.batchSize / 4)
+      val shouldFlush =
+        coalesceEvery <= 1 || isTailBatch || batchesSinceAck >= coalesceEvery || (now - lastAckFlushMs) >= 500L
+      if (!shouldFlush) {
+        pendingUnflushed.set(Some((batch, checkpoint)))
+        coalescedSavesCnt.incrementAndGet()
+        CdcMetrics.recordJournalWriteCoalesced()
+        Future.successful(Done)
+      } else {
+        batchesSinceAck = 0
+        lastAckFlushMs = now
+        persistAndAck(batch, checkpoint)
+      }
+    }
+
+    val gatedSource = source
       .viaMat(KillSwitches.single)(Keep.right)
       .mapAsync(1) { batch =>
-        schemaEvolver.ensureSchema(activeSettings.subscriptionId, batch)(blockingEc).flatMap { _ =>
-          val commitStartNanos = System.nanoTime()
-          sink.commit(activeSettings.subscriptionId, activeSettings.executionId, batch)(blockingEc).flatMap { result =>
-            val durNanos = System.nanoTime() - commitStartNanos
-            CdcMetrics.recordSinkCommitDurationNanos(durNanos)
-            val checkpoint = result match {
-              case Committed(value)        => value
-              case AlreadyCommitted(value) => value
-            }
-            CdcMetrics.recordRowsApplied(activeSettings.subscriptionId, batch.rows.size)
-            val now = System.currentTimeMillis()
-            batch.traceparent.foreach(tp =>
-              CdcTraceContext.recordCompletedE2ESpan(activeSettings.subscriptionId, tp, now))
-            batchesCommittedCnt.incrementAndGet()
-            groupsCommittedCnt.addAndGet(batch.rows.size.toLong)
-            lastBatchSeqRef.set(checkpoint.batchSequence)
-            lastCursorBoundRef.set(Option(checkpoint.cursor.upperBound).getOrElse(""))
-            lastCommitDurNanosRef.set(durNanos)
-            lastCommitAtMsRef.set(now)
-            batchesSinceAck += 1
-            val isTailBatch = coalesceEvery > 1 && batch.rows.size < math.max(2, activeSettings.batchSize / 4)
-            val shouldFlush =
-              coalesceEvery <= 1 || isTailBatch || batchesSinceAck >= coalesceEvery || (now - lastAckFlushMs) >= 500L
-            if (!shouldFlush) {
-              // Target DML and group ledger (`T`) are already atomically committed; coalescing `event_journal` (`J`)
-              // and `consumers_v1` ACK writes under burst load cuts State DB write amplification while preserving safety.
-              pendingUnflushed.set(Some((batch, checkpoint)))
-              coalescedSavesCnt.incrementAndGet()
-              CdcMetrics.recordJournalWriteCoalesced()
-              Future.successful(Done)
+        CdcQosStateCache.globalLimiter
+          .acquireStreamAsync(activeSettings.subscriptionId, activeSettings.captureId, batch.rows.size, scheduler)(ec)
+          .map(_ => batch)(ExecutionContext.parasitic)
+      }
+
+    val (kill, rawDone) =
+      if (effectiveWindow <= 1) {
+        gatedSource
+          .mapAsync(1) { batch =>
+            schemaEvolver.ensureSchema(activeSettings.subscriptionId, batch)(blockingEc).flatMap { _ =>
+              val commitStartNanos = System.nanoTime()
+              sink.commit(activeSettings.subscriptionId, activeSettings.executionId, batch)(blockingEc).flatMap { res =>
+                finalizeBatch(batch, res, System.nanoTime() - commitStartNanos)
+              }
+            }(blockingEc)
+          }
+          .toMat(Sink.ignore)(Keep.both)
+          .run()
+      } else {
+        val registrationGate = new AtomicReference[Future[Unit]](Future.successful(()))
+        gatedSource
+          .mapAsync(effectiveWindow) { batch =>
+            if (schemaEvolver == TargetSchemaEvolver.NoOp) {
+              val commitStartNanos = System.nanoTime()
+              sink.commit(activeSettings.subscriptionId, activeSettings.executionId, batch)(blockingEc).map { res =>
+                (batch, res, System.nanoTime() - commitStartNanos)
+              }(ExecutionContext.parasitic)
             } else {
-              batchesSinceAck = 0
-              lastAckFlushMs = now
-              persistAndAck(batch, checkpoint)
+              val regDone = Promise[Unit]()
+              val prevReg = registrationGate.getAndSet(regDone.future)
+              prevReg.recover { case _ => () }(ExecutionContext.parasitic).flatMap { _ =>
+                schemaEvolver
+                  .ensureSchema(activeSettings.subscriptionId, batch)(blockingEc)
+                  .transformWith {
+                    case Success(_) =>
+                      val commitStartNanos = System.nanoTime()
+                      val fut =
+                        try sink.commit(activeSettings.subscriptionId, activeSettings.executionId, batch)(blockingEc)
+                        catch { case NonFatal(err) => Future.failed(err) }
+                      regDone.trySuccess(())
+                      fut.map(res => (batch, res, System.nanoTime() - commitStartNanos))(ExecutionContext.parasitic)
+                    case Failure(err) =>
+                      regDone.trySuccess(())
+                      Future.failed(err)
+                  }(blockingEc)
+              }(blockingEc)
             }
           }
-        }
+          .mapAsync(1) { case (batch, result, durNanos) => finalizeBatch(batch, result, durNanos) }
+          .toMat(Sink.ignore)(Keep.both)
+          .run()
       }
-      .toMat(Sink.ignore)(Keep.both)
-      .run()
 
     // Guarantee any coalesced tail batch is flushed to Journal + Consumer ACK upon graceful stop or stream completion.
     val done: Future[Done] = rawDone.flatMap { d =>

@@ -1,6 +1,6 @@
 # Architecture, Package Hierarchy & SPI Extension Guide
 
-This guide documents Pekko CDC's three-module compile boundary, cohesive sub-package hierarchy, `cdc.spi` extension points for new database dialects, the four persistent state domains (`D / L / J / T`), and the REST & Artery introspection control plane.
+This guide documents Pekko CDC's four-module compile boundary (`common`, `capture`, `worker`, and optional `iceberg`), cohesive sub-package hierarchy, `cdc.spi` extension points for new database and lakehouse dialects, the four persistent state domains (`D / L / J / T`), and the REST & Artery introspection control plane.
 
 ![Pekko CDC Sharded Actor Architecture & Four State Domains](../assets/arch-overview.svg)
 
@@ -12,12 +12,14 @@ This guide documents Pekko CDC's three-module compile boundary, cohesive sub-pac
 
 ```mermaid
 flowchart BT
-  common["common (pekko-cdc-common)<br/>cdc.{spi, model, config, control, jdbc, sharedlog.*, journal, schema, cluster}"]
-  capture["capture (pekko-cdc-capture)<br/>cdc.capture.{., api, runtime, guard, gc, mysql}"]
-  worker["worker (pekko-cdc-worker)<br/>cdc.worker.{., kernel, stream, bootstrap, bootstrap.mysql, sink.mysql, sink.postgres}"]
+  common["common (pekko-cdc-common)<br/>cdc.{spi, model, algebra, verify, telemetry, config, control, jdbc, sharedlog.*, journal, schema, cluster}"]
+  capture["capture (pekko-cdc-capture)<br/>cdc.capture.{., api, runtime, guard, gc, mysql, postgres}"]
+  worker["worker (pekko-cdc-worker)<br/>cdc.worker.{., kernel, stream, causality, bootstrap.*, sink.mysql, sink.postgres}"]
+  iceberg["iceberg (pekko-cdc-sink-iceberg)<br/>cdc.sink.iceberg"]
 
   capture -->|"Compile"| common
   worker -->|"Compile"| common
+  iceberg -->|"Compile"| common
   worker -.->|"Test Scope Only (In-JVM E2E)"| capture
 ```
 
@@ -120,3 +122,6 @@ To add a new upstream source or downstream target dialect without modifying the 
 | `POST /api/v1/cdc-tasks/{taskId}/resume` | Resume a `PAUSED` table directly from its last durable checkpoint without re-snapshotting |
 | `POST /api/v1/cdc-tasks/{taskId}/resync` | Cancel current generation and trigger a clean lockless resync under the next `generation` |
 | `POST /api/v1/cdc-tasks/{taskId}/cancel` | Idempotently cancel a table task, stopping its `TableActor` stream and sealing `STOP` (`K`) in `L` |
+| `POST /api/v1/cdc-tasks/{taskId}/verify` | Run online lock-free 128-bit Abelian XOR-hash equivalence verification (`LiveXorHashVerifier`) |
+| `GET / PUT / DELETE /api/v1/cdc-qos/{scope}` | Manage three-tier dynamic token-bucket QoS policies (`task:<id> -> capture:<id> -> global`, hot-broadcast via Pekko DData `LWWMap`) |
+| `GET / POST / DELETE /api/v1/cdc-auto-routes` | Manage database-level regex auto-onboarding rules with idempotent MySQL / PostgreSQL `CREATE TABLE IF NOT EXISTS` provisioning |

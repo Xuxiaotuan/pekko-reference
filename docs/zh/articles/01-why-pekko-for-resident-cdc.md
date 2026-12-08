@@ -89,9 +89,9 @@ JVM 上的高并发框架（无论是 Pekko Actor 还是 Netty EventLoop）都�
 2. **跨节点无锁全量转流通路**：新表初始化时，`TableActor` 驱动 `BootstrapRunner` 先向源端 `pekko_capture_control` 写入订阅标记并等待捕获端闭合起点 `B`；随后由 `SnapshotChunkWorker` 跨集群多个 Worker Pod 按有界并发预算流式分页读取源表并直写目标表；切片全部落库后打下终点 `F`，顺序回放 `L(B, F]` 内的 `FULL` 行镜像抹平快照时间差，无缝切入 `STREAMING`（第四篇详述）。
 3. **双路增量数据通路（热推 + 冷拉）**：进入实时流后，`SharedMySQLCapture` 每刷入一批 `pekko_capture_log`（冷路径持久兜底），立即将该批事件打包为 `CompressedPushBatch` 经 Artery TCP 直推给目标 `TableActor` 内存缓冲队列（热路径，线上命中率约 `94.6%`，端到端首包延迟约 `178ms`）。一旦某个 `TableActor` 因目标锁等待、分片重平衡或刚从暂停恢复而错过内存推送，`CaptureTableGraphAccess` 自动切回 `CapturedLogReader` 查表补齐缺口，追平后再次切回内存直推（第二篇详述）。
 
-### 2.3 四个持久状态域与三模块代码分层
+### 2.3 四个持久状态域与四模块代码分层
 
-由于取消了全局同步 Checkpoint，系统把一致性证据拆入四个物理隔离的持久状态域，并按严格无交叉包（zero split packages）的编译期依赖边界拆分为 `common`（公共代数、共享日志 `L` 存储与 `cdc.spi` 扩展契约）、`capture`（独享 Debezium 与 Pekko HTTP 控制面的捕获运行时）、`worker`（零 HTTP / 零 Debezium 的纯分片执行引擎）三个模块承载：
+由于取消了全局同步 Checkpoint，系统把一致性证据拆入四个物理隔离的持久状态域，并按严格无交叉包（zero split packages）的编译期依赖边界拆分为 `common`（公共代数、DBSP $\mathbb{Z}$-Set 折叠、在线 XOR-Hash 对账、异构建表器、共享日志 `L` 存储与 `cdc.spi` 扩展契约）、`capture`（独享 Debezium 与 Pekko HTTP 控制面、正则自动路由与心跳信标的捕获运行时）、`worker`（零 HTTP / 零 Debezium 的纯分片执行引擎，内置三级 CRDT QoS 与 $K=4$ `SubSpanBatchPipeline`）以及可选扩展模块 `iceberg`（`pekko-cdc-sink-iceberg`，零 Hadoop 依赖直写 `PAR1` Parquet 与 Iceberg v2 清单）四个模块承载：
 
 | 状态域符号 | 物理存储位置 | 写入主体 | 守护的核心事实 | 所属模块与源码包 |
 |---|---|---|---|---|
@@ -182,12 +182,14 @@ Callback #1: 含事务 END(tx=T99) + 普通行 r2
 
 可以看到两件事：第一，只要 `pending.size < 8` 且驻留字节 `<= 16 MiB` 的硬上限没超，挂起的未闭合事件不会阻塞下一批回调进来完成配对；第二，Debezium 的位点确认永远严格对齐已经落入 `L` 的连续前缀，绝不会出现“位点推过去了，跨批半组却丢在内存里”的空洞。
 
-### 3.3 两个生产边界：单表配额摘除与零流量启动自激
+### 3.3 四个生产治理边界：配额熔断联动、单表解码隔离罩、`HEARTBEAT` 新鲜度信标与动态 QoS / 自动入流
 
-把日志 `L` 垫在中间后，还有两个现实问题必须处理：
+把日志 `L` 垫在中间后，生产多租户治理还补齐了四道关键防线：
 
-1. **慢表积压熔断（`per-table-max-log-bytes`）**：全局 `pekko_capture_log` 受 `max-log-bytes` 容量保护。如果某张表暂停了三天，不能让它一张表的未消费帧把全局空间吃光。`CdcCaptureRuntime` 周期性调用 `store.overQuotaSubscriptions(perTableMaxBytes)`，一旦发现某个 `subscription_id` 积压超过单表配额（默认 `128 MiB`），直接对该订阅发起 `unsubscribe` 写入 `STOP` 围栏并将任务置为 `PAUSED (subscription_log_quota_exceeded)`，把故障表的积压帧从共享池里安全剥离。
-2. **源库闲时重启的 `WAKE` 脉冲**：Reader 启动时，安全门要求观察到一次越过历史 `ackFloor` 的真实新 `ACK`，才能证明从源库 Binlog 到状态库 `L` 的整条回路活着并开放 `ADMISSION_READY`。但半夜发版重启时，源库可能几十分钟没有任何业务写入。为此，`SharedMySQLCapture.pulseStartupWake`（配合 `CaptureWake` 最多 32 个幂等槽位与 3 秒级 Debezium 心跳）在检测到静默等待时，主动向源库控制表插入一条 `wake:<captureId>` 记录，人为激发出一个最小 Binlog 事务推过 `ackFloor`，几秒内即可自检就绪。
+1. **慢表积压熔断与远端联动（`per-table-max-log-bytes`）**：`CdcCaptureRuntime` 周期性调用 `store.overQuotaSubscriptions(perTableMaxBytes)`，一旦发现某个 `subscription_id` 积压超过单表配额（默认 `128 MiB`），不仅对该订阅写入 `STOP` 围栏并将控制表置为 `PAUSED`，还会立即通过 `TableCdcSharding` 向远端 Worker 投递 `RemotePause("PER_TABLE_LOG_QUOTA_EXCEEDED")`，确保故障 `TableActor` 即刻停机释放资源。
+2. **捕获端单表解码故障隔离罩（Per-Table Decode Quarantine）**：`MySQLSourceRecordDecoder` 原生覆盖 `ENUM / SET / YEAR / BIT(n)` 等全量类型；即便某张订阅表遭遇非预期脏记录解码异常，`SharedCaptureCallbackRouter` 也仅将该单表隔离置为 `PAUSED(DECODE_FAILURE)`，绝不击穿同实例其余百张健康表共享的 Binlog 连接。
+3. **源库闲时 `WAKE` 脉冲与内联 `HEARTBEAT` 新鲜度 SLA 水位（`P6`）**：启动期通过 `wake:<captureId>` 激发最小事务越过 `ackFloor`；进入稳态后，[`WormholeHeartbeatDatamarker.scala`](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/telemetry/WormholeHeartbeatDatamarker.scala) 每 `5s` 向 `pekko_capture_control` 写入不可变 `HEARTBEAT(sourceEpochMs)` 信标，随物理 Binlog / PostgreSQL WAL 流回捕获回调并导出 `cdc_replication_freshness_lag_ms{capture_id}`——**哪怕业务表凌晨零写入且冷表处于钝化态（零唤醒），也能实时给出毫秒级物理复制新鲜度证明**。
+4. **三级无锁 CRDT QoS 热限流（`P1`）与库级正则自动建表入流（`P2`）**：运维可通过 `PUT /api/v1/cdc-qos/{scope}` 动态下发 `task:<id> -> capture:<id> -> global` 三级无锁纳米令牌桶策略（经 Pekko Distributed Data `LWWMap` 秒级广播至全体 Worker，快照侧用虚拟线程友好的 `parkNanos`，流侧用 `pattern.after` 零阻塞反压），并通过 `POST /api/v1/cdc-auto-routes` 配置库级正则路由，异步旁路结合 `CdcColumnProjection` 在 MySQL / PostgreSQL 目标端幂等执行 `CREATE TABLE IF NOT EXISTS` 后零停机自动入流。
 
 ---
 

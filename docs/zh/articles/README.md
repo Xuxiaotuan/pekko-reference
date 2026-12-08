@@ -4,7 +4,7 @@
 
 一个 MySQL 实例里有几十万张表，业务按需挑出其中一部分，先追平存量再持续同步增量，运行期间还要随时加表、退订表，且任意一张表出问题不能拖停其他表——这是本系列五篇文章共同拆解的工程问题。
 
-全文基于仓库 `main` 分支物理拆分的 `common`（领域代数、共享日志 `L`、控制目录与 `cdc.spi` 扩展契约）、`capture`（独享 Debezium 与 Pekko HTTP 的捕获及全局控制面）、`worker`（零 HTTP / 零 Debezium 依赖的纯分片执行引擎）三个编译隔离模块展开，沿着**运行时与资源模型 → 单条行变更的数据结构与读写路径 → 跨存储域的崩溃恢复与 $O(1)$ 分区回收 → 无锁全量转流与多版本 Schema → 与 Flink CDC 全局 Barrier 模型的路线对照**五条线索，直接进入表结构、内存状态与关键源码实现。完整的模块与配置速查见[架构与源码导读](../../guide/architecture.md)与[中文总览](../README.md)。
+全文基于仓库 `main` 分支物理拆分的 `common`（领域代数、DBSP $\mathbb{Z}$-Set 批内折叠、在线 128 位 XOR-Hash 对账、共享日志 `L`、控制目录与 `cdc.spi` 扩展契约）、`capture`（独享 Debezium 与 Pekko HTTP 的捕获、正则自动建表入流及全局控制面）、`worker`（零 HTTP / 零 Debezium 依赖的纯分片执行引擎，含 $K=4$ `SubSpanBatchPipeline` 与多唯一键因果槽调度）以及可选湖仓模块 `iceberg`（`pekko-cdc-sink-iceberg`）四个编译隔离模块展开，沿着**运行时与资源模型 → 单条行变更的数据结构、子通道流水线与 DBSP 归约 → 跨存储域崩溃恢复、在线密码学对账与 $O(1)$ 分区回收 → 无锁全量转流（含 `ctid` 物理块与二级唯一键解锁）与多版本 Schema → 与 Flink CDC 全局 Barrier 模型的路线对照及单变量消融实测**五条线索，直接进入表结构、内存状态与关键源码实现。完整的模块与配置速查见[架构与源码导读](../../guide/architecture.md)与[中文总览](../README.md)。
 
 ---
 
@@ -31,8 +31,10 @@ pekko-cdc-worker (Cluster Sharding, role=worker, 0 HTTP / 0 Debezium)          �
   └── TableActor (按 taskId 100 分片, 空闲 30m 自动 Passivate -> 0 Heap) ◄─────┘
         ├── 全量阶段: SnapshotChunkWorker (跨节点无锁主键区间直扫直写)
         └── 流式阶段: TableCdcGraph (pushQueue 连续快路 / readBatch 查库慢路)
+                        ├── CdcTokenBucket QoS (task -> capture -> global 三级 CRDT 限流)
                         ├── OnlineDdlTableGraphEvolver (schemaId 变界前置演进)
-                        ├── SinkApplyEngine (MySQL PK-Hash / PostgreSQL UNNEST + group_ledger)
+                        ├── SubSpanBatchPipeline (K=4 子通道 / CausalitySlotDetector + DBSP Z-Set 折叠)
+                        ├── SinkApplyEngine (MySQL / PostgreSQL UNNEST / Iceberg v2 Parquet)
                         └── BootstrapJournal           (尾感知合并推进 J 与消费者水位)
 ```
 

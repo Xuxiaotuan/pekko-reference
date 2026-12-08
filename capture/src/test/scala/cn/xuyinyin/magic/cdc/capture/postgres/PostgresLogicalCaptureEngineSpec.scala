@@ -204,6 +204,39 @@ class PostgresLogicalCaptureEngineSpec extends AnyFlatSpec with Matchers {
       1L
     )
 
+    val tdRows = Vector(
+      ("0/3000010", 88L, "BEGIN 88"),
+      (
+        "0/3000020",
+        88L,
+        "table public.pekko_capture_control: INSERT: operation_id[character varying]:'op-td-1' action[character varying]:'SUBSCRIBE' table_name[character varying]:'orders' generation[character varying]:'g1'"
+      ),
+      (
+        "0/3000030",
+        88L,
+        "table public.orders: UPDATE: old-key: id[bigint]:101 new-tuple: id[bigint]:102 note[character varying]:'it''s ok'"
+      ),
+      ("0/3000040", 88L, "COMMIT 88")
+    )
+    val decodedTd = PostgresSlotWalStreamSource.decodeSlotChanges(tdRows)
+    decodedTd.size shouldBe 3
+    decodedTd(0) shouldBe a[PostgresWalEvent.ControlInsert]
+    decodedTd(1) shouldBe PostgresWalEvent.RowChange(
+      PostgresSlotWalStreamSource.parseLsn("0/3000030"),
+      88L,
+      1,
+      "orders",
+      CdcOperation.Update,
+      JsObject("id" -> JsNumber(102)),
+      Some(JsObject("id" -> JsNumber(101), "note" -> JsString("it's ok"))),
+      Some(JsObject("id" -> JsNumber(102), "note" -> JsString("it's ok")))
+    )
+    decodedTd(2) shouldBe PostgresWalEvent.TransactionCommit(
+      PostgresSlotWalStreamSource.parseLsn("0/3000040"),
+      88L,
+      2L
+    )
+
     val openL = openH2MySql("pg_disc_l")
     val openS = openH2Postgres("pg_disc_src")
     val store = new MySQLCaptureStore(openL, "pg-disc-1", "pg-sys-disc", maxBytes = 16L * 1024 * 1024)

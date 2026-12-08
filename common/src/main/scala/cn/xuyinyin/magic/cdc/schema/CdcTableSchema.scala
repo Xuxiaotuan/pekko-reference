@@ -61,7 +61,7 @@ object CdcTableSchema {
           length = optInt("length"),
           scale = optInt("scale"),
           charsetName = optStr("charsetName"),
-          defaultValue = optStr("defaultValue"),
+          defaultValue = optStr("defaultValue").orElse(optStr("defaultValueExpression")),
           generated = f.get("generated").contains(JsBoolean(true)))
       }
       .toVector
@@ -100,8 +100,14 @@ object CdcTableSchema {
     case Types.TIMESTAMP =>
       if (mysqlDialect) col.length.filter(_ > 0).map(p => s"DATETIME($p)").getOrElse("DATETIME")
       else "TIMESTAMP"
-    case Types.BOOLEAN => "BOOLEAN"
-    case Types.BIT     => if (mysqlDialect) "BIT(1)" else "BOOLEAN"
+    case Types.TIMESTAMP_WITH_TIMEZONE =>
+      if (mysqlDialect) col.length.filter(_ > 0).map(p => s"TIMESTAMP($p)").getOrElse("TIMESTAMP")
+      else "TIMESTAMPTZ"
+    case Types.DATE                                           => "DATE"
+    case Types.TIME                                           => "TIME"
+    case Types.BOOLEAN                                        => "BOOLEAN"
+    case Types.BIT                                            => if (mysqlDialect) "BIT(1)" else "BOOLEAN"
+    case Types.OTHER if col.typeName.equalsIgnoreCase("JSON") => if (mysqlDialect) "JSON" else "JSONB"
     case other => throw new IllegalArgumentException(s"unsupported JDBC type for online DDL: $other (${col.typeName})")
   }
 }

@@ -68,6 +68,10 @@ final private[cdc] class CaptureTableGraphAccess(store: MySQLCaptureStore, datab
       }
     }
 
+    val idleCounter    = new java.util.concurrent.atomic.AtomicInteger(0)
+    val backlogBoosted = new java.util.concurrent.atomic.AtomicBoolean(false)
+    val maxBoostBatch  = math.min(512, math.max(batchSize, batchSize * 4))
+
     val source = Source
       .unfoldAsync((after, sequence)) { case (current, nextSequence) =>
         Future {
@@ -84,7 +88,7 @@ final private[cdc] class CaptureTableGraphAccess(store: MySQLCaptureStore, datab
                 true // already applied; ignore duplicate push and keep draining
               } else if (batchSchema.exists(_ != g.schemaId)) {
                 false // schema boundary (Online DDL); leave in queue for next batch!
-              } else if (g.prevSubscriptionSeq == expected) {
+              } else if (expected > 0L && g.prevSubscriptionSeq == expected) {
                 if (batchSchema.isEmpty) batchSchema = Some(g.schemaId)
                 contiguous += g
                 expected = g.sequence
@@ -127,38 +131,48 @@ final private[cdc] class CaptureTableGraphAccess(store: MySQLCaptureStore, datab
             } else {
               // Gap or stale push: fall back immediately to durable pekko_capture_log
               pushQueue.clear()
+              val effectiveBatch = if (backlogBoosted.get()) maxBoostBatch else batchSize
               reader.readBatch(
                 subscriptionId,
                 current,
-                batchSize,
+                effectiveBatch,
                 sourceNodeId,
                 executionId,
                 nextSequence,
                 Some(consumerId)) match {
                 case Some(batch) =>
+                  backlogBoosted.set(batch.rows.size >= effectiveBatch)
                   CdcMetrics.recordBatchSource(fromDirectPush = false)
                   val traced    = batch.copy(traceparent = Some(CdcTraceContext.newTraceparent()))
                   val nextAfter = traced.cursor.value.parseJson.asJsObject.long("sequence")
                   Some(((nextAfter, nextSequence + 1L), Some(traced)))
                 case None =>
+                  backlogBoosted.set(false)
                   Some(((current, nextSequence), None))
               }
             }
           } else {
             // No push within 50ms: poll durable pekko_capture_log (handles catch-up & non-cluster mode)
+            val effectiveBatch = if (backlogBoosted.get()) maxBoostBatch else batchSize
             reader.readBatch(
               subscriptionId,
               current,
-              batchSize,
+              effectiveBatch,
               sourceNodeId,
               executionId,
               nextSequence,
               Some(consumerId)) match {
               case Some(batch) =>
+                idleCounter.set(0)
+                backlogBoosted.set(batch.rows.size >= effectiveBatch)
                 CdcMetrics.recordBatchSource(fromDirectPush = false)
                 val nextAfter = batch.cursor.value.parseJson.asJsObject.long("sequence")
                 Some(((nextAfter, nextSequence + 1L), Some(batch)))
               case None =>
+                backlogBoosted.set(false)
+                if (idleCounter.incrementAndGet() % 10 == 0 && store.isDestructivelyFenced(subscriptionId)) {
+                  throw new IllegalStateException("SCHEMA_EVOLUTION_REJECTED: SOURCE_TABLE_DROPPED_OR_TRUNCATED")
+                }
                 Some(((current, nextSequence), None))
             }
           }

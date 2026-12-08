@@ -20,12 +20,12 @@ for rel in required_dirs:
     assert (root / rel).is_dir(), f"missing canonical directory: {rel}"
 
 build_txt = (root / "build.sbt").read_text()
-for project_id in ("pekko-cdc-common", "pekko-cdc-capture", "pekko-cdc-worker"):
+for project_id in ("pekko-cdc-common", "pekko-cdc-capture", "pekko-cdc-worker", "pekko-cdc-sink-iceberg"):
     assert f'id = "{project_id}"' in build_txt, f"missing SBT project: {project_id}"
 
 # 1. Verify package/path alignment AND zero split packages across modules (main)
 mod_packages = {}
-for mod in ("common", "capture", "worker"):
+for mod in ("common", "capture", "worker", "iceberg"):
     scala_root = root / mod / "src/main/scala"
     pkgs = set()
     for path in scala_root.rglob("*.scala"):
@@ -47,6 +47,7 @@ english_only_globs = [
     "common/src/**/*.scala",
     "capture/src/**/*.scala",
     "worker/src/**/*.scala",
+    "iceberg/src/**/*.scala",
     "common/src/**/*.conf",
     "support/deploy/**/*.conf",
     "support/scripts/*.py",

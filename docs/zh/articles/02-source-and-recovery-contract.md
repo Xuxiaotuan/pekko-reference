@@ -100,8 +100,7 @@ CREATE TABLE pekko_capture_log (
 ```
 
 注意 `payload` 与 `digest` 两个字段的配合方式（[`MySQLCaptureStore.scala:107-175`](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/store/MySQLCaptureStore.scala) + [`CapturePayloadCodec.scala:20-36`](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/codec/CapturePayloadCodec.scala)）：
-- 写入前先在原始规范化 JSON 上算出 `digest`；
-- 随后若 `kind == "GROUP"` 且长度 `>= 256` 字节，经 `Deflater.BEST_SPEED` 压缩加 `"Z1:"` 前缀（压不小则保留原串，线上实测单帧平均约 `600B`）存入 `payload`；
+- 写入前先在状态库事务锁（`tx`）**外部**预计算规范化 JSON、`digest` 以及 `Deflater.BEST_SPEED` `"Z1:"` 压缩帧，并在 `CaptureAckChainStore` 内维护 `16,384` 槽位的最近 `(seq -> digest)` 内存缓存，彻底消除 `coverSequence` 回调期重读 `LONGTEXT` 重复解压的双倍开销；
 - 读取 `frame()` 时先透明解压还原出逻辑 JSON，再重新计算 `frameDigest` 与 `digest` 列比对。这样既把状态库的磁盘与网络 I/O 压小，又没有改变上层恢复与对账协议看到的逻辑字节串。
 
 ---
@@ -128,7 +127,7 @@ CREATE TABLE pekko_capture_log (
 // SharedMySQLCapture.scala:427-434
 batch.zip(appended).foreach { case ((_, onCovered), (_, metaOpt)) =>
   val meta = metaOpt.getOrElse(throw new IllegalArgumentException("group lost its durable route"))
-  val prev = lastPushedSeqBySub.getOrElse(meta.subscriptionId, 0L)
+  val prev = lastPushedSeqBySub.getOrElse(meta.subscriptionId, -1L)
   lastPushedSeqBySub.update(meta.subscriptionId, meta.sequence)
   pushed += meta.copy(prevSubscriptionSeq = prev) // 关键字段: 本订阅上一条有效帧的 seq!
   p.references += meta.sequence
@@ -194,13 +193,13 @@ if (first != null) {
 原因有三点：
 1. **带主键修改的批次无法靠单行 `Upsert` 自证重放安全**：设批次里有一条 `UPDATE t SET id = 2 WHERE id = 1`（对应 `DELETE(1) + INSERT(2)`），提交成功后进度 `J` 没来得及更新就崩溃了；重启前，如果有后续操作或人工干预涉及相关键，或者需要精确知道这批到底有没有提交过，裸业务表给不出答案；
 2. **检测协议与路由污染（`ProtocolConflict`）**：账本里存的不只是 `group_id`，而是规范化证据串 `{"group":<完整组JSON>,"identity":<源表与Schema身份>,"targetTable":<目标表名>}`。如果某次重放拿着相同的 `group_id` 却算出了不同的 `evidence`，说明源谱系或订阅路由发生了严重错乱，必须当场抛异常停机，而不能糊里糊涂覆盖业务表；
-3. **跨任务目标表防误写**：在写账本与业务行之前，`BootstrapReplaySink.beforeTargetWrite`（[`BootstrapReplaySink.scala:23-44`](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/sink/mysql/BootstrapReplaySink.scala)）会在同一个事务里先执行：
+3. **跨任务目标表无争用共享围栏（`FOR SHARE`）**：在写账本与业务行之前，`BootstrapReplaySink.beforeTargetWrite`（[`BootstrapReplaySink.scala`](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/sink/mysql/BootstrapReplaySink.scala)）会在每个子通道事务内持有相容共享锁：
    ```sql
    SELECT bootstrap_id, table_name, schema_id
    FROM pekko_bootstrap_targets
-   WHERE target_key = ? FOR UPDATE
+   WHERE target_key = ? FOR SHARE
    ```
-   核对当前任务仍然是这张目标表的唯一合法持有者且 `schema_id` 一致。如果任务其实已经被取消或目标表已被新任务接管，旧 Worker 在途的残留批次会在这一步直接被挡回去回滚。
+   同时 `GroupLedgerStore` 采用无间隙锁的一致性读 `SELECT`——这既允许同一 `TableActor` 内部多条子通道 `S + S` 零等待并发执行、根除 InnoDB `REPEATABLE READ` 间隙锁死锁（`1213`），又严密互斥并发 Online DDL 或重同步抢占的 `UPDATE`（`X` 锁）。
 
 完整的单事务落库骨架如下（`MySQLCdcApplyEngine.scala:166-255` + [`GroupLedgerStore.scala:26-57`](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/sink/mysql/GroupLedgerStore.scala)）：
 
@@ -234,24 +233,11 @@ if (toApply.isEmpty) {
 }
 ```
 
-### 3.2 主键哈希分桶并发写：什么时候能拆事务，什么时候不能？
+### 3.2 单表 $K$ 路跨批子通道流水线（`SubSpanBatchPipeline`）与 DBSP $\mathbb{Z}$-Set 相位感知折叠
 
-单连接串行跑 `executeBatch()` 时，吞吐受限于单条 TCP 连接在目标 MySQL 上的往返延迟。能不能把一个 128 行的批次拆给 4 条连接并发写？
-
-看代码在 `MySQLCdcApplyEngine.scala:205` 给出的准入条件：
-
-```scala
-else if (config.applyParallelism > 1 && toApply.size >= 16 && toApply.forall(_._3.size == 1)) {
-  connection.commit() // 先释放外层检查事务
-  val buckets = partitionByPrimaryKeyHash(toApply, target, config.applyParallelism)
-  // 每个 bucket 独占一条连接，在各自事务内写 insertGroupLedgerBatch + applyEventsBatched
-  ...
-}
-```
-
-注意第三个条件 **`toApply.forall(_._3.size == 1)`**——它要求本批所有待写组都必须是单成员组（即不含 `Vector("pk.d", "pk.c")` 主键修改双成员组）：
-- 当全部是单主键增删改时，`partitionByPrimaryKeyHash` 对目标表主键列向量做确定性哈希取模。**同一个主键的所有修改铁定落进同一个桶、在同一条连接里按 Binlog 原序串行执行**；不同桶之间的主键集合严格不相交（$B_i \cap B_j = \varnothing$），它们在数据库层面的执行顺序本来就是可交换的。即使 4 个桶里有 2 个提交成功、2 个网络超时抛错，下一轮重试时成功的那 2 个桶会在上面的步骤 ③ 被 `existingMap` 整桶滤掉，只补写失败的 2 个桶。
-- 反之，一旦批次里含有把主键从 `k1` 改成 `k2` 的双成员组，因为 `hash(k1)` 和 `hash(k2)` 可能分属两个不同的桶，拆桶就会破坏 `DELETE(k1)` 与 `INSERT(k2)` 的同事务原子性并引发跨桶顺序竞态。因此遇到主键修改批次时，引擎自动退回单连接单事务路径。
+为打破单飞批次（$W = 1$）等待网络 RTT 的吞吐瓶颈，[`SubSpanBatchPipeline.scala`](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/stream/SubSpanBatchPipeline.scala) 在单 `TableActor` 边界内构建了 `K = 4, W = 4` 的跨批主键一致性哈希流水线（实测较 $K=1$ 提速 **`3.12x`**）：
+- **跨批同键 FIFO 串联与双槽局部对齐栅栏**：单键组按 `MurmurHash3(canonicalPk) mod K` 路由至专属异步通道；遇到跨键主键迁移组（`pk.d + pk.c`）时，借鉴 TiCDC `slots.go` 仅按升序同步涉及的 $\min(a,b)$ 与 $\max(a,b)$ 两条子通道（其余 $K-2$ 条子通道零停顿继续并发），并由双向链表 `ContiguousFrontierTracker` 严格按无空洞连续前缀推进 `J` 与 `L`。
+- **DBSP $\mathbb{Z}$-Set 相位感知批内归约折叠（`P4`，[`CdcZSetBatchFolder.scala`](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/algebra/CdcZSetBatchFolder.scala)）**：在生成批量 SQL（MySQL `rewriteBatchedStatements=true` / PG `UNNEST`）前，对同主键变更链做望远镜化简（如热点键连续 50 次 `Update` 折叠为 1 次 `Update`，且所有 `Delete` 排在 `Upsert` 之前使单事务最多仅发 2 条批量语句）。特别地，针对同批闭合的 `Create(k) -> ... -> Delete(k)`（净权重 $0_{\mathbb{Z}}$）：**仅在 `STREAMING` 相位抵消为 0 次业务表 DML**（仍完整写 `group_ledger` 收据）；而在 `(B, F]` **`REPLAYING` 相位强制保留 1 次幂等 `Delete(k)`**，确保清除异时快照切片 $R_j \in (t_{\text{Create}}, t_{\text{Delete}})$ 可能写入的中间态残影！
 
 ### 3.3 顺水推舟的优化：砍掉 80%+ 的状态库 `event_journal` 写入
 
@@ -282,15 +268,11 @@ if (!shouldFlush) {
 1. **`isTailBatch`（尾批立即刷盘）**：上游突发写入时，每批都是满载 128 组，走合并分支省掉状态库写 I/O；一旦突发结束，最后一批不满载的尾批（`< batchSize / 4`）到达，`isTailBatch` 立即为 `true`，当场把进度和消费者水位刷到最新，不会留着尾巴阻碍捕获日志 `L` 的后台回收；
 2. **`rawDone` 收尾刷盘（`TableCdcGraph.scala:190-195`）**：当流因为取消、重平衡或钝化通过 `KillSwitch` 正常停止时，收尾回调检查 `pendingUnflushed.getAndSet(None)`，把最后暂存的一批补刷入库后再宣告流完成。线上实测 5,000 行突发同步共拆成 37 个批次，其中 **30 次状态库 `event_journal` 写入被直接合并省去（削减 81.1%）**。
 
-### 3.4 异构方言扩展契约：从 MySQL 分桶批写到 PostgreSQL `UNNEST` 列式压入（`cdc.spi`）
+### 3.4 异构方言与开放湖仓扩展契约：PostgreSQL `UNNEST` 与 Apache Iceberg v2（`cdc.spi`）
 
-由于整套幂等证明只要求目标存储支持**“在同一本地 ACID 事务内同时提交业务表变更与 `pekko_sync_cdc_group_ledger` 收据”**，它天然不绑死在 MySQL 方言上。
-
-在 [`SinkApplyEngine.scala`](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/spi/SinkApplyEngine.scala) 定义的扩展契约之上，[`PostgresSinkApplyEngine.scala`](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/sink/postgres/PostgresSinkApplyEngine.scala) 实现了面向 PostgreSQL 目标库的原生高性能写入引擎：
-1. **复用完全相同的账本裁决语义**：在同一 PostgreSQL 事务内先以 `SELECT group_id, evidence FROM pekko_sync_cdc_group_ledger WHERE group_id = ANY(?)` 批量过滤重放组并拦截 `ProtocolConflict`，随后用 `INSERT INTO pekko_sync_cdc_group_ledger ... ON CONFLICT DO NOTHING` 登记新组；
-2. **`UNNEST` 列数组单次往返压入**：针对同一批次内连续的同类型 `Upsert` 或 `Delete` 操作，不再逐行绑定参数跑多条语句，而是按列组装强类型数组，通过一条 `INSERT INTO target (c1, c2, ...) SELECT * FROM UNNEST(?::bigint[], ?::text[], ...) ON CONFLICT (pk) DO UPDATE SET ...` 在单次网络往返（1 RTT）内完成整批写入。
-
-这意味着无论下游挂接的是同构 MySQL 备库，还是异构 PostgreSQL 业务读库，上层 `TableActor`、`TableCdcGraph` 与 `BootstrapJournal` 的状态机代码一行都不用改。
+由于整套幂等证明只要求目标存储支持**“原子提交业务变更与 `group_ledger` 收据”**，[`SinkApplyEngine.scala`](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/spi/SinkApplyEngine.scala) 自然延伸至异构关系库与开放湖仓：
+1. **PostgreSQL 强类型 `UNNEST` 列数组单次往返压入（[`PostgresSinkApplyEngine.scala`](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/sink/postgres/PostgresSinkApplyEngine.scala)）**：在同一事务内校验 `pekko_sync_cdc_group_ledger` 后，结合目标表列元数据无损绑定 `BigDecimal / BYTEA Base64 解码 / 时间戳 / JSONB`，通过 `INSERT INTO target SELECT * FROM UNNEST(?::bigint[], ?::numeric[], ?::bytea[], ...) ON CONFLICT (pk) DO UPDATE` 在 1 次网络 RTT 内完成整批写入。
+2. **开放湖仓 Apache Iceberg v2 + Parquet 直写插件（`P8`，[`IcebergParquetApplyEngine.scala`](../../../iceberg/src/main/scala/cn/xuyinyin/magic/cdc/sink/iceberg/IcebergParquetApplyEngine.scala)）**：独立可选模块 `pekko-cdc-sink-iceberg` 先经 `CdcZSetBatchFolder` 折叠热点变更并抵消 $0_{\mathbb{Z}}$ 瞬态行，随后零 Hadoop 依赖写出标准 `PAR1` Parquet **Data Files**（`content = 0`）与 **Equality-Delete Files**（`content = 2`，携带主键 `equality-ids`），并将 `pekko.cdc.ledger-digest` 原子封存入 Iceberg v2 Snapshot Summary 元数据（基于 `version-hint.text` 乐观锁 CAS 提交），无需外挂关系库即可实现湖仓端到端精确一次落盘。
 
 ---
 

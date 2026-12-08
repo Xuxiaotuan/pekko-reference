@@ -39,7 +39,7 @@ private[bootstrap] object BootstrapSnapshotStrategy {
     )(implicit ec: ExecutionContext): Future[Unit] = {
     import runner.{distributedChunkExecutor, emit, id, limits, source, target}
     val isCanceled = () => runner.canceled
-    val ranges     = ParallelChunkSnapshotExecutor.planRanges(current.upper.get, limits.chunkRows, source.nextUpper)
+    val ranges     = source.planChunks(current.upper.get, limits.chunkRows)
     emit(
       "PARALLEL_SNAPSHOT_START",
       "chunks"      -> JsNumber(ranges.size),

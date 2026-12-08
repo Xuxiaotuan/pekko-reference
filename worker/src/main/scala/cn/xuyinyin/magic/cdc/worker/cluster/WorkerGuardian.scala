@@ -1,6 +1,11 @@
 package cn.xuyinyin.magic.cdc.worker.cluster
 
-import cn.xuyinyin.magic.cdc.cluster.ddata.{CdcClusterStateCache, CdcNodeTelemetryActor, CdcSnapshotSlotCounter}
+import cn.xuyinyin.magic.cdc.cluster.ddata.{
+  CdcClusterStateCache,
+  CdcNodeTelemetryActor,
+  CdcQosStateCache,
+  CdcSnapshotSlotCounter
+}
 import cn.xuyinyin.magic.cdc.config.CdcPlatformSettings
 import cn.xuyinyin.magic.cdc.control.CdcClusterTelemetryStore
 import cn.xuyinyin.magic.cdc.worker.kernel.CdcBootstrapKernel
@@ -96,14 +101,31 @@ object WorkerGuardian {
             telemetryStore.bindLiveNodesProvider(now => ddataReadView.activeNodes(now))
             val stateCache  = ctx.spawn(CdcClusterStateCache(ddataReadView), "ClusterStateCache")
             val slotCounter = ctx.spawn(CdcSnapshotSlotCounter(), "SnapshotSlotCounter")
+            ctx.spawn(CdcQosStateCache(), "QosStateCache")
 
             kernel.bindGuardianRefs(journalGuardian, chunkGroupRouter, slotCounter)
 
-            // 3. Sharded TableActor Entity Region (role = "worker", 30m idle passivation)
+            // 3. Sharded TableActor Entity Region (role = "worker", configurable idle passivation)
+            val sysCfg = ctx.system.settings.config
+            val configuredPassivateAfter = {
+              val candidates = Seq(
+                "pekko.cdc.cdc-platform.idle-passivate-after",
+                "pekko.cluster.sharding.passivate-idle-entity-after",
+                "pekko.cluster.sharding.passivation.default-idle-strategy.idle-entity.timeout"
+              )
+              candidates
+                .collectFirst {
+                  case p if sysCfg.hasPath(p) =>
+                    val millis = sysCfg.getDuration(p).toMillis
+                    if (millis > 0L) Some(millis.millis) else None
+                }
+                .flatten
+                .orElse(Some(30.minutes))
+            }
             TableCdcSharding.init(
               system = ctx.system,
               graphForTable = workerService.buildTableGraph,
-              idlePassivateAfter = Some(30.minutes),
+              idlePassivateAfter = configuredPassivateAfter,
               snapshotForTable = taskId => Some(() => workerService.runTableBootstrap(taskId)),
               autoRecoverOnPush = taskId => Some(() => workerService.canAutoRecoverOnPush(taskId)),
               role = Some("worker"),

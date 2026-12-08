@@ -8,7 +8,9 @@ import cn.xuyinyin.magic.cdc.worker.bootstrap.mysql.BootstrapSnapshotStrategy
 
 import spray.json._
 
-import java.util.UUID
+import java.sql.Connection
+import java.util.{Locale, UUID}
+import java.util.concurrent.atomic.AtomicBoolean
 import scala.concurrent.{ExecutionContext, Future, blocking}
 import scala.util.control.NonFatal
 
@@ -104,8 +106,9 @@ private[bootstrap] object BootstrapRunLoop {
       more = entries.nonEmpty
       if (entries.nonEmpty) {
         val batch = log.readBatch(id, after, entries.size, "source", state.executionId, 0, Some(retentionConsumer)).get
+        require(batch.rows.nonEmpty && batch.rows.size <= entries.size, "recovered streaming batch empty")
         batch.rows.foreach(group => target.verifyGroup(group, batch.cursor.upperBound))
-        after = entries.last.sequence
+        after = entries(batch.rows.size - 1).sequence
       }
     }
     require(after == last, "streaming Journal cursor is not retained in L")
@@ -189,6 +192,53 @@ private[bootstrap] object BootstrapRunLoop {
     failure.releaseConfirmed
   }
 
+  private[bootstrap] def setMySqlLeaseWaitTimeout(conn: Connection, seconds: Int): Unit =
+    try {
+      val prod = Option(conn.getMetaData.getDatabaseProductName).getOrElse("").toLowerCase(Locale.ROOT)
+      if (prod.contains("mysql")) {
+        val st = conn.createStatement()
+        try st.execute(s"SET SESSION wait_timeout = $seconds")
+        finally st.close()
+      }
+    } catch { case NonFatal(_) => () }
+
+  private def startLeaseKeepalive(conn: Connection): () => Unit = {
+    val stopped = new AtomicBoolean(false)
+    val t = new Thread(
+      () => {
+        while (!stopped.get()) {
+          try {
+            Thread.sleep(15000L)
+            if (!stopped.get()) {
+              conn.synchronized {
+                if (!stopped.get() && !conn.isClosed) {
+                  val st = conn.createStatement()
+                  try {
+                    st.setQueryTimeout(5)
+                    val rs = st.executeQuery("SELECT 1")
+                    try rs.next()
+                    finally rs.close()
+                  } finally st.close()
+                }
+              }
+            }
+          } catch {
+            case _: InterruptedException => stopped.set(true)
+            case NonFatal(_)             => ()
+          }
+        }
+      },
+      "cdc-bootstrap-lease-keepalive"
+    )
+    t.setDaemon(true)
+    t.start()
+    () => {
+      if (stopped.compareAndSet(false, true)) {
+        t.interrupt()
+      }
+    }
+  }
+
   /**
    * Non-blocking `stepAsync` coordinator that evaluates state strictly on `ec` (zero caller-thread
    * `Await.result`) and serializes fast-parallel snapshot execution under `stepActive` + `synchronized`
@@ -227,16 +277,19 @@ private[bootstrap] object BootstrapRunLoop {
             val conn      = leaseOpen()
             val leaseJdbc = new BootstrapJdbc(() => conn, 1)
             val lockName  = "bootstrap-" + MySQLCdcGroup.hash(logStore.captureId + "|" + id).take(40)
+            setMySqlLeaseWaitTimeout(conn, 45)
             val acquired =
-              try leaseJdbc.query(conn, "SELECT GET_LOCK(?, 0) AS acquired", lockName).head("acquired") == "1"
+              try leaseJdbc.query(conn, "SELECT GET_LOCK(?, 2) AS acquired", lockName).head("acquired") == "1"
               catch {
                 case e: Throwable =>
+                  setMySqlLeaseWaitTimeout(conn, 28800)
                   try conn.close()
                   catch { case NonFatal(_) => () }
                   admission.releaseRun()
                   throw e
               }
             if (!acquired) {
+              setMySqlLeaseWaitTimeout(conn, 28800)
               try conn.close()
               catch { case NonFatal(_) => () }
               admission.releaseRun()
@@ -246,13 +299,14 @@ private[bootstrap] object BootstrapRunLoop {
               registerRetention(cur)
               prepareStep(continuation)
             }
-            (conn, leaseJdbc, lockName, runner.synchronized(state))
+            val stopKeepalive = startLeaseKeepalive(conn)
+            (conn, leaseJdbc, lockName, stopKeepalive, runner.synchronized(state))
           } catch {
             case e: Throwable =>
               stepActive.set(false)
               throw e
           }
-        })(ec).flatMap { case (conn, leaseJdbc, lockName, scanStartState) =>
+        })(ec).flatMap { case (conn, leaseJdbc, lockName, stopKeepalive, scanStartState) =>
           val snapFut =
             try {
               BootstrapSnapshotStrategy.executeFastParallelAsync(
@@ -266,6 +320,7 @@ private[bootstrap] object BootstrapRunLoop {
 
           snapFut.transform { outcome =>
             blocking {
+              stopKeepalive()
               runner.synchronized {
                 var release = true
                 try {
@@ -288,7 +343,10 @@ private[bootstrap] object BootstrapRunLoop {
                   }
                 } finally {
                   try {
-                    if (leaseJdbc.query(conn, "SELECT RELEASE_LOCK(?) AS released", lockName).head("released") != "1") {
+                    val releasedOk = conn.synchronized {
+                      leaseJdbc.query(conn, "SELECT RELEASE_LOCK(?) AS released", lockName).head("released") == "1"
+                    }
+                    if (!releasedOk) {
                       release = false
                       stepReleaseUnknown = true
                       throw new CdcExecutionException(
@@ -299,8 +357,11 @@ private[bootstrap] object BootstrapRunLoop {
                         new IllegalStateException("bootstrap lease release unconfirmed"))
                     }
                   } finally {
-                    try conn.close()
-                    catch { case NonFatal(_) => () }
+                    conn.synchronized {
+                      setMySqlLeaseWaitTimeout(conn, 28800)
+                      try conn.close()
+                      catch { case NonFatal(_) => () }
+                    }
                     if (release) admission.releaseRun()
                     stepActive.set(false)
                   }

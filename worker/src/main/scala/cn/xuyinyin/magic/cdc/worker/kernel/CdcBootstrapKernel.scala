@@ -136,7 +136,16 @@ final class CdcBootstrapKernel(
       case None     => () => jdbcConnections.state(handle.settings)
     }
     val targetDialect = targetEndpoint.map(_.dialect).getOrElse("mysql")
-    val target        = new BootstrapTarget(openTargetConn, task.targetTable, codec, taskId, dialect = targetDialect)
+    val activeProjOpt = task.columnProjection.filterNot(_.isIdentity).map { p =>
+      p.copy(protectedPrimaryKeys = codec.primaryKeyColumns.toSet)
+    }
+    val target = new BootstrapTarget(
+      openTargetConn,
+      task.targetTable,
+      codec,
+      taskId,
+      dialect = targetDialect,
+      projectionOpt = activeProjOpt)
     val scanned = target.withDirectWriter { writePage =>
       source.scanDirect(windowId, lower, upper, pageRows, () => stopping.get()) { (_, rows) =>
         writePage(rows)

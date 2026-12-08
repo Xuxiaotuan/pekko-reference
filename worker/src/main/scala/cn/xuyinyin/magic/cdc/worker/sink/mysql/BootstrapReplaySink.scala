@@ -34,20 +34,28 @@ final class BootstrapReplaySink(open: MySQLCdcApplyConfig => Connection = Bootst
         .collect { case JsString(value) => value }
         .filter(_.matches("[a-f0-9]{64}"))
         .getOrElse(throw new IllegalArgumentException("bootstrap replay schema missing"))
+      val sourceSchemaOpt = identity
+        .get("sourceSchemaFingerprint")
+        .collect { case JsString(value) => value }
+        .filter(_.matches("[a-f0-9]{64}"))
       val protocol =
         MySQLCdcGroupProtocol.parse(
           identity.getOrElse("groupProtocol", throw new IllegalArgumentException("bootstrap replay protocol missing")))
       require(protocol.replicationId == bootstrap, "bootstrap replay subscription changed")
+      val dbProd = Option(c.getMetaData.getDatabaseProductName).getOrElse("").toLowerCase(java.util.Locale.ROOT)
+      val lockClause =
+        if (dbProd.contains("mysql") || dbProd.contains("postgresql")) " FOR SHARE"
+        else ""
       val q = c.prepareStatement(
-        "SELECT bootstrap_id,table_name,schema_id FROM pekko_bootstrap_targets WHERE target_key=? FOR UPDATE")
+        s"SELECT bootstrap_id,table_name,schema_id FROM pekko_bootstrap_targets WHERE target_key=?$lockClause")
       q.setQueryTimeout(30)
       try {
         q.setString(1, MySQLCdcGroup.hash(config.table))
         val r = q.executeQuery()
         try {
           require(
-            r.next() && r.getString(1) == bootstrap && r.getString(2) == config.table && r.getString(3) == schema && !r
-              .next(),
+            r.next() && r.getString(1) == bootstrap && r.getString(2) == config.table &&
+              (r.getString(3) == schema || sourceSchemaOpt.contains(r.getString(3))) && !r.next(),
             "bootstrap replay target claim missing or changed")
         } finally r.close()
       } finally q.close()
@@ -92,7 +100,7 @@ final class BootstrapReplaySink(open: MySQLCdcApplyConfig => Connection = Bootst
 }
 object BootstrapReplaySink {
   private def open(config: MySQLCdcApplyConfig): Connection = DriverManager.getConnection(
-    s"jdbc:mysql://${config.host}:${config.port}/${config.database}?useSSL=false&connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true&connectTimeout=5000&socketTimeout=30000",
+    s"jdbc:mysql://${config.host}:${config.port}/${config.database}?useSSL=false&connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true&rewriteBatchedStatements=true&connectTimeout=5000&socketTimeout=30000",
     config.username,
     config.password)
 }

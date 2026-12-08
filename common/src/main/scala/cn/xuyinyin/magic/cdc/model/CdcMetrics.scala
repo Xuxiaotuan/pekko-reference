@@ -47,6 +47,9 @@ object CdcMetrics {
   private val partitionsDroppedTotal     = new AtomicLong(0L)
   private val controlFramesArchivedTotal = new AtomicLong(0L)
   private val workerActiveEntities       = new AtomicInteger(0)
+  private val zsetEventsCoalescedTotal   = new AtomicLong(0L)
+  private val zsetZeroAnnihilatedTotal   = new AtomicLong(0L)
+  private val captureFreshnessLagMs      = new ConcurrentHashMap[String, AtomicLong]()
 
   // Sink commit latency histogram buckets in milliseconds: 5, 10, 25, 50, 100, 250, 500, 1000, 2500, +Inf
   private val HistogramBoundsMs    = Array[Long](5L, 10L, 25L, 50L, 100L, 250L, 500L, 1000L, 2500L)
@@ -109,6 +112,19 @@ object CdcMetrics {
 
   def updateWorkerActiveEntities(activeCount: Int): Unit =
     workerActiveEntities.set(math.max(0, activeCount))
+
+  def recordZSetCoalesced(coalescedSaved: Int, zeroAnnihilated: Int): Unit = {
+    if (coalescedSaved > 0) zsetEventsCoalescedTotal.addAndGet(coalescedSaved.toLong)
+    if (zeroAnnihilated > 0) zsetZeroAnnihilatedTotal.addAndGet(zeroAnnihilated.toLong)
+  }
+
+  def recordFreshnessWatermark(captureId: String, sourceEpochMs: Long, observedAtMs: Long = System.currentTimeMillis()): Unit = {
+    val lag = math.max(0L, observedAtMs - sourceEpochMs)
+    captureFreshnessLagMs.computeIfAbsent(captureId, _ => new AtomicLong(0L)).set(lag)
+  }
+
+  def latestFreshnessLagMs(captureId: String): Option[Long] =
+    Option(captureFreshnessLagMs.get(captureId)).map(_.get())
 
   def recordSinkCommitDurationNanos(durationNanos: Long): Unit = {
     val safeNanos = math.max(0L, durationNanos)
@@ -191,6 +207,22 @@ object CdcMetrics {
       "# HELP cdc_worker_active_entities Sharded TableActor entities currently materialized in JVM heap (excludes passivated cold tables).\n")
     sb.append("# TYPE cdc_worker_active_entities gauge\n")
     sb.append(s"cdc_worker_active_entities ${workerActiveEntities.get()}\n")
+
+    sb.append("# HELP cdc_zset_events_coalesced_total Target DML events eliminated by DBSP Z-Set algebraic batch folding.\n")
+    sb.append("# TYPE cdc_zset_events_coalesced_total counter\n")
+    sb.append(s"cdc_zset_events_coalesced_total ${zsetEventsCoalescedTotal.get()}\n")
+
+    sb.append("# HELP cdc_zset_zero_annihilated_total Transient Create..Delete cycles annihilated to 0_Z in STREAMING phase.\n")
+    sb.append("# TYPE cdc_zset_zero_annihilated_total counter\n")
+    sb.append(s"cdc_zset_zero_annihilated_total ${zsetZeroAnnihilatedTotal.get()}\n")
+
+    if (!captureFreshnessLagMs.isEmpty) {
+      sb.append("# HELP cdc_replication_freshness_lag_ms Wormhole inline heartbeat datamarker end-to-end freshness lag in milliseconds.\n")
+      sb.append("# TYPE cdc_replication_freshness_lag_ms gauge\n")
+      captureFreshnessLagMs.entrySet().asScala.toVector.sortBy(_.getKey).foreach { e =>
+        sb.append(s"""cdc_replication_freshness_lag_ms{capture_id="${esc(e.getKey)}"} ${e.getValue.get()}\n""")
+      }
+    }
 
     sb.append("# HELP cdc_sink_commit_duration_seconds Target sink batch commit latency histogram in seconds.\n")
     sb.append("# TYPE cdc_sink_commit_duration_seconds histogram\n")

@@ -3,7 +3,6 @@ package cn.xuyinyin.magic.cdc.sharedlog.store
 import cn.xuyinyin.magic.cdc.jdbc.FencedJdbc
 import cn.xuyinyin.magic.cdc.journal.{BootstrapJournal, BootstrapJournalProgressVerifier}
 import cn.xuyinyin.magic.cdc.model.{CdcFastJson, CdcMetrics, MySQLCdcGroup, MySQLCdcGroupProtocol, PushedCaptureGroup}
-import cn.xuyinyin.magic.cdc.schema.{CdcSchemaEvolution, CdcTableSchema, SchemaEvolutionResult}
 import cn.xuyinyin.magic.cdc.sharedlog.ack.{CaptureAckChainStore, CaptureConsumerStore, CaptureWake}
 import cn.xuyinyin.magic.cdc.sharedlog.codec.CapturePayloadCodec
 
@@ -182,14 +181,26 @@ final class MySQLCaptureStore(
   }
 
   def rememberProfile(profile: String): Long = tx { c =>
-    appendRaw(c, "capture-profile", "PROFILE", "", "", "", MySQLCdcGroup.canonical(profile.parseJson))
+    val canonical  = MySQLCdcGroup.canonical(profile.parseJson)
+    val legacyHash = MySQLCdcGroup.hash("capture-profile")
+    val legacyOpt  = CaptureLogPartitionManager.lookupBySourceKey(jdbc, c, captureId, legacyHash)
+    legacyOpt.foreach { case (seq, _) =>
+      val prevFields = frame(c, seq)("payload").parseJson.asJsObject.fields - "maxLogBytes"
+      val currFields = canonical.parseJson.asJsObject.fields - "maxLogBytes"
+      require(prevFields == currFields, "capture occurrence content conflict")
+    }
+    val key = legacyOpt match {
+      case None                                                    => "capture-profile"
+      case Some((seq, _)) if frame(c, seq)("payload") == canonical => "capture-profile"
+      case Some(_)                                                 => "capture-profile:" + MySQLCdcGroup.hash(canonical)
+    }
+    appendRaw(c, key, "PROFILE", "", "", "", canonical)
   }
 
   private[cdc] def proofFrame(c: Connection, sequence: Long): Map[String, String] = frame(c, sequence)
   private[cdc] def proofOffsetKey(offset: String): String                         = ackChainStore.offsetKey(offset)
 
   // --- Consumer Watermark Delegation ---
-
   private[magic] def registerConsumer(
       consumer: String,
       kind: String,
@@ -197,7 +208,6 @@ final class MySQLCaptureStore(
       node: String,
       resume: Long): Unit =
     consumerStore.registerConsumer(consumer, kind, subscription, node, resume)
-
   private[magic] def projectConsumerJournal(
       consumer: String,
       kind: String,
@@ -207,9 +217,7 @@ final class MySQLCaptureStore(
       revision: Long,
       checkpointId: String): Unit =
     consumerStore.projectConsumerJournal(consumer, kind, subscription, node, floor, revision, checkpointId)
-
   private[magic] def discoveryComplete: Boolean = consumerStore.discoveryComplete
-
   private[magic] def projectBootstrapVerified(
       consumer: String,
       subscription: String,
@@ -236,14 +244,27 @@ final class MySQLCaptureStore(
       "checkpoint does not reference a retained subscription group")
   }
 
-  def dropSchema(table: String): Long = tx { c =>
-    require(!subscriptionStore.hasActive(c, table), "active captured table dropped; pause required")
+  def dropSchema(table: String, fenceAt: Option[(CapturePoint, String)] = None): Long = tx { c =>
+    val affectedSub = subscriptionStore.isolateDestructiveDdl(c, table, fenceAt)
     val nextSeq =
       jdbc.query(c, "SELECT next_seq FROM pekko_capture_readers WHERE capture_id = ?", captureId).head("next_seq")
-    val seq = appendRaw(c, s"drop:$table:$nextSeq", "SCHEMA_DROP", table, "", "", table)
+    val seq = appendRaw(c, s"drop:$table:$nextSeq", "SCHEMA_DROP", table, affectedSub, "", table)
     jdbc.update(c, "DELETE FROM pekko_capture_schemas WHERE capture_id = ? AND table_name = ?", captureId, table)
     seq
   }
+
+  def truncateTable(table: String, point: CapturePoint, resume: String): Long = tx { c =>
+    val affectedSub = subscriptionStore.isolateDestructiveDdl(c, table, Some((point, resume)))
+    if (affectedSub.isEmpty) 0L
+    else {
+      val nextSeq =
+        jdbc.query(c, "SELECT next_seq FROM pekko_capture_readers WHERE capture_id = ?", captureId).head("next_seq")
+      appendRaw(c, s"truncate:$table:$nextSeq", "SCHEMA_DROP", table, affectedSub, "", "TRUNCATE:" + table)
+    }
+  }
+
+  def isDestructivelyFenced(subscriptionId: String): Boolean =
+    connection(c => subscriptionStore.isDestructivelyFenced(c, subscriptionId))
 
   def barrierSequence(id: String, stop: Boolean): Option[Long] = connection { c =>
     val keyHash = MySQLCdcGroup.hash((if (stop) "K:" else "B:") + id)
@@ -253,36 +274,6 @@ final class MySQLCaptureStore(
   def rememberSchema(table: String, definition: String): CaptureSchema = tx { c =>
     val canonical = MySQLCdcGroup.canonical(definition.parseJson)
     val id        = MySQLCdcGroup.hash(canonical)
-    val old = jdbc
-      .query(
-        c,
-        "SELECT schema_id, definition FROM pekko_capture_schemas WHERE capture_id = ? AND table_name = ?",
-        captureId,
-        table)
-      .headOption
-    old.filter(_("schema_id") != id).foreach { prev =>
-      val pendingB = jdbc.query(
-        c,
-        "SELECT request_id FROM pekko_capture_subscriptions WHERE capture_id = ? AND table_name = ? AND status = 'B_PENDING'",
-        captureId,
-        table)
-      require(pendingB.isEmpty, "active B_PENDING capture schema changed; pause required")
-      val activeReady = jdbc.query(
-        c,
-        "SELECT request_id FROM pekko_capture_subscriptions WHERE capture_id = ? AND table_name = ? AND status = 'CAPTURE_READY'",
-        captureId,
-        table)
-      if (activeReady.nonEmpty) {
-        val fromSchema = CdcTableSchema.parse(prev("definition"))
-        val toSchema   = CdcTableSchema.parse(canonical)
-        CdcSchemaEvolution.plan(table, fromSchema, toSchema) match {
-          case SchemaEvolutionResult.NoChange(_)         => ()
-          case SchemaEvolutionResult.EvolutionPlanned(_) => ()
-          case SchemaEvolutionResult.EvolutionRejected(rs) =>
-            throw new IllegalArgumentException("SCHEMA_EVOLUTION_REJECTED: " + rs.mkString("; "))
-        }
-      }
-    }
     appendRaw(c, s"schema:$table:$id", "SCHEMA", table, "", id, canonical)
     val upsertSql =
       if (CaptureLogPartitionManager.isMySql(c))
@@ -433,8 +424,29 @@ final class MySQLCaptureStore(
    */
   def appendBatchWithMeta(groups: Vector[MySQLCdcGroup]): Vector[(String, Option[PushedCaptureGroup])] =
     if (groups.isEmpty) Vector.empty
-    else
-      tx { c =>
+    else {
+      // Pre-validate and pre-compute canonical JSON + Z1 Deflate + sourceKeyHash OUTSIDE the `tx` reader lock.
+      final case class PreparedGroup(
+          group: MySQLCdcGroup,
+          headEnvelope: cn.xuyinyin.magic.cdc.model.MySQLCdcEnvelope,
+          point: CapturePoint,
+          sourceKeyHash: String,
+          payload: String,
+          storedPayload: String,
+          bytes: Long)
+
+      val preparedGroups: Vector[PreparedGroup] = groups.map { group =>
+        MySQLCdcGroup.validateInMemory(group, protocol)
+        val e             = group.members.head._2
+        val p             = CapturePoint.from(e)
+        val payload       = group.canonicalJson
+        val storedPayload = CapturePayloadCodec.encodeStoredPayload("GROUP", payload)
+        val sourceKeyHash = MySQLCdcGroup.hash("group:" + group.groupId)
+        val bytes         = storedPayload.getBytes(StandardCharsets.UTF_8).length.toLong + 256L
+        PreparedGroup(group, e, p, sourceKeyHash, payload, storedPayload, bytes)
+      }
+
+      val (resultOut, committedDigests) = tx { c =>
         final case class RoutedGroup(
             groupId: String,
             sub: CaptureSubscription,
@@ -451,10 +463,9 @@ final class MySQLCaptureStore(
         val schemaCache      = mutable.Map.empty[String, String]
         val subProtocolCache = mutable.Map.empty[String, MySQLCdcGroupProtocol]
 
-        val resolved: Vector[(String, Option[RoutedGroup])] = groups.map { group =>
-          MySQLCdcGroup.validateInMemory(group, protocol)
-          val e           = group.members.head._2
-          val p           = CapturePoint.from(e)
+        val resolved: Vector[(String, Option[RoutedGroup])] = preparedGroups.map { prep =>
+          val e           = prep.headEnvelope
+          val p           = prep.point
           val tableRoutes = routeCache.getOrElseUpdate(e.source.table, subscriptionStore.routes(c, e.source.table))
           val selected    = tableRoutes.filter(_.accepts(p))
           require(selected.size <= 1, "overlapping capture intervals")
@@ -470,32 +481,28 @@ final class MySQLCaptureStore(
                 .headOption
                 .map(_("schema_id"))
                 .getOrElse(s.schemaId))
-            val payload       = group.canonicalJson
-            val storedPayload = CapturePayloadCodec.encodeStoredPayload("GROUP", payload)
             val subProto =
               subProtocolCache.getOrElseUpdate(s.requestId, MySQLCdcGroupProtocol(s.requestId, s.generation, lineage))
-            val preboundPayload = MySQLCdcGroup(MySQLCdcGroup.id(subProto, e), group.members).canonicalJson
-            val sourceKeyHash   = MySQLCdcGroup.hash("group:" + group.groupId)
-            val digest          = frameDigest("GROUP", s.table, s.requestId, effectiveSchemaId, payload, Some(p.json))
-            val bytes           = storedPayload.getBytes(StandardCharsets.UTF_8).length.toLong + 256L
+            val preboundPayload = MySQLCdcGroup(MySQLCdcGroup.id(subProto, e), prep.group.members).canonicalJson
+            val digest          = frameDigest("GROUP", s.table, s.requestId, effectiveSchemaId, prep.payload, Some(p.json))
             RoutedGroup(
-              group.groupId,
+              prep.group.groupId,
               s,
               effectiveSchemaId,
               p,
-              sourceKeyHash,
-              payload,
-              storedPayload,
+              prep.sourceKeyHash,
+              prep.payload,
+              prep.storedPayload,
               preboundPayload,
               digest,
-              bytes)
+              prep.bytes)
           }
-          group.groupId -> routed
+          prep.group.groupId -> routed
         }
 
         val routedItems = resolved.flatMap(_._2)
         if (routedItems.isEmpty) {
-          resolved.map { case (gid, _) => gid -> None }
+          (resolved.map { case (gid, _) => gid -> None }, Vector.empty[(Long, String)])
         } else {
           val existing = mutable.Map.empty[String, (Long, String, String)]
           routedItems.map(_.sourceKeyHash).distinct.grouped(256).foreach { keys =>
@@ -583,7 +590,7 @@ final class MySQLCaptureStore(
             CdcMetrics.updateCaptureLogUsage(captureId, usedBytes + addedBytes, maxBytes)
           }
 
-          resolved.map { case (gid, opt) =>
+          val outVec = resolved.map { case (gid, opt) =>
             gid -> opt.map { item =>
               val seq = assigned(item.sourceKeyHash)
               PushedCaptureGroup(
@@ -596,8 +603,12 @@ final class MySQLCaptureStore(
                 prebound = true)
             }
           }
+          (outVec, newRows.map { case (seq, item) => seq -> item.digest })
         }
       }
+      committedDigests.foreach { case (seq, digest) => ackChainStore.rememberDigest(seq, digest) }
+      resultOut
+    }
 
   // --- ACK Coverage, Recovery Inspection & Purge ---
 
@@ -618,20 +629,12 @@ final class MySQLCaptureStore(
       .nonEmpty
   }
 
-  def verifyOffset(offset: String): Unit = {
-    verifiedOffsetSequence(offset)
-    ()
-  }
-
+  def verifyOffset(offset: String): Unit           = { verifiedOffsetSequence(offset); () }
   def verifiedOffsetSequence(offset: String): Long = querySupport.verifiedOffsetSequence(offset)
-
-  def lastAckSequence: Long = querySupport.lastAckSequence
-
-  def frontier: Option[String] = querySupport.frontier
-
-  def routeDigest: String = querySupport.routeDigest
-
-  def tableSetDigest: String = querySupport.tableSetDigest
+  def lastAckSequence: Long                        = querySupport.lastAckSequence
+  def frontier: Option[String]                     = querySupport.frontier
+  def routeDigest: String                          = querySupport.routeDigest
+  def tableSetDigest: String                       = querySupport.tableSetDigest
 
   def subscriptionsWithPendingStreamWork(): Set[String] = querySupport.subscriptionsWithPendingStreamWork()
 
@@ -666,6 +669,9 @@ final class MySQLCaptureStore(
   }
 
   def recoveryInventory: (Boolean, Boolean, Boolean, Boolean) = querySupport.recoveryInventory
+
+  def reconcileUnboundControls(): Vector[(String, String, String, String)] =
+    tx(subscriptionStore.reconcileUnboundControls)
 
   def requiredControls(after: String, limit: Int): Vector[(String, String, String, String, String)] =
     connection(subscriptionStore.requiredControls(_, after, limit))

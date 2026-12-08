@@ -44,6 +44,7 @@ private[magic] object MySQLDebeziumConnector {
       "record.processing.threads"                    -> "1",
       "offset.flush.interval.ms"                     -> state.offsetFlushIntervalMillis.toString,
       "decimal.handling.mode"                        -> "string",
+      "bigint.unsigned.handling.mode"                -> "precise",
       "include.schema.changes"                       -> "false",
       "tombstones.on.delete"                         -> "false",
       "max.batch.size"                               -> source.maxBatchSize.toString,

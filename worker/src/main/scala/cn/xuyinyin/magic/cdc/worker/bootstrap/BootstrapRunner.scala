@@ -7,7 +7,8 @@ import cn.xuyinyin.magic.cdc.model.{CdcExecutionException, CdcReplaySink, Execut
 import cn.xuyinyin.magic.cdc.sharedlog.ack.CaptureConsumerIdentity
 import cn.xuyinyin.magic.cdc.sharedlog.client.{CaptureControlClient, CapturedLogReader}
 import cn.xuyinyin.magic.cdc.sharedlog.store.{CaptureFence, CaptureSubscription, MySQLCaptureStore}
-import cn.xuyinyin.magic.cdc.worker.bootstrap.mysql.{BootstrapSnapshot, BootstrapSnapshotStrategy}
+import cn.xuyinyin.magic.cdc.spi.TargetSchemaEvolver
+import cn.xuyinyin.magic.cdc.worker.bootstrap.mysql.{BootstrapSnapshot, BootstrapSnapshotStrategy, TableGraphSchemaEvolver}
 
 import scala.util.control.NonFatal
 
@@ -45,7 +46,8 @@ object BootstrapRunner {
       limits: BootstrapLimits = BootstrapLimits(),
       observe: (String, JsObject) => Unit = (_, _) => (),
       journalProgressVerifier: Option[BootstrapJournalProgressVerifier] = None,
-      distributedChunkExecutor: Option[BootstrapSnapshotStrategy.AsyncDistributedChunkExecutor] = None)
+      distributedChunkExecutor: Option[BootstrapSnapshotStrategy.AsyncDistributedChunkExecutor] = None,
+      schemaEvolver: TargetSchemaEvolver = TableGraphSchemaEvolver.NoOp)
 }
 
 /**
@@ -89,6 +91,7 @@ final class BootstrapRunner(
   private val observe: (String, JsObject) => Unit      = options.observe
   private val journalProgressVerifier                  = options.journalProgressVerifier
   private[bootstrap] val distributedChunkExecutor      = options.distributedChunkExecutor
+  private val schemaEvolver: TargetSchemaEvolver       = options.schemaEvolver
 
   private[bootstrap] val boundDefinition = MySQLCdcGroup.canonical(
     JsObject(
@@ -272,16 +275,18 @@ final class BootstrapRunner(
       val b = log
         .readBatch(id, s.deltaAfter, entries.size, "source", s.executionId, s.batchSequence, Some(retentionConsumer))
         .get
-      require(b.rows.size == entries.size, "capture finite replay moved")
+      require(b.rows.nonEmpty && b.rows.size <= entries.size, "capture finite replay moved")
+      val consumedLastSeq = entries(b.rows.size - 1).sequence
       admission.writing {
+        waitSink(schemaEvolver.ensureSchema(id, b)(sinkEc))
         waitSink(sink.commitBatch(id, s.executionId, b, _ => ()))
         emit(
           "REPLAY_T",
           "batchSequence" -> JsNumber(b.batchSequence),
           "groups"        -> JsNumber(b.rows.size),
-          "lastSequence"  -> JsNumber(entries.last.sequence))
+          "lastSequence"  -> JsNumber(consumedLastSeq))
       }
-      update(_.copy(deltaAfter = entries.last.sequence, batchSequence = s.batchSequence + 1))
+      update(_.copy(deltaAfter = consumedLastSeq, batchSequence = s.batchSequence + 1))
       true
     } else false
   }
@@ -538,8 +543,10 @@ final class BootstrapRunner(
             val work      = new StepActivity
             try {
               leaseJdbc.connection { c =>
+                BootstrapRunLoop.setMySqlLeaseWaitTimeout(c, 45)
                 val name     = "bootstrap-" + MySQLCdcGroup.hash(logStore.captureId + "|" + id).take(40)
                 val acquired = leaseJdbc.query(c, "SELECT GET_LOCK(?, 0) AS acquired", name).head("acquired") == "1"
+                if (!acquired) BootstrapRunLoop.setMySqlLeaseWaitTimeout(c, 28800)
                 require(acquired, "bootstrap already running")
                 try {
                   registerRetention(state)
@@ -559,13 +566,17 @@ final class BootstrapRunner(
                       update(_.copy(phase = BootstrapPhase.Paused, failure = Some(failure.code)))
                     }
                 } finally {
-                  if (leaseJdbc.query(c, "SELECT RELEASE_LOCK(?) AS released", name).head("released") != "1") {
-                    throw new CdcExecutionException(
-                      ExecutionFailure(
-                        ExecutionFailure.ReleaseUnknown,
-                        "bootstrap-step-lease",
-                        releaseConfirmed = false),
-                      new IllegalStateException("bootstrap lease release unconfirmed"))
+                  try {
+                    if (leaseJdbc.query(c, "SELECT RELEASE_LOCK(?) AS released", name).head("released") != "1") {
+                      throw new CdcExecutionException(
+                        ExecutionFailure(
+                          ExecutionFailure.ReleaseUnknown,
+                          "bootstrap-step-lease",
+                          releaseConfirmed = false),
+                        new IllegalStateException("bootstrap lease release unconfirmed"))
+                    }
+                  } finally {
+                    BootstrapRunLoop.setMySqlLeaseWaitTimeout(c, 28800)
                   }
                 }
               }

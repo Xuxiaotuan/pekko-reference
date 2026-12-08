@@ -61,7 +61,7 @@ object TableActor extends TableActorProtocolAliases {
 
   def apply(graph: () => TableCdcGraph): Behavior[Command] =
     spawnKernel { (outerSelf, context, timers, stash) =>
-      new Kernel(outerSelf, context, timers, stash, graph, None, TableActorPolicy(maxTransientRetries = 0))
+      new Kernel(outerSelf, context, timers, stash, graph, None, None, TableActorPolicy(maxTransientRetries = 0))
     }
 
   def shardedWithPolicy(
@@ -71,7 +71,7 @@ object TableActor extends TableActorProtocolAliases {
       policy: Policy): Behavior[Command] =
     spawnKernel { (outerSelf, context, timers, stash) =>
       context.log.debug("Starting sharded TableActor entity tableId={}", tableId)
-      new Kernel(outerSelf, context, timers, stash, graph, Some(shard), policy)
+      new Kernel(outerSelf, context, timers, stash, graph, Some(shard), Some(tableId), policy)
     }
 
   def sharded(
@@ -126,6 +126,7 @@ object TableActor extends TableActorProtocolAliases {
       stash: StashBuffer[InternalMsg],
       graph: () => TableCdcGraph,
       shard: Option[ActorRef[ClusterSharding.ShardCommand]],
+      tableIdOpt: Option[String],
       policy: TableActorPolicy) {
 
     import policy.{autoRecoverOnPush, idlePassivateAfter, maxTransientRetries, runCatchUp, runSnapshot}
@@ -636,32 +637,48 @@ object TableActor extends TableActorProtocolAliases {
           Behaviors.same
       }
 
-    private def stopping(tel: ActorTelemetry): Behavior[InternalMsg] = Behaviors.receiveMessage {
-      case StopCompleted(replyTo, terminate) =>
-        replyTo.foreach(_ ! Stopped)
-        if (terminate) {
-          stash.clear()
-          Behaviors.stopped
-        } else {
-          stash.unstashAll(enterIdle(tel.onMessage()))
-        }
+    private def stopping(tel: ActorTelemetry, sawPushDuringPassivate: Boolean = false): Behavior[InternalMsg] =
+      Behaviors.receiveMessage {
+        case StopCompleted(replyTo, terminate) =>
+          replyTo.foreach(_ ! Stopped)
+          if (terminate) {
+            stash.clear()
+            if (sawPushDuringPassivate) {
+              tableIdOpt.foreach { tid =>
+                val sys = context.system
+                sys.scheduler.scheduleOnce(
+                  25.millis,
+                  () => {
+                    try ClusterSharding(sys).entityRefFor(TableCdcSharding.TypeKey, tid) ! WakeStart()
+                    catch { case NonFatal(_) => () }
+                  }
+                )(sys.executionContext)
+              }
+            }
+            Behaviors.stopped
+          } else {
+            stash.unstashAll(enterIdle(tel.onMessage()))
+          }
 
-      case msg @ External(WakeStart(_) | RemoteResume(_)) =>
-        if (!stash.isFull) stash.stash(msg)
-        Behaviors.same
+        case External(PushCapturedGroups(_, _) | PushCompressedBatch(_)) =>
+          stopping(tel.onMessage(), sawPushDuringPassivate = true)
 
-      case External(cmd) =>
-        transitionalWireFallback(
-          cmd,
-          TablePhase.Stopping,
-          None,
-          "stopping",
-          tel.onMessage(),
-          allowPassivateStop = false)
+        case msg @ External(WakeStart(_) | RemoteResume(_)) =>
+          if (!stash.isFull) stash.stash(msg)
+          stopping(tel, sawPushDuringPassivate = true)
 
-      case RecoveryStarted(_, _) | RecoveryFailed(_, _) | StreamCompleted(_) | PauseDrainCompleted(_, _) |
-          PhaseAdvanced(_, _) | PhaseFailed(_, _, _) | AutoRetryTick(_) | PushAutoRecoverDecision(_) | IdleTimeout =>
-        Behaviors.same
-    }
+        case External(cmd) =>
+          transitionalWireFallback(
+            cmd,
+            TablePhase.Stopping,
+            None,
+            "stopping",
+            tel.onMessage(),
+            allowPassivateStop = false)
+
+        case RecoveryStarted(_, _) | RecoveryFailed(_, _) | StreamCompleted(_) | PauseDrainCompleted(_, _) |
+            PhaseAdvanced(_, _) | PhaseFailed(_, _, _) | AutoRetryTick(_) | PushAutoRecoverDecision(_) | IdleTimeout =>
+          Behaviors.same
+      }
   }
 }

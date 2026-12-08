@@ -1,5 +1,6 @@
 package cn.xuyinyin.magic.cdc.worker.sink.mysql
 
+import cn.xuyinyin.magic.cdc.algebra.CoalescePhase
 import spray.json._
 
 final case class MySQLCdcApplyConfig(
@@ -10,7 +11,9 @@ final case class MySQLCdcApplyConfig(
     username: String,
     password: String,
     applyParallelism: Int = 1,
-    ledgerRetentionMinutes: Int = 0) {
+    ledgerRetentionMinutes: Int = 0,
+    coalescePhase: CoalescePhase = CoalescePhase.Streaming,
+    preserveCrossKeyOrder: Boolean = false) {
   require(applyParallelism >= 1 && applyParallelism <= 16, "applyParallelism must be within [1, 16]")
   require(ledgerRetentionMinutes >= 0, "ledgerRetentionMinutes must be non-negative")
   override def toString: String =

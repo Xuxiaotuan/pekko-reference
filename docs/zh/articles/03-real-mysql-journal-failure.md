@@ -85,7 +85,7 @@ require(event.state == receipt.state && !r.next(), "bootstrap Journal progress c
 注意 SQL 末尾的 **`LIMIT 2 FOR SHARE`** 和最后一行的 **`!r.next()`**：
 如果 Worker-2 已经接管该 `persistenceId` 并写入了 `sequence_number = 91` 的新事件，那么拿着 `sequenceNr = 90` 的旧 Worker-1 查出来就会有两行记录，`!r.next()` 立即为 `false`，整个水位更新事务当场抛异常回滚。
 
-*(顺带提一处工程细节：`BootstrapJournalProgressVerifier.create` 启动时需要跑 4 条 SQL 核对状态库与 Journal 库的 `@@server_uuid`、`InnoDB` 引擎及主键列结构。早期每次创建单表会话都调一次 `create`，导致多表启动时重复查 `information_schema`；现已在 `CdcTableSessionFactory.scala:40, 200-220` 按 `captureId` 用 `ConcurrentHashMap` 缓存复用。)*
+*(顺带补充两处关键生产加固：① [`CaptureConsumerStore.scala`](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/ack/CaptureConsumerStore.scala) 推进消费水位时对 `pekko_capture_gc_state_v1` 仅拿相容共享锁 `FOR SHARE` 并锁自身 `consumer_id FOR UPDATE`，彻底消除了千表 Worker ACK 与主 Capture 追加线程在 `pekko_capture_readers` 上的跨角色排他锁争抢；② [`BootstrapJournal.scala`](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/journal/BootstrapJournal.scala) 配置了 `RetentionCriteria.snapshotEvery(100, keepNSnapshots = 2).withDeleteEventsOnSnapshot`，既保留最新 `100~200` 条未删事件使 `LIMIT 2 FOR SHARE` 僵尸围栏 100% 完好，又将运行数月后的钝化唤醒重放步数硬封顶在 `<= 100` 步以内。)*
 
 ### 切点三：不可自愈的契约破坏（何时必须原地停机？）
 
@@ -103,7 +103,7 @@ require(event.state == receipt.state && !r.next(), "bootstrap Journal progress c
    当运维对单表发起 `POST /api/v1/cdc-tasks/{id}/resync` 时，控制面会将旧代任务 `g1` 标记为 `desired_state = CANCELED`（需要向源库 `pekko_capture_control` 打入 `STOP` 标记并等待 Binlog 闭合 `K`），同时立即插入同源表的新代任务 `g2`（`desired_state = RUNNING`）。这里藏着两个并发陷阱：
    - 若 [`CdcCaptureRuntime.scala`](../../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/runtime/CdcCaptureRuntime.scala) 的 `reconcileSubscriptions` 先扫描 `RUNNING` 任务再去处理 `CANCELED` 任务，或者在 `g1` 的 `STOP` 标记尚未流经 Debezium 闭合前就急着为 `g2` 注册订阅，`SharedMySQLCapture` 会检测到同一张物理源表存在未闭合的旧活跃订阅而抛错，导致新创建的 `g2` 无辜跌入 `PAUSED`；
    - 与此同时，若 `g1` 在被取消的那一刻恰好有一批在途 SQL 异常回调 `CdcTaskStore.updatePhase(..., PAUSED)`，无条件 `UPDATE` 会把已经 `CANCELED` 的僵尸任务重新改写回 `PAUSED`！  
-   因此内核固定了三条铁律：（a）`reconcileSubscriptions` 严格按 **`CANCELED` 退订先于 `RUNNING` 准入** 的顺序执行；（b）只要同源表仍有旧代订阅处于 `STOP` 闭合途中，`g2` 保持 `QUEUED` 等待下一轮对账无损准入；（c）[`CdcTaskStore.scala`](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/control/CdcTaskStore.scala) 中所有状态回写与重试计数递增均附带 `AND desired_state <> 'CANCELED'` 单调性护栏，彻底封死已取消任务复活的可能。
+   因此内核固定了四条铁律：（a）`resync` 串行等待 `oldRef.ask(Stop)` 确认停机并在任务表记录 `replaces_task_id = g1`；（b）`reconcileSubscriptions` 严格按 **`CANCELED` 退订先于 `RUNNING` 准入** 执行；（c）[`BootstrapTarget.scala`](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/bootstrap/BootstrapTarget.scala) 在 `target_key FOR UPDATE` 事务内识别合法的世代接管凭证（`r("bootstrap_id") == replacesTaskId`），原子清空旧目标表与旧收据并将 `bootstrap_id` 无缝过户给 `g2`；（d）[`CdcTaskStore.scala`](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/control/CdcTaskStore.scala) 所有状态回写均附带 `AND desired_state <> 'CANCELED'` 单调护栏。
 
 2. **持久化事件日志 `event_journal` 的跨模块重构兼容性（`LegacyBootstrapJournalMigration`）**  
    在将工程重构拆分为 `common / capture / worker` 三模块时，`BootstrapJournal` 的全限定类名从旧包迁入了 `cn.xuyinyin.magic.cdc.journal.BootstrapJournal`。代码编译打包一切顺利，但一部署到已有存量任务的 K8s 状态库上，存量 `TableActor` 恢复回放 `event_journal` 时立即抛出 `NotSerializableException`——因为数周前写入数据库的 `event_ser_manifest` 与内嵌 JSON 类型标记依然写着旧类名！  
@@ -165,8 +165,12 @@ InnoDB 之所以能长年累月跑下去，靠的是后台 Purge 线程不断推
 
 [`CaptureLogPartitionManager.scala`](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/store/CaptureLogPartitionManager.scala) 用一套非常干净的“**先救援长命控制帧，再 $O(1)$ 摘除密封分区**”协议解开了这个死结：
 1. **无锁预分裂空尾分区（Zero-Copy Tail Split）**：表按 `PARTITION BY RANGE (seq)` 初始化为若干固定步长分区（默认 `100,000` 帧一段）加一个始终保持为空的哨兵尾分区 `p_max`（`VALUES LESS THAN MAXVALUE`）。当最新 `headSeq` 逼近最高有限分区上界时，后台提前对**尚无数据的空 `p_max`** 执行 `ALTER TABLE pekko_capture_log REORGANIZE PARTITION p_max INTO (PARTITION p_next ..., PARTITION p_max ...)`——由于移动行数为 0，元数据分裂在毫秒级瞬间完成；
-2. **控制帧归档救援（Control-Frame Rescue）**：当某个旧分区 `p_bound` 的上界严格小于全局安全下界 `globalSafeCeiling`（即所有活跃订阅的 `MIN(observed_floor)` 与检查点锚点 `ckptSeq` 的最小值）时，回收器先将该分区内极少量的非 `GROUP` 控制帧（`kind <> 'GROUP'`）通过幂等的 `INSERT IGNORE INTO pekko_capture_log_pinned SELECT ...` 救援到独立的轻量归档表（`CapturedLogReader` 查询控制帧时透明 `UNION` 该表）；
-3. **$O(1)$ 物理文件级释放**：确认控制帧全部归档后，直接执行 `ALTER TABLE pekko_capture_log DROP PARTITION p_bound`——无需写一行 Undo Log，InnoDB 直接在文件系统层解除 `.ibd` 分区文件链接，数百万帧占用的磁盘空间在几十毫秒内瞬间归还操作系统，零 B+Tree 碎片！
+2. **服务端零拷贝控制帧归档救援（Zero-Heap Control-Frame Rescue）**：当某个旧分区 `p_bound` 的上界严格小于全局安全下界 `globalSafeCeiling` 时，回收器利用二级索引 `idx_capture_kind_seq` 直接在数据库服务端执行 `INSERT IGNORE INTO pekko_capture_log_pinned SELECT ... WHERE kind IN ('PROFILE','SCHEMA','SCHEMA_DROP','BARRIER','B_INTENT','CANCEL')` 与 `SUM(OCTET_LENGTH(...))` 字节统计（**0 字节 `LONGTEXT` 拉回 Capture JVM 堆**，根除宽表分区回收 OOM）；
+3. **$O(1)$ 物理文件级释放与分区级碎片整理**：确认控制帧全部归档后，直接执行 `ALTER TABLE pekko_capture_log DROP PARTITION p_bound` 毫秒级释放 `.ibd` 文件（[`CaptureLogPhysicalReclaimer.scala`](../../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/gc/CaptureLogPhysicalReclaimer.scala) 对 `RANGE` 分区表亦自动改用单分区 `OPTIMIZE PARTITION p_xxx` 避免 MySQL 8.0 `ERROR 1846`）。
+
+### 3.4 双围栏在线无锁同态哈希对账器（`P7`：`LiveXorHashVerifier`）
+
+为在源表持续高频写入期间做到**零停写、零锁表、$O(1)$ 内存**的金融级逐行逐列一致性证明，控制面提供 `POST /api/v1/cdc-tasks/{id}/verify`（[`LiveXorHashVerifier.scala`](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/verify/LiveXorHashVerifier.scala) + [`CdcXorHash128.scala`](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/verify/CdcXorHash128.scala)）：将每行规范化键值映射为 128 位阿贝尔异或群元素 $(\{0,1\}^{128}, \oplus)$，在只读流式游标（`1,000` 行/页）上扫描源表摘要 $\mathcal{H}_{\text{src}}(R_i)$，同时从共享日志 $L$ 在线叠加区间 $(R_i, V_{\text{END}}]$ 的同态差分 $\Delta\mathcal{H} = \bigoplus (h_{\text{before}} \oplus h_{\text{after}})$，严格验证恒等式 $\mathcal{H}_{\text{src}}(R_i) \oplus \Delta\mathcal{H} \stackrel{?}{=} \mathcal{H}_{\text{tgt}}(V_{\text{END}})$。
 
 在此基础上，下面三层细粒度 Purge 分别负责**尚未跨过整分区边界的慢表局部清理**、**未启用分区环境下的行级兜底**以及**目标端账本滑动裁剪**：
 

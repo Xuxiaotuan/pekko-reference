@@ -17,7 +17,9 @@ object SourceCaptureEngineFactory {
       config: CdcCaptureSettings,
       store: MySQLCaptureStore,
       ownerAttempt: String,
-      onGroupsAppended: Vector[PushedCaptureGroup] => Unit): SourceCaptureEngine =
+      onGroupsAppended: Vector[PushedCaptureGroup] => Unit,
+      onSubscriptionDecodeError: Option[(String, String, String) => Unit] = None,
+      onSchemaDiscovered: (String, String) => Unit = (_, _) => ()): SourceCaptureEngine =
     config.sourceDialect match {
       case "mysql" =>
         new SharedMySQLCapture(
@@ -26,7 +28,9 @@ object SourceCaptureEngineFactory {
           store,
           DebeziumEngineFactory.real,
           ownerLockName = Some(s"pekko_capture_${config.id}_$ownerAttempt"),
-          onGroupsAppended = onGroupsAppended
+          onGroupsAppended = onGroupsAppended,
+          onSubscriptionDecodeError = onSubscriptionDecodeError,
+          onSchemaDiscovered = onSchemaDiscovered
         )
       case "postgres" =>
         val liveSlotSource = new PostgresSlotWalStreamSource(config.source)

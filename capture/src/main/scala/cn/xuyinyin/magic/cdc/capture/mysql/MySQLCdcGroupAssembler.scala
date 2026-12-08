@@ -223,7 +223,7 @@ final private[magic] class MySQLCdcGroupAssembler(
         case s: Struct if s.schema() == record.keySchema() => s
         case _ => throw new IllegalArgumentException("invalid primary-key CDC header schema")
       }
-      require(headerStruct.schema().fields().size() == 1, "CDC group requires a single primary key")
+      require(!headerStruct.schema().fields().isEmpty, "CDC group requires at least one primary key")
       val keyStruct = record.key() match {
         case s: Struct => s
         case _         => throw new IllegalArgumentException("invalid CDC key")

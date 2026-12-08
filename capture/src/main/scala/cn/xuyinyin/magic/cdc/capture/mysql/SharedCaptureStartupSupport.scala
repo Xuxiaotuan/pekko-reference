@@ -231,7 +231,37 @@ private[mysql] object SharedCaptureStartupSupport {
         if (ids.nonEmpty && authorizePendingB.get(checkpoint.value.get, ids)) ids else Vector.empty[String]
       } else Vector.empty[String]
 
-    val finalFacts = preconditions.copy(hasUnboundMarkers = unbound && pendingRecovery.isEmpty)
+    val reconciledUnbound =
+      if (authorizePendingB.isEmpty && unbound && checkpoint.status == "COMPLETE" && checkpoint.value.nonEmpty && controlPresent) {
+        val intents = store.reconcileUnboundControls()
+        if (intents.nonEmpty) {
+          withSourceConn { conn =>
+            ensureSourceControlTable(conn)
+            val dbProd = conn.getMetaData.getDatabaseProductName.toLowerCase(java.util.Locale.ROOT)
+            val sql =
+              if (dbProd.contains("h2"))
+                "MERGE INTO pekko_capture_control KEY(operation_id) VALUES(?, ?, ?, ?)"
+              else
+                "INSERT INTO pekko_capture_control VALUES(?, ?, ?, ?) ON DUPLICATE KEY UPDATE operation_id = operation_id"
+            val ps = conn.prepareStatement(sql)
+            ps.setQueryTimeout(5)
+            try {
+              conn.setAutoCommit(false)
+              intents.foreach { case (opId, action, tbl, gen) =>
+                ps.setString(1, opId)
+                ps.setString(2, action)
+                ps.setString(3, tbl)
+                ps.setString(4, gen)
+                ps.executeUpdate()
+              }
+              conn.commit()
+            } finally ps.close()
+          }
+        }
+        true
+      } else false
+
+    val finalFacts = preconditions.copy(hasUnboundMarkers = unbound && pendingRecovery.isEmpty && !reconciledUnbound)
     CaptureStartupGuard.classify(finalFacts).foreach { reason =>
       startup.pause(reason)
       throw new CaptureAdmissionException(reason)
@@ -273,6 +303,7 @@ private[mysql] object SharedCaptureStartupSupport {
     props.setProperty("offset.flush.timeout.ms", "2000")
     props.setProperty("max.queue.size.in.bytes", (16L * 1024 * 1024).toString)
     props.setProperty("schema.history.internal.store.only.captured.databases.ddl", "true")
+    props.setProperty("inconsistent.schema.handling.mode", "warn")
     props.setProperty("heartbeat.interval.ms", "3000")
     props.setProperty("connect.keep.alive.interval.ms", "5000")
     props

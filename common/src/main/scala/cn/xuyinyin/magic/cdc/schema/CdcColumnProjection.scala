@@ -12,6 +12,8 @@ import cn.xuyinyin.magic.cdc.spi.SinkApplyEngine
 
 import spray.json._
 
+import java.sql.Types
+import java.util.Locale
 import scala.concurrent.{ExecutionContext, Future}
 
 /**
@@ -64,7 +66,7 @@ final case class CdcColumnProjection(
       dropColumns.intersect(pkSet).isEmpty,
       s"cannot drop primary key column from schema: ${dropColumns.intersect(pkSet).mkString(",")}"
     )
-    val projectedCols = sourceSchema.columns
+    val baseCols = sourceSchema.columns
       .filterNot(c => dropColumns.contains(c.name))
       .map { c =>
         renameColumns.get(c.name) match {
@@ -72,8 +74,34 @@ final case class CdcColumnProjection(
           case None          => c
         }
       }
-    val projectedPk = sourceSchema.primaryKeyColumns.map(pk => renameColumns.getOrElse(pk, pk))
-    val colObjs = projectedCols.map { c =>
+    val existingLower = baseCols.map(_.name.toLowerCase(Locale.ROOT)).toSet
+    val extraCols = computedDefaults.toVector.sortBy(_._1).flatMap { case (colName, jsVal) =>
+      if (existingLower.contains(colName.toLowerCase(Locale.ROOT))) None
+      else {
+        val (jt, tn, opt) = jsVal match {
+          case JsBoolean(_)             => (Types.BOOLEAN, "BOOLEAN", false)
+          case JsNumber(n) if n.isWhole => (Types.BIGINT, "BIGINT", false)
+          case JsNumber(_)              => (Types.DECIMAL, "DECIMAL", false)
+          case JsNull                   => (Types.VARCHAR, "VARCHAR", true)
+          case _                        => (Types.VARCHAR, "VARCHAR", false)
+        }
+        Some(CdcColumnSpec(name = colName, jdbcType = jt, typeName = tn, optional = opt))
+      }
+    }
+    val projectedCols = baseCols ++ extraCols
+    val projectedPk   = sourceSchema.primaryKeyColumns.map(pk => renameColumns.getOrElse(pk, pk))
+    val canonical     = MySQLCdcGroup.canonical(schemaRootJson(projectedCols, projectedPk))
+    CdcTableSchema(projectedCols, projectedPk, MySQLCdcGroup.hash(canonical))
+  }
+
+  /** Renders canonical schema JSON suitable for `BootstrapRowCodec` on the projected downstream target. */
+  def toCanonicalSchemaJson(sourceSchema: CdcTableSchema): String = {
+    val projected = projectSchema(sourceSchema)
+    MySQLCdcGroup.canonical(schemaRootJson(projected.columns, projected.primaryKeyColumns))
+  }
+
+  private def schemaRootJson(cols: Vector[CdcColumnSpec], pks: Vector[String]): JsObject = {
+    val colObjs = cols.map { c =>
       val base = Map[String, JsValue](
         "name"      -> JsString(c.name),
         "jdbcType"  -> JsNumber(c.jdbcType),
@@ -87,12 +115,10 @@ final case class CdcColumnProjection(
       val withDef   = c.defaultValue.fold(withCs)(dv => withCs + ("defaultValue" -> JsString(dv)))
       JsObject(withDef)
     }
-    val canonicalRoot = JsObject(
+    JsObject(
       "columns"               -> JsArray(colObjs),
-      "primaryKeyColumnNames" -> JsArray(projectedPk.map(JsString(_)))
+      "primaryKeyColumnNames" -> JsArray(pks.map(JsString(_)))
     )
-    val newId = MySQLCdcGroup.hash(MySQLCdcGroup.canonical(canonicalRoot))
-    CdcTableSchema(projectedCols, projectedPk, newId)
   }
 
   def rewriteRowObject(obj: JsObject, isKey: Boolean): JsObject = {
@@ -155,12 +181,22 @@ final case class CdcColumnProjection(
               "typeName" -> JsString(c.typeName)
             )
           })
-          val patchedUpper = JsObject(
-            upperObj.fields +
-              ("schemaFingerprint" -> JsString(projSchema.schemaId)) +
-              ("columns"           -> projectedCols) +
-              ("primaryKey"        -> JsArray(projSchema.primaryKeyColumns.map(JsString(_))))
-          )
+          val originalSourceFp = upperObj.fields
+            .get("sourceSchemaFingerprint")
+            .orElse(upperObj.fields.get("schemaFingerprint"))
+          val withSourceFp = originalSourceFp match {
+            case Some(fp: JsString) => upperObj.fields + ("sourceSchemaFingerprint" -> fp)
+            case _                  => upperObj.fields
+          }
+          val basePatched = withSourceFp +
+            ("schemaFingerprint" -> JsString(projSchema.schemaId)) +
+            ("columns"           -> projectedCols) +
+            ("primaryKey"        -> JsString(projSchema.primaryKeyColumns.head))
+          val patchedFields =
+            if (projSchema.primaryKeyColumns.size > 1)
+              basePatched + ("primaryKeys" -> JsArray(projSchema.primaryKeyColumns.map(JsString(_))))
+            else basePatched - "primaryKeys"
+          val patchedUpper   = JsObject(patchedFields)
           val canonicalUpper = MySQLCdcGroup.canonical(patchedUpper)
           CdcCaptureCursor(batch.cursor.kind, batch.cursor.value, canonicalUpper)
       }

@@ -10,12 +10,20 @@ import java.sql.Types
  * the string JDBC code in its schema descriptor. The compatibility is deliberately narrow.
  */
 object BootstrapSchemaCompatibility {
-  private val textTypeNames = Set("TINYTEXT", "TEXT", "MEDIUMTEXT", "LONGTEXT")
+  private val textTypeNames   = Set("TINYTEXT", "TEXT", "MEDIUMTEXT", "LONGTEXT")
+  private val blobTypeNames   = Set("TINYBLOB", "BLOB", "MEDIUMBLOB", "LONGBLOB")
+  private val binaryJdbcTypes = Set(Types.BINARY, Types.VARBINARY, Types.LONGVARBINARY, Types.BLOB)
+  private val jsonJdbcTypes   = Set(Types.OTHER, Types.LONGVARCHAR, Types.VARCHAR, Types.CHAR)
+  private val tsJdbcTypes     = Set(Types.TIMESTAMP, Types.TIMESTAMP_WITH_TIMEZONE)
 
-  def compatible(expectedJdbcType: Int, expectedTypeName: String, actualJdbcType: Int): Boolean =
+  def compatible(expectedJdbcType: Int, expectedTypeName: String, actualJdbcType: Int): Boolean = {
+    val upper = expectedTypeName.toUpperCase(Locale.ROOT)
     actualJdbcType == expectedJdbcType ||
-      textTypeNames.contains(expectedTypeName.toUpperCase(Locale.ROOT)) &&
-      actualJdbcType == Types.LONGVARCHAR
+    (textTypeNames.contains(upper) && (actualJdbcType == Types.LONGVARCHAR || actualJdbcType == Types.VARCHAR)) ||
+    (blobTypeNames.contains(upper) && binaryJdbcTypes.contains(actualJdbcType)) ||
+    (upper == "JSON" && jsonJdbcTypes.contains(actualJdbcType)) ||
+    (upper.startsWith("TIMESTAMP") && tsJdbcTypes.contains(expectedJdbcType) && tsJdbcTypes.contains(actualJdbcType))
+  }
 
   def columnsCompatible(expected: Seq[(String, Int, String)], actual: Seq[(String, Int)]): Boolean =
     expected.size == actual.size && expected.zip(actual).forall {

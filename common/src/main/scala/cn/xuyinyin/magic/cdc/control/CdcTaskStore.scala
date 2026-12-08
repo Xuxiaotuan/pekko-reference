@@ -33,7 +33,8 @@ import java.sql.{Connection, SQLException}
 final class CdcTaskStore(
     val open: () => Connection,
     val limits: CdcPlatformLimits,
-    requireCaptureReadiness: Boolean = false) {
+    requireCaptureReadiness: Boolean = false,
+    releaseExternalTargetClaim: CdcTaskView => Unit = _ => ()) {
   private val jdbc = new BootstrapJdbc(open, 2)
   import jdbc._
 
@@ -83,7 +84,8 @@ final class CdcTaskStore(
   }
 
   private def record(r: Map[String, String]): CdcTaskRecord = {
-    val targetIdOpt = Option(r.getOrElse("target_id", null)).map(_.trim).filter(_.nonEmpty)
+    val targetIdOpt       = Option(r.getOrElse("target_id", null)).map(_.trim).filter(_.nonEmpty)
+    val replacesTaskIdOpt = Option(r.getOrElse("replaces_task_id", null)).map(_.trim).filter(_.nonEmpty)
     val projectionOpt = Option(r.getOrElse("projection_json", null))
       .map(_.trim)
       .filter(_.nonEmpty)
@@ -96,7 +98,8 @@ final class CdcTaskStore(
         r("generation"),
         r("target_table"),
         targetIdOpt,
-        projectionOpt)
+        projectionOpt,
+        replacesTaskIdOpt)
     val phase = r("phase")
     val view = CdcTaskView(
       r("task_id"),
@@ -123,7 +126,8 @@ final class CdcTaskStore(
       Option(r.getOrElse("failure_detail", null)),
       Option(r.getOrElse("retry_count", null)).flatMap(s => scala.util.Try(s.toInt).toOption).getOrElse(0),
       targetIdOpt,
-      projectionOpt)
+      projectionOpt,
+      replacesTaskIdOpt)
     CdcTaskRecord(
       view,
       request,
@@ -160,10 +164,10 @@ final class CdcTaskStore(
               throw new CdcPlatformException("CONFLICT")
             val insertTaskSql =
               """INSERT INTO pekko_cdc_tasks_v1(
-                |  task_id, capture_id, request_id, table_name, generation, target_table, target_id, projection_json, definition_hash,
+                |  task_id, capture_id, request_id, table_name, generation, target_table, target_id, projection_json, replaces_task_id, definition_hash,
                 |  desired_state, control_revision, phase, journal_revision, capture_readiness,
                 |  runtime_health, release_status, observed_at, due_at, work_pool, schedulable
-                |) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, 'RUNNING', 1, 'QUEUED', 0, 'UNKNOWN', 'WAITING', 'RELEASED', ?, ?, 'SNAPSHOT', TRUE)""".stripMargin
+                |) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'RUNNING', 1, 'QUEUED', 0, 'UNKNOWN', 'WAITING', 'RELEASED', ?, ?, 'SNAPSHOT', TRUE)""".stripMargin
             val projJson = request.columnProjection.filterNot(_.isIdentity).map(_.toJson.compactPrint).orNull
             update(
               c,
@@ -176,6 +180,7 @@ final class CdcTaskStore(
               request.targetTable,
               request.targetId.orNull,
               projJson,
+              request.replacesTaskId.orNull,
               request.fingerprint,
               now,
               now)
@@ -213,27 +218,30 @@ final class CdcTaskStore(
         syncCaptureSubscription(c, id, now)
       }
     } else if (existing.isDefined) {
+      val initEv = if (phase == "STREAMING") "STREAMING_ACTIVATED" else null
       retryCount match {
         case Some(rc) =>
           update(
             c,
-            "UPDATE pekko_cdc_tasks_v1 SET phase=?,runtime_health=?,failure_code=?,failure_detail=?,retry_count=?,observed_at=?,last_verified_at=? WHERE task_id=? AND desired_state<>'CANCELED'",
+            "UPDATE pekko_cdc_tasks_v1 SET phase=?,runtime_health=?,failure_code=?,failure_detail=?,retry_count=?,initialization_evidence=COALESCE(initialization_evidence,?),observed_at=?,last_verified_at=? WHERE task_id=? AND desired_state<>'CANCELED'",
             phase,
             runtimeHealth,
             failureCode.orNull,
             failureDetail.map(_.take(1024)).orNull,
             rc,
+            initEv,
             now,
             now,
             id)
         case None =>
           update(
             c,
-            "UPDATE pekko_cdc_tasks_v1 SET phase=?,runtime_health=?,failure_code=?,failure_detail=?,observed_at=?,last_verified_at=? WHERE task_id=? AND desired_state<>'CANCELED'",
+            "UPDATE pekko_cdc_tasks_v1 SET phase=?,runtime_health=?,failure_code=?,failure_detail=?,initialization_evidence=COALESCE(initialization_evidence,?),observed_at=?,last_verified_at=? WHERE task_id=? AND desired_state<>'CANCELED'",
             phase,
             runtimeHealth,
             failureCode.orNull,
             failureDetail.map(_.take(1024)).orNull,
+            initEv,
             now,
             now,
             id)
@@ -305,6 +313,12 @@ final class CdcTaskStore(
       }
       row(c, id).get.view
     }
+    val out = connection(c => row(c, id).get.view)
+    if (out.initializationEvidence.isEmpty && out.targetId.nonEmpty) {
+      try releaseExternalTargetClaim(out)
+      catch { case NonFatal(_) => () }
+    }
+    out
   }
 
   /**
@@ -411,7 +425,8 @@ final class CdcTaskStore(
       generation = newGen,
       targetTable = canceledView.targetTable,
       targetId = canceledView.targetId,
-      columnProjection = canceledView.columnProjection
+      columnProjection = canceledView.columnProjection,
+      replacesTaskId = Some(canceledView.taskId)
     )
     val acceptance = submit(nextRequest, now)
     (canceledView, acceptance)

@@ -3,6 +3,7 @@ package cn.xuyinyin.magic.cdc.capture.postgres
 import cn.xuyinyin.magic.cdc.config.MySQLCdcSourceConfig
 import cn.xuyinyin.magic.cdc.model.{
   CdcCapturedBatch,
+  CdcMetrics,
   CdcOperation,
   ExecutionFailure,
   MySQLCdcEnvelope,
@@ -22,7 +23,7 @@ import cn.xuyinyin.magic.cdc.sharedlog.store.{
   MySQLCaptureStore
 }
 import cn.xuyinyin.magic.cdc.spi.SourceCaptureEngine
-import cn.xuyinyin.magic.cdc.telemetry.CdcTraceContext
+import cn.xuyinyin.magic.cdc.telemetry.{CdcTraceContext, WormholeHeartbeatDatamarker}
 
 import org.apache.pekko.{Done, NotUsed}
 import org.apache.pekko.stream.scaladsl.Source
@@ -215,6 +216,25 @@ final class PostgresLogicalCaptureEngine(
         val refs         = mutable.Set[Long](profileSeq)
         val stagedGroups = Vector.newBuilder[MySQLCdcGroup]
         val routeCache   = mutable.Map.empty[String, Vector[CaptureSubscription]]
+        val pkColsCache  = mutable.Map.empty[String, Vector[String]]
+
+        def resolveSchemaPks(tbl: String): Vector[String] =
+          pkColsCache.getOrElseUpdate(
+            tbl,
+            store
+              .schema(tbl)
+              .flatMap { s =>
+                scala.util
+                  .Try(
+                    s.definition.parseJson.asJsObject
+                      .fields("primaryKeyColumnNames")
+                      .asInstanceOf[JsArray]
+                      .elements
+                      .collect { case JsString(col) if col.nonEmpty => col }
+                      .toVector)
+                  .toOption
+              }
+              .getOrElse(Vector.empty))
 
         def flushStaged(): Unit = {
           val batch = stagedGroups.result()
@@ -254,19 +274,27 @@ final class PostgresLogicalCaptureEngine(
                 Some(pt.row),
                 ts
               )
+              val schemaPks = resolveSchemaPks(table)
+              val effectiveKey =
+                if (schemaPks.nonEmpty) {
+                  val keySource = if (op == CdcOperation.Delete) before.getOrElse(key) else after.getOrElse(key)
+                  if (schemaPks.forall(keySource.fields.contains))
+                    JsObject(schemaPks.map(k => k -> keySource.fields(k)).toMap)
+                  else key
+                } else key
               if (op == CdcOperation.Update && before.nonEmpty && after.nonEmpty && {
-                  val pkFields = key.fields.keySet
+                  val pkFields = effectiveKey.fields.keySet
                   val oldKey   = JsObject(before.get.fields.view.filterKeys(pkFields.contains).toMap)
-                  oldKey != key
+                  oldKey != effectiveKey
                 }) {
-                val pkFields = key.fields.keySet
+                val pkFields = effectiveKey.fields.keySet
                 val oldKey   = JsObject(before.get.fields.view.filterKeys(pkFields.contains).toMap)
                 val delEnv   = MySQLCdcEnvelope(1, CdcOperation.Delete, oldKey, before, None, pos)
-                val crtEnv   = MySQLCdcEnvelope(1, CdcOperation.Create, key, None, after, pos)
+                val crtEnv   = MySQLCdcEnvelope(1, CdcOperation.Create, effectiveKey, None, after, pos)
                 val gid      = MySQLCdcGroup.id(store.protocol, delEnv)
                 stagedGroups += MySQLCdcGroup(gid, Vector("pk.d" -> delEnv, "pk.c" -> crtEnv))
               } else {
-                val env = MySQLCdcEnvelope(1, op, key, before, after, pos)
+                val env = MySQLCdcEnvelope(1, op, effectiveKey, before, after, pos)
                 val gid = MySQLCdcGroup.id(store.protocol, env)
                 stagedGroups += MySQLCdcGroup(gid, Vector(("single." + op.code) -> env))
               }
@@ -275,9 +303,16 @@ final class PostgresLogicalCaptureEngine(
           case PostgresWalEvent.ControlInsert(lsn, xid, ord, opId, action, tbl, gen) =>
             flushStaged()
             routeCache.clear()
-            require(Set("SUBSCRIBE", "STOP", "LOW", "HIGH", "F", "WAKE").contains(action), s"unknown action: $action")
+            require(
+              Set("SUBSCRIBE", "STOP", "LOW", "HIGH", "F", "WAKE", "HEARTBEAT", "V_BEGIN", "V_END").contains(action),
+              s"unknown action: $action")
             if (action == "WAKE") {
               require(store.validWake(opId, tbl, gen), "invalid postgres wake marker")
+            } else if (action == "HEARTBEAT") {
+              val decoded = WormholeHeartbeatDatamarker
+                .decodeEpochMs(opId, tbl, gen)
+                .getOrElse(throw new IllegalArgumentException("invalid postgres heartbeat datamarker"))
+              CdcMetrics.recordFreshnessWatermark(decoded._1, decoded._2)
             } else {
               val intentOpt =
                 if (action == "SUBSCRIBE" || action == "STOP")
@@ -324,8 +359,16 @@ final class PostgresLogicalCaptureEngine(
           require(existing.table == table && existing.generation == generation, "subscription conflict")
           existing
         case None =>
-          val schema =
-            store.schema(table).getOrElse(throw new IllegalArgumentException(s"BLOCKED_SCHEMA: $table not ready"))
+          val schema = store
+            .schema(table)
+            .orElse {
+              val conn = openSource()
+              try PostgresSlotWalStreamSource.discoverCatalogSchemas(conn, store)
+              catch { case NonFatal(_) => 0 }
+              finally conn.close()
+              store.schema(table)
+            }
+            .getOrElse(throw new IllegalArgumentException(s"BLOCKED_SCHEMA: $table not ready"))
           val anchor = store.frontier.getOrElse(lsnOffsetJson(0L))
           val sub    = store.registerAnchored(id, table, generation, schema.id, anchor)
           if (sub.status == "B_PENDING") {

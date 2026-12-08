@@ -110,11 +110,38 @@ object CdcRuntime {
     val (nodeId, nodeAddress) = resolveNodeIdentity(resolved)
 
     val controlPool = new CdcConnectionPool(
-      CdcPoolSettings(maxPoolSize = 8, minIdle = 1, poolNamePrefix = "cdc-worker-control"))
+      CdcPoolSettings(
+        maxPoolSize = 3,
+        minIdle = 0,
+        connectionTimeoutMs = 15000L,
+        idleTimeoutMs = 15000L,
+        maxLifetimeMs = 120000L,
+        poolNamePrefix = "cdc-worker-control"))
     val openControl =
       controlPool.provider("control", CdcJdbc.withTimeouts(state.jdbcUrl), state.username, state.password)
 
-    val store          = new CdcTaskStore(openControl, settings.limits, requireCaptureReadiness = true)
+    val releaseExternalTargetClaim: cn.xuyinyin.magic.cdc.config.CdcTaskView => Unit = { view =>
+      view.targetId.flatMap(tid => settings.targets.find(_.id == tid)).foreach { ep =>
+        val targetConn = controlPool.open(
+          s"target-${ep.id}",
+          ep.jdbcUrl,
+          ep.username,
+          ep.password,
+          maxPoolSize = 2)
+        try {
+          val ps = targetConn.prepareStatement("DELETE FROM pekko_bootstrap_targets WHERE bootstrap_id = ?")
+          try {
+            ps.setString(1, view.taskId)
+            ps.executeUpdate()
+          } finally ps.close()
+        } finally targetConn.close()
+      }
+    }
+    val store = new CdcTaskStore(
+      openControl,
+      settings.limits,
+      requireCaptureReadiness = true,
+      releaseExternalTargetClaim = releaseExternalTargetClaim)
     val telemetryStore = new CdcClusterTelemetryStore(openControl)
     telemetryStore.initialize()
 

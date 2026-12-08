@@ -214,8 +214,14 @@ final class SharedLogCaptureClient(
     try {
       stage = "WRITING"
       conn.setAutoCommit(false)
+      val dbProd = conn.getMetaData.getDatabaseProductName.toLowerCase(java.util.Locale.ROOT)
       val sql =
-        "INSERT INTO pekko_capture_control VALUES(?, ?, ?, ?) ON DUPLICATE KEY UPDATE operation_id = operation_id"
+        if (dbProd.contains("postgresql"))
+          "INSERT INTO pekko_capture_control VALUES(?, ?, ?, ?) ON CONFLICT (operation_id) DO NOTHING"
+        else if (dbProd.contains("h2"))
+          "MERGE INTO pekko_capture_control KEY(operation_id) VALUES(?, ?, ?, ?)"
+        else
+          "INSERT INTO pekko_capture_control VALUES(?, ?, ?, ?) ON DUPLICATE KEY UPDATE operation_id = operation_id"
       val ps = conn.prepareStatement(sql)
       ps.setQueryTimeout(5)
       try {

@@ -45,7 +45,9 @@ object ExecutionFailure {
     "Lock wait timeout exceeded",
     "Deadlock found when trying to get lock",
     "Table definition has changed",
-    "please retry transaction"
+    "please retry transaction",
+    "bootstrap already running",
+    "bootstrap registry admission timed out"
   )
 
   def sanitizeDetail(error: Throwable): String = {

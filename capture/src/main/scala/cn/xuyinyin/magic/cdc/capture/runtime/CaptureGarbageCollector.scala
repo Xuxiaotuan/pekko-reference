@@ -21,7 +21,8 @@ import scala.util.control.NonFatal
 final private[runtime] class CaptureGarbageCollector(
     openState: CdcCaptureSettings => Connection,
     openControl: CdcCaptureSettings => Connection,
-    publishSubscription: (Entry, CaptureSubscription) => Unit) {
+    publishSubscription: (Entry, CaptureSubscription) => Unit,
+    onSubscriptionPaused: (String, String) => Unit = (_, _) => ()) {
 
   private val logger                = LoggerFactory.getLogger(getClass)
   private val lastPhysicalReclaimAt = new ConcurrentHashMap[String, Long]()
@@ -112,6 +113,8 @@ final private[runtime] class CaptureGarbageCollector(
               q.setString(3, subId)
               q.executeUpdate()
             } finally q.close()
+            try onSubscriptionPaused(subId, detail)
+            catch { case NonFatal(_) => () }
           } finally ctrl.close()
         } catch {
           case NonFatal(err) =>

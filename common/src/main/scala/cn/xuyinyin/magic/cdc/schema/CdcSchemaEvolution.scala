@@ -286,8 +286,9 @@ final class CdcSchemaEvolutionExecutor(open: () => Connection) {
   import jdbc._
 
   def initialize(): Unit = connection { c =>
-    val mysql  = c.getMetaData.getDatabaseProductName.toLowerCase(Locale.ROOT).contains("mysql")
-    val suffix = if (mysql) " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin" else ""
+    val mysql   = c.getMetaData.getDatabaseProductName.toLowerCase(Locale.ROOT).contains("mysql")
+    val ddlType = if (mysql) "LONGTEXT" else "TEXT"
+    val suffix  = if (mysql) " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin" else ""
     update(
       c,
       "CREATE TABLE IF NOT EXISTS pekko_cdc_schema_evolutions_v1(" +
@@ -296,7 +297,7 @@ final class CdcSchemaEvolutionExecutor(open: () => Connection) {
         "table_name VARCHAR(128) NOT NULL," +
         "from_schema_id CHAR(64) NOT NULL," +
         "to_schema_id CHAR(64) NOT NULL," +
-        "ddl_json LONGTEXT NOT NULL," +
+        s"ddl_json $ddlType NOT NULL," +
         "status VARCHAR(24) NOT NULL," +
         "applied_at BIGINT NOT NULL," +
         "UNIQUE(capture_id,table_name,from_schema_id,to_schema_id))" + suffix)

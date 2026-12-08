@@ -1,10 +1,12 @@
 package cn.xuyinyin.magic.cdc.worker.sink.mysql
 
+import cn.xuyinyin.magic.cdc.algebra.CdcZSetBatchFolder
 import cn.xuyinyin.magic.cdc.model.{
   AlreadyCommitted,
   BatchCheckpoint,
   BatchCommitResult,
   CdcExecutionException,
+  CdcMetrics,
   CdcOperation,
   Committed,
   ExecutionFailure,
@@ -167,7 +169,9 @@ class MySQLCdcApplyEngine {
           val fut = applyGroupedBatchAsync(
             connection,
             config,
+            workflowId,
             batch,
+            identity,
             target,
             cacheKey,
             plannedGroups.get,
@@ -197,7 +201,9 @@ class MySQLCdcApplyEngine {
   private def applyGroupedBatchAsync(
       connection: Connection,
       config: MySQLCdcApplyConfig,
+      workflowId: String,
       batch: SourceBatch,
+      identity: StreamIdentity,
       target: TargetTable,
       cacheKey: String,
       plannedList: Vector[(MySQLCdcGroup, Vector[PlannedEvent])],
@@ -236,7 +242,7 @@ class MySQLCdcApplyEngine {
         safeLog(
           onLog,
           s"CDC complete groups covered batchId=${batch.batchId} newGroups=$appliedGroups replayedGroups=${plannedList.size - appliedGroups}")
-        maybeTrimGroupLedger(config, closeTracker)
+        maybeTrimGroupLedgerAsync(config)(blockingEc)
         safeLog(onLog, s"MySQL CDC delivery covered batchId=${batch.batchId} events=$totalEvents")
         if (appliedGroups > 0) Committed(checkpoint) else AlreadyCommitted(checkpoint)
       }
@@ -259,9 +265,15 @@ class MySQLCdcApplyEngine {
             try {
               bucketConn = openTracked(config, closeTracker)
               bucketConn.setAutoCommit(false)
+              beforeTargetWrite(bucketConn, config, workflowId, batch)
               using(new JdbcStatementScope(bucketConn)) { statements =>
                 GroupLedgerStore.insertGroupLedgerBatch(statements, bucket)
-                applyEventsBatched(statements, target, bucket.flatMap(_._3))
+                val (foldedEnvs, stats) = CdcZSetBatchFolder.foldWithStats(
+                  bucket.flatMap(_._1.members.map(_._2)),
+                  config.coalescePhase,
+                  config.preserveCrossKeyOrder)
+                CdcMetrics.recordZSetCoalesced(stats.coalescedSaved, stats.zeroAnnihilatedKeys)
+                if (foldedEnvs.nonEmpty) applyEventsBatched(statements, target, foldedEnvs.map(e => plan(e, identity, target)))
               }
               bucketConn.commit()
               bucket.size
@@ -287,7 +299,12 @@ class MySQLCdcApplyEngine {
       } else {
         using(new JdbcStatementScope(connRef)) { statements =>
           GroupLedgerStore.insertGroupLedgerBatch(statements, toApply)
-          applyEventsBatched(statements, target, toApply.flatMap(_._3))
+          val (foldedEnvs, stats) = CdcZSetBatchFolder.foldWithStats(
+            toApply.flatMap(_._1.members.map(_._2)),
+            config.coalescePhase,
+            config.preserveCrossKeyOrder)
+          CdcMetrics.recordZSetCoalesced(stats.coalescedSaved, stats.zeroAnnihilatedKeys)
+          if (foldedEnvs.nonEmpty) applyEventsBatched(statements, target, foldedEnvs.map(e => plan(e, identity, target)))
         }
         commitOrUnknown(connRef, batch.batchId, "target-commit")
         closeTracked(connRef, closeTracker)
@@ -356,28 +373,34 @@ class MySQLCdcApplyEngine {
           error)
     }
 
-  private def maybeTrimGroupLedger(config: MySQLCdcApplyConfig, closeTracker: Option[ConnectionCloseTracker]): Unit =
+  private def maybeTrimGroupLedgerAsync(config: MySQLCdcApplyConfig)(implicit ec: ExecutionContext): Unit =
     if (config.ledgerRetentionMinutes > 0) {
       val dbKey = s"${config.host}:${config.port}/${config.database}"
       val now   = System.currentTimeMillis()
       val prev  = lastLedgerTrimAt.get(dbKey)
-      if (prev == null || (now - prev.longValue()) >= LedgerTrimIntervalMs) {
+      if ((prev == null || (now - prev.longValue()) >= LedgerTrimIntervalMs) && trimInFlight.add(dbKey)) {
         lastLedgerTrimAt.put(dbKey, java.lang.Long.valueOf(now))
-        var trimConn: Connection = null
-        try {
-          trimConn = openTracked(config, closeTracker)
-          trimConn.setAutoCommit(true)
-          val ready = GroupLedgerStore.ensureTrimIndexAndDeleteExpired(
-            trimConn,
-            config.ledgerRetentionMinutes,
-            ledgerIndexReady.contains(dbKey))
-          if (ready) {
-            ledgerIndexReady.add(dbKey)
-            ()
+        Future(scala.concurrent.blocking {
+          var trimConn: Connection = null
+          try {
+            trimConn = openConnection(config)
+            trimConn.setAutoCommit(true)
+            val ready = GroupLedgerStore.ensureTrimIndexAndDeleteExpired(
+              trimConn,
+              config.ledgerRetentionMinutes,
+              ledgerIndexReady.contains(dbKey))
+            if (ready) {
+              ledgerIndexReady.add(dbKey)
+              ()
+            }
+          } catch {
+            case NonFatal(_) => ()
+          } finally {
+            trimInFlight.remove(dbKey)
+            close(trimConn)
           }
-        } catch {
-          case NonFatal(_) => ()
-        } finally closeTracked(trimConn, closeTracker)
+        })(ec)
+        ()
       }
     }
 
@@ -588,6 +611,7 @@ object MySQLCdcApplyEngine {
   private val targetCache          = new ConcurrentHashMap[String, (Long, TargetTable)]()
   private val groupLedgerCache     = new ConcurrentHashMap[String, java.lang.Long]()
   private val ledgerIndexReady     = ConcurrentHashMap.newKeySet[String]()
+  private val trimInFlight         = ConcurrentHashMap.newKeySet[String]()
   private val lastLedgerTrimAt     = new ConcurrentHashMap[String, java.lang.Long]()
   private val MetadataCacheTtlMs   = 30000L
   private val LedgerTrimIntervalMs = 60000L
@@ -617,5 +641,5 @@ object MySQLCdcApplyEngine {
 
   private[cdc] def jdbcUrl(config: MySQLCdcApplyConfig): String =
     s"jdbc:mysql://${config.host}:${config.port}/${config.database}" +
-      "?useSSL=false&connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true&connectTimeout=5000&socketTimeout=30000"
+      "?useSSL=false&connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true&rewriteBatchedStatements=true&connectTimeout=5000&socketTimeout=30000"
 }

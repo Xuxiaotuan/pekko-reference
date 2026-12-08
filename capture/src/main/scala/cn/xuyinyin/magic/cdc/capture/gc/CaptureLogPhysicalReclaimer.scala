@@ -60,12 +60,41 @@ object CaptureLogPhysicalReclaimer {
     } finally q.close()
   }
 
-  /** Online InnoDB rebuild that reclaims fragmented tablespace pages without blocking concurrent DML. */
+  /** Online InnoDB rebuild (or per-partition optimize when `RANGE` partitioned) without `ERROR 1846`. */
   def compactInnoDbTable(tableName: String = DefaultTableName)(c: Connection): Unit = {
     require(tableName.matches("[A-Za-z_][A-Za-z0-9_]*"), "invalid capture log table name")
+    val partitions = Vector.newBuilder[String]
+    val check = c.prepareStatement(
+      "SELECT PARTITION_NAME FROM information_schema.partitions WHERE table_schema=DATABASE() AND table_name=? AND PARTITION_NAME IS NOT NULL AND DATA_FREE > 0")
+    try {
+      check.setString(1, tableName)
+      val rs = check.executeQuery()
+      try while (rs.next()) {
+        val p = rs.getString(1)
+        if (p != null && p.matches("[A-Za-z0-9_]+")) partitions += p
+      } finally rs.close()
+    } finally check.close()
+
+    val partCheck = c.prepareStatement(
+      "SELECT COUNT(*) FROM information_schema.partitions WHERE table_schema=DATABASE() AND table_name=? AND PARTITION_NAME IS NOT NULL")
+    val isPartitioned =
+      try {
+        partCheck.setString(1, tableName)
+        val rs = partCheck.executeQuery()
+        try rs.next() && rs.getLong(1) > 0L
+        finally rs.close()
+      } finally partCheck.close()
+
     val s = c.createStatement()
     try {
-      s.execute(s"ALTER TABLE `$tableName` ENGINE=InnoDB, ALGORITHM=INPLACE, LOCK=NONE")
+      if (isPartitioned) {
+        val targets = partitions.result()
+        if (targets.nonEmpty) {
+          s.execute(s"ALTER TABLE `$tableName` OPTIMIZE PARTITION ${targets.map(p => s"`$p`").mkString(",")}")
+        }
+      } else {
+        s.execute(s"ALTER TABLE `$tableName` ENGINE=InnoDB, ALGORITHM=INPLACE, LOCK=NONE")
+      }
       ()
     } finally s.close()
   }

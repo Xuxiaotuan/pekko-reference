@@ -148,7 +148,8 @@ object SnapshotChunkWorker {
     implicit val mat: Materializer    = SystemMaterializer(system).materializer
     val actorEc: ExecutionContext     = system.executionContext
     val effectiveParallelism          = math.max(1, math.min(clusterParallelism, 32))
-    val chunkTimeout                  = Timeout(180.seconds)
+    val chunkTimeout                  = Timeout(20.seconds)
+    val maxChunkRetries               = 5
 
     def awaitRouteesReady(attemptsLeft: Int): Future[Unit] =
       system.receptionist
@@ -178,7 +179,7 @@ object SnapshotChunkWorker {
             case ChunkSucceeded(_, wId, digest, rows, addr, elapsedMs) =>
               Future.successful(ChunkSealResult(range, wId, digest, rows, elapsedMs) -> addr)
             case ChunkFailed(_, wId, err) =>
-              if (attempt < 3 && !canceled()) {
+              if (attempt < maxChunkRetries && !canceled()) {
                 after(1.second, system.classicSystem.scheduler)(executeRangeWithRetry(range, attempt + 1))(actorEc)
               } else {
                 Future.failed(new IllegalStateException(
@@ -186,7 +187,7 @@ object SnapshotChunkWorker {
               }
           }(actorEc)
           .recoverWith {
-            case NonFatal(_) if attempt < 3 && !canceled() =>
+            case NonFatal(_) if attempt < maxChunkRetries && !canceled() =>
               after(1.second, system.classicSystem.scheduler)(executeRangeWithRetry(range, attempt + 1))(actorEc)
           }(actorEc)
       }

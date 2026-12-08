@@ -150,6 +150,7 @@ private[cdc] object CdcTaskStoreSchema {
       ensureColumn("pekko_cdc_tasks_v1", "retry_count", "INT NOT NULL DEFAULT 0")
       ensureColumn("pekko_cdc_tasks_v1", "target_id", "VARCHAR(64) NULL")
       ensureColumn("pekko_cdc_tasks_v1", "projection_json", "LONGTEXT NULL")
+      ensureColumn("pekko_cdc_tasks_v1", "replaces_task_id", "CHAR(64) NULL")
 
       index("pekko_cdc_tasks_v1", "cdc_task_ready_v1", "capture_id,work_pool,schedulable,due_at,task_id")
       index("pekko_cdc_capture_subscription_v1", "idx_sub_capture_updated", "capture_id,updated_at")

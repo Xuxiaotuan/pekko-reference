@@ -1,7 +1,7 @@
 package cn.xuyinyin.magic.cdc.worker.bootstrap
 
 import cn.xuyinyin.magic.cdc.jdbc.BootstrapJdbc
-import cn.xuyinyin.magic.cdc.model.MySQLCdcGroup
+import cn.xuyinyin.magic.cdc.model.{CdcExecutionException, ExecutionFailure, MySQLCdcGroup}
 
 import java.util.Locale
 import java.nio.charset.StandardCharsets.UTF_8
@@ -22,9 +22,11 @@ final class BootstrapStore(open: () => Connection, val id: String, maxBytes: Lon
   def initialize(definition: String, recovering: Boolean = false): Unit = {
     connection { c =>
       val lock = "bootstrap-register-" + hash(c.getCatalog).take(32)
-      require(
-        query(c, "SELECT GET_LOCK(?,5) AS acquired", lock).head("acquired") == "1",
-        "bootstrap registry admission timed out")
+      if (query(c, "SELECT GET_LOCK(?,20) AS acquired", lock).head("acquired") != "1") {
+        throw new CdcExecutionException(
+          ExecutionFailure(ExecutionFailure.Transient, "bootstrap-registry-lock", releaseConfirmed = true),
+          new IllegalStateException("bootstrap registry admission timed out"))
+      }
       try {
         val tables = Vector(
           "pekko_bootstrap_storage" ->
@@ -62,13 +64,15 @@ final class BootstrapStore(open: () => Connection, val id: String, maxBytes: Lon
         val existing = query(c, existingSql)
           .map(_("table_name"))
           .toSet
-        tables.filterNot(t => existing(t._1)).foreach { case (name, definition) =>
+        tables.filterNot(t => existing(t._1)).foreach { case (name, ddlDef) =>
           update(
             c,
-            "CREATE TABLE IF NOT EXISTS " + name + definition + " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin")
+            "CREATE TABLE IF NOT EXISTS " + name + ddlDef + " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin")
         }
         verifySchema(c)
-        transaction { c =>
+        val prevAutoCommit = c.getAutoCommit
+        c.setAutoCommit(false)
+        try {
           query(
             c,
             "SELECT definition_hash FROM pekko_bootstrap_storage WHERE bootstrap_id=? FOR UPDATE",
@@ -81,6 +85,15 @@ final class BootstrapStore(open: () => Connection, val id: String, maxBytes: Lon
               require(!recovering && !orphan, "bootstrap material registry missing; capacity reset forbidden")
               update(c, "INSERT INTO pekko_bootstrap_storage VALUES(?,?,0)", id, hash(definition))
           }
+          c.commit()
+        } catch {
+          case err: Throwable =>
+            try c.rollback()
+            catch { case _: Throwable => () }
+            throw err
+        } finally {
+          try c.setAutoCommit(prevAutoCommit)
+          catch { case _: Throwable => () }
         }
       } finally {
         require(

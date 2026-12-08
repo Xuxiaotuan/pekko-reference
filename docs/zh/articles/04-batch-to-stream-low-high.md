@@ -107,7 +107,7 @@ WHERE (`tenant_id`,`order_no`) > (?,?) AND (`tenant_id`,`order_no`) <= (?,?)
 ORDER BY `tenant_id`,`order_no` LIMIT ?
 ```
 
-自 MySQL 5.7.3 优化器引入 Row Constructor Range Optimization 起，上述行构造器比较在语义上等价于展开后的字典序谓词 `(tenant_id > ?) OR (tenant_id = ? AND order_no > ?)`，且优化器可直接下推至聚簇索引 B+Tree 做精准的 `range` 扫描，避免深分页 `OFFSET` 扫盘。
+自 MySQL 5.7.3 优化器引入 Row Constructor Range Optimization 起，上述行构造器比较在语义上等价于展开后的字典序谓词 `(tenant_id > ?) OR (tenant_id = ? AND order_no > ?)`，且优化器可直接下推至聚簇索引 B+Tree 做精准的 `range` 扫描。同时，在规划千万行大表切片边界时，`nextUpper` 采用 **`LIMIT 1 OFFSET (chunkRows - 1)` 覆盖索引单行跳读**（配合密集均匀整数主键的 **$O(1)$ 纯内存算术划分快路**与大小写不敏感 `VARCHAR` 等值前缀跨步守卫，将规划期内存分配降低 **`10,000x`**），且每页活性检查会自动扣除 `P1` 动态 QoS `parkNanos` 的主动限流等待耗时。
 
 更重要的是每个切片连接都在 `finally` 块里立即执行 `c.rollback()` 关闭只读事务（`BootstrapSnapshot.scala:154, 208`）：哪怕整张表要扫半小时，源库 InnoDB 在任意时刻看到的都只是持续几百毫秒到几秒的短平快 ReadView，History List 长度不会失控膨胀。
 
@@ -190,7 +190,12 @@ java.sql.SQLException: Table definition has changed, please retry transaction (E
 在早期未识别该错误码时，`1412` 会被归为 `unclassified_failure` 直接把任务打进 `PAUSED`。想透上面的时间轴后，自愈方案水到渠成：
 - **精确归类为瞬态可重试错误**：[`ExecutionFailure.scala`](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/model/ExecutionFailure.scala) 将 MySQL 错误码 `1412`（以及连接闪断与分片 `AskTimeout`）识别为 `TransientInfrastructure`；
 - **切片级原地开新事务重扫**：`SnapshotChunkWorker` 捕获异常后自动关闭旧连接，1 秒后在**最新表结构定义**下开启新的短 `CONSISTENT SNAPSHOT` 重扫当前失败的那一个切片（此前已落库的几十个切片完全不必重扫）；
-- **`(B, F]` + 多版本 Schema 兜底收敛**：由于起点 `B` 早已闭合，那条 `ALTER TABLE` 事件本身及其前后的所有行变更都已带着各自的 `schemaId` 躺在共享日志 `L(B, F]` 中。等切片扫完进入 `REPLAYING` 时，第 3 节的多版本切批演进器会自动对齐目标表列结构并按序覆盖，实现快照期并发 DDL 的零人工干预自愈。
+- **`(B, F]` + 多版本 Schema 兜底收敛**：由于起点 `B` 早已闭合，那条 `ALTER TABLE` 事件本身及其前后的所有行变更都已带着各自的 `schemaId` 躺在共享日志 `L(B, F]` 中。等切片扫完进入 `REPLAYING` 时，`BootstrapRunner.replay` 按 `schemaId` 截断边界精准推进游标并前置调用 `schemaEvolver`（对配置了 `CdcColumnProjection` 的任务亦同步传入投影后 Schema 视图），实现快照期并发 DDL 的零人工干预自愈。
+
+### 2.5 PostgreSQL `ctid` 物理块切分与二级唯一约束表解锁（`P5`）
+
+1. **PostgreSQL 物理堆页区间规划（[`PostgresCtidSplitStrategy.scala`](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/bootstrap/postgres/PostgresCtidSplitStrategy.scala)）**：针对 PostgreSQL 源端超宽复合主键或随机 `UUIDv4` 表，直接读取 `pg_class.relpages` 以 $O(1)$ 纯算术划分为互不相交的 `ctid >= '(p_start,1)'::tid AND ctid < '(p_end,1)'::tid` 物理块区间（最末块保持右开以兜底新分配页）。
+2. **多唯一键因果槽冲突检测器（[`CausalitySlotDetector.scala`](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/causality/CausalitySlotDetector.scala)）**：[`BootstrapTarget.scala`](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/bootstrap/BootstrapTarget.scala) 启动时通过 JDBC `DatabaseMetaData.getIndexInfo` 自动探测目标表全部二级唯一索引（`UNIQUE KEY`）。当存在二级唯一约束时，`SubSpanBatchPipeline` 借鉴 TiCDC `pkg/causality` 将每条事件组涉及的 `PK + 所有非空 UK 前后镜像元组` 同时映射到 1,024 槽位升序冲突数组：无冲突事件跨多通道并发直通，而共享唯一键的移位重用（如 `DELETE(id=1, email='a') -> INSERT(id=2, email='a')`）自动沿因果边严格串行执行，彻底解除早期版本对二级唯一索引表的同步限制！
 
 ---
 

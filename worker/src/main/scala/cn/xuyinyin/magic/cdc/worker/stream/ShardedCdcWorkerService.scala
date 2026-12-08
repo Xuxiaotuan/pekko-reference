@@ -117,8 +117,9 @@ final class ShardedCdcWorkerService(
       record.definition.targetTable)
     try {
       val g = kernel.tableGraphFor(record.definition, taskId, onClosed = () => markEntityClosed(taskId))
-      if (TaskPhase.fromWire(record.view.phase).contains(TaskPhase.Streaming) &&
-        (record.view.failureCode.nonEmpty || record.view.failureDetail.nonEmpty || record.view.runtimeHealth != "HEALTHY")) {
+      if (DesiredState.fromWire(record.view.desiredState).contains(DesiredState.Running) &&
+        (!TaskPhase.fromWire(record.view.phase).contains(TaskPhase.Streaming) ||
+          record.view.failureCode.nonEmpty || record.view.failureDetail.nonEmpty || record.view.runtimeHealth != "HEALTHY")) {
         try
           store.updatePhase(
             taskId,
@@ -149,7 +150,7 @@ final class ShardedCdcWorkerService(
         val resetRetry = if (phase == "STREAMING") Some(0) else None
         store.updatePhase(taskId, phase, health, failureCode, System.currentTimeMillis(), failureDetail, resetRetry)
       })
-    fut.failed.foreach(_ => markEntityClosed(taskId))(ec)
+    fut.onComplete(_ => markEntityClosed(taskId))(ec)
     fut
   }
 
@@ -363,15 +364,20 @@ final class ShardedCdcWorkerService(
     view
   }
 
-  override def resync(taskId: String, nextGeneration: Option[String]): Future[CdcTaskAcceptance] = Future {
-    val (canceledView, acceptance) = store.resync(taskId, nextGeneration, System.currentTimeMillis())
-    val oldRef                     = TableCdcSharding.entityRef(system, canceledView.taskId)
-    oldRef.ask[TableActor.Reply](replyTo => TableActor.Stop(replyTo)).foreach { reply =>
-      logger.info("Resync stopped previous generation taskId={} reply={}", canceledView.taskId, reply)
+  override def resync(taskId: String, nextGeneration: Option[String]): Future[CdcTaskAcceptance] =
+    Future {
+      store.resync(taskId, nextGeneration, System.currentTimeMillis())
+    }.flatMap { case (canceledView, acceptance) =>
+      val oldRef = TableCdcSharding.entityRef(system, canceledView.taskId)
+      oldRef
+        .ask[TableActor.Reply](replyTo => TableActor.Stop(replyTo))
+        .recover { case NonFatal(_) => TableActor.Stopped }
+        .map { reply =>
+          logger.info("Resync stopped previous generation taskId={} reply={}", canceledView.taskId, reply)
+          dispatchWhenCaptureReady(acceptance.task.taskId, 0)
+          acceptance
+        }
     }
-    dispatchWhenCaptureReady(acceptance.task.taskId, 0)
-    acceptance
-  }
 
   override def phaseCounts(): Future[Map[String, Long]] =
     Future(store.counts)

@@ -34,7 +34,7 @@ private[cdc] object GroupLedgerStore {
       groupIds.distinct.grouped(500).foreach { chunk =>
         val placeholders = chunk.map(_ => "?").mkString(",")
         val sql =
-          s"SELECT group_id, evidence FROM pekko_sync_cdc_group_ledger WHERE group_id IN ($placeholders) FOR UPDATE"
+          s"SELECT group_id, evidence FROM pekko_sync_cdc_group_ledger WHERE group_id IN ($placeholders)"
         using(connection.prepareStatement(sql)) { stmt =>
           chunk.zipWithIndex.foreach { case (gid, idx) => stmt.setString(idx + 1, gid) }
           using(stmt.executeQuery()) { rows =>

@@ -57,7 +57,9 @@ class SharedMySQLCapture(
     closeBudget: CaptureCloseBudget = CaptureCloseBudget(),
     authorizePendingB: Option[(String, Vector[String]) => Boolean] = None,
     ownerLockName: Option[String] = None,
-    onGroupsAppended: Vector[PushedCaptureGroup] => Unit = _ => ())
+    onGroupsAppended: Vector[PushedCaptureGroup] => Unit = _ => (),
+    onSubscriptionDecodeError: Option[(String, String, String) => Unit] = None,
+    onSchemaDiscovered: (String, String) => Unit = (_, _) => ())
     extends CaptureControlClient with SourceCaptureEngine {
 
   require(source.connectorId == store.captureId, "capture namespace mismatch")
@@ -78,7 +80,9 @@ class SharedMySQLCapture(
     store = store,
     ignoreInternalSchema = ignoreInternalSchema,
     observe = observe,
-    onGroupsAppended = onGroupsAppended
+    onGroupsAppended = onGroupsAppended,
+    onSubscriptionDecodeError = onSubscriptionDecodeError,
+    onSchemaDiscovered = onSchemaDiscovered
   )
 
   private val started                = new AtomicBoolean(false)

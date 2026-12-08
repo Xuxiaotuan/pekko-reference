@@ -80,6 +80,7 @@ final class CdcTaskRoutes(service: Option[CdcTaskService])(implicit ec: Executio
       },
       pathPrefix("api" / "v1") {
         concat(
+          CdcAutoRouteAndQosRoutes.routes(withService, call => completeResult(call)),
           path("cdc-status") { get { withService(s => complete(StatusCodes.OK -> status(s.status))) } },
           path("cdc-topology") {
             get {
@@ -261,6 +262,16 @@ final class CdcTaskRoutes(service: Option[CdcTaskService])(implicit ec: Executio
                       identifier(id)
                       runtime
                         .taskActorDetailJson(id)
+                        .map(obj => StatusCodes.OK -> obj)
+                    }
+                  }
+                },
+                path(Segment / "verify") { id =>
+                  post {
+                    completeResult {
+                      identifier(id)
+                      runtime
+                        .verifyTaskChecksum(id)
                         .map(obj => StatusCodes.OK -> obj)
                     }
                   }

@@ -12,6 +12,7 @@ import cn.xuyinyin.magic.cdc.jdbc.{CdcBlockingExecutors, CdcConnectionPool, CdcP
 import cn.xuyinyin.magic.cdc.model.PushedCaptureGroup
 import cn.xuyinyin.magic.cdc.sharedlog.store.MySQLCaptureStore
 import cn.xuyinyin.magic.cdc.spi.SourceCaptureEngine
+import cn.xuyinyin.magic.cdc.telemetry.WormholeHeartbeatDatamarker
 
 import org.slf4j.LoggerFactory
 
@@ -21,6 +22,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import scala.collection.mutable
 import scala.concurrent.duration.Duration
 import scala.concurrent.{Await, ExecutionContext, Future}
+import scala.util.control.NonFatal
 
 object CdcCaptureRuntime {
   final private[cdc] case class Entry(
@@ -45,7 +47,9 @@ object CdcCaptureRuntime {
 final class CdcCaptureRuntime(
     settings: CdcPlatformSettings,
     leases: CdcRuntimeLeaseStore,
-    onGroupsAppended: Vector[PushedCaptureGroup] => Unit = _ => ()
+    onGroupsAppended: Vector[PushedCaptureGroup] => Unit = _ => (),
+    onRemotePauseTask: (String, String) => Unit = (_, _) => (),
+    autoRouteEvaluatorOpt: Option[CdcAutoRouteEvaluator] = None
   )(implicit ec: ExecutionContext)
     extends CaptureRuntimeControl with AutoCloseable {
   import CdcCaptureRuntime.Entry
@@ -63,7 +67,13 @@ final class CdcCaptureRuntime(
   private[capture] val domainBlockingEc: ExecutionContext = domainBlockingPool.ec
 
   private val pools = new CdcConnectionPool(
-    CdcPoolSettings(maxPoolSize = 4, minIdle = 1, poolNamePrefix = "cdc-capture"))
+    CdcPoolSettings(
+      maxPoolSize = 3,
+      minIdle = 0,
+      connectionTimeoutMs = 15000L,
+      idleTimeoutMs = 15000L,
+      maxLifetimeMs = 120000L,
+      poolNamePrefix = "cdc-capture"))
 
   private def openState(config: CdcCaptureSettings): Connection =
     pools.open("sdk-state", config.sdkState.jdbcUrl, config.sdkState.username, config.sdkState.password)
@@ -73,21 +83,35 @@ final class CdcCaptureRuntime(
 
   private def openSource(config: CdcCaptureSettings): Connection = {
     val sourceUrl =
-      s"jdbc:mysql://${config.source.host}:${config.source.port}/${config.source.database}" +
-        "?useSSL=false&allowPublicKeyRetrieval=true&connectionTimeZone=UTC&connectTimeout=5000&socketTimeout=5000"
+      if (config.sourceDialect == "postgres")
+        s"jdbc:postgresql://${config.source.host}:${config.source.port}/${config.source.database}?connectTimeout=5&socketTimeout=30"
+      else
+        s"jdbc:mysql://${config.source.host}:${config.source.port}/${config.source.database}" +
+          "?useSSL=false&allowPublicKeyRetrieval=true&connectionTimeZone=UTC&connectTimeout=5000&socketTimeout=5000"
     pools.open("source", sourceUrl, config.source.username, config.source.password, maxPoolSize = 2)
   }
 
-  private val reconciler = new CaptureSubscriptionReconciler(incarnation, openControl)(domainBlockingEc)
+  private def openExternalTarget(targetId: String): Option[Connection] =
+    settings.targets.find(_.id == targetId).map { ep =>
+      pools.open(s"target-${ep.id}", ep.jdbcUrl, ep.username, ep.password, maxPoolSize = 2)
+    }
+
+  private val reconciler =
+    new CaptureSubscriptionReconciler(incarnation, openControl, openExternalTarget)(domainBlockingEc)
   private val gc = new CaptureGarbageCollector(
     openState = openState,
     openControl = openControl,
-    publishSubscription = (e, sub) => reconciler.publishSubscription(e, sub)
+    publishSubscription = (e, sub) => reconciler.publishSubscription(e, sub),
+    onSubscriptionPaused = onRemotePauseTask
   )
 
   private def sourceLockFree(config: CdcCaptureSettings, ownerAttempt: String): Boolean = {
     val connection = openSource(config)
-    val statement  = connection.prepareStatement("SELECT IS_USED_LOCK(?)")
+    val sql =
+      if (config.sourceDialect == "postgres")
+        "SELECT CASE WHEN COUNT(*) = 0 THEN NULL ELSE 1 END FROM pg_locks WHERE locktype = 'advisory' AND objid = hashtext(?)"
+      else "SELECT IS_USED_LOCK(?)"
+    val statement = connection.prepareStatement(sql)
     try {
       statement.setString(1, s"pekko_capture_${config.id}_${ownerAttempt}")
       val result = statement.executeQuery()
@@ -98,8 +122,12 @@ final class CdcCaptureRuntime(
 
   private def sourceTransactionsDrained(config: CdcCaptureSettings): Boolean = {
     val connection = openSource(config)
-    val statement = connection.prepareStatement(
-      "SELECT COUNT(*) FROM information_schema.innodb_trx t JOIN information_schema.processlist p ON p.ID=t.trx_mysql_thread_id WHERE p.USER=?")
+    val sql =
+      if (config.sourceDialect == "postgres")
+        "SELECT COUNT(*) FROM pg_stat_activity WHERE usename = ? AND state = 'idle in transaction' AND pid <> pg_backend_pid()"
+      else
+        "SELECT COUNT(*) FROM information_schema.innodb_trx t JOIN information_schema.processlist p ON p.ID=t.trx_mysql_thread_id WHERE p.USER=?"
+    val statement = connection.prepareStatement(sql)
     try {
       statement.setString(1, config.source.username)
       val result = statement.executeQuery()
@@ -151,6 +179,9 @@ final class CdcCaptureRuntime(
               }(domainBlockingEc)
           } else {
             reconciler.scheduleReconcile(e)
+            if (e.reader.bootstrapReady) {
+              WormholeHeartbeatDatamarker.pulseIfDue(captureId, () => openSource(e.config))
+            }
             Future.successful(e.reader.failure.isEmpty)
           }
       }
@@ -228,6 +259,10 @@ final class CdcCaptureRuntime(
 
   override def release(lease: CaptureLease): Future[Boolean] = Future(leases.releaseCapture(lease, "STOPPED"))
 
+  def activeStore(captureId: String): Option[MySQLCaptureStore] = synchronized {
+    entries.get(captureId).map(_.store)
+  }
+
   def isDomainActive(captureId: String): Boolean = synchronized {
     entries.get(captureId).exists(_.reader.failure.isEmpty)
   }
@@ -245,11 +280,58 @@ final class CdcCaptureRuntime(
         try {
           store.initialize()
           gc.runStartupGarbageCollection(config, store)
+          val isolateDecodeError: (String, String, String) => Unit = { (subId, tbl, reason) =>
+            logger.error(
+              "CDC per-table decode quarantine triggered capture={} subscription={} table={} reason={}; isolating single table",
+              config.id,
+              subId,
+              tbl,
+              reason)
+            Future {
+              try {
+                synchronized(entries.get(config.id)).foreach { activeEntry =>
+                  try activeEntry.reader.unsubscribe(subId)
+                  catch { case NonFatal(_) => () }
+                  activeEntry.store.subscription(subId).foreach(reconciler.publishSubscription(activeEntry, _))
+                }
+                val ctrl = openControl(config)
+                try {
+                  val detail = s"CAPTURE_DECODE_QUARANTINE: table=$tbl reason=${reason.take(512)}"
+                  val q = ctrl.prepareStatement(
+                    """UPDATE pekko_cdc_tasks_v1
+                      |SET phase = 'PAUSED',
+                      |    runtime_health = 'PAUSED',
+                      |    failure_code = 'capture_decode_quarantine',
+                      |    failure_detail = ?,
+                      |    observed_at = ?,
+                      |    schedulable = FALSE
+                      |WHERE task_id = ?""".stripMargin)
+                  try {
+                    q.setString(1, detail)
+                    q.setLong(2, System.currentTimeMillis())
+                    q.setString(3, subId)
+                    q.executeUpdate()
+                  } finally q.close()
+                  onRemotePauseTask(subId, detail)
+                } finally ctrl.close()
+              } catch { case NonFatal(_) => () }
+            }(domainBlockingEc)
+          }
+          val onSchemaDiscovered: (String, String) => Unit = { (tbl, schemaJson) =>
+            autoRouteEvaluatorOpt.foreach { evaluator =>
+              Future {
+                try evaluator.evaluateTable(config.id, tbl, schemaJson)
+                catch { case NonFatal(_) => () }
+              }(domainBlockingEc)
+            }
+          }
           val reader = SourceCaptureEngineFactory.create(
             config = config,
             store = store,
             ownerAttempt = lease.ownerAttempt,
-            onGroupsAppended = onGroupsAppended)
+            onGroupsAppended = onGroupsAppended,
+            onSubscriptionDecodeError = Some(isolateDecodeError),
+            onSchemaDiscovered = onSchemaDiscovered)
           reader.start()
           require(leases.markCaptureActive(lease), "capture owner activation was fenced")
           val domEntry = Entry(config, lease, store, reader)

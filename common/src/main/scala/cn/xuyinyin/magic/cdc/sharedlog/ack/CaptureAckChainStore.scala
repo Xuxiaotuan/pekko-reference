@@ -91,6 +91,17 @@ final private[cdc] class CaptureAckChainStore(
     appendRaw: (Connection, String, String, String, String, String, String, Option[CapturePoint], String) => Long,
     frameDigest: (String, String, String, String, String, Option[String]) => String) {
 
+  private val recentFrameDigests = new java.util.LinkedHashMap[java.lang.Long, String](2048, 0.75f, true) {
+    override protected def removeEldestEntry(eldest: java.util.Map.Entry[java.lang.Long, String]): Boolean =
+      size() > 16384
+  }
+
+  def rememberDigest(seq: Long, digest: String): Unit =
+    recentFrameDigests.synchronized { recentFrameDigests.put(java.lang.Long.valueOf(seq), digest); () }
+
+  private def lookupCachedDigest(seq: Long): Option[String] =
+    recentFrameDigests.synchronized(Option(recentFrameDigests.get(java.lang.Long.valueOf(seq))))
+
   def offsetKey(offset: String): String = {
     val root   = offset.parseJson.asJsObject
     val target = root.fields.get("offset").getOrElse(root).asJsObject.fields
@@ -163,6 +174,9 @@ final private[cdc] class CaptureAckChainStore(
 
   private def loadAndVerifyRefDigests(conn: Connection, distinctRefs: Vector[Long]): Map[Long, String] = {
     val found = mutable.Map.empty[Long, String]
+    distinctRefs.foreach { seq =>
+      lookupCachedDigest(seq).foreach(d => found.update(seq, d))
+    }
     def scanTable(tableName: String, seqs: Vector[Long]): Unit =
       seqs.grouped(256).foreach { chunk =>
         val placeholders = chunk.map(_ => "?").mkString(",")
@@ -188,37 +202,52 @@ final private[cdc] class CaptureAckChainStore(
               val point   = Option(rs.getString(8))
               require(frameDigest(kind, tbl, sub, schema, payload, point) == digest, "capture frame corrupted")
               found.update(seq, digest)
+              rememberDigest(seq, digest)
             }
           } finally rs.close()
         } finally ps.close()
       }
 
-    scanTable("pekko_capture_log", distinctRefs)
-    val missing = distinctRefs.filterNot(found.contains)
-    if (missing.nonEmpty) {
-      scanTable("pekko_capture_log_pinned", missing)
+    val uncached = distinctRefs.filterNot(found.contains)
+    if (uncached.nonEmpty) {
+      scanTable("pekko_capture_log", uncached)
+      val missing = uncached.filterNot(found.contains)
+      if (missing.nonEmpty) {
+        scanTable("pekko_capture_log_pinned", missing)
+      }
     }
     found.toMap
   }
 
   def verifyChain(conn: Connection, head: Long): Unit = {
-    val ckptOpt = readCheckpointAnchor(conn)
-    var next    = Option(head)
+    var ckptOpt = readCheckpointAnchor(conn)
+    def anchorCovers(seq: Long): Boolean = {
+      if (ckptOpt.forall(_._1 < seq)) ckptOpt = readCheckpointAnchor(conn)
+      ckptOpt.exists { case (ckptSeq, ckptDigest) =>
+        seq <= ckptSeq && {
+          val anchorFrame = readFrame(conn, ckptSeq)
+          anchorFrame("kind") == "ACK" && anchorFrame("digest") == ckptDigest
+        }
+      }
+    }
+
+    var next = Option(head)
     while (next.nonEmpty) {
       val seq     = next.get
       val current = readFrame(conn, seq)
       require(current("kind") == "ACK", "invalid capture proof chain")
-      val reachedAnchor = ckptOpt.exists { case (ckptSeq, ckptDigest) =>
-        seq == ckptSeq && current("digest") == ckptDigest
-      }
-      if (reachedAnchor) {
+      if (anchorCovers(seq)) {
         next = None
       } else {
         val p = current("payload").parseJson.asJsObject.fields
         p.arr("references").foreach(v => verifyReferencedFrame(conn, seq, v))
         next = p("parent") match {
           case JsNull => None
-          case parent => Some(verifyParentFrame(conn, seq, parent))
+          case parent =>
+            val parentSeq = parent.asJsObject.fields.long("sequence")
+            require(parentSeq < seq, "capture proof cycle")
+            if (anchorCovers(parentSeq)) None
+            else Some(verifyParentFrame(conn, seq, parent))
         }
       }
     }
@@ -359,9 +388,31 @@ final private[cdc] class CaptureAckChainStore(
     if (recentAcks.size < retainRecentAcks) {
       (0, 0L, currentUsedBytes(conn))
     } else {
-      val anchorRow      = recentAcks.last
-      val anchorSeq      = anchorRow("seq").toLong
-      val anchorDigest   = anchorRow("digest")
+      val anchorRow    = recentAcks.last
+      val rawAnchorSeq = anchorRow("seq").toLong
+      val dOffsetFloorOpt: Option[Long] = Try {
+        jdbc
+          .query(conn, "SELECT offset_val FROM capture_offsets WHERE offset_val IS NOT NULL")
+          .flatMap { r =>
+            val hash = MySQLCdcGroup.hash(offsetKey(r("offset_val")))
+            jdbc
+              .query(
+                conn,
+                "SELECT seq FROM pekko_capture_log WHERE capture_id = ? AND kind = 'ACK' AND table_name = ? ORDER BY seq DESC LIMIT 1",
+                captureId,
+                hash)
+              .headOption
+              .map(_("seq").toLong)
+          }
+          .minOption
+      }.toOption.flatten
+      val anchorSeq = dOffsetFloorOpt match {
+        case Some(dSeq) if dSeq < rawAnchorSeq => dSeq
+        case _                                 => rawAnchorSeq
+      }
+      val anchorDigest =
+        if (anchorSeq == rawAnchorSeq) anchorRow("digest")
+        else readFrame(conn, anchorSeq)("digest")
       val verifiedAnchor = readFrame(conn, anchorSeq)
       require(
         verifiedAnchor("kind") == "ACK" && verifiedAnchor("digest") == anchorDigest,

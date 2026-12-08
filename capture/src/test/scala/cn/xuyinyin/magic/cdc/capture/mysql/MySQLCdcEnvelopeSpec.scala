@@ -385,14 +385,32 @@ class MySQLCdcEnvelopeSpec extends STSpec with OptionValues {
       )
     }
 
-    "reject raw bytes instead of using an unknown toString fallback" in {
+    "encode raw bytes and ByteBuffer payloads losslessly as canonical Base64 strings" in {
       val schema = SchemaBuilder
         .struct()
-        .name("unsupported.bytes")
+        .name("supported.bytes")
         .optional()
-        .field("payload", Schema.BYTES_SCHEMA)
+        .field("arr", Schema.BYTES_SCHEMA)
+        .field("buf", Schema.BYTES_SCHEMA)
         .build()
-      val value = new Struct(schema).put("payload", Array[Byte](1, 2, 3))
+      val value = new Struct(schema)
+        .put("arr", Array[Byte](1, 2, 3))
+        .put("buf", java.nio.ByteBuffer.wrap(Array[Byte](4, 5, 6)))
+
+      success(recordWithImageSchema("c", schema, None, Some(value))).after.value shouldBe JsObject(
+        "arr" -> JsString("AQID"),
+        "buf" -> JsString("BAUG")
+      )
+    }
+
+    "reject an unsupported Connect ARRAY schema instead of using an unknown toString fallback" in {
+      val schema = SchemaBuilder
+        .struct()
+        .name("unsupported.array")
+        .optional()
+        .field("tags", SchemaBuilder.array(Schema.STRING_SCHEMA).build())
+        .build()
+      val value = new Struct(schema).put("tags", Collections.singletonList("v1"))
 
       failure(recordWithImageSchema("c", schema, None, Some(value))).message should include("unsupported")
     }

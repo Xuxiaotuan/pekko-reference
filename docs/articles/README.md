@@ -4,7 +4,7 @@
 
 Consider an upstream OLTP MySQL instance hosting tens or hundreds of thousands of tables. Downstream consumers selectively subscribe to hundreds or thousands of those tables—requiring an initial consistent backfill followed by continuous low-latency replication, dynamic runtime table addition and removal without restarting running streams, and strict fault isolation so a poison-pill DDL or target lock timeout on one table never stalls its siblings.
 
-This five-part technical design series dissects how **Pekko CDC** solves multi-table resident replication across three compiler-isolated modules (`common`, `capture`, `worker`) and extensible `cdc.spi` dialect contracts—moving from **execution & resource modeling**, through **the end-to-end lifecycle of a row mutation**, **four-domain crash recovery & garbage collection**, and **lockless parallel snapshot cutover with online DDL**, to **an architectural and empirical comparison against Apache Flink CDC 3.6**.
+This five-part technical design series dissects how **Pekko CDC** solves multi-table resident replication across four compiler-isolated modules (`common`, `capture`, `worker`, and optional lakehouse module `iceberg`) and extensible `cdc.spi` dialect contracts—moving from **execution, CRDT QoS & auto-routing**, through **the end-to-end lifecycle of a row mutation (`SubSpanBatchPipeline` & DBSP $\mathbb{Z}$-Set folding)**, **four-domain crash recovery, online XOR-hash verification & $O(1)$ partition purge**, and **lockless parallel snapshot cutover (`ctid` / secondary-UK causality) with online DDL**, to **an architectural and empirical ablation comparison against Apache Flink CDC 3.6**.
 
 ---
 
@@ -31,8 +31,10 @@ pekko-cdc-worker (Cluster Sharding, role=worker, 0 HTTP / 0 Debezium, HPA 2..N) 
   └── TableActor (sharded across 100 buckets, 30m idle Passivate -> 0 Heap) ◄──────────┘
         ├── Snapshot Phase: SnapshotChunkWorker (cluster-wide lockless PK-chunk scan & apply)
         └── Streaming Phase: TableCdcGraph (pushQueue fast path / readBatch gap-healing pull)
+                               ├── CdcTokenBucket QoS (task -> capture -> global CRDT LWWMap)
                                ├── OnlineDdlTableGraphEvolver (TargetSchemaEvolver SPI)
-                               ├── SinkApplyEngine (MySQL PK-Hash / PostgreSQL UNNEST + group_ledger)
+                               ├── SubSpanBatchPipeline (K=4 PK-Hash / CausalitySlotDetector + DBSP Z-Set)
+                               ├── SinkApplyEngine (MySQL / PostgreSQL UNNEST / Iceberg v2 Parquet)
                                └── BootstrapJournal           (coalesced J & consumer ACK progression)
 ```
 

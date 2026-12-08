@@ -2,7 +2,7 @@ package cn.xuyinyin.magic.cdc.worker.bootstrap
 
 import cn.xuyinyin.magic.cdc.jdbc.BootstrapJdbc
 import cn.xuyinyin.magic.cdc.model.MySQLCdcGroup
-import cn.xuyinyin.magic.cdc.schema.BootstrapSchemaCompatibility
+import cn.xuyinyin.magic.cdc.schema.{BootstrapSchemaCompatibility, CdcColumnProjection, CdcTableSchema}
 import cn.xuyinyin.magic.cdc.worker.bootstrap.mysql.BootstrapRowCodec
 import cn.xuyinyin.magic.cdc.worker.sink.postgres.PostgresSinkApplyEngine
 
@@ -16,13 +16,64 @@ final class BootstrapTarget(
     val table: String,
     codec: BootstrapRowCodec,
     val id: String,
-    val dialect: String = "mysql") {
+    val dialect: String = "mysql",
+    val projectionOpt: Option[CdcColumnProjection] = None,
+    val replacesBootstrapIdOpt: Option[String] = None) {
   require(table.matches("[A-Za-z_][A-Za-z0-9_]*"))
   require(Set("mysql", "postgres").contains(dialect), s"unsupported bootstrap target dialect: $dialect")
   private val jdbc = new BootstrapJdbc(open)
   import jdbc._
 
   private val isPostgres: Boolean = dialect == "postgres"
+  private val activeProjOpt       = projectionOpt.filterNot(_.isIdentity)
+  private val targetCodec: BootstrapRowCodec = activeProjOpt match {
+    case None       => codec
+    case Some(proj) => new BootstrapRowCodec(proj.toCanonicalSchemaJson(CdcTableSchema.parse(codec.schema)))
+  }
+  @volatile private var evolvedSchemaId: String                        = codec.schemaId
+  @volatile private var detectedSecondaryUks: Vector[Vector[String]] = Vector.empty
+
+  def secondaryUniqueKeys: Vector[Vector[String]] = detectedSecondaryUks
+
+  /** Queries JDBC `DatabaseMetaData.getIndexInfo` to discover all non-primary secondary `UNIQUE` key column sets. */
+  def discoverSecondaryUniqueKeys(): Vector[Vector[String]] = {
+    try {
+      connection { c =>
+        val schemaName = if (isPostgres) Option(c.getSchema).filter(_.nonEmpty).orNull else null
+        val pkLower    = targetCodec.primaryKeyColumns.map(_.toLowerCase(Locale.ROOT)).toSet
+        val indexes    = c.getMetaData.getIndexInfo(c.getCatalog, schemaName, table, true, false)
+        val byIdx      = scala.collection.mutable.LinkedHashMap.empty[String, scala.collection.mutable.ArrayBuffer[(Int, String)]]
+        try {
+          while (indexes.next()) {
+            val idxName = Option(indexes.getString("INDEX_NAME")).getOrElse("")
+            val colName = Option(indexes.getString("COLUMN_NAME")).getOrElse("")
+            val ord     = indexes.getInt("ORDINAL_POSITION")
+            if (idxName.nonEmpty && !idxName.equalsIgnoreCase("PRIMARY") && colName.nonEmpty) {
+              byIdx.getOrElseUpdate(idxName, scala.collection.mutable.ArrayBuffer.empty) += (ord -> colName)
+            }
+          }
+        } finally indexes.close()
+        val uks = byIdx.valuesIterator
+          .map(_.sortBy(_._1).map(_._2).toVector)
+          .filter(cols => cols.map(_.toLowerCase(Locale.ROOT)).toSet != pkLower)
+          .toVector
+        detectedSecondaryUks = uks
+        uks
+      }
+    } catch {
+      case scala.util.control.NonFatal(_) => Vector.empty
+    }
+  }
+
+  def recordSchemaEvolution(newSchemaId: String): Unit = {
+    if (newSchemaId != null && newSchemaId.nonEmpty) evolvedSchemaId = newSchemaId
+  }
+
+  private def matchesAcceptedSchema(actualSchemaId: String): Boolean =
+    actualSchemaId == codec.schemaId || actualSchemaId == targetCodec.schemaId || actualSchemaId == evolvedSchemaId
+
+  private def rewriteSnapshotRows(rows: Vector[JsObject]): Vector[JsObject] =
+    activeProjOpt.fold(rows)(proj => rows.map(proj.rewriteRowObject(_, isKey = false)))
 
   private def canonical(v: JsValue) = MySQLCdcGroup.canonical(v)
 
@@ -49,27 +100,63 @@ final class BootstrapTarget(
       val orderedTargetPks = pkSeqAndName.result().sortBy(_._1).map(_._2)
       require(orderedTargetPks.nonEmpty, s"bootstrap PostgreSQL target table not found or missing PK: $table")
       require(
-        orderedTargetPks.map(_.toLowerCase(Locale.ROOT)) == codec.primaryKeyColumns.map(_.toLowerCase(Locale.ROOT)),
+        orderedTargetPks.map(_.toLowerCase(Locale.ROOT)) == targetCodec.primaryKeyColumns.map(
+          _.toLowerCase(Locale.ROOT)),
         "bootstrap target key mismatch")
+      val pkNameSetLower = orderedTargetPks.map(_.toLowerCase(Locale.ROOT)).toSet
+      val indexes        = c.getMetaData.getIndexInfo(c.getCatalog, schemaName, table, true, false)
+      val uniqueColsByIdx = scala.collection.mutable.LinkedHashMap
+        .empty[String, scala.collection.mutable.ArrayBuffer[(Int, String)]]
+      try {
+        while (indexes.next()) {
+          val idxName = Option(indexes.getString("INDEX_NAME")).getOrElse("")
+          val colName = Option(indexes.getString("COLUMN_NAME")).getOrElse("")
+          val ord     = indexes.getInt("ORDINAL_POSITION")
+          if (idxName.nonEmpty && colName.nonEmpty) {
+            uniqueColsByIdx
+              .getOrElseUpdate(idxName, scala.collection.mutable.ArrayBuffer.empty[(Int, String)]) += (ord -> colName)
+          }
+        }
+      } finally indexes.close()
+      detectedSecondaryUks = uniqueColsByIdx.valuesIterator
+        .map(_.sortBy(_._1).map(_._2).toVector)
+        .filter(cols => cols.map(_.toLowerCase(Locale.ROOT)).toSet != pkNameSetLower)
+        .toVector
     }
     transaction { c =>
       val isH2 = Option(c.getMetaData.getDatabaseProductName).exists(_.equalsIgnoreCase("H2"))
-      val existingBefore =
-        query(c, "SELECT bootstrap_id FROM pekko_bootstrap_targets WHERE target_key=?", targetKey).nonEmpty
-      if (!existingBefore) {
-        val insertClaimSql =
-          if (isH2) "MERGE INTO pekko_bootstrap_targets KEY(target_key) VALUES(?,?,?,?)"
-          else "INSERT INTO pekko_bootstrap_targets VALUES(?,?,?,?) ON CONFLICT (target_key) DO NOTHING"
-        update(c, insertClaimSql, targetKey, id, table, codec.schemaId)
-      }
-      val r = query(c, "SELECT * FROM pekko_bootstrap_targets WHERE target_key=? FOR UPDATE", targetKey).head
-      require(
-        r("bootstrap_id") == id && r("table_name") == table && r("schema_id") == codec.schemaId,
-        "target already belongs to another initialization")
-      if (!existingBefore) {
-        require(
-          query(c, s"""SELECT COUNT(*) AS n FROM "$table"""").head("n") == "0",
-          "bootstrap requires an initially empty target")
+      val existingRowOpt =
+        query(c, "SELECT * FROM pekko_bootstrap_targets WHERE target_key=? FOR UPDATE", targetKey).headOption
+      existingRowOpt match {
+        case None =>
+          val insertClaimSql =
+            if (isH2) "MERGE INTO pekko_bootstrap_targets KEY(target_key) VALUES(?,?,?,?)"
+            else "INSERT INTO pekko_bootstrap_targets VALUES(?,?,?,?) ON CONFLICT (target_key) DO NOTHING"
+          update(c, insertClaimSql, targetKey, id, table, codec.schemaId)
+          val r = query(c, "SELECT * FROM pekko_bootstrap_targets WHERE target_key=? FOR UPDATE", targetKey).head
+          require(
+            r("bootstrap_id") == id && r("table_name") == table && matchesAcceptedSchema(r("schema_id")),
+            "target already belongs to another initialization")
+          require(
+            query(c, s"""SELECT COUNT(*) AS n FROM "$table"""").head("n") == "0",
+            "bootstrap requires an initially empty target")
+        case Some(r) if replacesBootstrapIdOpt.contains(r("bootstrap_id")) && r("bootstrap_id") != id =>
+          val prevId = r("bootstrap_id")
+          update(c, s"""DELETE FROM "$table"""")
+          update(c, "DELETE FROM pekko_bootstrap_receipts WHERE bootstrap_id=?", prevId)
+          try update(c, """DELETE FROM "pekko_sync_pg_group_ledger" WHERE subscription_id=?""", prevId)
+          catch { case scala.util.control.NonFatal(_) => () }
+          update(
+            c,
+            "UPDATE pekko_bootstrap_targets SET bootstrap_id=?, table_name=?, schema_id=? WHERE target_key=?",
+            id,
+            table,
+            codec.schemaId,
+            targetKey)
+        case Some(r) =>
+          require(
+            r("bootstrap_id") == id && r("table_name") == table && matchesAcceptedSchema(r("schema_id")),
+            "target already belongs to another initialization")
       }
     }
   }
@@ -94,11 +181,18 @@ final class BootstrapTarget(
         .getOrElse(throw new IllegalArgumentException("bootstrap target table not found: " + table))
       require(targetEngine == "InnoDB", "bootstrap target requires InnoDB")
       val indexes = c.getMetaData.getIndexInfo(c.getCatalog, null, table, true, false)
+      val ukByIdx = scala.collection.mutable.LinkedHashMap.empty[String, scala.collection.mutable.ArrayBuffer[(Int, String)]]
       try {
-        while (indexes.next())
-          if (indexes.getString("COLUMN_NAME") != null)
-            require(indexes.getString("INDEX_NAME") == "PRIMARY", "bootstrap v1 forbids secondary unique constraints")
+        while (indexes.next()) {
+          val idxName = Option(indexes.getString("INDEX_NAME")).getOrElse("")
+          val colName = Option(indexes.getString("COLUMN_NAME")).getOrElse("")
+          if (idxName.nonEmpty && !idxName.equalsIgnoreCase("PRIMARY") && colName.nonEmpty) {
+            ukByIdx.getOrElseUpdate(idxName, scala.collection.mutable.ArrayBuffer.empty) +=
+              (indexes.getInt("ORDINAL_POSITION") -> colName)
+          }
+        }
       } finally indexes.close()
+      detectedSecondaryUks = ukByIdx.valuesIterator.map(_.sortBy(_._1).map(_._2).toVector).toVector
       require(
         query(
           c,
@@ -113,7 +207,7 @@ final class BootstrapTarget(
       try { while (rs.next()) pkSeqAndName += (rs.getInt("KEY_SEQ") -> rs.getString("COLUMN_NAME")) }
       finally rs.close()
       val orderedTargetPks = pkSeqAndName.result().sortBy(_._1).map(_._2)
-      require(orderedTargetPks == codec.primaryKeyColumns, "bootstrap target key mismatch")
+      require(orderedTargetPks == targetCodec.primaryKeyColumns, "bootstrap target key mismatch")
       val metadata = c.getMetaData.getColumns(c.getCatalog, null, table, null)
       val cols     = Vector.newBuilder[(String, Int)]
       try {
@@ -121,7 +215,7 @@ final class BootstrapTarget(
           if (metadata.getString("TABLE_NAME") == table)
             cols += metadata.getString("COLUMN_NAME") -> metadata.getInt("DATA_TYPE")
       } finally metadata.close()
-      val expected = codec.schema.parseJson.asJsObject.fields("columns").asInstanceOf[JsArray].elements.map { x =>
+      val expected = targetCodec.schema.parseJson.asJsObject.fields("columns").asInstanceOf[JsArray].elements.map { x =>
         val f = x.asJsObject.fields
         (
           f("name").asInstanceOf[JsString].value,
@@ -131,7 +225,9 @@ final class BootstrapTarget(
       require(
         BootstrapSchemaCompatibility.columnsCompatible(expected, cols.result()),
         "bootstrap target columns differ from source")
-      codec.validateTable(c, table)
+      if (activeProjOpt.isEmpty) {
+        codec.validateTable(c, table)
+      }
     }
     transaction { c =>
       val inserted = update(
@@ -142,13 +238,26 @@ final class BootstrapTarget(
         table,
         codec.schemaId) == 1
       val r = query(c, "SELECT * FROM pekko_bootstrap_targets WHERE target_key=? FOR UPDATE", targetKey).head
-      require(
-        r("bootstrap_id") == id && r("table_name") == table && r("schema_id") == codec.schemaId,
-        "target already belongs to another initialization")
-      if (inserted)
+      if (!inserted && replacesBootstrapIdOpt.contains(r("bootstrap_id")) && r("bootstrap_id") != id) {
+        val prevId = r("bootstrap_id")
+        update(c, s"DELETE FROM `$table`")
+        update(c, "DELETE FROM pekko_bootstrap_receipts WHERE bootstrap_id=?", prevId)
+        update(
+          c,
+          "UPDATE pekko_bootstrap_targets SET bootstrap_id=?, table_name=?, schema_id=? WHERE target_key=?",
+          id,
+          table,
+          codec.schemaId,
+          targetKey)
+      } else {
         require(
-          query(c, s"SELECT COUNT(*) AS n FROM `$table`").head("n") == "0",
-          "bootstrap requires an initially empty target")
+          r("bootstrap_id") == id && r("table_name") == table && matchesAcceptedSchema(r("schema_id")),
+          "target already belongs to another initialization")
+        if (inserted)
+          require(
+            query(c, s"SELECT COUNT(*) AS n FROM `$table`").head("n") == "0",
+            "bootstrap requires an initially empty target")
+      }
     }
   }
 
@@ -169,7 +278,7 @@ final class BootstrapTarget(
       targetKey).headOption match {
       case Some(r) =>
         require(
-          r("bootstrap_id") == id && r("table_name") == table && r("schema_id") == codec.schemaId,
+          r("bootstrap_id") == id && r("table_name") == table && matchesAcceptedSchema(r("schema_id")),
           "target claim lost or identity changed")
       case None => throw new IllegalArgumentException("target not claimed")
     }
@@ -190,12 +299,12 @@ final class BootstrapTarget(
 
   private def buildBatchUpsertSql(c: Connection): String =
     if (isPostgres) {
-      val colNames = codec.columns.map(_._1)
+      val colNames = targetCodec.columns.map(_._1)
       val isH2     = Option(c.getMetaData.getDatabaseProductName).exists(_.equalsIgnoreCase("H2"))
-      if (isH2) PostgresSinkApplyEngine.buildH2MergeSql(table, colNames, codec.primaryKeyColumns)
-      else PostgresSinkApplyEngine.buildOnConflictUpsertSql(table, colNames, codec.primaryKeyColumns)
+      if (isH2) PostgresSinkApplyEngine.buildH2MergeSql(table, colNames, targetCodec.primaryKeyColumns)
+      else PostgresSinkApplyEngine.buildOnConflictUpsertSql(table, colNames, targetCodec.primaryKeyColumns)
     } else {
-      val names = codec.columns.map(x => s"`${x._1}`")
+      val names = targetCodec.columns.map(x => s"`${x._1}`")
       s"INSERT INTO `$table` (${names.mkString(",")}) VALUES (${names
           .map(_ => "?")
           .mkString(",")}) ON DUPLICATE KEY UPDATE ${names.map(n => s"$n=VALUES($n)").mkString(",")}"
@@ -203,12 +312,13 @@ final class BootstrapTarget(
 
   def applyPage(window: String, index: Int, manifest: String, rows: Vector[JsObject]): Boolean = transaction { c =>
     receipt(c, window + ":" + index, payload(window, index, manifest, rows)) {
-      val sql = buildBatchUpsertSql(c)
-      val q   = c.prepareStatement(sql)
+      val projectedRows = rewriteSnapshotRows(rows)
+      val sql           = buildBatchUpsertSql(c)
+      val q             = c.prepareStatement(sql)
       q.setQueryTimeout(30)
       try {
-        rows.foreach { row => codec.bind(q, row); q.addBatch() }
-        if (rows.nonEmpty) q.executeBatch()
+        projectedRows.foreach { row => targetCodec.bind(q, row); q.addBatch() }
+        if (projectedRows.nonEmpty) q.executeBatch()
       } finally q.close()
     }
   }
@@ -219,11 +329,12 @@ final class BootstrapTarget(
    * contending on the single `pekko_bootstrap_targets` row lock or writing per-page JSON receipts.
    */
   def applyPageDirect(rows: Vector[JsObject]): Unit = if (rows.nonEmpty) transaction { c =>
-    val sql = buildBatchUpsertSql(c)
-    val q   = c.prepareStatement(sql)
+    val projectedRows = rewriteSnapshotRows(rows)
+    val sql           = buildBatchUpsertSql(c)
+    val q             = c.prepareStatement(sql)
     q.setQueryTimeout(30)
     try {
-      rows.foreach { row => codec.bind(q, row); q.addBatch() }
+      projectedRows.foreach { row => targetCodec.bind(q, row); q.addBatch() }
       q.executeBatch()
       ()
     } finally q.close()
@@ -240,7 +351,8 @@ final class BootstrapTarget(
     try {
       f { rows =>
         if (rows.nonEmpty) {
-          rows.foreach { row => codec.bind(q, row); q.addBatch() }
+          val projectedRows = rewriteSnapshotRows(rows)
+          projectedRows.foreach { row => targetCodec.bind(q, row); q.addBatch() }
           q.executeBatch()
           ()
         }

@@ -285,54 +285,104 @@ object CaptureLogPartitionManager {
           .foreach(seq => pinnedAcks += (r("capture_id") -> seq))
       }
 
-    val controlKinds = Set("PROFILE", "SCHEMA", "SCHEMA_DROP", "BARRIER", "B_INTENT")
-    val rowsInWindow = jdbc.query(
-      conn,
-      """SELECT capture_id, seq, source_key, kind, table_name, subscription_id, schema_id,
-        |       payload, digest, point_json, resume_json,
-        |       OCTET_LENGTH(payload) + OCTET_LENGTH(COALESCE(resume_json, '')) + 256 AS sz
-        |FROM pekko_capture_log
-        |WHERE seq >= ? AND seq < ?""".stripMargin,
-      lowerInclusive,
-      upperExclusive
-    )
+    val mySql   = isMySql(conn)
+    val totalSz = mutable.Map.empty[String, Long].withDefaultValue(0L)
+    jdbc
+      .query(
+        conn,
+        """SELECT capture_id,
+          |       COALESCE(SUM(OCTET_LENGTH(payload) + OCTET_LENGTH(COALESCE(resume_json, '')) + 256), 0) AS sz
+          |FROM pekko_capture_log
+          |WHERE seq >= ? AND seq < ?
+          |GROUP BY capture_id""".stripMargin,
+        lowerInclusive,
+        upperExclusive
+      )
+      .foreach(r => totalSz.update(r("capture_id"), r("sz").toLong))
 
+    val keptSz        = mutable.Map.empty[String, Long].withDefaultValue(0L)
     var archivedCount = 0
-    val freedByCap    = mutable.Map.empty[String, Long].withDefaultValue(0L)
-    val mySql         = isMySql(conn)
 
-    rowsInWindow.foreach { r =>
-      val capId = r("capture_id")
-      val seq   = r("seq").toLong
-      val kind  = r("kind")
-      val keep  = controlKinds.contains(kind) || (kind == "ACK" && pinnedAcks.contains(capId -> seq))
-      if (keep) {
-        val sql =
-          if (mySql)
-            "INSERT IGNORE INTO pekko_capture_log_pinned VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-          else
-            "MERGE INTO pekko_capture_log_pinned KEY(capture_id, seq) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-        jdbc.update(
-          conn,
-          sql,
-          capId,
-          seq,
-          r("source_key"),
-          kind,
-          r("table_name"),
-          r("subscription_id"),
-          r("schema_id"),
-          r("payload"),
-          r("digest"),
-          Option(r("point_json")).orNull,
-          Option(r("resume_json")).orNull
-        )
-        archivedCount += 1
-      } else {
-        freedByCap.update(capId, freedByCap(capId) + r("sz").toLong)
+    // 1. Archive non-ACK control frames (`PROFILE`, `SCHEMA`, `SCHEMA_DROP`, `BARRIER`, `B_INTENT`)
+    //    strictly in SQL without pulling 100,000 `GROUP` `LONGTEXT` payloads into the JVM heap.
+    jdbc
+      .query(
+        conn,
+        """SELECT capture_id,
+          |       COUNT(*) AS cnt,
+          |       COALESCE(SUM(OCTET_LENGTH(payload) + OCTET_LENGTH(COALESCE(resume_json, '')) + 256), 0) AS sz
+          |FROM pekko_capture_log
+          |WHERE seq >= ? AND seq < ?
+          |  AND kind IN ('PROFILE', 'SCHEMA', 'SCHEMA_DROP', 'BARRIER', 'B_INTENT')
+          |GROUP BY capture_id""".stripMargin,
+        lowerInclusive,
+        upperExclusive
+      )
+      .foreach { r =>
+        val cid = r("capture_id")
+        archivedCount += r("cnt").toInt
+        keptSz.update(cid, keptSz(cid) + r("sz").toLong)
       }
+
+    if (archivedCount > 0) {
+      val insertControlSql =
+        if (mySql)
+          """INSERT IGNORE INTO pekko_capture_log_pinned
+            |SELECT capture_id, seq, source_key, kind, table_name, subscription_id, schema_id,
+            |       payload, digest, point_json, resume_json
+            |FROM pekko_capture_log
+            |WHERE seq >= ? AND seq < ?
+            |  AND kind IN ('PROFILE', 'SCHEMA', 'SCHEMA_DROP', 'BARRIER', 'B_INTENT')""".stripMargin
+        else
+          """MERGE INTO pekko_capture_log_pinned KEY(capture_id, seq)
+            |SELECT capture_id, seq, source_key, kind, table_name, subscription_id, schema_id,
+            |       payload, digest, point_json, resume_json
+            |FROM pekko_capture_log
+            |WHERE seq >= ? AND seq < ?
+            |  AND kind IN ('PROFILE', 'SCHEMA', 'SCHEMA_DROP', 'BARRIER', 'B_INTENT')""".stripMargin
+      jdbc.update(conn, insertControlSql, lowerInclusive, upperExclusive)
     }
-    archivedCount -> freedByCap.toMap
+
+    // 2. Archive pinned `ACK` anchors falling inside `[lowerInclusive, upperExclusive)` (typically 0..5 rows).
+    val pinnedAcksInWindow = pinnedAcks.toVector.filter { case (_, seq) =>
+      seq >= lowerInclusive && seq < upperExclusive
+    }
+    pinnedAcksInWindow.foreach { case (capId, ackSeq) =>
+      jdbc
+        .query(
+          conn,
+          """SELECT OCTET_LENGTH(payload) + OCTET_LENGTH(COALESCE(resume_json, '')) + 256 AS sz
+            |FROM pekko_capture_log
+            |WHERE capture_id = ? AND seq = ? AND kind = 'ACK'""".stripMargin,
+          capId,
+          ackSeq
+        )
+        .headOption
+        .foreach { r =>
+          val insertAckSql =
+            if (mySql)
+              """INSERT IGNORE INTO pekko_capture_log_pinned
+                |SELECT capture_id, seq, source_key, kind, table_name, subscription_id, schema_id,
+                |       payload, digest, point_json, resume_json
+                |FROM pekko_capture_log
+                |WHERE capture_id = ? AND seq = ? AND kind = 'ACK'""".stripMargin
+            else
+              """MERGE INTO pekko_capture_log_pinned KEY(capture_id, seq)
+                |SELECT capture_id, seq, source_key, kind, table_name, subscription_id, schema_id,
+                |       payload, digest, point_json, resume_json
+                |FROM pekko_capture_log
+                |WHERE capture_id = ? AND seq = ? AND kind = 'ACK'""".stripMargin
+          jdbc.update(conn, insertAckSql, capId, ackSeq)
+          archivedCount += 1
+          keptSz.update(capId, keptSz(capId) + r("sz").toLong)
+        }
+    }
+
+    val freedByCap = totalSz.flatMap { case (capId, tot) =>
+      val diff = math.max(0L, tot - keptSz(capId))
+      if (diff > 0L) Some(capId -> diff) else None
+    }.toMap
+    archivedCount -> freedByCap
   }
 
   /**

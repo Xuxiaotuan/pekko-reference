@@ -138,6 +138,7 @@ lazy val cdcCommon = Project(id = "pekko-cdc-common", base = file("common"))
       "org.apache.pekko"             %% "pekko-persistence-query"      % pekkoVersion,
       "org.apache.pekko"             %% "pekko-persistence-jdbc"       % pekkoPersistenceJdbcVersion,
       "com.mysql"                     % "mysql-connector-j"            % mysqlConnectorVersion,
+      "org.postgresql"                % "postgresql"                   % postgresJdbcVersion,
       "com.zaxxer"                    % "HikariCP"                     % hikariVersion,
       "io.spray"                     %% "spray-json"                   % sprayJsonVersion,
       "com.fasterxml.jackson.core"    % "jackson-databind"             % jacksonVersion,
@@ -189,9 +190,21 @@ lazy val cdcWorker = Project(id = "pekko-cdc-worker", base = file("worker"))
   .settings(
     commonSettings,
     cdcDockerAppSettings("pekko-cdc-worker", "cn.xuyinyin.magic.cdc.worker.WorkerMain", Seq(2551, 8558, 9090)),
-    libraryDependencies ++= pekkoManagementDeps ++ Seq(
-      "org.postgresql" % "postgresql" % postgresJdbcVersion
-    )
+    libraryDependencies ++= pekkoManagementDeps
+  )
+
+// ===========================================================================
+// 5b. Module 4: `iceberg` — Optional Lakehouse `SinkApplyEngine` (`PAR1` + Iceberg v2)
+// ===========================================================================
+
+lazy val cdcSinkIceberg = Project(id = "pekko-cdc-sink-iceberg", base = file("iceberg"))
+  .dependsOn(
+    cdcCommon % "compile->compile;test->test",
+    cdcWorker % "test->compile;test->test"
+  )
+  .settings(
+    commonSettings,
+    name := "pekko-cdc-sink-iceberg"
   )
 
 // ===========================================================================
@@ -208,7 +221,8 @@ lazy val root = (project in file("."))
   .aggregate(
     cdcCommon,
     cdcCapture,
-    cdcWorker
+    cdcWorker,
+    cdcSinkIceberg
   )
 
 addCommandAlias("runCdcCapture", "pekko-cdc-capture/run")
