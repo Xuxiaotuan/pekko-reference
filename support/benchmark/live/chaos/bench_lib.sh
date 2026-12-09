@@ -1,15 +1,18 @@
 #!/usr/bin/env bash
 # Shared helpers for the chaos experiments (poison DDL, SIGKILL, cold tables, dynamic add).
 #
-# The control API caps `pageSize` at 100 and paginates with `nextAfter`; asking for more returns
-# INVALID_PAGE. Everything here therefore drains all pages rather than assuming a single response.
+# The control API caps `pageSize` at 100; asking for more returns INVALID_PAGE. Paging is asymmetric:
+# the REQUEST parameter is `after`, the RESPONSE field carrying the next cursor is `nextAfter`. Send
+# `nextAfter=` as a request parameter and it is silently ignored, so every call returns the same first
+# page and a naive drain loop spins forever (it looks like a hang, not an error). Everything here
+# therefore uses `after=` and drains until `nextAfter` is absent.
 source /tmp/flink-bench/env.sh 2>/dev/null || true
 
 SRC() { mysql -N -B -h "$SRC_HOST" -P "$SRC_PORT" -u "$SRC_USER" -p"$SRC_PASS" -D "$SRC_DB" -e "$1" 2>/dev/null; }
 TGT() { mysql -N -B -h "$TGT_HOST" -P "$TGT_PORT" -u "$TGT_USER" -p"$TGT_PASS" -D "$TGT_DB" -e "$1" 2>/dev/null; }
 API() { curl -s -m 30 "$@"; }
 
-# Emits "table<TAB>phase" for every task, following `nextAfter` until exhausted.
+# Emits "table<TAB>phase" for every task, sending `after=` until the response has no `nextAfter`.
 all_tasks() {
   python3 - <<'PY'
 import json, os, subprocess
