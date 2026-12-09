@@ -1,6 +1,12 @@
 package cn.xuyinyin.magic.cdc.sharedlog.client
 
-import cn.xuyinyin.magic.cdc.model.{CdcCapturedBatch, CdcMetrics, PushedCaptureGroup, TableGraphCapture}
+import cn.xuyinyin.magic.cdc.model.{
+  BatchShapeDiagnostics,
+  CdcCapturedBatch,
+  CdcMetrics,
+  PushedCaptureGroup,
+  TableGraphCapture
+}
 import cn.xuyinyin.magic.cdc.sharedlog.store.MySQLCaptureStore
 import cn.xuyinyin.magic.cdc.telemetry.CdcTraceContext
 import cn.xuyinyin.magic.cdc.model.JsonFields._
@@ -32,6 +38,7 @@ import scala.concurrent.{ExecutionContext, Future}
  *      zero lost or out-of-order row mutations.
  */
 final private[cdc] class CaptureTableGraphAccess(store: MySQLCaptureStore, database: String) extends TableGraphCapture {
+  private val logger       = org.slf4j.LoggerFactory.getLogger(getClass)
   private val readersBySub = new ConcurrentHashMap[String, CapturedLogReader]()
 
   override def tableSource(
@@ -72,6 +79,21 @@ final private[cdc] class CaptureTableGraphAccess(store: MySQLCaptureStore, datab
     val backlogBoosted = new java.util.concurrent.atomic.AtomicBoolean(false)
     val maxBoostBatch  = math.min(512, math.max(batchSize, batchSize * 4))
 
+    // Optional bounded accumulation window. The push queue is drained the instant one group arrives, so a
+    // low-rate single-table stream (one transaction every few dozen milliseconds) degenerates to exactly one
+    // group per batch, and the `K`-lane sink pipeline never gets a second group to overlap with. A small
+    // linger lets a batch fill before emission; `0` keeps the original lowest-latency behaviour.
+    val pushLingerMs: Long =
+      scala.util
+        .Try(com.typesafe.config.ConfigFactory.load().getLong("cdc.stream.push-linger-ms"))
+        .getOrElse(0L)
+    if (pushLingerMs > 0L)
+      logger.info(
+        "CDC push linger enabled subscription={} lingerMs={} batchSize={}",
+        subscriptionId.take(12),
+        Long.box(pushLingerMs),
+        Int.box(batchSize))
+
     val source = Source
       .unfoldAsync((after, sequence)) { case (current, nextSequence) =>
         Future {
@@ -101,21 +123,26 @@ final private[cdc] class CaptureTableGraphAccess(store: MySQLCaptureStore, datab
 
             consider(first)
             var count = if (expected > current) 1 else 0
-            while (!gapFound && count < batchSize) {
-              val peeked = pushQueue.peek()
-              if (peeked == null) {
-                count = batchSize // break
-              } else if (peeked.sequence > expected && batchSchema.exists(_ != peeked.schemaId)) {
-                count = batchSize // stop cleanly before Online DDL schema transition
-              } else {
-                val next   = pushQueue.poll()
-                val before = expected
-                if (next != null) {
-                  consider(next)
-                  if (expected > before) count += 1
+
+            def drainQueue(waitUntilMillis: Long): Unit =
+              while (!gapFound && count < batchSize) {
+                val peeked = pushQueue.peek()
+                if (peeked == null) {
+                  if (waitUntilMillis <= 0L || System.currentTimeMillis() >= waitUntilMillis) count = batchSize
+                  else Thread.sleep(1L)
+                } else if (peeked.sequence > expected && batchSchema.exists(_ != peeked.schemaId)) {
+                  count = batchSize // stop cleanly before Online DDL schema transition
+                } else {
+                  val next   = pushQueue.poll()
+                  val before = expected
+                  if (next != null) {
+                    consider(next)
+                    if (expected > before) count += 1
+                  }
                 }
               }
-            }
+
+            drainQueue(if (pushLingerMs > 0L) System.currentTimeMillis() + pushLingerMs else 0L)
 
             val fastGroups = contiguous.result()
             if (fastGroups.nonEmpty) {
@@ -127,6 +154,7 @@ final private[cdc] class CaptureTableGraphAccess(store: MySQLCaptureStore, datab
               val batch = reader
                 .batchFromPushed(subscriptionId, fastGroups, sourceNodeId, executionId, nextSequence)
                 .copy(traceparent = inheritedTrace)
+              BatchShapeDiagnostics.onBatchRead(batch.rows.size, fromDirectPush = true)
               Some(((fastGroups.last.sequence, nextSequence + 1L), Some(batch)))
             } else {
               // Gap or stale push: fall back immediately to durable pekko_capture_log
@@ -143,6 +171,7 @@ final private[cdc] class CaptureTableGraphAccess(store: MySQLCaptureStore, datab
                 case Some(batch) =>
                   backlogBoosted.set(batch.rows.size >= effectiveBatch)
                   CdcMetrics.recordBatchSource(fromDirectPush = false)
+                  BatchShapeDiagnostics.onBatchRead(batch.rows.size, fromDirectPush = false)
                   val traced    = batch.copy(traceparent = Some(CdcTraceContext.newTraceparent()))
                   val nextAfter = traced.cursor.value.parseJson.asJsObject.long("sequence")
                   Some(((nextAfter, nextSequence + 1L), Some(traced)))
@@ -166,6 +195,7 @@ final private[cdc] class CaptureTableGraphAccess(store: MySQLCaptureStore, datab
                 idleCounter.set(0)
                 backlogBoosted.set(batch.rows.size >= effectiveBatch)
                 CdcMetrics.recordBatchSource(fromDirectPush = false)
+                BatchShapeDiagnostics.onBatchRead(batch.rows.size, fromDirectPush = false)
                 val nextAfter = batch.cursor.value.parseJson.asJsObject.long("sequence")
                 Some(((nextAfter, nextSequence + 1L), Some(batch)))
               case None =>

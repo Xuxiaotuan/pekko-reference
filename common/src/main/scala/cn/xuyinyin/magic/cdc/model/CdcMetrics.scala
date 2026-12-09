@@ -126,6 +126,26 @@ object CdcMetrics {
   def latestFreshnessLagMs(captureId: String): Option[Long] =
     Option(captureFreshnessLagMs.get(captureId)).map(_.get())
 
+  // ---------------------------------------------------------------------------------------------
+  // Always-on sink phase timings and ledger retention state live in [[CdcSinkTelemetry]]; these are thin
+  // delegations so callers keep a single import surface.
+  // ---------------------------------------------------------------------------------------------
+
+  def recordSinkPhase(phase: String, millis: Long): Unit = CdcSinkTelemetry.recordPhase(phase, millis)
+
+  def sinkPhaseSnapshot(): Vector[(String, Long, Long, Long, Long, Long)] = CdcSinkTelemetry.phaseSnapshot
+
+  def resetSinkPhases(): Unit = CdcSinkTelemetry.resetPhases()
+
+  def recordLedgerTrim(deleted: Long, failed: Boolean): Unit = CdcSinkTelemetry.recordLedgerTrim(deleted, failed)
+
+  def recordLedgerGrowth(rowCount: Long, overdueRows: Long, oldestAgeSeconds: Long): Unit =
+    CdcSinkTelemetry.recordLedgerGrowth(rowCount, overdueRows, oldestAgeSeconds)
+
+  def ledgerRetentionSnapshot: (Long, Long, Long, Long, Long) = CdcSinkTelemetry.retentionSnapshot
+
+  def resetLedgerRetention(): Unit = CdcSinkTelemetry.resetRetention()
+
   def recordSinkCommitDurationNanos(durationNanos: Long): Unit = {
     val safeNanos = math.max(0L, durationNanos)
     val ms        = safeNanos / 1000000L
@@ -237,6 +257,10 @@ object CdcMetrics {
     val sumSeconds = BigDecimal(sinkCommitSumNanos.get()) / BigDecimal(1000000000L)
     sb.append(s"cdc_sink_commit_duration_seconds_sum $sumSeconds\n")
     sb.append(s"cdc_sink_commit_duration_seconds_count ${sinkCommitCount.get()}\n")
+
+    // Node-local per-phase timings and ledger retention state. A worker only knows its own shard, so each
+    // replica publishes what it executed and the scrape aggregates across pods.
+    CdcSinkTelemetry.renderPrometheus(sb, esc)
 
     if (!captureGroupsTotal.isEmpty) {
       sb.append("# HELP cdc_capture_groups_appended_total Total CDC transaction groups appended to shared log L.\n")
@@ -426,6 +450,11 @@ object CdcMetrics {
     sb.append(s"""cdc_sink_commit_latency_ms{quantile="0.50"} ${summary.sinkP50Ms}\n""")
     sb.append(s"""cdc_sink_commit_latency_ms{quantile="0.95"} ${summary.sinkP95Ms}\n""")
     sb.append(s"""cdc_sink_commit_latency_ms{quantile="0.99"} ${summary.sinkP99Ms}\n""")
+
+    // Per-phase sink timings. Without these, a slow table can only be described end-to-end, and the first
+    // three hypotheses about the single-table bottleneck were all wrong for exactly that reason.
+    // Per-phase sink timings and ledger retention state, shared with the node-level renderer.
+    CdcSinkTelemetry.renderPrometheus(sb, esc)
 
     sb.append("# HELP pekko_cdc_cluster_nodes_active Active Pekko CDC nodes by role (capture | worker).\n")
     sb.append("# TYPE pekko_cdc_cluster_nodes_active gauge\n")

@@ -200,7 +200,8 @@ final private[cdc] class CdcTableSessionFactory(
 
       val secondaryUks = target.discoverSecondaryUniqueKeys()
       val hasSecUk     = secondaryUks.nonEmpty
-      val subSpanK     = capture.settings.bootstrapLimits.subSpanParallelism
+      val configuredSubSpan = capture.settings.bootstrapLimits.subSpanParallelism
+      val subSpanK          = CdcTableSessionFactory.effectiveSubSpan(configuredSubSpan)
       val (rawReplaySink, rawGraphSink): (CdcReplaySink, SinkApplyEngine) =
         if (targetDialect == "postgres") {
           val pgReplayEngine = new PostgresSinkApplyEngine(
@@ -423,7 +424,7 @@ final private[cdc] class CdcTableSessionFactory(
           nextBatchSequence = currentState.batchSequence,
           batchSize = capture.settings.bootstrapLimits.groupBatch,
           coalesceAckBatches = capture.settings.bootstrapLimits.coalesceAckBatches,
-          pipelineWindow = if (subSpanK > 1) math.min(4, subSpanK) else 1,
+          pipelineWindow = CdcTableSessionFactory.effectivePipelineWindow(subSpanK),
           captureId = task.captureId),
         pipelinedGraphSink,
         graphJournal,
@@ -458,5 +459,41 @@ final private[cdc] class CdcTableSessionFactory(
               () => jdbc.journal(jUrl, jUser, jPass))
           }))
     }
+  }
+}
+
+object CdcTableSessionFactory {
+  /**
+   * Intra-table lane count (`K`).
+   *
+   * Every lane pays its own connection checkout, ledger dedupe, ledger insert and `COMMIT`, so `K` multiplies the
+   * fixed per-batch cost. Measured on the 2026-12-09 benchmark: `K=4` reached `3,002 rows/s` while `K=1` reached
+   * `1,250`, i.e. the lanes do buy real overlap — but the gain is `2.4x` for `4x` the lanes, so `K` is not free.
+   * `cdc.stream.sub-span-parallelism` overrides the per-capture setting so the shape can be measured without
+   * editing the capture list.
+   */
+  def effectiveSubSpan(configured: Int): Int =
+    scala.util
+      .Try(com.typesafe.config.ConfigFactory.load().getInt("cdc.stream.sub-span-parallelism"))
+      .filter(_ >= 1)
+      .getOrElse(configured)
+
+  /**
+   * In-flight batch window for one `TableActor` stream.
+   *
+   * Defaults to the historical `min(4, subSpanK)`. Raising it is **not** a throughput lever: the 2026-12-09 campaign
+   * measured `4 -> 8` as strictly worse (`2,066 -> 1,137 rows/s`), and raising the container CPU limit from 1 to 4
+   * cores changed nothing either. The limiter was the group ledger's random-digest primary key, not Pekko-side
+   * scheduling. `cdc.stream.pipeline-window` exists only to re-run that A/B without a config rewrite;
+   * `TableCdcGraph` still clamps the value to `1..8`.
+   */
+  def effectivePipelineWindow(subSpanK: Int): Int = {
+    val overrideValue =
+      scala.util
+        .Try(com.typesafe.config.ConfigFactory.load().getInt("cdc.stream.pipeline-window"))
+        .getOrElse(0)
+    if (overrideValue > 0) overrideValue
+    else if (subSpanK > 1) math.min(4, subSpanK)
+    else 1
   }
 }

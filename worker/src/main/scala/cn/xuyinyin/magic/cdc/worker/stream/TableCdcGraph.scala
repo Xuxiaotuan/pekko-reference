@@ -7,6 +7,7 @@ import cn.xuyinyin.magic.cdc.journal.{BootstrapJournal, BootstrapJournalAccess}
 import cn.xuyinyin.magic.cdc.model.{
   AlreadyCommitted,
   BatchCheckpoint,
+  BatchShapeDiagnostics,
   CdcCapturedBatch,
   CdcMetrics,
   Committed,
@@ -228,11 +229,27 @@ final class TableCdcGraph(
       } else {
         batchesSinceAck = 0
         lastAckFlushMs = now
-        persistAndAck(batch, checkpoint)
+        val finalizeStartNanos = System.nanoTime()
+        persistAndAck(batch, checkpoint).map { done =>
+          BatchShapeDiagnostics.onFinalizeDone(
+            activeSettings.subscriptionId,
+            (System.nanoTime() - finalizeStartNanos) / 1000000L)
+          done
+        }(ExecutionContext.parasitic)
       }
     }
 
-    val gatedSource = source
+    // Diagnostic tap: inter-batch gap at the stream head. A large `srcGap` means the shared-log
+    // reader (not the sink) is pacing the run; a small one means the sink is the limiter.
+    val lastSrcNanos = new AtomicLong(0L)
+    val tappedSource = source.map { b =>
+      val nowNanos = System.nanoTime()
+      val prev     = lastSrcNanos.getAndSet(nowNanos)
+      if (prev != 0L) BatchShapeDiagnostics.onSegment("srcGap", (nowNanos - prev) / 1000000L)
+      b
+    }
+
+    val gatedSource = tappedSource
       .viaMat(KillSwitches.single)(Keep.right)
       .mapAsync(1) { batch =>
         CdcQosStateCache.globalLimiter

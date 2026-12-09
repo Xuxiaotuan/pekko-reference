@@ -5,6 +5,7 @@ import cn.xuyinyin.magic.cdc.model.{
   AlreadyCommitted,
   BatchCheckpoint,
   BatchCommitResult,
+  BatchShapeDiagnostics,
   CdcCapturedBatch,
   Committed,
   MySQLCdcGroup
@@ -285,7 +286,8 @@ final class SubSpanBatchPipeline(
       batch: CdcCapturedBatch
     )(implicit ec: ExecutionContext): Future[BatchCommitResult] = {
     frontier.register(batch.batchSequence)
-    val epochFlag = currentAborted
+    val epochFlag    = currentAborted
+    val startedNanos = System.nanoTime()
     val fut: Future[BatchCommitResult] =
       if (subSpanParallelism <= 1 || batch.rows.isEmpty) {
         guardNotPoisoned(epochFlag)(underlying.commit(subscriptionId, executionId, batch)(ec))
@@ -320,6 +322,16 @@ final class SubSpanBatchPipeline(
       } else {
         val segments    = planSegments(batch.rows)
         val totalEvents = countTotalEvents(batch)
+        BatchShapeDiagnostics.onCommitPlan(
+          batch.rows.size,
+          segments.size,
+          segments
+            .map {
+              case SingleLaneRun(ln, _)          => ln
+              case DualLaneBarrier(lnA, lnB, _)  => math.min(lnA, lnB)
+            }
+            .distinct
+            .size)
         val segFutures = segments.zipWithIndex.map {
           case (SingleLaneRun(ln, segRows), segIdx) =>
             val subBatch = batch.copy(batchId = s"${batch.batchId}-s$segIdx-l$ln", rows = segRows)
@@ -349,6 +361,7 @@ final class SubSpanBatchPipeline(
 
     fut.andThen { case scala.util.Success(_) =>
       frontier.markCompleted(batch.batchSequence)
+      BatchShapeDiagnostics.onCommitDone(subscriptionId, batch.rows.size, (System.nanoTime() - startedNanos) / 1000000L)
     }(ExecutionContext.parasitic)
   }
 }
