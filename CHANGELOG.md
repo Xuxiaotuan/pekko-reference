@@ -195,6 +195,13 @@ anyone else tries this.
 - Cold-table `0 B` is still supported only by the controlled JVM suite; the live footprint cannot reach 10,000 tables.
 - Restarting only the worker deployment deadlocks the cluster singleton; restart capture together with it.
 - `cdc_worker_active_entities` under-reports (shows `0`/`1` while several tables stream).
+- **`STREAMING / HEALTHY` does not mean "in sync".** If a table stays paused long enough for the shared log's
+  frames to be trimmed, `Resume` reattaches at its durable cursor and *waits* — the hole cannot be replayed, and
+  the task keeps reporting `STREAMING / HEALTHY` with a frozen `journalRevision`. Measured on
+  `source_rows_p0`: **884 of 4,505** source rows were missing while the task read healthy for seven minutes.
+  `Resync` is the remedy (fresh bootstrap): `QUEUED -> STREAMING` in ~5 s, target `3,621 -> 4,505` rows.
+  Anything that must be exact should compare counts — which is what `t2e_takeover_dataflow.sh` does before it
+  agrees to measure a table.
 
 ## [1.0.0-rc1] — 2026-12-05
 

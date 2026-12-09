@@ -158,6 +158,12 @@ DELETE FROM pekko_bootstrap_targets WHERE table_name='<target_table>';
 
 ## Things that will bite you
 
+- **`STREAMING / HEALTHY` is not a freshness signal.** A table paused for long enough loses its unreplayed frames
+  to shared-log trimming; `Resume` then reattaches at its durable cursor and waits forever while the task still
+  reads `STREAMING / HEALTHY` and `journalRevision` stops advancing. Observed: 884 of 4,505 rows missing for seven
+  minutes. `Resync` (fresh bootstrap) closed it in ~5 s. `t2e` refuses to measure a table whose source and target
+  counts differ, for exactly this reason.
+
 - **`make_table` must create both the source table and its `_mirror`.** Creating only the source leaves the task
   in `PAUSED` with `unclassified_failure: bootstrap target table not found`.
 - **A narrowing DDL alone is not a poison.** `ALTER TABLE ... MODIFY payload VARCHAR(4)` does not produce
