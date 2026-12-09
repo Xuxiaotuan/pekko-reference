@@ -27,7 +27,7 @@ Traditional stream-compute CDC pipelines model synchronization jobs as monolithi
 `pekko-cdc-capture` serves a built-in, zero-dependency Runtime Web Console (`:8080/ui`) and Prometheus telemetry endpoint (`:8080/metrics`) backed by live Pekko Cluster Sharding metadata and non-waking Artery actor introspection (`InspectActor`):
 
 ### 1. Physical Cluster Pods, Shard Routing & Artery Bus (`Layer 1`)
-Visualizes active vs. warm-standby `Capture` pods (`CaptureDomainActor` lease epoch & watermarks), headless `Worker` pods (`ShardedTaskActivator` ClusterSingleton, `SnapshotChunkWorker` Receptionist pool, materialized `TableActor` shards), and the `0 B JVM Heap` passivated subscription pool:
+Visualizes active vs. idle `Capture` pods (`CaptureDomainActor` lease epoch & watermarks; the idle pod holds no entity), headless `Worker` pods (`ShardedTaskActivator` ClusterSingleton, `SnapshotChunkWorker` Receptionist pool, materialized `TableActor` shards), and the `0 B JVM Heap` passivated subscription pool:
 
 ![Pekko CDC Cluster Topology Console](docs/assets/ui-cluster-topology.png)
 

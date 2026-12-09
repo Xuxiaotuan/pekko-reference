@@ -20,10 +20,10 @@
 | **12.8 万行全量快照吞吐** | `4,527 ~ 10,226 rows/s`（`parallelism=1 ~ 4`，2026-12-09 同口径） | **`11,839 rows/s`**（`128,000` 行，`10.81s` 建流，首行 `9.88s`）〔基线期四节点口径曾报 `35,585 rows/s` / `3.60s`，本 footprint 不可复现，见 §3.1b〕 |
 | **单表实时增量吞吐** | **`2,600 ~ 3,865 rows/s`**（2026-12-09 同口径实测；纯内存管道） | `1,873 ~ 3,187 rows/s`（2026-12-09 同口径实测，突发 / 持续压力两档；早先 `1,519 ~ 2,448` 出自另一种负载形态） |
 | **单表毒丸 / 非兼容 DDL 爆炸半径** | **100% 同作业表连坐回滚**（共享单 `BinlogSplitReader` 连通域） | **`0%` 爆炸半径**（仅故障表 `PAUSED`，健康表 `0` 重启、微秒级抖动） |
-| **捕获故障切换** | `12s ~ 28s`（JobMaster 失效检测 + 整图重调度） | **`1.86s` 中位**（优雅滚动 → binlog 接管，n=5；修复前 `3.57s`）；**`33.9s`**（强杀 → 目标追平）。早先 `542ms` 测的是前者且只取到 1s 心跳窗口内的乐观样本，见 §3.1b |
+| **捕获故障切换** | `12s ~ 28s`（JobMaster 失效检测 + 整图重调度） | **`1.86s` 中位**（优雅滚动 → binlog 接管，n=5；修复前 `3.57s`）；**`6,021ms` 中位**（删 Pod → 其后写入的行落地，3/3 样本）；**`33.9s`**（强杀 → 目标追平）。早先 `542ms` 测的是最窄的 binlog 接管且只取到 1s 心跳窗口内的乐观样本，见 §3.1b |
 | **动态加表到首行** | `8s ~ 35s`（Savepoint 重启或新表发现扫描） | **`3.6s` 中位**（5 次采样 `3.3 ~ 4.5s`）〔早先 `~320ms` 未复现；见 §3.1b〕 |
 
-> 这张总表里两个数字被**主动下调**：`542ms` 的原文口径是「滚动切换 → binlog 接管」，按该口径重测为 `3.57s` 中位；端到端（强杀→追平）为 `33.9s`。`~320ms` 加表重测为 `3.6s`。它们仍快于 Flink 的 Savepoint 重启路径，但**不再作为“亚秒级架构优势”引用**。
+> 这张总表里两个数字被**主动下调**：`542ms` 的原文口径是「滚动切换 → binlog 接管」，按该口径重测为 `3.57s` 中位（重试策略修复后 `1.86s`）；端到端（强杀→追平）为 `33.9s`，用户可见口径（删 Pod 后新写入行落地）为 `6,021ms` 中位。`~320ms` 加表重测为 `3.6s`。它们仍快于 Flink 的 Savepoint 重启路径，但**不再作为“亚秒级架构优势”引用**。
 
 下文按四个部分展开：第 1 节对称拆解 **Flink CDC 3.6 与 Pekko CDC 各自的完整设计说明**；第 2 节分析场景迁移到“万表稀疏常驻平台”时的结构摩擦点；第 3 节给出 **K8s 线上实测与专项基准实验数据对比表，并逐项解释每组数字背后的物理原因**；第 4 节清算自建协议代价，并给出三个正交设计维度的选型判据。
 
@@ -82,7 +82,7 @@ flowchart TB
 面对同样的“无锁全量 + 实时增量 + 崩溃精确恢复”目标，Pekko CDC 拆掉了横跨多表的全局算子图，把职责拆给捕获分片、持久日志 `L` 与单表 Actor 三个独立层次：
 
 1. **按源分片的单连接捕获层（`CaptureDomainSharding` + `SharedMySQLCapture`）**  
-   每个源 MySQL 实例在 `pekko-cdc-capture` 双副本集群中对应一个分片实体，由主副本通过会话级 `GET_LOCK` 持有**唯一一条**物理 Binlog 连接（热备副本待命）。捕获端通过 `Pending` 回调前缀屏障跨批配对主键变更与事务边界，先将完整事件组 `MySQLCdcGroup` 以 `Z1:`（Deflate）压缩帧写入状态库 `pekko_capture_log`（`L`），随即推进源端位点确认——**绝不等待任何慢表消费**。
+   每个源 MySQL 实例在 `pekko-cdc-capture` 双副本集群中对应一个分片实体，由主副本通过会话级 `GET_LOCK` 持有**唯一一条**物理 Binlog 连接（备副本只常驻 JVM，不持有实体）。捕获端通过 `Pending` 回调前缀屏障跨批配对主键变更与事务边界，先将完整事件组 `MySQLCdcGroup` 以 `Z1:`（Deflate）压缩帧写入状态库 `pekko_capture_log`（`L`），随即推进源端位点确认——**绝不等待任何慢表消费**。
 2. **按表分片的自治实体与冷热解耦（`TableCdcSharding` + `TableActor`）**  
    十万级表目录静默存放在 `pekko_cdc_tasks_v1` 索引中（JVM 堆内 0 对象）。只有活跃同步表才会在 `pekko-cdc-worker` 集群中被唤醒为独立的 `TableActor` 状态机，各自持有私有的 `BootstrapJournal`（`J`）、指数退避计时器与空闲钝化钩子（默认 30 分钟无流量自动 `Passivate` 释放内存）。
 3. **跨节点流式直写与 `(B, F]` 右覆盖转流（`BootstrapRunner` + `SnapshotChunkWorker`）**  
@@ -116,7 +116,7 @@ flowchart TB
 ## 3 实测数据对比与底层物理成因解释
 
 > **实验环境与口径说明**：
-> 1. **K8s 集群实测环境**：同一套 Kubernetes `bigdata-lab` 命名空间，工作负载与状态库运行于容器化 MySQL 8.0（目标库限制 `1Gi` 内存，状态库为单实例小规格云盘），Pekko CDC 生产镜像版本为 `build-48` 至 `build-53-0cf551b1588d`（2 个 `pekko-cdc-capture` 热备 Pod + 2 个 `pekko-cdc-worker` Pod）；Flink 内存基线取自同一 `bigdata-lab` 集群内运行的 Flink CDC 作业与 Flink + Paimon 湖仓同步作业实测容器监控。
+> 1. **K8s 集群实测环境**：同一套 Kubernetes `bigdata-lab` 命名空间，工作负载与状态库运行于容器化 MySQL 8.0（目标库限制 `1Gi` 内存，状态库为单实例小规格云盘），Pekko CDC 生产镜像版本为 `build-48` 至 `build-53-0cf551b1588d`（2 个 `pekko-cdc-capture` Pod，一主一备：备副本只常驻 JVM，不持有实体 + 2 个 `pekko-cdc-worker` Pod）；Flink 内存基线取自同一 `bigdata-lab` 集群内运行的 Flink CDC 作业与 Flink + Paimon 湖仓同步作业实测容器监控。
 > 2. **吞吐对比口径**：Pekko CDC 吞吐与延迟均为上述 K8s 环境真实端到端落库实测值；Flink CDC 吞吐与恢复耗时为相同规格下 Flink CDC 3.x 标准架构参考区间（未在同一张业务表和故障切点上跑极限跑分竞赛，重点解释两套数据通路的量级差异成因）。
 > 3. **专项隔离与冷目录基准**：来自仓库内可一键复现的自动化基准套件 [`PekkoVsFlinkNicheBenchmarkSpec.scala`](../../../worker/src/test/scala/cn/xuyinyin/magic/cdc/worker/stream/PekkoVsFlinkNicheBenchmarkSpec.scala) 与 [`PekkoCdcE2EComparisonSpec.scala`](../../../worker/src/test/scala/cn/xuyinyin/magic/cdc/worker/stream/PekkoCdcE2EComparisonSpec.scala)。
 
@@ -218,7 +218,7 @@ $$\text{RTT}_{\text{eff}} = \frac{128}{1085} \approx 118\ \text{ms}$$
 - 但若把 Flink 压到最小可用形态（1 JM + 2 TM，各 `1 GiB` 上限、无 Paimon），实测三 Pod 合计仅 `905 ~ 962 MiB`，反而低于 Pekko 的四个 Pod（`1,220 ~ 1,407 MiB`）——因为 Pekko 是 4 个 JVM，而最小 Flink 只有 3 个。**内存优势的本质是"更少的 JVM 进程数 × 无 RocksDB"，不是"Actor 比算子更省内存"**；只有在表数极大、Flink 必须加 TM 或引入 RocksDB 时，这个优势才转为 Pekko 的。
 
 #### 解释四：为什么捕获故障接管实测要 `33.9s`，而冷启动能从早期的 `60.5s` 降到 `1.75 ~ 2.41s`？
-- **接管两个口径：`1.86s`（binlog 接管，修复后）与 `33.9s`（端到端）**：`CaptureDomainSharding` 的热备抢锁路径确实存在——第二个 `pekko-cdc-capture` Pod 的 JVM、类加载器与数据库连接池早已热态就绪，主 Pod 被强杀时旧会话断开即自动释放 MySQL `GET_LOCK`，热备 Pod 上的分片实体立即抢锁接管位点续传，不需要像算子图那样重新调度容器槽位、下载远端 Checkpoint 状态文件再重建整张拓扑。但在两节点、每 Pod `cpu 1` 的 footprint 上，从强杀到目标表追平共用 `33.9s`：抢锁是毫秒级，耗时在消费者重新准入与位点重放。`542ms` 的原测点在四节点 HA 拓扑，需在该拓扑上重测后才能引用。
+- **接管三个口径：`1.86s`（binlog 接管）、`6,021ms`（用户可见）、`33.9s`（强杀端到端）**：第二个 `pekko-cdc-capture` Pod 的 JVM、类加载器与数据库连接池确实早已热态就绪，但它是**单活跃实例实体**下的空备：其上并不存在 `CaptureDomainActor`，因此既不能"感知"`GET_LOCK` 释放，也不会"立即抢锁"。真实顺序是：Pod 被删 → 集群 gossip 收敛并移除成员（`~2.1s`，这段是集群而非本系统代码）→ 分片重新分配、新实体被创建并取租约（`~0.25s`）→ 域初始化（store、启动 GC、Debezium，`~2.5s`）。因此它不需要像算子图那样重新调度容器槽位、下载远端 Checkpoint 状态文件再重建整张拓扑，但也换不到亚秒：删除持有租约的 Pod 后，在 400ms 后写入的一行出现在目标表中位 **`6,021ms`**（3/3 样本）；在四节点拓扑上强杀到目标追平为 `33.9s`，其中大头是消费者重新准入与位点重放。`542ms` 只覆盖最窄的 binlog 接管，且取到的是 1 秒心跳窗口内的乐观样本，不应再作为接管耗时引用。
 - **冷启动 `60.5s → 1.75s`**：得益于第三篇讲的 `pekko_capture_ack_checkpoints_v1` 锚点折叠——消除了早先回溯 18.9 万条历史 `ACK` 祖先链的 $O(\text{历史长度})$ 读放大，启动校验变成了 $O(1)$ 常数跳数。
 
 ---

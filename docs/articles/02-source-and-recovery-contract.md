@@ -116,7 +116,10 @@ In the Runtime Console (`Table Pipeline & Actor`), this dual-path transport and 
 > ancestry walk — but that is not the same as end-to-end recovery time. Hard-killing the capture pod that holds the
 > lease (`--grace-period=0 --force`) and measuring until the target table caught up took **`33.9 s`** on a two-node,
 > `cpu 1`-per-pod footprint (`5 -> 40` rows, nothing lost). The old `542 ms` measured a narrower event — graceful
-> rollout to binlog takeover — and under that definition it is `3.57 s` median. See [Part 05](05-pekko-vs-flink-cdc.md) §3.1b.
+> rollout to binlog takeover — and under that definition it is `3.57 s` median (now `1.86 s` after the retry-policy
+> fix). Nothing in those definitions waits for a row written *during* the gap: delete the pod that holds the lease
+> and time a post-kill row until it is visible in the target, and the figure is **`6,021 ms` median** (3/3 samples,
+> `6,017 / 6,496 / 6,021`). See [Part 05](05-pekko-vs-flink-cdc.md) §3.1b.
 
 ---
 

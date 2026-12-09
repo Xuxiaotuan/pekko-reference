@@ -108,9 +108,9 @@ JVM 上的高并发框架（无论是 Pekko Actor 还是 Netty EventLoop）都�
 
 捕获平面由 `pekko-cdc-capture` 进程承载。为了在保证“每个 `captureId` 全局唯一写者”的同时消除单点故障，代码在集群层和数据库层叠了两道锁。
 
-### 3.1 Cluster Sharding 热备路由与 MySQL `GET_LOCK` 互斥
+### 3.1 Cluster Sharding 路由与 MySQL `GET_LOCK` 互斥
 
-集群层由 `CaptureDomainSharding`（[`CaptureDomainSharding.scala:23-86`](../../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/runtime/CaptureDomainSharding.scala)）管理：`pekko-cdc-capture` 启动双副本或更多副本，每个 `captureId` 作为一个分片实体路由到其中一个节点激活，其余副本保持热备（Warm Standby）。主副本宕机或滚动发版时，分片自动漂移到存活副本拉起，省去了冷启动容器和 JVM 预热的几十秒开销。但要区分两个口径：**优雅滚动 → binlog 接管**实测中位 `1.86s`（n=5，修复前 `3.57s`），**强杀 → 目标追平**为 `33.9s`（两节点、每 Pod `cpu 1`）。早期引用的 `542ms` 属前者，且只取到 1 秒心跳窗口内的乐观样本，见[第五篇](05-pekko-vs-flink-cdc.md) §3.1b。
+集群层由 `CaptureDomainSharding`（[`CaptureDomainSharding.scala:23-86`](../../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/runtime/CaptureDomainSharding.scala)）管理：`pekko-cdc-capture` 启动双副本或更多副本，每个 `captureId` 作为一个分片实体路由到其中一个节点激活。需要明确一点：该实体是**单活跃实例**的 Cluster Sharding 实体，备副本只常驻 JVM 与连接池，**并不持有实体**，因此它无法“感知”锁释放；继任者的实体要等集群移除失效成员之后才被创建。分三个区间实测（四成员、已收敛集群）：删除 → 成员移除 `~2.1s`（集群 gossip，非本系统代码）、成员移除 → 租约恢复 `~0.25s`、租约恢复 → 域可用 `~2.5s`；优雅滚动的 binlog 接管为 **`1.86s` 中位**（n=5，修复前 `3.57s`）。而用户真正感知的口径还要再往外一层：删除持有租约的 Pod 后，在 400ms 后写入的一行何时出现在目标表——**`6,021ms` 中位**（3/3 样本）；强杀 → 目标追平为 `33.9s`（两节点、每 Pod `cpu 1`）。早期引用的 `542ms` 属 binlog 接管口径，且只取到 1 秒心跳窗口内的乐观样本，见[第五篇](05-pekko-vs-flink-cdc.md) §3.1b。
 
 但集群分片在网络抖动窗口内不能绝对排除短暂的双实例重叠，因此真正的写互斥落在 `SharedMySQLCapture.start()` 的状态库连接上：
 

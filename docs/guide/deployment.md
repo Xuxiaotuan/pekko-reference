@@ -1,7 +1,7 @@
 # Deployment & Operations Guide
 
 In production, Pekko CDC runs as two decoupled container deployments sharing a single Pekko Cluster (mirroring Flink's `JobManager / TaskManager` and Spark's `Master / Executor` separation):
-- **`pekko-cdc-capture`** (`capture/` module, main class `cn.xuyinyin.magic.cdc.capture.CaptureMain` — **Master & Source Manager**): joins with cluster role `capture`, serves the global REST Control Plane, Cluster-Aggregated Runtime Web UI (`/ui`), and `/metrics` on port `8080`, and hosts sharded `SharedMySQLCapture` entities via `CaptureDomainSharding` (deploy `2` replicas for active + warm-standby sub-second failover).
+- **`pekko-cdc-capture`** (`capture/` module, main class `cn.xuyinyin.magic.cdc.capture.CaptureMain` — **Master & Source Manager**): joins with cluster role `capture`, serves the global REST Control Plane, Cluster-Aggregated Runtime Web UI (`/ui`), and `/metrics` on port `8080`, and hosts sharded `SharedMySQLCapture` entities via `CaptureDomainSharding` (deploy `2` replicas: one active, one idle member that takes over after the cluster removes the dead node — measured `~2.4 s` to lease recovery, `6.0 s` until a post-failure row lands in the target; see [Part 05 §3.1b](../articles/05-pekko-vs-flink-cdc.md)).
 - **`pekko-cdc-worker`** (`worker/` module, main class `cn.xuyinyin.magic.cdc.worker.WorkerMain` — **Headless Elastic TaskManager**): joins with cluster role `worker`, shards `TableActor` state machines by `taskId`, executes distributed lockless snapshot chunks via `SnapshotChunkWorker`, reports live node telemetry every 2s to the Master UI, and exposes `:9090/metrics` (deploy `>= 2` replicas with HPA).
 
 ---
