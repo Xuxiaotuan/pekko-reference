@@ -41,7 +41,7 @@ object CdcCaptureRuntime {
  * Capture domain lifecycle manager owning `SharedMySQLCapture` readers and shared log `L`.
  *
  * Periodic lease renewal and three-tier log garbage collection are driven declaratively by Pekko
- * Actor `Behaviors.withTimers` inside [[CaptureDomainSharding]] (and [[cn.xuyinyin.magic.cdc.capture.cluster.CaptureGuardian]]
+ * Actor `Behaviors.withTimers` inside [[LocalCaptureDomains]] (and [[cn.xuyinyin.magic.cdc.capture.cluster.CaptureGuardian]]
  * in standalone mode) — zero Java `ScheduledExecutorService` threads.
  */
 final class CdcCaptureRuntime(
@@ -55,12 +55,35 @@ final class CdcCaptureRuntime(
   import CdcCaptureRuntime.Entry
 
   private val logger         = LoggerFactory.getLogger(getClass)
-  private val leaseTtlMillis = 5000L
+
+  /**
+   * How long a lease survives without a heartbeat.
+   *
+   * This is the **authority** on "is the owner gone", and it is deliberately short. The tempting signal
+   * - `IS_USED_LOCK` on the owner's session - cannot be trusted on its own: MySQL keeps a silently dead
+   * client (killed container, SNAT'd socket) in `Sleep` until TCP keepalive gives up, and the session
+   * keeps its user locks the whole time. Measured on the lab cluster: the pod was long gone and
+   * `IS_USED_LOCK` still returned a connection id 51 s later. A 2 s TTL with a 500 ms heartbeat bounds
+   * detection to ~2 s and costs two small UPDATEs per second.
+   */
+  private val leaseTtlMillis = 2000L
   private val initialized    = new AtomicBoolean(false)
+  private val draining       = new AtomicBoolean(false)
   private val entries        = mutable.Map.empty[String, Entry]
   private val incarnation    = UUID.randomUUID().toString
 
   def runtimeIncarnation: String = incarnation
+
+  /**
+   * How long a draining owner is still believed after it says it is leaving.
+   *
+   * Long enough to cover closing the Debezium engine (measured 0.3-1 s), short enough that a pod killed
+   * mid-handover does not keep the capture hostage.
+   */
+  private val DrainGraceMillis = 3000L
+
+  /** True once CoordinatedShutdown has handed every capture over; probes must not re-acquire. */
+  def isDraining: Boolean = draining.get()
 
   private val domainBlockingPool     = CdcBlockingExecutors.create("cdc-capture-domain-io", fallbackThreads = 4)
   private val domainBlockingExecutor = domainBlockingPool.executor
@@ -105,15 +128,33 @@ final class CdcCaptureRuntime(
     onSubscriptionPaused = onRemotePauseTask
   )
 
-  private def sourceLockFree(config: CdcCaptureSettings, ownerAttempt: String): Boolean = {
-    val connection = openSource(config)
+  /**
+   * Is the previous owner's session gone, i.e. is its `GET_LOCK` free?
+   *
+   * **The lock lives on the state server, not on the source.** `SharedMySQLCapture.acquireStateOwnerSession`
+   * opens `stateConnection()` (`config.sdkState`) and takes `GET_LOCK('pekko_capture_<id>_<attempt>')`
+   * there; the source connection is only used to read the binlog. Probing `IS_USED_LOCK` on the source
+   * therefore always returns `NULL` ("free") and turns this check into a no-op.
+   *
+   * That mattered little while the caller was gated on the lease expiring first, and it mattered a great
+   * deal once the probe became the fast path: every idle pod then concluded the owner was dead and stole
+   * the lease, roughly once per heartbeat (`owner_epoch` reached 1393 on the lab cluster in under a
+   * minute). It is the same mistake either way, so the query now runs where the lock is.
+   *
+   * PostgreSQL is the exception: there the engine takes a source-side advisory lock, so the probe stays
+   * on the source connection.
+   */
+  private def ownerSessionGone(config: CdcCaptureSettings, ownerAttempt: String): Boolean = {
+    val stateOwned = SourceCaptureEngineFactory.ownerLockLivesOnState(config.sourceDialect)
+    val connection = if (stateOwned) openState(config) else openSource(config)
+    val name       = SourceCaptureEngineFactory.ownerLockName(config.sourceDialect, config.id, ownerAttempt)
     val sql =
-      if (config.sourceDialect == "postgres")
+      if (stateOwned) "SELECT IS_USED_LOCK(?)"
+      else
         "SELECT CASE WHEN COUNT(*) = 0 THEN NULL ELSE 1 END FROM pg_locks WHERE locktype = 'advisory' AND objid = hashtext(?)"
-      else "SELECT IS_USED_LOCK(?)"
     val statement = connection.prepareStatement(sql)
     try {
-      statement.setString(1, s"pekko_capture_${config.id}_${ownerAttempt}")
+      statement.setString(1, name)
       val result = statement.executeQuery()
       try result.next() && result.getObject(1) == null
       finally result.close()
@@ -139,8 +180,19 @@ final class CdcCaptureRuntime(
   private def acquireLease(config: CdcCaptureSettings): Option[CaptureLease] =
     leases.acquireCapture(config.id, config.sourceLineage, incarnation).orElse {
       leases.currentCapture(config.id).flatMap { snapshot =>
-        if (Set("ACQUIRING", "ACTIVE", "UNKNOWN")(snapshot.state) &&
-          sourceLockFree(config, snapshot.lease.ownerAttempt) && sourceTransactionsDrained(config)) {
+        // Takeover evidence, strongest first:
+        //   - the row's own lease has expired: nobody renewed it, which is what the lease *means*;
+        //   - the owner's session is gone: true when the client closed cleanly, and an unreliable yes/no
+        //     after a `SIGKILL` (see `leaseTtlMillis`), so it is an enabler and never a blocker.
+        // `DRAINING` is in the set because a cleanly stopped pod marks the row and then closes its
+        // reader; without it the capture would be left with no owner at all.
+        val leaseExpired = snapshot.leaseExpiresAt.exists(_ <= System.currentTimeMillis()) ||
+          // A `DRAINING` row with no deadline can only come from a version that cleared the expiry while
+          // handing over (`releaseCapture` sets it NULL). Treat it as drained, or that row never expires.
+          (snapshot.state == "DRAINING" && snapshot.leaseExpiresAt.isEmpty)
+        if (Set("ACQUIRING", "ACTIVE", "UNKNOWN", "DRAINING")(snapshot.state) &&
+          (leaseExpired || ownerSessionGone(config, snapshot.lease.ownerAttempt)) &&
+          sourceTransactionsDrained(config)) {
           require(leases.releaseCapture(snapshot.lease, "STOPPED"), "stale capture owner changed during recovery")
           logger.warn(
             "CDC capture owner recovered after source lock release capture={} oldAttempt={}",
@@ -268,40 +320,110 @@ final class CdcCaptureRuntime(
   }
 
   /**
-   * Cheap gate for standby probing: has the capture owner row become takeable?
+   * Cheap gate for standby probing: what should this pod do about `captureId` right now?
    *
-   * One primary-key read, no source connection, no `FOR UPDATE`. It answers three cases that all mean
-   * "the standby may now try":
-   *   - no row at all (nothing has ever owned this capture);
-   *   - the previous owner released cleanly (`STOPPED` / `RELEASED`);
-   *   - the previous owner stopped heartbeating and its lease expired, which is what a `SIGKILL` looks
-   *     like from here.
+   * One primary-key read of the owner row, and a source connection only when that row still looks
+   * live. It answers the three cases a standby cares about:
+   *   - no row / `STOPPED` / `RELEASED` / expired lease -> take it;
+   *   - a peer is inside `startDomain` (`ACQUIRING`, still inside the grace window) -> wait, because
+   *     stealing would abort its bootstrap and waste the snapshot work it has already done;
+   *   - an `ACTIVE` owner whose session is gone -> take it now. This is the sub-second path: a
+   *     `SIGKILL`ed owner's `GET_LOCK` disappears with its TCP session, so `IS_USED_LOCK` is the only
+   *     signal that does not have to wait for the 5 s lease TTL or for cluster gossip.
    *
-   * It deliberately does NOT try to decide recovery on its own: the authoritative check stays in
+   * It deliberately does NOT decide recovery on its own: the authoritative check stays in
    * `acquireLease`, which re-verifies the source lock and drained transactions inside its own
    * transaction. This only avoids paying that cost on every probe.
    */
-  def domainOwnershipTakeable(captureId: String): Boolean =
-    leases.currentCapture(captureId) match {
-      case None => true
-      case Some(snapshot) =>
-        Set("STOPPED", "RELEASED")(snapshot.state) ||
-          snapshot.leaseExpiresAt.exists(_ <= System.currentTimeMillis())
+  def ownershipProbe(captureId: String, acquireGraceMs: Long): CaptureOwnership = {
+    val locallyOwned = synchronized { entries.contains(captureId) }
+    if (draining.get()) CaptureOwnership.Draining
+    else if (locallyOwned) CaptureOwnership.ActiveLocally
+    else {
+      val config  = captureConfig(captureId)
+      val now     = System.currentTimeMillis()
+      val snapshot = leases.currentCapture(captureId)
+      CaptureOwnershipClassifier.classify(
+        locallyActive = false,
+        state = snapshot.map(_.state),
+        updatedAt = snapshot.map(_.updatedAt),
+        leaseExpiresAt = snapshot.flatMap(_.leaseExpiresAt),
+        now = now,
+        sourceLockFree = () => snapshot.exists(s => ownerSessionGone(config, s.lease.ownerAttempt)),
+        acquireGraceMillis = acquireGraceMs)
     }
+  }
+
+  private def captureConfig(captureId: String): CdcCaptureSettings =
+    settings.captures
+      .find(_.id == captureId)
+      .getOrElse(throw new IllegalArgumentException("unknown captureId: " + captureId))
+
+  /**
+   * Hands every capture over at the **start** of shutdown, before the cluster-leave phase.
+   *
+   * Measured on the lab cluster: `kubectl delete` -> the successor's domain start was `3.4-4.7 s`, of
+   * which only `2.0-2.2 s` was the successor's own work (engine start dominates). The rest was this pod
+   * still holding the lease while CoordinatedShutdown walked its phases.
+   *
+   * Releasing only at `PhaseBeforeActorSystemTerminate` is safe and tidy but slow, and the earlier
+   * experiment that moved it there showed no gain **because nothing was watching**: with Cluster
+   * Sharding there was no actor on the other side to observe a release. Local election changed that,
+   * so the release now happens as early as possible.
+   *
+   * The state is `DRAINING`, not `STOPPED`, on purpose: a successor probing the row sees "an owner is
+   * leaving but its session is not gone yet" and waits. It only becomes takeable once the reader is
+   * really closed and the session-scoped `GET_LOCK` disappears, which is what keeps a second binlog
+   * reader from ever existing. `DRAINING` also means the local probe on *this* pod stops re-acquiring.
+   */
+  def beginDrain(): Unit = {
+    if (!draining.compareAndSet(false, true)) return
+    val active = synchronized {
+      val copy = entries.toVector
+      entries.clear()
+      copy
+    }
+    active.foreach { case (captureId, e) =>
+      try {
+        if (leases.markDraining(e.lease, DrainGraceMillis))
+          logger.info(
+            "CDC capture lease marked DRAINING for handoff capture={} graceMs={}",
+            captureId,
+            Long.box(DrainGraceMillis))
+      } catch { case NonFatal(_) => () }
+      try e.reader.requestClose()
+      catch { case NonFatal(_) => () }
+    }
+  }
 
   def startDomain(captureId: String): Boolean = synchronized {
     ensureInitialized()
     if (entries.contains(captureId)) return true
-    val config = settings.captures
-      .find(_.id == captureId)
-      .getOrElse(throw new IllegalArgumentException("unknown captureId: " + captureId))
+    val config     = captureConfig(captureId)
+    val startedAt  = System.nanoTime()
+    var storeMs    = 0L
+    var gcMs       = 0L
+    var readerMs   = 0L
+    def elapsedMs(since: Long): Long = (System.nanoTime() - since) / 1000000L
     acquireLease(config) match {
       case None => false
       case Some(lease) =>
+        val acquireMs = elapsedMs(startedAt)
+        logger.info(
+          "CDC capture lease acquired capture={} epoch={} acquireMs={}",
+          config.id,
+          Long.box(lease.ownerEpoch),
+          Long.box(acquireMs))
         val store = new MySQLCaptureStore(() => openState(config), config.id, config.sourceLineage, config.maxLogBytes)
+        var readerStarted                                 = false
+        var startedReaderOpt: Option[SourceCaptureEngine] = None
         try {
+          val storeStart = System.nanoTime()
           store.initialize()
+          storeMs = elapsedMs(storeStart)
+          val gcStart = System.nanoTime()
           gc.runStartupGarbageCollection(config, store)
+          gcMs = elapsedMs(gcStart)
           val isolateDecodeError: (String, String, String) => Unit = { (subId, tbl, reason) =>
             logger.error(
               "CDC per-table decode quarantine triggered capture={} subscription={} table={} reason={}; isolating single table",
@@ -354,14 +476,33 @@ final class CdcCaptureRuntime(
             onGroupsAppended = onGroupsAppended,
             onSubscriptionDecodeError = Some(isolateDecodeError),
             onSchemaDiscovered = onSchemaDiscovered)
+          val readerStart = System.nanoTime()
+          startedReaderOpt = Some(reader)
           reader.start()
+          readerStarted = true
+          readerMs = elapsedMs(readerStart)
           require(leases.markCaptureActive(lease), "capture owner activation was fenced")
           val domEntry = Entry(config, lease, store, reader)
           entries += config.id -> domEntry
           reconciler.resetDomainWake(config.id)
+          logger.info(
+            "CDC capture domain started capture={} acquireMs={} storeInitMs={} startupGcMs={} readerStartMs={} totalMs={}",
+            config.id,
+            Long.box(acquireMs),
+            Long.box(storeMs),
+            Long.box(gcMs),
+            Long.box(readerMs),
+            Long.box(elapsedMs(startedAt)))
           true
         } catch {
           case error: Throwable =>
+            // Fenced or failed after `reader.start()`: the engine may already hold the source session
+            // and be writing to `L`. Leaving it running would mean a second reader on the same capture,
+            // so close it before releasing and rethrowing.
+            if (readerStarted) {
+              try startedReaderOpt.foreach(_.requestClose())
+              catch { case NonFatal(_) => () }
+            }
             leases.releaseCapture(lease, "UNKNOWN")
             throw error
         }

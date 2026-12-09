@@ -1,6 +1,6 @@
 package cn.xuyinyin.magic.cdc.capture.cluster
 
-import cn.xuyinyin.magic.cdc.capture.runtime.{CaptureDomainSharding, CdcCaptureRuntime}
+import cn.xuyinyin.magic.cdc.capture.runtime.{CdcCaptureRuntime, LocalCaptureDomains}
 import cn.xuyinyin.magic.cdc.cluster.TablePushProtocol
 import cn.xuyinyin.magic.cdc.cluster.ddata.{CdcClusterStateCache, CdcNodeTelemetryActor, CdcQosStateCache}
 import cn.xuyinyin.magic.cdc.config.CdcPlatformSettings
@@ -30,7 +30,7 @@ import scala.util.control.NonFatal
  *     +-- ClusterStateCache          (Pekko DData LWWMap[NodeId, CdcNodeHeartbeat] + MemberRemoved reaper)
  *     +-- NodeTelemetryActor         (Behaviors.withTimers -> 2s Gossip CRDT pulse)
  *     +-- WorkerTableShardProxy      (ShardRegion Proxy -> role=worker Artery PushCompressedBatch)
- *     +-- CaptureDomainSharding      (ShardRegion[CaptureDomainActor] + ClusterSingleton Activator)
+ *     +-- LocalCaptureDomains       (one local CaptureDomainActor per captureId on every pod)
  *     +-- FatalCaptureHealthWatch    (Behaviors.withTimers -> triggers CoordinatedShutdown on fatal error)
  * }}}
  */
@@ -90,8 +90,11 @@ object CaptureGuardian {
               val qosCache   = ctx.spawn(CdcQosStateCache(), "QosStateCache")
               qosCachePromiseOpt.foreach(_.trySuccess(Some(qosCache)))
 
-              // 2. Sharded CaptureDomainActor Region + ClusterSingleton Domain Activator
-              CaptureDomainSharding.init(ctx.system, settings, runtime)
+              // 2. One *local* CaptureDomainActor per capture on every pod: ownership is the MySQL lease
+              //    plus the source `GET_LOCK`, not cluster membership. The sharded version could not see a
+              //    lock release from the idle pod (its entity did not exist there until gossip removed the
+              //    dead member, ~2.1 s of a measured takeover).
+              LocalCaptureDomains.init(ctx.system, settings, runtime)
 
               // 3. Actor-based Node Telemetry Reporter (replaces Java ScheduledExecutorService)
               ctx.spawn(
@@ -101,8 +104,8 @@ object CaptureGuardian {
                   address = nodeAddress,
                   stateCache = stateCache,
                   durableStoreOpt = Some(telemetryStore),
-                  activeEntitiesFn = () => settings.captures.size,
-                  hostedShardsFn = () => settings.captures.size,
+                  activeEntitiesFn = () => settings.captures.count(c => runtime.isDomainActive(c.id)),
+                  hostedShardsFn = () => settings.captures.count(c => runtime.isDomainActive(c.id)),
                   incarnationFn = () => runtime.runtimeIncarnation
                 ),
                 "NodeTelemetryActor"

@@ -84,23 +84,29 @@ are kept below with an explicit status so they are not read as same-footprint re
 | Cold table heap footprint | `9,980 / 10,000` tables at `0 B` | not reproduced | ⚠️ footprint caps at ~6 concurrent tables, see below |
 | Resident cluster memory | `~1.20 GiB` | `1,572 MiB` (4 pods) vs Flink `920 MiB` (3 pods) | ⚠️ `1.20 GiB` is 4-node HA; **at minimum-Flink scale Pekko is `1.71x` larger** |
 | Snapshot throughput | `35,585 rows/s` | `11,839 rows/s` single node; `1.16x` vs Flink at matched parallelism | ⚠️ scale-dependent |
-| **Capture failover** | **`542 ms`** | Split into intervals on a settled cluster: delete -> member removed **~2.1 s**, member removed -> lease recovered **~0.25 s**, lease -> domain usable **~2.5 s**. Graceful `SIGTERM`: **~2.4 s** to lease recovery. `SIGKILL` -> target catch-up: **`33.9 s`** (no data lost). **End to end — delete the owner, then time a row written after the kill: `6,021 ms` median** (3/3 samples, `6,017 / 6,496 / 6,021 ms`). | ❌ `542 ms` not reproducible under any of these definitions |
+| **Capture failover** | **`542 ms`** | Ownership is local now: every capture pod runs a domain actor and elects through the lease row plus the previous owner's `GET_LOCK`, with no gossip in front of it. **delete -> new owner holds the lease: `514 ms` median (graceful), `245-466 ms` (`SIGKILL`)**; delete -> successor's domain started **`2,523 ms`** (was `4,621`); **delete -> a row written after the kill is visible: `5,308 ms` median** (was `6,021`). `SIGKILL` -> target catch-up on the two-node footprint: **`33.9 s`** (no data lost). | ❌ `542 ms` not reproducible under any definition |
 | Dynamic add table to first row | `~320 ms` | **3,604 ms median** (5 samples, `3.3 - 4.5 s`) | ❌ not reproduced as stated |
 | Shared log reclamation | `O(1) DROP PARTITION` | observed (`deletedGroups`/`freedBytes` in GC logs) | ✅ architectural |
 
 > [!IMPORTANT]
-> **There is no warm-standby entity, so `542 ms` could never have been an end-to-end figure.** The claim's
-> original wording (commit `aabd46e`) was "rolling switchover -> binlog takeover". Measurement reframes it:
-> `CaptureDomainSharding` is a Cluster Sharding entity with a **single active incarnation** — after a takeover,
-> one capture pod logs `activated captureId=primary` and the other logs nothing, because it hosts no entity.
-> A "standby" here is a pod that *can* host the shard, not one that is watching the source lock. The successor's
-> entity only exists after the cluster removes the dead member, so the first ~2.1 s of a handoff is cluster
-> gossip, not this codebase, and nothing on the standby side can react to a lock release.
+> **`542 ms` measure a narrower event than the one a user experiences, and the successor is now warm but still not instant.**
 >
-> Two changes were tried against that and reverted on evidence: moving lease release to the first shutdown phase
-> (no effect: `2,089 ms` vs a `2,002 ms` baseline median) and — before that — a self-driven standby probe whose
-> apparent improvement came from a contaminated baseline. What does still help is the bounded fast-retry inside
-> the ~250 ms re-allocation window, plus the activator reconciling 200 ms after election instead of 2 s.
+> **Ownership is local.** Every capture pod runs a domain actor per capture; it polls the lease row and the
+> previous owner's session-scoped `GET_LOCK` every 200 ms (`LocalCaptureDomains`). `CaptureDomainSharding` is gone,
+> because a Cluster Sharding entity has one active incarnation and the idle pod therefore hosted nothing at all -
+> the successor only woke when gossip removed the dead member.
+>
+> **Four definitions, four numbers, none interchangeable** (medians, 3 samples each, raw log in
+> [`results/2026-12-09-local-election.log`](support/benchmark/live/chaos/results/2026-12-09-local-election.log)):
+> delete -> new owner holds the lease **`514 ms`** (graceful) / **`245-466 ms`** (`SIGKILL`); delete -> successor's
+> domain started **`2,523 ms`**; delete -> a row written 400 ms after the kill is visible **`5,308 ms`**; and
+> `SIGKILL` -> target catch-up on the two-node footprint **`33.9 s`**.
+>
+> **The election is sub-second; the data path is not, and the difference is not ownership.** The successor's own
+> timing line splits its `~2.0 s` into acquire `29-72 ms`, store init `50-80 ms`, startup GC `200-311 ms` and
+> **Debezium engine start `1,528-2,087 ms`**. Below that would require a second binlog connection, which this
+> design refuses to create. The old `542 ms` never included any of it - it stopped at "binlog takeover", sampled
+> once inside a 1 s heartbeat window.
 >
 > **CPU was tested and ruled out.** Re-running every experiment with each pod at `cpu 4 / memory 4Gi`
 > (4x the limits, same 4-pod topology) gave `SIGKILL` catch-up `33.0 s` and dynamic-add median
@@ -110,14 +116,13 @@ are kept below with an explicit status so they are not read as same-footprint re
 > automatic and lossless, but it is seconds, not milliseconds — and dynamic add is `~11x` slower end to end
 > than the quoted `320 ms`.
 >
-> **The definition a user actually experiences is the last one, and it is now measured.**
+> **The definition a user actually experiences is the last one.**
 > [`chaos/t2e_takeover_dataflow.sh`](support/benchmark/live/chaos/t2e_takeover_dataflow.sh) deletes the pod that
 > holds the lease, then times a row written 400 ms **after** the kill until it appears in the target:
-> **`6,021 ms` median** (`6,017 / 6,496 / 6,021`), 3/3 samples, 0 misses, raw log in
-> [`results/2026-12-09-takeover-dataflow.log`](support/benchmark/live/chaos/results/2026-12-09-takeover-dataflow.log).
-> `5.5 s` of that is the successor acquiring the lease, starting its domain and reading the binlog past the marker;
-> none of the interval numbers above wait for a row written during the gap, so the four figures answer four
-> different questions and must not be averaged or substituted for one another.
+> **`5,308 ms` median** (`4,879 / 5,326 / 5,308`), 3/3 samples, 0 misses, raw log in
+> [`results/2026-12-09-local-election.log`](support/benchmark/live/chaos/results/2026-12-09-local-election.log).
+> It was `6,021 ms` before ownership moved into the pods. None of the interval figures wait for a row written
+> during the gap, so they answer different questions and must not be averaged or substituted for one another.
 >
 > **A failover also used to be able to leave a table `PAUSED` for good** — not because of the failover, but because
 > a missing `pekko_bootstrap_targets` row was read as "another task owns this target" on every incremental batch.

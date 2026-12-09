@@ -449,7 +449,7 @@ $$
 | **无锁并行全量快照吞吐** | `128,000` 行跨双 Worker Pod（13 切片） | `15,000 ~ 50,000 rows/s`（切流需等 Checkpoint） | 纯扫写 `3.60 s`（**`35,585 rows/s`**），端到端 `4.16 s` 入流〔基线期口径；2026-12-09 同 cgroup 口径为 `10.81 s` / `11,839 rows/s`，见 §8.2.2〕 |
 | **单表实时增量吞吐与延迟** | `5,000` 行突发事务流（37 批） | **`5,000 ~ 20,000+ rows/s`**（内存直连优势） | 持续 `1,519` / 峰值 `2,448 rows/s`，P50 **`178 ms`**（Artery 命中率 **`94.59%`**，`J` 写削减 **`81.1%`**）〔基线期口径；2026-12-09 同口径重测为突发 `1,873 rows/s` / P50 `971 ms`、持续压力 `3,187 rows/s` / P50 `1,787 ms`，差异见 §8.2.2〕 |
 | **毒丸 DDL 故障爆炸半径** | `20` 健康表并发写 + `1` 表注入窄化/删列 DDL | 触发连通 Region Failover，**20 张健康表全部连坐重启** | 坏表精准停在变更前边界 `PAUSED`；**`20/20` 健康表 `0` 重启（爆炸半径 `0%`）**〔2026-12-09 同 footprint 复现：`5/5` 健康表零重启，坏表在 `t+25 s` 的首个轮询窗口转 `PAUSED`，见 §8.2.8〕 |
-| **捕获节点 `SIGKILL` 故障切换** | 强杀主 Capture Pod 测恢复续传时间 | `12 s ~ 28 s`（算子图重调度与状态恢复） | **`542 ms`**（热备副本感知 `GET_LOCK` 释放即刻接管）〔原口径为「滚动切换 → binlog 接管」，按该口径重测：修复前 **`3,570 ms`** 中位，修复后 **`1,857 ms`** 中位；`SIGKILL` 端到端追平为 **`33.9 s`**，数据零丢失；**用户可见口径（删 Pod 后新写入的行落地）为 `6,021 ms` 中位**（3/3 样本）。四者是不同问题，见 §8.2.8 / §8.2.9〕 |
+| **捕获节点 `SIGKILL` 故障切换** | 强杀主 Capture Pod 测恢复续传时间 | `12 s ~ 28 s`（算子图重调度与状态恢复） | **本地选举**：删除 → 新 owner 拿租约 **`514 ms` 中位**（优雅）/ **`245-466 ms`**（`SIGKILL`）；删除 → 继任者 domain 启动 **`2,523 ms`**；**删除 → 其后写入的行落地 `5,308 ms` 中位**（3/3 样本，原 `6,021 ms`）；强杀 → 目标追平 **`33.9 s`**（两节点口径，零丢失）。四个口径不同，见 §8.2.8 / §8.2.9 / §8.2.11 |
 
 **实证归因与利特尔法则（Little's Law）微观瓶颈拆解**：实验数据清晰验证了架构取舍的守恒律——Flink CDC 省去了中间关系库持久化落盘，因此在单表万行/秒级超高吞吐流计算与湖仓 2PC 写入上占据优势；而 Pekko CDC 主动支付了一次顺序写共享日志 $L$ 的磁盘事务代价，换取了**单源 1 连接下的跨表反压彻底解耦、`0%` 故障连坐半径、`0 B` 冷表堆内存驻留**（连坐半径与接管的同口径复核见 §8.2.8：连坐半径复现，亚秒级接管未复现）。进一步对当前基线单表增量峰值（`2,448 rows/s`）施以利特尔法则（Little's Law）[27] 微观归因可知：在 `TableCdcGraph` 当前保守默认配置（固定批次上限 $B = 128$ 且严格单飞串行提交 `mapAsync(1)`，即在途批次窗口 $W_{\text{inflight}} = 1$）下，单表理论吞吐受限于容器网络往返与目标库事务 `COMMIT` 刷盘耗时之和（实测单次带账本事务 $\text{RTT}_{\text{commit}} \approx 52\text{ ms}$）：
 
@@ -632,6 +632,23 @@ IllegalArgumentException: requirement failed: bootstrap replay target claim miss
 2. **`resume` 与 activator 可能把「续跑」误判为「重做全量」。** activator 看 `task.phase == STREAMING`，`resume` 看 actor 内存里的 `wasStreaming`——故障后两者都是易失或有损的。该分支对已有数据的目标表是**破坏性**的：要么因 `target already belongs to another initialization` 失败，要么在带 `replacesTaskId` 时重写目标表。修复：两个决策点改看持久证据，`wakeWithRecovery(phase, initializationEvidence)` 与 `Resume(replyTo, recoverOnly)`。
 
 两个修复分别由 `BootstrapClaimAdoptionSpec`（四种情形：存在 / 缺失+尾流 / 缺失+重放 / 外来 owner）与 `WakeDecisionSpec`（各相位 × 有无证据）钉住。这也修正了一个不准确的早期归因：并非「接管导致表停摆」，而是接管让这条隐藏路径变得可达。
+
+#### 8.2.11 本地 domain 选举：把接管从集群 gossip 里拿出来（2026-12-09，`bench-92`）
+
+§8.2.8 的结论是：接管的前 `~2.1s` 是集群 gossip 移除成员，属于「代码碰不到」的部分。本节把它拿掉：删除 `CaptureDomainSharding`（单活跃实例的 Cluster Sharding 实体，备副本上根本没 actor），改为**每个** capture Pod 都跑本地 domain actor + 每 200ms 探测租约行与前任会话锁的选举（`LocalCaptureDomains` / `CaptureOwnershipClassifier`）。同时把交接提前到 `PhaseBeforeClusterShutdown`（原本在 `PhaseBeforeActorSystemTerminate`，其后还要走完 cluster-leave 等阶段）。
+
+| 口径 | 改前（`bench-85`，分片） | 改后（`bench-92`，本地选举） |
+| --- | ---: | ---: |
+| 删除 → 新 owner 持有租约 | 不可单独观测（被 gossip 闸住） | **`514 ms` 中位**（优雅）/ `245-466 ms`（`SIGKILL`） |
+| 删除 → 继任者 domain 启动 | `4,621 ms` 中位 | **`2,523 ms` 中位** |
+| 删除 → 其后写入的行在目标可见 | `6,021 ms` 中位 | **`5,308 ms` 中位** |
+
+**为什么不是亚秒。** 继任者自己的 `startDomain` 耗时被拆为一行日志：`acquire 29-72 ms` + `store init 50-80 ms` + `startup GC 200-311 ms` + **Debezium 引擎启动 `1,528-2,087 ms`** ≈ `2.0 s`。所以**选举是亚秒级，数据路径不是**：要再压下去必须预先拉起第二个 binlog reader，这与「源端严格 1 条连接」的约束直接冲突，本设计选择不破。
+
+**三个被测量揭出来的缺陷（均已在代码里修正）：**
+1. 探针第一次查错了服务器：MySQL 的 owner 锁是在**状态库**连接上取的（`acquireStateOwnerSession`），而探针去**源库**查 `IS_USED_LOCK`，结果永远返回「空闲」—— 每个空闲 Pod 每心跳抢一次租约，`owner_epoch` 不到一分钟涨到 1393。现在锁名与目标服务器由 `SourceCaptureEngineFactory` 统一生成，与引擎共享。
+2. 优雅停机用 `releaseCapture(..., "DRAINING")`，该调用会把 `lease_expires_at` 置 NULL，而接管路径当时根本不接受 `DRAINING`，于是「已宣告离场」的表没有任何接手者。`DRAINING` 现在是带有限期宽限的一等状态，无限期的旧形态也被视为已排空。
+3. **`GET_LOCK` 无法判定「对方已死」**：MySQL 对静默断开的客户端（容器被杀、SNAT socket）会保留其会话与 user lock，直到 TCP keepalive 生效。实测：Pod 早就不存在，`IS_USED_LOCK` 在 **51 秒**后仍返回连接 `48531`。因此**租约 TTL 才是权威**（`2 s`，心跳 `500 ms`），锁只能作为「允许接管」的快速旁路，绝不能用它来阻塞。这一条同时废掉了旧 `owner recovered after source lock release` 作为延迟指标的地位。
 
 复核同时暴露三个此前未记录的缺陷，均未修复，故如实列出：**（a）日志 GC 之后的重新订阅永久失败**——`pekko_capture_consumers_v1` 指向已被 GC 回收的帧时，捕获端回答 `capture proof references a missing frame` 并静默推迟订阅（`capture_readiness` 停在 `UNKNOWN`），实测 `68/82` 条消费者行处于该状态；**（b）只滚动 Worker 会让集群单例死锁**——继任者持续向已死节点地址发 `HandOverToMe`，直到 Capture 一并重启才有表被调度；**（c）`cdc_worker_active_entities` 少报**——多张表处于 `STREAMING` 时该指标只报 `0`/`1`。
 

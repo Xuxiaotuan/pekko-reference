@@ -16,7 +16,7 @@ import java.net.{InetAddress, InetSocketAddress}
 import java.nio.charset.StandardCharsets
 import java.sql.Connection
 import scala.concurrent.duration._
-import scala.concurrent.{Await, ExecutionContext, Promise}
+import scala.concurrent.{Await, ExecutionContext, Future, Promise}
 import scala.util.control.NonFatal
 
 import com.typesafe.config.{Config, ConfigFactory}
@@ -291,6 +291,22 @@ object CdcCaptureRuntimeMain {
       if (config.hasPath("pekko.cdc.metrics.port")) config.getInt("pekko.cdc.metrics.port") else 0
     val auxMetricsServerOpt = startAuxiliaryMetricsServer(metricsPort, httpPort, logger)
 
+    // Hand over first, close second. CoordinatedShutdown's own phases (cluster leave in particular) cost
+    // 1.3-2.6 s on the lab cluster, and while they run this pod still holds the lease. With local
+    // election a successor is watching the row every 200 ms, so that window is now pure dead time.
+    //
+    // `beginDrain` marks the row `DRAINING` and closes the readers; the successor only takes over once
+    // the session-scoped `GET_LOCK` actually disappears, so this publishes intent without ever allowing
+    // a second binlog reader.
+    CoordinatedShutdown(system).addTask(
+      CoordinatedShutdown.PhaseBeforeClusterShutdown,
+      "hand-over-cdc-captures") { () =>
+      Future {
+        runtime.beginDrain()
+        Done
+      }(scala.concurrent.ExecutionContext.parasitic)
+    }
+
     // Runs last, and that is not the bottleneck - verified, not assumed.
     //
     // A takeover has three intervals, measured on a settled four-member cluster:
@@ -299,11 +315,10 @@ object CdcCaptureRuntimeMain {
     //   member removed -> lease back  ~0.25 s  shard re-allocation + `acquireLease` fallback
     //   lease back -> actually streaming ~2.5 s store init, startup GC, Debezium engine start
     //
-    // Moving this task earlier was tried and measured: no change (2,089 ms vs a 2,002 ms median
-    // baseline), because `CaptureDomainSharding` is a Cluster Sharding entity with a single active
-    // incarnation. The "standby" pod hosts no entity at all, so there is nothing on the other side to
-    // notice an earlier release; the successor's entity is only created after the cluster removes the
-    // dead member. See docs/guide/deployment.md for what that means for the warm-standby claim.
+    // Owned by the pod, not by cluster membership: every capture pod runs a local domain actor and
+    // polls the lease row plus the source `GET_LOCK`, so a release is noticed within one probe
+    // interval (~200 ms) instead of waiting for gossip to remove a dead member. Releasing earlier
+    // still helps, because the successor's probe reads this row.
     CoordinatedShutdown(system).addTask(
       CoordinatedShutdown.PhaseBeforeActorSystemTerminate,
       "stop-cdc-capture-master") { () =>

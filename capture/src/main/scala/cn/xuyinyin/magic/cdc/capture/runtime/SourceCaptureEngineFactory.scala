@@ -13,6 +13,27 @@ import cn.xuyinyin.magic.cdc.spi.SourceCaptureEngine
  */
 object SourceCaptureEngineFactory {
 
+  /**
+   * Name of the session-scoped owner lock, and the one thing the recovery probe must agree with.
+   *
+   * The probe (`CdcCaptureRuntime.ownerSessionGone`) asks `IS_USED_LOCK(<name>)` to decide whether the
+   * previous owner's session is still alive. Both sides therefore have to build the string the same
+   * way, so they build it here instead of in two places - a mismatch silently reads as "lock is free",
+   * which is indistinguishable from a dead owner.
+   */
+  def ownerLockName(dialect: String, captureId: String, ownerAttempt: String): String =
+    if (dialect == "postgres") s"pekko_pg_capture_${captureId}_$ownerAttempt"
+    else s"pekko_capture_${captureId}_$ownerAttempt"
+
+  /**
+   * Which server holds that lock.
+   *
+   * MySQL takes it on the **state** connection (`SharedMySQLCapture.acquireStateOwnerSession`), so
+   * asking the source returns `NULL` and declares every owner dead. PostgreSQL uses a source-side
+   * advisory lock, so there the probe does go to the source.
+   */
+  def ownerLockLivesOnState(dialect: String): Boolean = dialect != "postgres"
+
   def create(
       config: CdcCaptureSettings,
       store: MySQLCaptureStore,
@@ -27,7 +48,7 @@ object SourceCaptureEngineFactory {
           config.sdkState,
           store,
           DebeziumEngineFactory.real,
-          ownerLockName = Some(s"pekko_capture_${config.id}_$ownerAttempt"),
+          ownerLockName = Some(ownerLockName(config.sourceDialect, config.id, ownerAttempt)),
           onGroupsAppended = onGroupsAppended,
           onSubscriptionDecodeError = onSubscriptionDecodeError,
           onSchemaDiscovered = onSchemaDiscovered
@@ -38,7 +59,7 @@ object SourceCaptureEngineFactory {
           source = config.source,
           store = store,
           walSource = liveSlotSource,
-          ownerLockName = Some(s"pekko_pg_capture_${config.id}_$ownerAttempt"),
+          ownerLockName = Some(ownerLockName(config.sourceDialect, config.id, ownerAttempt)),
           onGroupsAppended = onGroupsAppended,
           autoDiscoverSchemas = true
         )

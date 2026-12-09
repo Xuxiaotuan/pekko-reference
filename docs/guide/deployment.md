@@ -1,7 +1,7 @@
 # Deployment & Operations Guide
 
 In production, Pekko CDC runs as two decoupled container deployments sharing a single Pekko Cluster (mirroring Flink's `JobManager / TaskManager` and Spark's `Master / Executor` separation):
-- **`pekko-cdc-capture`** (`capture/` module, main class `cn.xuyinyin.magic.cdc.capture.CaptureMain` — **Master & Source Manager**): joins with cluster role `capture`, serves the global REST Control Plane, Cluster-Aggregated Runtime Web UI (`/ui`), and `/metrics` on port `8080`, and hosts sharded `SharedMySQLCapture` entities via `CaptureDomainSharding` (deploy `2` replicas: one active, one idle member that takes over after the cluster removes the dead node — measured `~2.4 s` to lease recovery, `6.0 s` until a post-failure row lands in the target; see [Part 05 §3.1b](../articles/05-pekko-vs-flink-cdc.md)).
+- **`pekko-cdc-capture`** (`capture/` module, main class `cn.xuyinyin.magic.cdc.capture.CaptureMain` — **Master & Source Manager**): joins with cluster role `capture`, serves the global REST Control Plane, Cluster-Aggregated Runtime Web UI (`/ui`), and `/metrics` on port `8080`, and hosts a **local** domain actor per capture via `LocalCaptureDomains` (deploy `2` replicas: both watch the lease and the previous owner's session lock, so no gossip is in the path — measured `514 ms` delete -> new owner holds the lease, `2.5 s` -> successor's domain started, `5.3 s` until a post-failure row lands in the target; see [Part 05 §3.1b](../articles/05-pekko-vs-flink-cdc.md)).
 - **`pekko-cdc-worker`** (`worker/` module, main class `cn.xuyinyin.magic.cdc.worker.WorkerMain` — **Headless Elastic TaskManager**): joins with cluster role `worker`, shards `TableActor` state machines by `taskId`, executes distributed lockless snapshot chunks via `SnapshotChunkWorker`, reports live node telemetry every 2s to the Master UI, and exposes `:9090/metrics` (deploy `>= 2` replicas with HPA).
 
 ---
@@ -53,7 +53,7 @@ docker compose -f support/deploy/local/docker-compose.yml down -v
 ## 3. Kubernetes Production Deployment (Kustomize)
 
 Kubernetes manifests live under [`support/deploy/kubernetes/cdc-runtime/`](../../support/deploy/kubernetes/cdc-runtime):
-- `capture-deployment.yaml`, `capture-service.yaml`: 2-replica Master & Capture `RollingUpdate` (`maxUnavailable: 0`) exposing `pekko-cdc-capture:8080` (`/ui`, `/api/v1/*`, `/metrics`), guarded by `CaptureDomainSharding` + session-scoped MySQL `GET_LOCK` and Pekko Management `/ready` + `/alive` HTTP probes (`8558`).
+- `capture-deployment.yaml`, `capture-service.yaml`: 2-replica Master & Capture `RollingUpdate` (`maxUnavailable: 0`) exposing `pekko-cdc-capture:8080` (`/ui`, `/api/v1/*`, `/metrics`), guarded by local domain election (`LocalCaptureDomains`) + session-scoped MySQL `GET_LOCK` and Pekko Management `/ready` + `/alive` HTTP probes (`8558`).
 - `worker-deployment.yaml`, `worker-service.yaml`, `worker-hpa.yaml`: zero-downtime `RollingUpdate` (`maxUnavailable: 0, maxSurge: 1`) headless Worker TaskManager cluster (`:9090/metrics`) with `:8558/ready` cluster-membership readiness probes, headless DNS discovery service for Pekko Cluster Bootstrap, and CPU-driven `2..8` replica HorizontalPodAutoscaler.
 
 ### 3.1 Provision Secret & Apply Kustomization

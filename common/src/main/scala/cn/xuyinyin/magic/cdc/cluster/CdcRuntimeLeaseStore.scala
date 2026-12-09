@@ -199,6 +199,35 @@ final class CdcRuntimeLeaseStore(open: () => Connection) {
 
   def markCaptureActive(lease: CaptureLease): Boolean = updateCaptureState(lease, "ACQUIRING", "ACTIVE")
 
+  /**
+   * Signals "I am leaving" while keeping a **bounded** expiry.
+   *
+   * `releaseCapture` clears `lease_expires_at` to NULL, which is right for a clean stop the owner
+   * performs itself, but wrong for a drain: if the pod is SIGKILLed a moment later, a NULL expiry never
+   * expires, and the successor waits forever on a lock that MySQL has not reaped yet. A drain therefore
+   * carries a grace deadline so the row becomes takeable even if the process dies mid-handover.
+   */
+  def markDraining(lease: CaptureLease, graceMillis: Long): Boolean = transaction { connection =>
+    require(graceMillis > 0L, "invalid drain grace")
+    val now     = System.currentTimeMillis()
+    val statement = connection.prepareStatement(
+      "UPDATE pekko_cdc_capture_owner_v1 SET state='DRAINING', lease_expires_at=?, updated_at=? " +
+        "WHERE capture_id=? AND owner_attempt=? AND owner_epoch=? AND incarnation=? " +
+        "AND (lease_id IS NULL OR lease_id=?)")
+    try {
+      statement.setLong(1, now + graceMillis)
+      statement.setLong(2, now)
+      statement.setString(3, lease.captureId)
+      statement.setString(4, lease.ownerAttempt)
+      statement.setLong(5, lease.ownerEpoch)
+      statement.setString(6, lease.incarnation)
+      lease.leaseId match {
+        case Some(value) => statement.setString(7, value); case None => statement.setObject(7, null)
+      }
+      statement.executeUpdate() == 1
+    } finally statement.close()
+  }
+
   def renewCapture(lease: CaptureLease, ttlMillis: Long = defaultLeaseMillis): Boolean = transaction { connection =>
     require(ttlMillis > 0L, "invalid capture lease ttl")
     val now = System.currentTimeMillis()

@@ -1,0 +1,77 @@
+# Local capture-domain election, measured on a settled four-member cluster (2026-12-09)
+#
+# What changed: `CaptureDomainSharding` (a Cluster Sharding entity with one active incarnation) was
+# replaced by a *local* domain actor on every capture pod. Ownership is decided by the lease row plus
+# the previous owner's session-scoped MySQL `GET_LOCK`, probed every 200 ms. No cluster gossip in front
+# of it, and the outgoing pod now marks the row DRAINING at `PhaseBeforeClusterShutdown` instead of
+# releasing it at the very end of CoordinatedShutdown.
+#
+# Topology: 2x pekko-cdc-capture (bench-92) + 2x pekko-cdc-worker (bench-86), one node `xjw`,
+# each pod at cpu 1 / 1Gi. Preflight required 2 ready captures, 0 unreachable members, and a settled
+# cluster before every sample; every sample proved a warm-up row was already replicated before killing.
+#
+# Scripts: chaos/t2f_takeover_election.sh (election + domain), chaos/t2e_takeover_dataflow.sh (a row
+# written AFTER the kill becoming visible in the target).
+#
+# `delete_to_lease_ms` is measured by polling owner_epoch; it includes ~0.2-0.3 s of `kubectl delete`
+# client time. `domain_total_ms` is the successor's own timing of startDomain.
+
+=== graceful delete (SIGTERM), 3 samples ===
+owner=...-mpjw4 epoch 1448
+RESULT_LEASE delete_to_lease_ms=514
+domain: -26zcq 23:05:58 acquireMs=... totalMs=2070
+RESULT_SAMPLE delete_to_domain_ms=2584 domain_total_ms=2070
+
+owner=...-jw4k8 epoch 1449
+RESULT_LEASE delete_to_lease_ms=405
+domain: -26zcq 23:06:15 acquireMs=29 storeInitMs=50 startupGcMs=251 readerStartMs=1664 totalMs=2019
+RESULT_SAMPLE delete_to_domain_ms=2424 domain_total_ms=2019
+
+owner=...-26zcq epoch 1450
+RESULT_LEASE delete_to_lease_ms=557
+domain: -2lf48 23:06:44 acquireMs=34 storeInitMs=59 startupGcMs=200 readerStartMs=1651 totalMs=1966
+RESULT_SAMPLE delete_to_domain_ms=2523 domain_total_ms=1966
+
+TAKEOVER_ELECTION_DONE mode=graceful samples=3
+
+=== SIGKILL (`--grace-period=0 --force`) ===
+owner=...-95j95 epoch 1452
+RESULT_LEASE delete_to_lease_ms=466
+RESULT_SAMPLE delete_to_domain_ms=2559 domain_total_ms=2093
+
+owner=...-hf4bk epoch 1453
+RESULT_LEASE delete_to_lease_ms=245
+
+=== end to end: delete the lease owner, then time a row written 400 ms later ===
+table=source_rows_p0 target=target_rows_p0
+marker 90047580 written 23:09:04.889, visible 23:09:09.198
+RESULT_SAMPLE delete_to_row_ms=4879 write_to_row_ms=4309
+
+marker 90037668 written 23:09:38.888, visible 23:09:43.674
+RESULT_SAMPLE delete_to_row_ms=5326 write_to_row_ms=4786
+
+marker 90004467 written 23:10:09.308, visible 23:10:13.848
+RESULT_SAMPLE delete_to_row_ms=5308 write_to_row_ms=4540
+
+# ---------------------------------------------------------------- medians
+# delete -> new owner holds the lease    graceful 514 ms   SIGKILL 245-466 ms
+# delete -> successor domain started     2,523 ms  (was 4,621 ms with cluster sharding)
+# delete -> post-kill row in target      5,308 ms  (was 6,021 ms)
+#
+# Successor's own breakdown (totalMs ~2.0 s): acquire 29-72 ms, store init 50-80 ms, startup GC
+# 200-311 ms, **Debezium engine start 1,528-2,087 ms**. Election is sub-second; the data path is not,
+# and the remaining ~2 s is engine start, not ownership.
+#
+# ---------------------------------------------------------------- what it cost to learn
+# 1. The first bench-87 build probed `IS_USED_LOCK` on the SOURCE server. MySQL takes the owner lock on
+#    the STATE connection (`SharedMySQLCapture.acquireStateOwnerSession`), so the probe always answered
+#    "free" and every idle pod stole the lease once per heartbeat: owner_epoch reached 1393 in under a
+#    minute. The lock name and its server are now built by one function each, shared with the engines.
+# 2. `beginDrain` released with `releaseCapture(..., "DRAINING")`, which sets lease_expires_at = NULL, and
+#    the takeover path did not accept DRAINING at all, so a cleanly stopped pod left the capture with no
+#    owner at all. DRAINING is now a first-class state with a bounded grace deadline.
+# 3. **`IS_USED_LOCK` cannot detect a killed owner.** MySQL keeps a silently dead client (`Sleep`, SNAT'd
+#    socket, killed container) and its user locks until TCP keepalive gives up - measured: the pod was
+#    gone and `IS_USED_LOCK` still returned connection 48531 fifty-one seconds later. The lease TTL is
+#    therefore the authority (2 s, heartbeat 500 ms) and the lock is only a fast path that can *enable*
+#    a takeover, never block one.

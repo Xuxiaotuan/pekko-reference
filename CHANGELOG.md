@@ -83,6 +83,49 @@ Two measurement-protocol defects were found and are now blocked in the harness: 
 i.e. SBR `stable-after`), and picking the victim as "the oldest pod" when ownership had drifted (one run
 "measured" 382 ms by deleting a pod that held no lease).
 
+### Changed — capture ownership is local, and the lease is the authority
+
+Capture domains no longer live in a Cluster Sharding entity. Every capture pod now runs a local domain actor per
+capture (`LocalCaptureDomains`) and decides ownership from the lease row plus the previous owner's session-scoped
+`GET_LOCK`, probed every 200 ms. `CaptureDomainSharding` is deleted.
+
+Why: a Cluster Sharding entity has **one active incarnation**, so the idle pod hosted no actor at all and could
+not observe anything. It learned it was wanted only when gossip removed the dead member and the shard was
+re-allocated - `~2.1 s` of every handoff, and outside this codebase.
+
+| definition | before | after |
+| --- | ---: | ---: |
+| delete -> successor's domain started (graceful) | `4,621 ms` median | **`2,523 ms`** median |
+| delete -> post-kill row visible in the target | `6,021 ms` median | **`5,308 ms`** median |
+| delete -> new owner holds the lease | not separately observable (gossip-gated) | **`514 ms`** graceful, `245-466 ms` `SIGKILL` |
+
+The successor's own work is now `~2.0 s` and visible in one line: acquire `29-72 ms`, store init `50-80 ms`,
+startup GC `200-311 ms`, **Debezium engine start `1,528-2,087 ms`**. So the *election* is sub-second and the
+*data path* is not: the remaining two seconds are the engine starting, and the last two more are the first batch
+being read and applied. Getting below that would mean a second binlog connection, which this design refuses to
+create. Raw log: `support/benchmark/live/chaos/results/2026-12-09-local-election.log`.
+
+Three defects were found by measuring, and all three are worth knowing:
+
+- **The probe first asked the wrong server.** `IS_USED_LOCK` was queried on the *source* connection, but
+  `SharedMySQLCapture.acquireStateOwnerSession` takes the lock on the **state** connection. The probe therefore
+  always answered "free", every idle pod stole the lease once per heartbeat, and `owner_epoch` reached 1393 in
+  under a minute. Lock name and target server now come from one place (`SourceCaptureEngineFactory`), shared with
+  the engines, so they cannot drift.
+- **A cleanly stopped pod could leave the capture unowned.** `beginDrain` released with state `DRAINING`, which
+  also clears `lease_expires_at`; the takeover path did not accept `DRAINING` at all, so the row stayed there
+  with nobody willing to take it. `DRAINING` is now a first-class state with a bounded grace deadline, and a
+  deadline-less drain (the old shape) is treated as drained.
+- **`GET_LOCK` cannot detect a killed owner.** MySQL keeps a silently dead client - killed container, SNAT'd
+  socket - in `Sleep` and keeps its user locks until TCP keepalive gives up; measured on this cluster, the pod
+  had been gone and `IS_USED_LOCK` still returned connection `48531` **51 s** later. The lease TTL is therefore the
+  authority (`2 s`, heartbeat `500 ms`) and the lock is only a fast path that can enable a takeover, never block
+  one. This also retires the old `owner recovered after source lock release` path as a latency claim.
+
+The probe interval and the acquire grace are operator knobs: `pekko.cdc.capture.handoff.probe-interval-ms` (default
+`200`) and `pekko.cdc.capture.handoff.acquire-grace-ms` (default `8000`, how long an `ACQUIRING` peer is believed
+to be alive before its bootstrap may be stolen).
+
 ### Fixed — a failover used to be able to leave a table `PAUSED` for good
 
 The symptom was always the same line, repeated on every retry until an operator intervened:

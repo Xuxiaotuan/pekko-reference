@@ -135,6 +135,37 @@ Do not convert between these figures. They time different events:
 The old `542 ms` claim was the first definition, measured once, by luck of a 1 s heartbeat landing after the
 lock was already free.
 
+## Ownership is local now: `t2f_takeover_election.sh`
+
+`t2e` answers "how long until a row lands". This one answers "how long until somebody else owns the capture", and
+separates that from the work the successor still has to do:
+
+```bash
+bash support/benchmark/live/chaos/t2f_takeover_election.sh graceful 3   # SIGTERM
+bash support/benchmark/live/chaos/t2f_takeover_election.sh force 3      # --grace-period=0 --force
+```
+
+It polls `owner_epoch` (no log scraping for the trigger) and then reads the successor's own
+`CDC capture domain started ... totalMs=N` line. Measured on a settled four-member cluster:
+
+| | graceful | `SIGKILL` |
+| --- | ---: | ---: |
+| delete -> new owner holds the lease | `514 ms` (median of 3) | `245-466 ms` |
+| delete -> successor's domain started | `2,523 ms` (median of 3) | `2,559 ms` |
+| delete -> post-kill row visible (`t2e`) | `5,308 ms` (median of 3) | — |
+
+The successor's `totalMs` splits into acquire `29-72 ms`, store init `50-80 ms`, startup GC `200-311 ms`,
+**Debezium engine start `1,528-2,087 ms`**. Election is sub-second; the data path is not, and that remainder is
+engine start, not ownership.
+
+Two traps this script had to clear, both worth remembering:
+
+- **`grep -q` inside a pipeline under `set -o pipefail` reports failure.** `grep -q` exits at the first match, the
+  log stream gets SIGPIPE, the pipeline returns non-zero and the owner lookup silently finds nothing. Count matches
+  instead of short-circuiting.
+- **`kubectl logs --tail=400` will not contain the activation line** of a long-running owner. Search far enough
+  back (`--tail=100000`) or match against the epoch in the lease row.
+
 ## A paused table after a failover is usually a missing claim row, not a broken failover
 
 Verified the hard way: a table can sit in `PAUSED` forever with

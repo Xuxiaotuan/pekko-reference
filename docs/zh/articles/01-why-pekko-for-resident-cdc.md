@@ -110,7 +110,7 @@ JVM 上的高并发框架（无论是 Pekko Actor 还是 Netty EventLoop）都�
 
 ### 3.1 Cluster Sharding 路由与 MySQL `GET_LOCK` 互斥
 
-集群层由 `CaptureDomainSharding`（[`CaptureDomainSharding.scala:23-86`](../../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/runtime/CaptureDomainSharding.scala)）管理：`pekko-cdc-capture` 启动双副本或更多副本，每个 `captureId` 作为一个分片实体路由到其中一个节点激活。需要明确一点：该实体是**单活跃实例**的 Cluster Sharding 实体，备副本只常驻 JVM 与连接池，**并不持有实体**，因此它无法“感知”锁释放；继任者的实体要等集群移除失效成员之后才被创建。分三个区间实测（四成员、已收敛集群）：删除 → 成员移除 `~2.1s`（集群 gossip，非本系统代码）、成员移除 → 租约恢复 `~0.25s`、租约恢复 → 域可用 `~2.5s`；优雅滚动的 binlog 接管为 **`1.86s` 中位**（n=5，修复前 `3.57s`）。而用户真正感知的口径还要再往外一层：删除持有租约的 Pod 后，在 400ms 后写入的一行何时出现在目标表——**`6,021ms` 中位**（3/3 样本）；强杀 → 目标追平为 `33.9s`（两节点、每 Pod `cpu 1`）。早期引用的 `542ms` 属 binlog 接管口径，且只取到 1 秒心跳窗口内的乐观样本，见[第五篇](05-pekko-vs-flink-cdc.md) §3.1b。
+集群层由**每个** `pekko-cdc-capture` Pod 上的本地 domain actor 负责（[`LocalCaptureDomains.scala`](../../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/runtime/LocalCaptureDomains.scala)）：它们通过租约行 + 前任会话级 `GET_LOCK` 每 200ms 轮询选举，不再经过集群 gossip。这一点很关键：旧实现用 Cluster Sharding 实体，只有**单活跃实例**，备副本上根本没有 actor，必需等 gossip 移除失效成员后才会被创建（每次接管约 `2.1s`，且不在本系统代码控制内）。本地选举实测：删除 → 新 owner 拿到租约 **`514ms` 中位**（优雅）、**`245-466ms`**（`SIGKILL`）；删除 → 继任者 domain 启动 **`2,523ms`**；用户可见口径（删 Pod 后 400ms 写入的行何时出现在目标表）**`5,308ms` 中位**（3/3 样本）。**选举已是亚秒级，剩下的是 Debezium 引擎启动（`1.5-2.1s`）与首批追平**，不是所有权问题。强杀 → 目标追平在两节点、每 Pod `cpu 1` 的 footprint 上为 `33.9s`。早期引用的 `542ms` 属 binlog 接管口径，且只取到 1 秒心跳窗口内的乐观样本，见[第五篇](05-pekko-vs-flink-cdc.md) §3.1b。
 
 但集群分片在网络抖动窗口内不能绝对排除短暂的双实例重叠，因此真正的写互斥落在 `SharedMySQLCapture.start()` 的状态库连接上：
 
