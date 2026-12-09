@@ -115,11 +115,14 @@ These are deployment facts, not architecture claims, and they bound what a singl
   gave a measured ceiling of **6 concurrent tables** on 2 workers at `cpu 1`.
 - **Rolling restart hazard:** restarting only the worker deployment left the cluster singleton retrying
   `HandOverToMe` against the dead node's address, so no table was scheduled until capture was restarted too.
-- **Cluster downing is the remaining failover tail:** when a pod leaves cleanly the takeover is now ~1.9 s, but
-  if the dead member is still in the membership the standby waits for SBR (`keep-majority`, `stable-after = 20s`)
-  and a handoff can take ~27 s. With an even node count `keep-majority` cannot down a single failure at all;
-  `keep-oldest` is the documented strategy for a two-node cluster. Left unchanged here because it alters downing
-  semantics for every deployment size.
+- **Cluster downing was suspected for the failover tail, and ruled out.** One handoff in ten measured `27.7 s`,
+  which fits SBR's `stable-after = 20s` suspiciously well. It is not SBR: the harness now records cluster shape at
+  handoff, and a later run completed in **`984 ms` while the deleted pod was still listed `unreachable`** — the
+  lease moves independently of membership. That sample is therefore unexplained rather than diagnosed, and every
+  run now logs `membership at takeover: members=N unreachable=M` so a recurrence is attributable in one line.
+  The SBR strategy is overridable (`PEKKO_SBR_ACTIVE_STRATEGY`, `PEKKO_SBR_STABLE_AFTER`) for deployments where
+  `keep-majority` is genuinely undecidable, i.e. exactly two cluster members; see
+  [configuration.md](docs/guide/configuration.md).
 
 For stateful stream joins, windowed aggregations, or analytical lakehouse writers (Apache Paimon / Iceberg /
 Hudi / Doris), use **Apache Flink CDC**. For long-running, multi-tenant OLTP table replication with hundreds of

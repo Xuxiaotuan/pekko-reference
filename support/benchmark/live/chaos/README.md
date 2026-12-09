@@ -63,13 +63,17 @@ still not polled forever. The activator's first reconcile dropped from 2 s to 20
 
 Every non-outlier sample is now under 2.8 s, against a floor of 2.97 s before.
 
-> [!WARNING]
-> The `27,770 ms` sample is real and is **not** the lease retry. It was taken 7 s after the pod had itself
-> become owner, i.e. while the rollout's membership was still settling. There the dead member is not removed
-> by a clean leave, so the cluster waits for SBR (`keep-majority`, `stable-after = 20s`), which matches the
-> ~27 s. That is a separate defect: with an even number of nodes `keep-majority` cannot down a single
-> failure, so it can only wait. `keep-oldest` is the documented strategy for a two-node cluster. Not changed
-> here, because it alters cluster downing semantics for every deployment size.
+> [!NOTE]
+> The `27,770 ms` sample was originally blamed on SBR, and that turned out to be wrong. The script now records
+> cluster shape at handoff time, and five further runs gave `984 / 1,420 / 2,281 / 2,347 / 3,168 ms` — including
+> one at `984 ms` where the deleted pod was still listed as **`unreachable`**. A takeover therefore does not wait
+> for downing at all: the lease moves independently of membership.
+>
+> So the single `27,770 ms` sample remains **unexplained**, not diagnosed. The leading suspicion is a stale
+> terminating pod from the rollout that had just completed, but that is not proven and should not be quoted as
+> if it were. What changed is that it can now be attributed in one line: every run logs
+> `membership at takeover: members=N unreachable=M`, so a recurrence will show immediately whether downing was
+> involved.
 
 ## Things that will bite you
 

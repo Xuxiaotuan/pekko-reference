@@ -161,6 +161,33 @@ pekko.cdc.cdc-platform {
 
 ---
 
+## 2b. Cluster Downing Strategy (Split-Brain Resolver)
+
+`application-prod.conf` enables Pekko's `SplitBrainResolver` with `keep-majority` and
+`stable-after = 20s`. Both are overridable without rebuilding:
+
+```bash
+PEKKO_SBR_ACTIVE_STRATEGY=keep-oldest   # default: keep-majority
+PEKKO_SBR_STABLE_AFTER=10s              # default: 20s
+```
+
+`keep-majority` requires the surviving side to be a **strict majority**, so it is correct for a cluster of
+three or more nodes and **undecidable on a two-node cluster**, where one failure leaves exactly 50% and the
+resolver can only wait. Pekko documents `keep-oldest` for that shape.
+
+In this system the capture deployment's write exclusion does **not** depend on cluster membership — it is a
+MySQL `GET_LOCK` held on a source session — so downing the younger side cannot produce two active writers.
+That is what makes `keep-oldest` safe for a two-capture deployment, and it is why the strategy is left as an
+operator decision rather than a default: on an odd-sized cluster `keep-oldest` would be the wrong choice.
+
+**Do not assume downing is the cause of a slow handoff.** Measured on a four-member cluster (two capture +
+two worker pods), a takeover completed in `984 ms` while the deleted pod was still listed as `unreachable`,
+i.e. the lease handoff does not wait for SBR. Confirm with
+`kubectl exec <pod> -- curl -s localhost:8558/cluster/members` before changing anything; the chaos harness
+(`support/benchmark/live/chaos/t2b_rolling_takeover.sh`) records that snapshot on every run.
+
+---
+
 ## 3. Database Account Isolation Matrix
 
 `CdcPlatformSettings` validates account separation prior to opening any connection pool, rejecting misconfigurations with `INVALID_EXCLUSIVE_SDK_ACCOUNT` or `INVALID_OBSERVER_ACCOUNT`:

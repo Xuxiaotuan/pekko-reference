@@ -37,6 +37,27 @@ print(int(t.timestamp() * 1000))
 PY
 }
 
+# Cluster shape at the moment of the handoff. Needed because a takeover can wait on membership
+# convergence rather than on the lease, and the two are indistinguishable from latency alone: a stale
+# member left over from a concurrent rollout has to be downed by SBR, and that costs `stable-after`.
+membership() {
+  local pod="$1"
+  kubectl -n bigdata-lab exec "$pod" -- sh -c "curl -s localhost:8558/cluster/members" 2>/dev/null |
+    python3 -c "
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    print('members=unknown unreachable=unknown')
+    raise SystemExit
+ms = d.get('members') or []
+print('members=%d unreachable=%d roles=%s' % (
+    len(ms),
+    sum(1 for m in ms if m.get('status') != 'Up'),
+    ','.join(sorted({r for m in ms for r in (m.get('roles') or []) if r != 'dc-default'}))))
+"
+}
+
 takeover_line() {
   # Newest takeover line across the surviving capture pods.
   local pod
@@ -59,6 +80,11 @@ log "lease owner (oldest capture pod): $OWNER"
 
 BEFORE=$(takeover_line)
 log "last takeover line before this run: ${BEFORE:-<none>}"
+
+SURVIVOR=$(kubectl -n bigdata-lab get pods -l app=pekko-cdc-capture -o name | sed 's|pod/||' | grep -v "^$OWNER$" | head -1)
+log "membership before delete ($SURVIVOR): $(membership "$SURVIVOR")"
+SBR=$(kubectl -n bigdata-lab exec "$SURVIVOR" -- sh -c 'grep -h "active-strategy" /opt/docker/conf/application-cdc-runtime.conf 2>/dev/null | tail -1' 2>/dev/null)
+log "effective config strategy line: ${SBR:-<inherited, not overridden>}"
 
 T0=$(python3 -c 'import time;print(int(time.time()*1000))')
 log "graceful delete at $(date +%H:%M:%S.%3N) (epoch_ms=$T0)"
@@ -85,6 +111,7 @@ T1=$(to_epoch_ms "$STAMP")
 DELTA=$((T1 - T0))
 
 log "takeover on pod $POD at $STAMP"
+log "membership at takeover: $(membership "$POD")"
 log "binlog_takeover_ms=$DELTA"
 log "=== for contrast ==="
 log "  graceful SIGTERM -> binlog takeover : ${DELTA} ms   (this script)"

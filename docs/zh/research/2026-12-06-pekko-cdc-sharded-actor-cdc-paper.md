@@ -575,7 +575,9 @@ $$\Lambda \approx \frac{K}{t_{\text{ledger}} + K\,(t_{\text{commit}} + t_{\text{
 
 **该缺陷已修复并复测。** 交接延迟由三个 2 秒量级的定时项叠加：心跳 1 秒、租约忙时**单次 2 秒** `RetryAcquire`，以及**主导项**——单例选举后 activator 先等 **2 秒**才发出第一个 `EnsureActive`（实测占 3.49 秒中的 2.03 秒）。修复为：新增 `HandoffRetryPolicy`，租约忙时以 **200 ms** 重试、上限 15 次（约 3 秒，足够覆盖 Pod 退出）后才回落到 2 秒稳态轮询；activator 首次 reconcile 从 2 秒降到 **200 ms**。同一脚本复测：**中位 `1,857 ms`**（n=5：`1,612 / 1,784 / 1,857 / 2,777 / 27,770`），除一个离群样本外全部低于 `2.8 s`（修复前最低样本为 `2.97 s`）。
 
-离群样本 `27,770 ms` 如实保留，但**不属于**租约重试：它出现在 Pod 刚成为 owner 后 7 秒，此时滚动升级的成员视图尚未稳定，死节点未被干净 leave，只能等 SBR（`keep-majority`、`stable-after = 20s`）——与 `27 s` 吻合。这是另一个独立缺陷：**成员数为偶数时 `keep-majority` 无法 down 掉单个故障**，两节点集群的官方策略是 `keep-oldest`。本轮未改，因为它会改变所有部署规模的 downing 语义。
+离群样本 `27,770 ms` 如实保留，且**归因结论被后续实验推翻**。最初怀疑是 SBR（`keep-majority`、`stable-after = 20s`）在等 downing，但脚本补上成员快照后，五次复测为 `984 / 1,420 / 2,281 / 2,347 / 3,168 ms`，其中 `984 ms` 那一次被删 Pod **仍处于 `unreachable`**。这直接证明：**接管不等待 downing，租约迁移与成员视图解耦**。因此该离群样本目前**未被解释**，而不是已被诊断——不应再按 SBR 引用。现在每次运行都会记录 `membership at takeover: members=N unreachable=M`，一旦复现可一行定位。
+
+SBR 策略与 `stable-after` 已参数化（`PEKKO_SBR_ACTIVE_STRATEGY` / `PEKKO_SBR_STABLE_AFTER`），默认值不变（`keep-majority` / `20s`）。仅在「成员数恰为 2、`keep-majority` 数学上无法判定」的部署形态下才需要换成 `keep-oldest`；本系统的捕获写互斥由 MySQL `GET_LOCK` 保证、不依赖成员视图，因此换策略不会产生双写——这也是把它留给运维决定而非改默认值的原因。
 
 **两个口径之间约 `10x` 的差额**来自：消费者重新准入（替代副本必须先重新注册全部 consumer，worker 才读得到）+ 停机期间写入经 `L` 重放到目标表。这部分与「架构切换成本」无关，不应混入接管时间。
 

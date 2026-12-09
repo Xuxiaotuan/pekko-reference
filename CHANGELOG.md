@@ -93,10 +93,18 @@ so the standby almost always waits out the full backoff. `542 ms` is only reacha
 happens to land after the lock is already free — a lucky sample, not the median. The ~10x between the two
 definitions is consumer re-admission plus replay, not switchover cost.
 
-The remaining tail is cluster downing, not the lease: one sample measured `27.8 s` because the dead member
-was still in the membership and `keep-majority` with an even node count cannot down a single failure, so the
-standby waited out SBR's `stable-after = 20 s`. `keep-oldest` is the documented strategy for a two-node
-cluster; not changed here because it alters downing semantics for every deployment size.
+One sample measured `27.8 s` and was initially blamed on SBR waiting out `stable-after = 20 s`. That was
+wrong, and the correction matters more than the number: the harness now snapshots cluster shape at handoff,
+and five further runs gave `984 / 1,420 / 2,281 / 2,347 / 3,168 ms` -- one of them `984 ms` while the deleted
+pod was still listed `unreachable`. The lease handoff does not wait for downing. The outlier is therefore
+unexplained, not diagnosed, and every run now logs `membership at takeover: members=N unreachable=M` so a
+recurrence is attributable in one line.
+
+SBR strategy and stable-after became overridable (PEKKO_SBR_ACTIVE_STRATEGY, PEKKO_SBR_STABLE_AFTER) with
+the defaults unchanged. keep-majority is correct from three nodes up and undecidable at exactly two, where
+keep-oldest is the documented choice; capture write exclusion is a MySQL GET_LOCK rather than cluster
+membership, so switching cannot produce two active writers. It stays an operator decision rather than a new
+default because it would be the wrong choice on an odd-sized cluster.
 
 ### Confirmed by a 4x-resource control
 Re-running both retracted experiments with every pod at `cpu 4 / memory 4Gi` on the same 4-pod topology gave
