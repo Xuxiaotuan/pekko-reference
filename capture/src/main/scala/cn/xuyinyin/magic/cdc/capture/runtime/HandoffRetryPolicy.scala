@@ -22,6 +22,15 @@ package cn.xuyinyin.magic.cdc.capture.runtime
  */
 private[cdc] object HandoffRetryPolicy {
 
+  /**
+   * Cadence of the *cheap* standby probe: one primary-key read of the owner row, no source connection.
+   *
+   * A standby cannot use [[HandoffIntervalMs]] as a full-attempt cadence without doing real work every
+   * 200 ms forever, so it gates on the owner row first and only runs the expensive acquisition path when
+   * that row says the lease is free, released, or expired.
+   */
+  val ProbeIntervalMs: Long = 200L
+
   /** Fast poll while a terminating owner may still be holding the source lock. */
   val HandoffIntervalMs: Long = 200L
 

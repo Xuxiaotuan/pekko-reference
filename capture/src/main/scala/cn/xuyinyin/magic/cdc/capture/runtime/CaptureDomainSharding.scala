@@ -89,6 +89,7 @@ object CaptureDomainSharding {
 
           def launchAsyncActivation(busyAttempts: Int): Behavior[InternalCmd] = {
             cancelActiveDomainTimers()
+            timers.cancel(RetryTimerKey)
             val fut = Future(blocking(runtime.startDomain(captureId)))(runtime.domainBlockingEc)
             context.pipeToSelf(fut) {
               case Success(acquired) => ActivationCompleted(acquired)
@@ -104,12 +105,40 @@ object CaptureDomainSharding {
             stopping()
           }
 
+          /**
+           * Arms the next self-probe and waits.
+           *
+           * A standby pod must not depend on the activator singleton to be told to try. Measured on this
+           * cluster, election cost a gossip convergence round of ~2 s during which the standby received
+           * nothing at all — even though the outgoing pod had already closed its Debezium engine and
+           * released the source lock 150 ms after the delete. That window was the largest single term in
+           * a takeover, larger than the lease retry the policy was written for.
+           *
+           * Racing standbys stay safe: ownership is decided by `acquireCapture` (`SELECT ... FOR UPDATE`,
+           * only from `STOPPED`/`RELEASED`) and by the MySQL `GET_LOCK` itself, so a loser backs off. The
+           * probe only reads one row to decide whether a real attempt is worth it.
+           */
+          def enterStandby(busyAttempts: Int): Behavior[InternalCmd] = {
+            timers.startSingleTimer(RetryTimerKey, Wire(RetryAcquire), HandoffRetryPolicy.ProbeIntervalMs.millis)
+            standby(busyAttempts)
+          }
+
           def standby(busyAttempts: Int): Behavior[InternalCmd] = Behaviors.receiveMessage {
-            case Wire(EnsureActive) | Wire(RetryAcquire) =>
+            case Wire(EnsureActive) =>
+              // The activator has looked at the catalogue and wants this domain live: attempt regardless
+              // of the cheap gate, because it also covers waking a domain nobody has ever claimed.
               if (runtime.isDomainActive(captureId)) {
                 startActiveDomainTimers()
                 active(hbInFlight = false, gcInFlight = false)
               } else launchAsyncActivation(busyAttempts)
+
+            case Wire(RetryAcquire) =>
+              if (runtime.isDomainActive(captureId)) {
+                startActiveDomainTimers()
+                active(hbInFlight = false, gcInFlight = false)
+              } else if (runtime.domainOwnershipTakeable(captureId)) {
+                launchAsyncActivation(busyAttempts)
+              } else enterStandby(busyAttempts)
 
             case Wire(StopDomain) =>
               launchAsyncStop()
@@ -140,7 +169,7 @@ object CaptureDomainSharding {
                   captureId,
                   Int.box(next))
                 timers.startSingleTimer(RetryTimerKey, Wire(RetryAcquire), delay.millis)
-                standby(next)
+                standby(next) // already armed above; enterStandby would duplicate the timer
               }
 
             case ActivationFailed(reason) =>
@@ -177,9 +206,8 @@ object CaptureDomainSharding {
                 case HeartbeatDone(stillActive) =>
                   if (!stillActive) {
                     cancelActiveDomainTimers()
-                    timers.startSingleTimer(RetryTimerKey, Wire(RetryAcquire), 1.second)
                     // We just lost activity, most likely to a successor: a fresh handoff window is due.
-                    standby(busyAttempts = 0)
+                    enterStandby(busyAttempts = 0)
                   } else active(hbInFlight = false, gcInFlight = gcInFlight)
 
                 case GcTick =>
@@ -216,7 +244,7 @@ object CaptureDomainSharding {
               Behaviors.same
           }
 
-          standby(busyAttempts = 0)
+          enterStandby(busyAttempts = 0)
         }
       }
     )

@@ -291,6 +291,16 @@ object CdcCaptureRuntimeMain {
       if (config.hasPath("pekko.cdc.metrics.port")) config.getInt("pekko.cdc.metrics.port") else 0
     val auxMetricsServerOpt = startAuxiliaryMetricsServer(metricsPort, httpPort, logger)
 
+    // Position in the shutdown sequence is deliberate, and moving it is NOT proven to help.
+    //
+    // Measured on a static four-member cluster: Debezium closes (freeing the source GET_LOCK) 115-178 ms
+    // after SIGTERM, but this task - which releases the owner row - runs last, so the row stays ACTIVE with
+    // a live heartbeat until the JVM exits (~2.0-2.2 s). A successor then takes over 255 ms later.
+    //
+    // Moving this to PhaseBeforeServiceUnbind was tried and reverted: the one sample taken afterwards read
+    // 10 s, but that run had only one ready capture pod (the others were still starting after a rollout), so
+    // it proved nothing either way. Do not move it on the strength of a contaminated sample; re-measure on a
+    // settled cluster first.
     CoordinatedShutdown(system).addTask(
       CoordinatedShutdown.PhaseBeforeActorSystemTerminate,
       "stop-cdc-capture-master") { () =>

@@ -267,6 +267,28 @@ final class CdcCaptureRuntime(
     entries.get(captureId).exists(_.reader.failure.isEmpty)
   }
 
+  /**
+   * Cheap gate for standby probing: has the capture owner row become takeable?
+   *
+   * One primary-key read, no source connection, no `FOR UPDATE`. It answers three cases that all mean
+   * "the standby may now try":
+   *   - no row at all (nothing has ever owned this capture);
+   *   - the previous owner released cleanly (`STOPPED` / `RELEASED`);
+   *   - the previous owner stopped heartbeating and its lease expired, which is what a `SIGKILL` looks
+   *     like from here.
+   *
+   * It deliberately does NOT try to decide recovery on its own: the authoritative check stays in
+   * `acquireLease`, which re-verifies the source lock and drained transactions inside its own
+   * transaction. This only avoids paying that cost on every probe.
+   */
+  def domainOwnershipTakeable(captureId: String): Boolean =
+    leases.currentCapture(captureId) match {
+      case None => true
+      case Some(snapshot) =>
+        Set("STOPPED", "RELEASED")(snapshot.state) ||
+          snapshot.leaseExpiresAt.exists(_ <= System.currentTimeMillis())
+    }
+
   def startDomain(captureId: String): Boolean = synchronized {
     ensureInitialized()
     if (entries.contains(captureId)) return true
