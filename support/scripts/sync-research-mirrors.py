@@ -38,6 +38,7 @@ MIRRORED = [
     "2026-12-10-p9-dynamic-add.md",
     "2026-12-10-cold10k-control-plane.md",
     "2026-12-10-defect-reconcile-unbounded.md",
+    "2026-12-10-defect-reconcile-rotation.md",
 ]
 
 

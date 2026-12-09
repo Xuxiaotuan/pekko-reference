@@ -27,6 +27,19 @@ private[runtime] object CaptureSubscriptionReconciler {
    * drain over ~40 ticks (about a minute at the 1.5 s heartbeat) instead of blocking everything meanwhile.
    */
   val ReconcileBatchSize: Int = 256
+
+  /**
+   * How many consecutive windows the rotation cycles through before it repeats.
+   *
+   * `WindowSlots x ReconcileBatchSize` = 64 x 256 = 16,384 rows are therefore visited within 64 ticks. At the
+   * domain heartbeat (1.5 s) that is under two minutes, which is the bound that matters: a stuck row can delay a
+   * healthy one by at most one cycle, instead of forever.
+   */
+  val WindowSlots: Int = 64
+
+  /** Offset for tick `tick`: strides through the window slots and wraps. Pure, so it is unit-testable. */
+  def windowOffset(tick: Long): Long =
+    math.floorMod(tick, WindowSlots.toLong) * ReconcileBatchSize.toLong
 }
 
 final private[runtime] class CaptureSubscriptionReconciler(
@@ -57,6 +70,9 @@ final private[runtime] class CaptureSubscriptionReconciler(
 
   /** Consecutive ticks whose row batch was full, i.e. a backlog is being worked off. */
   @volatile private var reconcileBacklog = 0L
+
+  /** Per-capture tick counter; only decides where the rotating window starts. */
+  private val reconcileTicks = new ConcurrentHashMap[String, java.lang.Long]()
 
   def resetDomainWake(captureId: String): Unit = {
     startupWakeState.put(captureId, (System.currentTimeMillis(), 0, 0L))
@@ -252,6 +268,8 @@ final private[runtime] class CaptureSubscriptionReconciler(
 
   private def reconcileSubscriptions(entry: Entry): Unit = {
     pulseIdleStartupWake(entry)
+    // Monotonic per capture: it only decides where the rotating window starts.
+    val tick = reconcileTicks.merge(entry.config.id, 1L, (a, b) => a + b)
     val prevUpdated    = Option(lastReconciledUpdatedAt.get(entry.config.id)).getOrElse(0L)
     val sinceUpdatedAt = math.max(0L, prevUpdated - 5000L)
     var maxSeenUpdated = sinceUpdatedAt
@@ -261,22 +279,25 @@ final private[runtime] class CaptureSubscriptionReconciler(
         "SELECT task_id,table_name,generation,desired_state,state AS phase,updated_at FROM pekko_cdc_capture_subscription_v1 " +
           "WHERE capture_id=? AND (updated_at>=? OR state IN ('QUEUED','B_PENDING','CANCELING') " +
           "OR (desired_state='CANCELED' AND capture_readiness IN ('CAPTURE_READY','B_PENDING'))) " +
-          // Ordering and the LIMIT below are both load-bearing, and both were wrong until 2026-12-10.
+          // Two properties this query must have, both learned the hard way on 2026-12-10.
           //
-          // 1. **Pending work first, cancellations last.** The previous ordering put every `CANCELED` row at the
-          //    front. After 10,412 tasks were cancelled in one pass, a tick spent its whole budget walking
-          //    cancellations and never reached the tables that had just been submitted - so five consecutive
-          //    benchmark runs registered successfully and then sat in `QUEUED` with no bootstrap at all.
-          // 2. **Bounded work per tick.** The query had no LIMIT, so one tick did one store read plus one
-          //    projection write per row: 10,412 rows meant a tick that ran for 128 s (measured:
-          //    `reconcile appears wedged ... runningForMs=127993`), during which every other heartbeat's tick
-          //    was dropped. A tick must cost O(batch), not O(backlog).
-          "ORDER BY CASE WHEN state IN ('QUEUED','B_PENDING') THEN 0 " +
-          "WHEN state='CANCELING' THEN 1 ELSE 2 END, updated_at ASC LIMIT ?")
+          // 1. **Bounded work per tick.** Without a LIMIT a tick did one store read plus one projection write per
+          //    row; with 10,412 cancelled rows queued that meant a tick of 128 s (measured:
+          //    `reconcile appears wedged ... runningForMs=127993`), and every heartbeat in that window was
+          //    dropped. A tick must cost O(batch), not O(backlog).
+          // 2. **A rotating window, not a fixed one.** Bounding alone is not enough, because the `OR state IN
+          //    (...)` clause below selects pending rows *regardless of the watermark*: with a plain `LIMIT` the
+          //    same first 256 rows come back every tick, and any of them that cannot make progress becomes
+          //    head-of-line blocking for everything behind it. That is exactly what happened - the warning read
+          //    `batch was full processed=256 backlogPasses=6651`, i.e. 6,651 ticks over the same 256 rows, while
+          //    freshly submitted tables were never reached. An `OFFSET` that advances every tick guarantees each
+          //    row is visited within `slots` ticks no matter how many rows are stuck.
+          "ORDER BY updated_at ASC, task_id ASC LIMIT ? OFFSET ?")
       try {
         query.setString(1, entry.config.id)
         query.setLong(2, sinceUpdatedAt)
         query.setInt(3, CaptureSubscriptionReconciler.ReconcileBatchSize)
+        query.setLong(4, CaptureSubscriptionReconciler.windowOffset(tick))
         val rows = query.executeQuery()
         var processed = 0
         try
@@ -353,25 +374,26 @@ final private[runtime] class CaptureSubscriptionReconciler(
             }
           }
         finally rows.close()
-        // Advance the watermark only when the batch was **not** truncated. If it was, the next tick starts from
-        // the same place and makes progress anyway, because every row this tick handled has had its state or
-        // projection written; a truncated tick that advanced the watermark would silently skip the remainder.
-        // The warning matters as much as the logic: it is the only signal that a backlog exists at all.
+        // The watermark advances unconditionally. Holding it was my first attempt and it was wrong: the
+        // `OR state IN (...)` clause selects pending rows without consulting the watermark at all, so holding it
+        // changed nothing about which rows came back - it only made the same 256 rows repeat forever. Coverage
+        // of the remainder comes from the rotating `OFFSET`, not from withholding the watermark.
         val truncated = processed >= CaptureSubscriptionReconciler.ReconcileBatchSize
         if (truncated) {
           reconcileBacklog += 1L
           if (reconcileBacklog % 10L == 1L)
             logger.warn(
               "CDC capture reconcile batch was full capture={} processed={} backlogPasses={} " +
-                "- watermark held so the remaining rows are retried next tick",
+                "- the window rotates each tick, so the remainder is reached within {} ticks",
               entry.config.id,
               Int.box(processed),
-              Long.box(reconcileBacklog))
+              Long.box(reconcileBacklog),
+              Int.box(CaptureSubscriptionReconciler.WindowSlots))
         } else {
           reconcileBacklog = 0L
-          if (maxSeenUpdated > sinceUpdatedAt) {
-            lastReconciledUpdatedAt.put(entry.config.id, maxSeenUpdated)
-          }
+        }
+        if (maxSeenUpdated > sinceUpdatedAt) {
+          lastReconciledUpdatedAt.put(entry.config.id, maxSeenUpdated)
         }
         requeueUnpausedSuccessors(entry, connection)
       } finally query.close()
