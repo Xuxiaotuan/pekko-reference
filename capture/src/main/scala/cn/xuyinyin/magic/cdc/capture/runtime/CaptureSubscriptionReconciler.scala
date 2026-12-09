@@ -16,6 +16,19 @@ import scala.util.control.NonFatal
  * `pekko_cdc_tasks_v1`), emits idle-source startup WAKE pulses, and enforces single-generation
  * table conflict pausing without blocking the domain lease heartbeat path.
  */
+private[runtime] object CaptureSubscriptionReconciler {
+
+  /**
+   * Rows one reconcile tick may touch.
+   *
+   * The tick used to be unbounded, which is not a performance preference but a liveness property: it runs on the
+   * domain heartbeat, so a tick that enumerates 10,412 rows takes 128 s and every heartbeat in that window is
+   * dropped. 256 rows keeps a tick at tens of milliseconds on this deployment and lets a backlog of ten thousand
+   * drain over ~40 ticks (about a minute at the 1.5 s heartbeat) instead of blocking everything meanwhile.
+   */
+  val ReconcileBatchSize: Int = 256
+}
+
 final private[runtime] class CaptureSubscriptionReconciler(
     incarnation: String,
     openControl: CdcCaptureSettings => Connection,
@@ -41,6 +54,9 @@ final private[runtime] class CaptureSubscriptionReconciler(
 
   /** Ticks dropped because the running one is past its deadline. This is the number an operator needs. */
   @volatile private var reconcileStuck = 0L
+
+  /** Consecutive ticks whose row batch was full, i.e. a backlog is being worked off. */
+  @volatile private var reconcileBacklog = 0L
 
   def resetDomainWake(captureId: String): Unit = {
     startupWakeState.put(captureId, (System.currentTimeMillis(), 0, 0L))
@@ -245,13 +261,27 @@ final private[runtime] class CaptureSubscriptionReconciler(
         "SELECT task_id,table_name,generation,desired_state,state AS phase,updated_at FROM pekko_cdc_capture_subscription_v1 " +
           "WHERE capture_id=? AND (updated_at>=? OR state IN ('QUEUED','B_PENDING','CANCELING') " +
           "OR (desired_state='CANCELED' AND capture_readiness IN ('CAPTURE_READY','B_PENDING'))) " +
-          "ORDER BY CASE WHEN desired_state='CANCELED' OR state='CANCELED' THEN 0 ELSE 1 END, updated_at ASC")
+          // Ordering and the LIMIT below are both load-bearing, and both were wrong until 2026-12-10.
+          //
+          // 1. **Pending work first, cancellations last.** The previous ordering put every `CANCELED` row at the
+          //    front. After 10,412 tasks were cancelled in one pass, a tick spent its whole budget walking
+          //    cancellations and never reached the tables that had just been submitted - so five consecutive
+          //    benchmark runs registered successfully and then sat in `QUEUED` with no bootstrap at all.
+          // 2. **Bounded work per tick.** The query had no LIMIT, so one tick did one store read plus one
+          //    projection write per row: 10,412 rows meant a tick that ran for 128 s (measured:
+          //    `reconcile appears wedged ... runningForMs=127993`), during which every other heartbeat's tick
+          //    was dropped. A tick must cost O(batch), not O(backlog).
+          "ORDER BY CASE WHEN state IN ('QUEUED','B_PENDING') THEN 0 " +
+          "WHEN state='CANCELING' THEN 1 ELSE 2 END, updated_at ASC LIMIT ?")
       try {
         query.setString(1, entry.config.id)
         query.setLong(2, sinceUpdatedAt)
+        query.setInt(3, CaptureSubscriptionReconciler.ReconcileBatchSize)
         val rows = query.executeQuery()
+        var processed = 0
         try
           while (rows.next()) {
+            processed += 1
             val rowUpdated = rows.getLong("updated_at")
             if (rowUpdated > maxSeenUpdated) maxSeenUpdated = rowUpdated
             val requestId  = rows.getString("task_id")
@@ -323,8 +353,25 @@ final private[runtime] class CaptureSubscriptionReconciler(
             }
           }
         finally rows.close()
-        if (maxSeenUpdated > sinceUpdatedAt) {
-          lastReconciledUpdatedAt.put(entry.config.id, maxSeenUpdated)
+        // Advance the watermark only when the batch was **not** truncated. If it was, the next tick starts from
+        // the same place and makes progress anyway, because every row this tick handled has had its state or
+        // projection written; a truncated tick that advanced the watermark would silently skip the remainder.
+        // The warning matters as much as the logic: it is the only signal that a backlog exists at all.
+        val truncated = processed >= CaptureSubscriptionReconciler.ReconcileBatchSize
+        if (truncated) {
+          reconcileBacklog += 1L
+          if (reconcileBacklog % 10L == 1L)
+            logger.warn(
+              "CDC capture reconcile batch was full capture={} processed={} backlogPasses={} " +
+                "- watermark held so the remaining rows are retried next tick",
+              entry.config.id,
+              Int.box(processed),
+              Long.box(reconcileBacklog))
+        } else {
+          reconcileBacklog = 0L
+          if (maxSeenUpdated > sinceUpdatedAt) {
+            lastReconciledUpdatedAt.put(entry.config.id, maxSeenUpdated)
+          }
         }
         requeueUnpausedSuccessors(entry, connection)
       } finally query.close()
