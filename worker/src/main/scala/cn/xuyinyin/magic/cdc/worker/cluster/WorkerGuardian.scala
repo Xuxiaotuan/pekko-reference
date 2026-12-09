@@ -9,6 +9,7 @@ import cn.xuyinyin.magic.cdc.cluster.ddata.{
 import cn.xuyinyin.magic.cdc.config.CdcPlatformSettings
 import cn.xuyinyin.magic.cdc.control.CdcClusterTelemetryStore
 import cn.xuyinyin.magic.cdc.worker.kernel.CdcBootstrapKernel
+import cn.xuyinyin.magic.cdc.worker.sink.mysql.LedgerRetentionTick
 import cn.xuyinyin.magic.cdc.worker.stream.{ShardedCdcWorkerService, SnapshotChunkWorker, TableCdcSharding}
 
 import org.apache.pekko.actor.typed.scaladsl.Behaviors
@@ -143,6 +144,10 @@ object WorkerGuardian {
                       timers.startTimerAtFixedRate("periodic-reconcile", ReconcileActiveTasksTick, 30.seconds)
                       Behaviors.receiveMessage { case ReconcileActiveTasksTick =>
                         Future(blocking(workerService.reconcileRunningTasks(actCtx.log)))(kernel.blockingEc)
+                        // Ledger retention must not depend on traffic: on the apply path it only ran
+                        // while rows were arriving, so an idle deployment kept hours of ledger rows at a
+                        // 60-minute retention setting.
+                        LedgerRetentionTick.run(settings, kernel.blockingEc)
                         Behaviors.same
                       }
                     }
