@@ -1,6 +1,6 @@
 package cn.xuyinyin.magic.cdc.sharedlog.store
 
-import cn.xuyinyin.magic.cdc.jdbc.FencedJdbc
+import cn.xuyinyin.magic.cdc.jdbc.{DeadlockRetry, FencedJdbc}
 import cn.xuyinyin.magic.cdc.journal.{BootstrapJournal, BootstrapJournalProgressVerifier}
 import cn.xuyinyin.magic.cdc.model.{CdcFastJson, CdcMetrics, MySQLCdcGroup, MySQLCdcGroupProtocol, PushedCaptureGroup}
 import cn.xuyinyin.magic.cdc.sharedlog.ack.{CaptureAckChainStore, CaptureConsumerStore, CaptureWake}
@@ -49,7 +49,7 @@ final class MySQLCaptureStore(
   }
 
   private def connection[A](f: Connection => A): A = jdbc.connection(f)
-  private def tx[A](f: Connection => A): A         = jdbc.transactionWithGuard(lockReaderLineage)(f)
+  private def tx[A](f: Connection => A): A = DeadlockRetry(jdbc.transactionWithGuard(lockReaderLineage)(f))
 
   private val ackChainStore = new CaptureAckChainStore(
     captureId = captureId,
@@ -78,7 +78,7 @@ final class MySQLCaptureStore(
       appendRaw(c, key, kind, tbl, sub, schema, payload, pt, resume),
     protectGcAdmission = consumerStore.protectGcAdmission,
     verifyChain = ackChainStore.verifyChain,
-    ackAncestor = ackChainStore.ackAncestor
+    ackAncestor = ackChainStore.ackAncestor, taskIsTerminal = CaptureSubscriptionStore.taskIsTerminalInControl
   )
 
   private lazy val querySupport = new CaptureLogQuerySupport(

@@ -288,8 +288,75 @@ final private[runtime] class CaptureSubscriptionReconciler(
         if (maxSeenUpdated > sinceUpdatedAt) {
           lastReconciledUpdatedAt.put(entry.config.id, maxSeenUpdated)
         }
+        requeueUnpausedSuccessors(entry, connection)
       } finally query.close()
     } finally connection.close()
+  }
+
+  /**
+   * Re-queues tasks that were paused because their table already had a live subscription, once that
+   * predecessor is gone.
+   *
+   * `pauseConflictingProjection` correctly refuses to run two subscriptions for one table. But the pause used
+   * to be one-way: after the predecessor sealed `K`, the successor stayed `PAUSED` with
+   * `TABLE_ALREADY_SUBSCRIBED` forever, so an operator had to re-register under a new table name. This step
+   * closes that loop — the pause becomes "wait", not "fail". It only ever touches tasks whose failure code is
+   * exactly the conflict code, and only when no active subscription remains for the table.
+   */
+  private def requeueUnpausedSuccessors(entry: Entry, connection: Connection): Unit = {
+    try {
+      val select = connection.prepareStatement(
+        """SELECT t.task_id, t.table_name FROM pekko_cdc_tasks_v1 t
+          |WHERE t.capture_id = ? AND t.failure_code = 'TABLE_ALREADY_SUBSCRIBED' AND t.desired_state = 'RUNNING'
+          |  AND t.phase = 'PAUSED'
+          |  AND NOT EXISTS (SELECT 1 FROM pekko_cdc_capture_subscription_v1 s
+          |                    WHERE s.capture_id = t.capture_id AND s.task_id <> t.task_id
+          |                      AND s.table_name = t.table_name AND s.state IN ('B_PENDING', 'CAPTURE_READY'))""".stripMargin)
+      val pending = try {
+        select.setString(1, entry.config.id)
+        val rs = select.executeQuery()
+        try {
+          val buf = scala.collection.mutable.ArrayBuffer.empty[(String, String)]
+          while (rs.next()) buf += (rs.getString(1) -> rs.getString(2))
+          buf.toVector
+        } finally rs.close()
+      } finally select.close()
+
+      pending.foreach { case (taskId, table) =>
+        val requeue = connection.prepareStatement(
+          """UPDATE pekko_cdc_tasks_v1
+            |SET phase = 'QUEUED',
+            |    runtime_health = 'WAITING',
+            |    capture_readiness = 'UNKNOWN',
+            |    failure_code = NULL,
+            |    failure_detail = NULL,
+            |    schedulable = TRUE,
+            |    observed_at = ?
+            |WHERE task_id = ? AND failure_code = 'TABLE_ALREADY_SUBSCRIBED' AND phase = 'PAUSED'""".stripMargin)
+        try {
+          requeue.setLong(1, System.currentTimeMillis())
+          requeue.setString(2, taskId)
+          if (requeue.executeUpdate() > 0) {
+            val sync = connection.prepareStatement(
+              "UPDATE pekko_cdc_capture_subscription_v1 SET state = 'QUEUED', capture_readiness = 'QUEUED', initialization_evidence = NULL, control_revision = control_revision + 1, updated_at = ? WHERE capture_id = ? AND task_id = ? AND state = 'PAUSED'")
+            try {
+              sync.setLong(1, System.currentTimeMillis())
+              sync.setString(2, entry.config.id)
+              sync.setString(3, taskId)
+              sync.executeUpdate()
+            } finally sync.close()
+            logger.info(
+              "CDC capture re-queued subscription blocked by a sealed predecessor capture={} request={} table={}",
+              entry.config.id,
+              taskId,
+              table)
+          }
+        } finally requeue.close()
+      }
+    } catch {
+      case NonFatal(error) =>
+        logger.debug("CDC capture successor re-queue skipped capture={} reason={}", entry.config.id, error.toString)
+    }
   }
 
   private def pauseConflictingProjection(

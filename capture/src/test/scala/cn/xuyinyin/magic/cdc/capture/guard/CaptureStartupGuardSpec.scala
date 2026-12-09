@@ -101,5 +101,22 @@ class CaptureStartupGuardSpec extends STSpec {
       state.observed("COMPLETED", checkpoint(), 11, 11)
       state.evidence.phase shouldBe "STOPPING"
     }
+    "admit on the durable ACK chain after the grace window when no consumer confirmed" in {
+      val state = new CaptureStartupState("attempt", admissionGraceMillis = 0L)
+      state.starting("COMPLETE", 10)
+      state.observed("COMPLETED", checkpoint(), 11, 0)
+      state.evidence.phase shouldBe "ADMISSION_READY"
+    }
+    "stay unpromoted inside the grace window and never admit below the entry floor" in {
+      val state = new CaptureStartupState("attempt", admissionGraceMillis = 60000L)
+      state.starting("COMPLETE", 10)
+      state.observed("COMPLETED", checkpoint(), 11, 0)
+      state.evidence.phase shouldBe "STARTING"
+
+      val floorState = new CaptureStartupState("attempt", admissionGraceMillis = 0L)
+      floorState.starting("COMPLETE", 10)
+      floorState.observed("COMPLETED", checkpoint(), 10, 0)
+      floorState.evidence.phase shouldBe "STARTING"
+    }
   }
 }

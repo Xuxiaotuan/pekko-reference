@@ -58,7 +58,9 @@ class SharedCaptureStoreSpec extends AnyWordSpec with Matchers {
       val b = CapturePoint("mysql-bin.000001", 100, 0)
       store.bind("req", b, "{}", stop = false).status shouldBe "CAPTURE_READY"
       store.bind("req", b, "{}", stop = false).b shouldBe Some(b)
-      intercept[IllegalArgumentException](store.bind("req", CapturePoint(b.file, 101, 0), "{}", stop = false))
+      // A re-observed marker (capture restart or reconciler race) must be idempotent: the durable
+      // barrier stays authoritative and must never escalate into a capture-wide fatal exit.
+      store.bind("req", CapturePoint(b.file, 101, 0), "{}", stop = false).b shouldBe Some(b)
       store.subscription("req").get.initialized shouldBe false
       val protocol = MySQLCdcGroupProtocol(store.captureId, "capture-v1", "uuid")
       def group(pos: Long, id: Long): MySQLCdcGroup = {

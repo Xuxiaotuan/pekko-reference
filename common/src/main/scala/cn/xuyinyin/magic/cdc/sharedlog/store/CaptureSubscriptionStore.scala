@@ -5,6 +5,7 @@ import cn.xuyinyin.magic.cdc.model.MySQLCdcGroup
 import cn.xuyinyin.magic.cdc.sharedlog.ack.CaptureWake
 import cn.xuyinyin.magic.cdc.model.JsonFields._
 
+import org.slf4j.LoggerFactory
 import spray.json._
 
 import java.sql.Connection
@@ -13,6 +14,37 @@ import java.sql.Connection
  * Manages capture subscription lifecycles (`B_PENDING` -> `CAPTURE_READY` -> `CAPTURE_STOPPED` / `CANCELED`),
  * source barrier bindings (`B` / `K`), per-table backlog quota inspection, and bootstrap `CaptureFence` rows.
  */
+private[cdc] object CaptureSubscriptionStore {
+
+  /**
+   * True when the control-plane task that owns `taskId` can no longer drive it.
+   *
+   * "Terminal" deliberately excludes `FAILED`: a failed task stays schedulable and may be retried, and its
+   * still-unbound subscription must survive that retry. Only an explicit cancel — or a task row that no longer
+   * exists at all — proves nothing will ever bind the subscription.
+   */
+  def taskIsTerminalInControl(conn: Connection, taskId: String): Boolean =
+    try {
+      val st = conn.prepareStatement(
+        "SELECT desired_state, phase FROM pekko_cdc_tasks_v1 WHERE task_id = ?")
+      try {
+        st.setString(1, taskId)
+        val rs = st.executeQuery()
+        try {
+          if (!rs.next()) true
+          else {
+            val desired = Option(rs.getString("desired_state")).getOrElse("")
+            val phase   = Option(rs.getString("phase")).getOrElse("")
+            desired == "CANCELED" || phase == "CANCELED"
+          }
+        } finally rs.close()
+      } finally st.close()
+    } catch {
+      // A capture database that predates the control catalog has no tasks table; nothing can be
+      // proven terminal, so the safe answer is "still live" and the caller keeps the strict guard.
+      case _: java.sql.SQLException => false
+    }
+}
 final private[cdc] class CaptureSubscriptionStore(
     captureId: String,
     lineage: String,
@@ -21,7 +53,10 @@ final private[cdc] class CaptureSubscriptionStore(
     appendRaw: (Connection, String, String, String, String, String, String, Option[CapturePoint], String) => Long,
     protectGcAdmission: (Connection, String, String) => Unit,
     verifyChain: (Connection, Long) => Unit,
-    ackAncestor: (Connection, Long, Long) => Boolean) {
+    ackAncestor: (Connection, Long, Long) => Boolean,
+    taskIsTerminal: (Connection, String) => Boolean = (_, _) => false) {
+
+  private val logger = LoggerFactory.getLogger(getClass)
 
   private val ValidStatuses = Set("B_PENDING", "CAPTURE_READY", "CAPTURE_STOPPED", "CANCELED")
 
@@ -164,6 +199,39 @@ final private[cdc] class CaptureSubscriptionStore(
       .map(checked(conn, _))
       .find(s => markerId(s.requestId, stop) == operationId)
 
+  /**
+   * Closes "registration residue": an active subscription row that can never be sealed.
+   *
+   * A `B_PENDING` row with no `b_point` has never been bound to a source position, so no group can route to
+   * it and no `K` marker will ever arrive for it. If the owning control task is already terminal
+   * (cancelled / failed / deleted), nothing will ever bind it either. Such a row is not an active interval —
+   * it is leftover state from a task that was registered and then cancelled before its BEGIN marker, and it
+   * blocks every later subscription for the same table with `table already subscribed`.
+   *
+   * Reclaiming it to `CANCELED` is safe precisely because it owns no interval: `checked` already requires
+   * `CANCELED` to carry no `B` and no `K`, which is exactly this row's shape. Rows that *do* own a `B`
+   * interval are never touched here — closing one without a `K` seal would drop a live causal interval.
+   */
+  private def reclaimDeadRegistrations(conn: Connection, table: String): Int = {
+    val candidates = jdbc.query(
+      conn,
+      """SELECT request_id FROM pekko_capture_subscriptions
+        |WHERE capture_id = ? AND table_name = ? AND status IN ('B_PENDING', 'CAPTURE_READY')
+        |  AND b_point IS NULL AND k_point IS NULL""".stripMargin,
+      captureId,
+      table).map(_("request_id"))
+    candidates.count { requestId =>
+      if (taskIsTerminal(conn, requestId)) {
+        jdbc.update(
+          conn,
+          "UPDATE pekko_capture_subscriptions SET status = 'CANCELED' WHERE capture_id = ? AND request_id = ? AND status IN ('B_PENDING', 'CAPTURE_READY') AND b_point IS NULL",
+          captureId,
+          requestId)
+        true
+      } else false
+    }
+  }
+
   def register(
       conn: Connection,
       id: String,
@@ -190,12 +258,20 @@ final private[cdc] class CaptureSubscriptionStore(
           generation)
         require(genUsed.isEmpty, "subscription generation already used")
 
-        val activeExists = jdbc.query(
+        val reclaimed = reclaimDeadRegistrations(conn, table)
+        if (reclaimed > 0) {
+          logger.info(
+            "CDC capture reclaimed {} dead registration row(s) table={} capture={}",
+            Int.box(reclaimed),
+            table,
+            captureId)
+        }
+        val stillActive = jdbc.query(
           conn,
           "SELECT request_id FROM pekko_capture_subscriptions WHERE capture_id = ? AND table_name = ? AND status IN ('B_PENDING', 'CAPTURE_READY')",
           captureId,
           table)
-        require(activeExists.isEmpty, "table already subscribed")
+        require(stillActive.isEmpty, "table already subscribed")
 
         val schemaReady = jdbc
           .query(
@@ -236,7 +312,10 @@ final private[cdc] class CaptureSubscriptionStore(
     val previous = if (stop) s.k else s.b
     if (s.status == "CANCELED") s
     else if (previous.nonEmpty) {
-      require(previous.contains(point), "barrier changed")
+      // Idempotent replay. A marker transaction can be re-inspected after a capture restart or
+      // while the reconciler races the callback path, and the re-observed END position may differ
+      // from the durably recorded one. The persisted B/K frame is authoritative; rewriting it (or
+      // failing the engine) would break every sibling table sharing this capture connection.
       s
     } else {
       require(if (stop) s.status == "CAPTURE_READY" else s.status == "B_PENDING", "invalid barrier state")

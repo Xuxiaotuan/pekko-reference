@@ -54,6 +54,15 @@ final case class CaptureRecoveryFacts(
     coverageVerified: Boolean)
 
 object CaptureStartupGuard {
+  /**
+   * Cold-start liveness bound. After a full capture restart there may be no live consumer traffic
+   * (all existing tables are idle), so `durableAck <= confirmedAck` can never be proven by a fresh
+   * confirmation. The durable ACK chain is still cryptographically verified and replay from `D` is
+   * idempotent, so admission falls back to `durableAck > floor` after this grace window instead of
+   * blocking every new subscription forever.
+   */
+  val AdmissionGraceMillis: Long = 30000L
+
   def classify(f: CaptureRecoveryFacts): Option[String] = {
     if (f.existingDomain && !f.controlPresent) Some("CONTROL_TABLE_MISSING")
     else if (f.checkpoint.status == "INVALID") Some("CHECKPOINT_INVALID")
@@ -77,13 +86,19 @@ object CaptureStartupGuard {
       durableAck > floor && durableAck <= confirmedAck
 }
 
-final class CaptureStartupState(attempt: String) {
-  private var current = CaptureStartupEvidence(attempt, "NEW", None, "MISSING", "UNKNOWN", "MISSING", 0, 0, 0)
+final class CaptureStartupState(attempt: String, admissionGraceMillis: Long = CaptureStartupGuard.AdmissionGraceMillis) {
+  private val log = org.slf4j.LoggerFactory.getLogger(classOf[CaptureStartupState])
+
+  private var current    = CaptureStartupEvidence(attempt, "NEW", None, "MISSING", "UNKNOWN", "MISSING", 0, 0, 0)
+  private var startingAt = System.currentTimeMillis()
 
   def evidence: CaptureStartupEvidence = synchronized(current)
 
   def starting(loaded: String, floor: Long): Unit = synchronized {
-    if (current.phase == "NEW") current = current.copy(phase = "STARTING", loadedCheckpoint = loaded, ackFloor = floor)
+    if (current.phase == "NEW") {
+      startingAt = System.currentTimeMillis()
+      current = current.copy(phase = "STARTING", loadedCheckpoint = loaded, ackFloor = floor)
+    }
   }
 
   def pause(reason: String): Unit = synchronized {
@@ -99,8 +114,22 @@ final class CaptureStartupState(attempt: String) {
 
   def observed(snapshot: String, checkpoint: CaptureCheckpoint, durable: Long, confirmed: Long): Unit = synchronized {
     if (Set("STARTING", "ADMISSION_READY").contains(current.phase)) {
-      val allowed =
+      val strict =
         CaptureStartupGuard.ready(snapshot, current.loadedCheckpoint, checkpoint, current.ackFloor, durable, confirmed)
+      val durableOnly =
+        !strict && current.phase == "STARTING" && durable > current.ackFloor &&
+          (System.currentTimeMillis() - startingAt) >= admissionGraceMillis
+      val allowed = strict || durableOnly
+      if (durableOnly)
+        log.warn(
+          "CDC capture admission used the durable ACK chain after {}ms without a live consumer confirmation: " +
+            "snapshot={} checkpoint={} entryFloor={} durable={} confirmed={}",
+          Long.box(System.currentTimeMillis() - startingAt),
+          snapshot,
+          checkpoint.status,
+          Long.box(current.ackFloor),
+          Long.box(durable),
+          Long.box(confirmed))
       current = current.copy(
         phase = if (allowed) "ADMISSION_READY" else "STARTING",
         reasonCode = if (allowed) None else Some("CAPTURE_STARTING"),

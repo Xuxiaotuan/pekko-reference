@@ -241,7 +241,15 @@ final private[mysql] class SharedCaptureCallbackRouter(
             val sub =
               store.subscription(marker.id).getOrElse(throw new IllegalArgumentException("marker without intent"))
             require(sub.table == marker.table && sub.generation == marker.generation, "marker intent conflict")
-            store.bind(marker.id, marker.point, MySQLDebeziumConnector.cursorValue(record), marker.action == "STOP")
+            // A single marker anomaly must never escalate into a capture-wide fatal exit: the shared
+            // binlog connection serves every table on this instance.
+            try store.bind(marker.id, marker.point, MySQLDebeziumConnector.cursorValue(record), marker.action == "STOP")
+            catch {
+              case e: IllegalArgumentException if Option(e.getMessage).exists(_.contains("barrier changed")) =>
+                observe(
+                  "MARKER_REPLAY_IGNORED",
+                  JsObject("requestId" -> JsString(marker.id), "detail" -> JsString(e.getMessage)))
+            }
             assemblers.remove(marker.table).foreach(_.close())
             store.barrierSequence(marker.id, marker.action == "STOP")
           } else {
