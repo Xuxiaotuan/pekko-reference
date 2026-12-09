@@ -24,9 +24,15 @@ from pathlib import Path
 MIRROR_DIR = Path("docs/zh/research")
 
 # Vault documents mirrored into the repository, by file name.
+#
+# The two 2026-12-10 defect notes are listed as well: they were written in the repository first and copied to
+# the vault, which is the opposite direction, so without an entry here a later edit on either side would drift
+# silently. The script only rewrites links, so a note that is already identical is a no-op.
 MIRRORED = [
     "2026-12-06-pekko-cdc-sharded-actor-cdc-paper.md",
     "2026-12-06-pekko-cdc-roadmap.md",
+    "2026-12-10-defect-cold-start-paused.md",
+    "2026-12-10-admission-classification-mechanism.md",
 ]
 
 

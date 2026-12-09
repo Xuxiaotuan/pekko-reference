@@ -37,7 +37,15 @@ final class FencedJdbc(
         ExecutionFailure(ExecutionFailure.ReleaseUnknown, closeComponent, releaseConfirmed = false),
         new IllegalStateException(s"$closeComponent resource release unknown"))
     }
-    require(permits.tryAcquire(acquireTimeoutSeconds, TimeUnit.SECONDS), acquireErrorMessage)
+    // A permit timeout is capacity, not a fault: the pool clears the moment a holder finishes, so the caller
+    // must be told to wait. `require` raised a bare IllegalArgumentException, which carries no code, so it
+    // classified as `unclassified_failure` (not retryable) and parked the table — four different pools all did
+    // this, because the string is per-pool and only one of the four was ever listed in the classifier.
+    if (!permits.tryAcquire(acquireTimeoutSeconds, TimeUnit.SECONDS)) {
+      throw new CdcExecutionException(
+        ExecutionFailure(ExecutionFailure.AdmissionBusy, closeComponent, detail = Some(acquireErrorMessage)),
+        new IllegalStateException(acquireErrorMessage))
+    }
     var conn: Connection   = null
     var primary: Throwable = null
     var released           = false

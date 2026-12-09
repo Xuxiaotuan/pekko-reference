@@ -26,7 +26,18 @@ final private[runtime] class CaptureSubscriptionReconciler(
   private val lastReconciledUpdatedAt = new ConcurrentHashMap[String, Long]()
   private val lastStopEmittedAt       = new ConcurrentHashMap[String, Long]()
   private val startupWakeState        = new ConcurrentHashMap[String, (Long, Int, Long)]()
-  private val reconcileBusy           = ConcurrentHashMap.newKeySet[String]()
+
+  /**
+   * Coalesces ticks *with a deadline*.
+   *
+   * A bare busy-set silently disabled reconciliation for good whenever one tick hung: it is the only producer
+   * of capture-side subscriptions, and it runs on the domain heartbeat, so nothing else would ever retry.
+   * See [[ReconcileGate]] for the cluster observation that led here.
+   */
+  private val reconcileGate = new ReconcileGate()
+
+  /** Ticks dropped because a healthy one was already running. Reported so a burst is distinguishable from a wedge. */
+  @volatile private var reconcileCoalesced = 0L
 
   def resetDomainWake(captureId: String): Unit = {
     startupWakeState.put(captureId, (System.currentTimeMillis(), 0, 0L))
@@ -146,13 +157,36 @@ final private[runtime] class CaptureSubscriptionReconciler(
     } finally connection.close()
   }
 
-  def scheduleReconcile(entry: Entry): Unit =
-    if (reconcileBusy.add(entry.config.id)) {
-      Future {
-        try reconcileSubscriptions(entry)
-        finally reconcileBusy.remove(entry.config.id)
-      }
+  def scheduleReconcile(entry: Entry): Unit = {
+    import ReconcileGate._
+    val now = System.currentTimeMillis()
+    reconcileGate.tryEnter(entry.config.id, now) match {
+      case Admit =>
+        Future {
+          try reconcileSubscriptions(entry)
+          finally reconcileGate.exit(entry.config.id)
+        }
+      case TakeOver(runningFor) =>
+        // The previous tick is presumed wedged. Take the slot rather than dropping this tick: a stuck reconcile
+        // must not stop the control plane, and the operator needs to know it happened.
+        logger.warn(
+          "CDC capture reconcile took over a wedged tick capture={} stuckForMs={}",
+          entry.config.id,
+          Long.box(runningFor))
+        Future {
+          try reconcileSubscriptions(entry)
+          finally reconcileGate.exit(entry.config.id)
+        }
+      case Coalesced(runningFor) =>
+        reconcileCoalesced += 1L
+        if (reconcileCoalesced % 50L == 1L)
+          logger.warn(
+            "CDC capture reconcile coalesced capture={} runningForMs={} droppedSoFar={}",
+            entry.config.id,
+            Long.box(runningFor),
+            Long.box(reconcileCoalesced))
     }
+  }
 
   private def pulseIdleStartupWake(entry: Entry): Unit = {
     val nowMs = System.currentTimeMillis()

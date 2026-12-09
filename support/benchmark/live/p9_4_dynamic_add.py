@@ -156,6 +156,39 @@ def register(pattern: str, gen: str) -> None:
                             "targetSuffix": "_mirror"})])
 
 
+def cancel_tables(tables: list[str], timeout_s: int = 120) -> int:
+    """Cancel every live task for these tables, then wait until none is live.
+
+    Without this, the previous repetition's tasks are still RUNNING against the tables this run is about to
+    DROP and recreate: they see `SOURCE_TABLE_DROPPED_OR_TRUNCATED`, park in PAUSED, and - because their
+    desiredState is still RUNNING - keep holding bootstrap slots. The next repetition then fails to start with
+    `capture store connection admission timed out`, which looks like a product defect and is not one. This is
+    the same drain step `p10b_measure.py` already does, and I left it out of the first version.
+
+    `CANCELING` counts as settled. A task only leaves that phase when the worker entity that owns it writes the
+    terminal state, so if that entity is gone (pod recycled, table dropped) the row stays `CANCELING` forever -
+    observed on `dyn_h2` and `dyn_h3` with `desiredState = CANCELED`. Waiting for it would block every repetition
+    for the full timeout and change nothing, and such a task no longer holds a bootstrap slot.
+    """
+    settled = ("CANCELED", "COMPLETED", "FAILED", "CANCELING")
+    wanted = set(tables)
+    cancelled = 0
+    for t in all_tasks():
+        if (t.get("table") or "") in wanted and t.get("phase") not in settled:
+            tid = t.get("taskId")
+            if tid:
+                curl(["-X", "POST", f"{API}/api/v1/cdc-tasks/{tid}/cancel"])
+                cancelled += 1
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        live = [t for t in all_tasks()
+                if (t.get("table") or "") in wanted and t.get("phase") not in settled]
+        if not live:
+            break
+        time.sleep(2)
+    return cancelled
+
+
 def wait_pekko_streaming(tables: list[str], timeout_s: int) -> dict[str, float]:
     t0 = time.time()
     done: dict[str, float] = {}
@@ -163,8 +196,13 @@ def wait_pekko_streaming(tables: list[str], timeout_s: int) -> dict[str, float]:
         for t in tables:
             if t in done:
                 continue
-            if phase_of(t) == "STREAMING":
+            ph = phase_of(t)
+            if ph == "STREAMING":
                 done[t] = round(time.time() - t0, 2)
+            elif ph in ("PAUSED", "FAILED"):
+                # Fail fast instead of waiting out the timeout: a paused table does not self-heal.
+                print(f"  WARN: {t} entered {ph} during bring-up", flush=True)
+                done.setdefault(f"!{t}", -1.0)
         time.sleep(1.0)
     return done
 
@@ -247,6 +285,10 @@ def main() -> int:
 
     if args.arm == "flink":
         flink_cancel_jobs()
+
+    # Drain the previous repetition first; see `cancel_tables` for why leaving it out poisons the next run.
+    stale = cancel_tables(HOT + [NEW])
+    print(f"=== [{args.arm}] cancelled {stale} task(s) left over from an earlier repetition ===", flush=True)
 
     print(f"=== [{args.arm}] fresh tables ===", flush=True)
     for t in HOT:

@@ -32,6 +32,28 @@ object ExecutionFailure {
    * cluster (`1/6` healthy in a six-table cold start).
    */
   val AdmissionBusy          = "admission_busy"
+
+  /**
+   * Every message a fixed-size permit pool can raise when it cannot admit work in time.
+   *
+   * These are *capacity* conditions: the pool clears as soon as one holder finishes, so the right answer is to
+   * wait, not to park the table. They were spread across five separate `require(...)` calls in three files, and
+   * only one of them was classified — the other four fell through to `unclassified_failure` (not retryable) and
+   * parked healthy tables in `PAUSED`. Consolidating them here, and throwing [[AdmissionBusy]] from the pools
+   * themselves (see `FencedJdbc` and `BootstrapAdmission`), means a sixth pool cannot be added without either
+   * reusing one of these phrases or classifying by type.
+   */
+  val admissionPhrases: Vector[String] = Vector(
+    "bootstrap active session budget exhausted",    // BootstrapAdmission.reserveRun (snapshotSteps + tailSteps)
+    "bootstrap admission timed out",                 // BootstrapAdmission.use (read/write pools)
+    "capture store connection admission timed out",  // MySQLCaptureStore's FencedJdbc(slots = 4)
+    "bootstrap connection budget exhausted",         // BootstrapJdbc's FencedJdbc
+    "JDBC connection budget exhausted"               // FencedJdbc's default
+  )
+
+  def isAdmissionBusyMessage(message: String): Boolean =
+    message != null && admissionPhrases.exists(message.contains)
+
   val Unclassified           = "unclassified_failure"
   val ReleaseUnknown         = "local_release_unconfirmed"
   val BudgetExhausted        = "automatic_recovery_exhausted"
@@ -88,7 +110,7 @@ object ExecutionFailure {
   def classifyMessage(message: String): String =
     if (message == null) Unclassified
     else if (message.contains("CAPTURE_STARTING") || message.contains("CAPTURE_SUBSCRIPTION_NOT_READY")) CaptureNotReady
-    else if (message.contains("bootstrap active session budget exhausted")) AdmissionBusy
+    else if (isAdmissionBusyMessage(message)) AdmissionBusy
     else if (isTransientMessage(message)) Transient
     else if (message.contains("target already belongs to another initialization")) TargetConflict
     else if (message.contains("SUBSCRIPTION_LOG_QUOTA_EXCEEDED")) QuotaExceeded

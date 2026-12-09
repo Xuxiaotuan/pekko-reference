@@ -1,6 +1,6 @@
 package cn.xuyinyin.magic.cdc.config
 
-import cn.xuyinyin.magic.cdc.model.ExecutionFailure
+import cn.xuyinyin.magic.cdc.model.{CdcExecutionException, ExecutionFailure}
 
 import spray.json._
 
@@ -15,7 +15,14 @@ final class BootstrapAdmission(readers: Int = 2, writers: Int = 2, runners: Int 
   private val run   = new Semaphore(runners)
 
   def reserveRun(): Unit =
-    require(run.tryAcquire(), "bootstrap active session budget exhausted; leave request in durable scheduler")
+    // Typed, not `require`: see `ExecutionFailure.admissionPhrases`. A bare IllegalArgumentException carries no
+    // code, so a full runner budget classified as `unclassified_failure` and parked the table instead of waiting.
+    if (!run.tryAcquire()) reject("bootstrap active session budget exhausted; leave request in durable scheduler")
+
+  private def reject(message: String): Nothing =
+    throw new CdcExecutionException(
+      ExecutionFailure(ExecutionFailure.AdmissionBusy, "bootstrap-admission", detail = Some(message)),
+      new IllegalStateException(message))
 
   def releaseRun(): Unit = run.release()
 
@@ -26,7 +33,7 @@ final class BootstrapAdmission(readers: Int = 2, writers: Int = 2, runners: Int 
   )
 
   private def use[A](s: Semaphore)(f: => A): A = {
-    require(s.tryAcquire(5, TimeUnit.SECONDS), "bootstrap admission timed out")
+    if (!s.tryAcquire(5, TimeUnit.SECONDS)) reject("bootstrap admission timed out")
     var release = true
     try f
     catch {

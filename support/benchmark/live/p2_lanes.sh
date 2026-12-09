@@ -38,8 +38,14 @@ json.dump(d, open(p, 'w'))
 print(f"  injected sub-span-parallelism={K}")
 PY
   kubectl apply -f /tmp/cm.json >/dev/null
+  # No surge. With the default strategy a third pod joins while the two old ones are still streaming, and on
+  # this two-node footprint the new pod then misses its liveness window and gets killed mid-rollout (observed:
+  # `0/1 Running`, `Liveness probe failed ... 8558: connect: connection refused`, restart loop). Taking both
+  # replicas down first is slower to become ready but always converges.
+  kubectl -n bigdata-lab patch deploy/pekko-cdc-worker --type=merge \
+    -p '{"spec":{"strategy":{"type":"RollingUpdate","rollingUpdate":{"maxSurge":0,"maxUnavailable":2}}}}' >/dev/null
   kubectl -n bigdata-lab rollout restart deploy/pekko-cdc-worker >/dev/null
-  kubectl -n bigdata-lab rollout status deploy/pekko-cdc-worker --timeout=300s
+  kubectl -n bigdata-lab rollout status deploy/pekko-cdc-worker --timeout=420s
 }
 
 for K in "$@"; do

@@ -1,5 +1,8 @@
 package cn.xuyinyin.magic.cdc.model
 
+import cn.xuyinyin.magic.cdc.config.BootstrapAdmission
+import cn.xuyinyin.magic.cdc.jdbc.FencedJdbc
+
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
 
@@ -19,7 +22,15 @@ import org.scalatest.wordspec.AnyWordSpec
  *   1. the message classifies as `AdmissionBusy`, and that code is retryable,
  *   2. it is not mistaken for `CaptureNotReady` (a different wait with a different cause),
  *   3. it is time-bounded for the runner, so a table actually waits rather than burning three quick attempts,
- *   4. no genuine schema or ownership problem is swallowed by the new classification.
+ *   4. no genuine schema or ownership problem is swallowed by the new classification,
+ *   5. **every** permit pool is covered, not just the one that happened to fail first.
+ *
+ * Point 5 is the lesson of the next incident: the runner budget was fixed, and then a repeated six-table run
+ * paused three tables with `capture store connection admission timed out` — a *different* pool
+ * (`MySQLCaptureStore`'s `FencedJdbc(slots = 4)`) with a different message, classified as
+ * `unclassified_failure` for exactly the same reason. There are five such messages in total and only one was
+ * listed. The pools now throw `AdmissionBusy` as a *type*, so classification no longer depends on the wording,
+ * and the phrase list is asserted exhaustively as a backstop for details already persisted.
  */
 class AdmissionBusyClassificationSpec extends AnyWordSpec with Matchers {
 
@@ -35,8 +46,9 @@ class AdmissionBusyClassificationSpec extends AnyWordSpec with Matchers {
     }
 
     "be classified through the throwable path too, which is what the kernel actually uses" in {
-      val failure = ExecutionFailure.from(new IllegalArgumentException(
-        "requirement failed: bootstrap active session budget exhausted; leave request in durable scheduler"),
+      val failure = ExecutionFailure.from(
+        new IllegalArgumentException(
+          "requirement failed: bootstrap active session budget exhausted; leave request in durable scheduler"),
         "bootstrap")
       failure.code shouldBe ExecutionFailure.AdmissionBusy
       ExecutionFailure.Retryable should contain(failure.code)
@@ -55,6 +67,52 @@ class AdmissionBusyClassificationSpec extends AnyWordSpec with Matchers {
       ExecutionFailure.classifyMessage("bootstrap target columns differ from source") shouldBe
         ExecutionFailure.SchemaIncompatible
       ExecutionFailure.classifyMessage(null) shouldBe ExecutionFailure.Unclassified
+    }
+
+    "cover every permit pool's message, because covering one at a time is what broke twice" in {
+      val pools = Vector(
+        "requirement failed: bootstrap active session budget exhausted; leave request in durable scheduler",
+        "requirement failed: bootstrap admission timed out",
+        "requirement failed: capture store connection admission timed out",
+        "requirement failed: bootstrap connection budget exhausted",
+        "requirement failed: JDBC connection budget exhausted")
+      pools.foreach { msg =>
+        withClue(s"pool message not classified as capacity: $msg -> ") {
+          ExecutionFailure.classifyMessage(msg) shouldBe ExecutionFailure.AdmissionBusy
+        }
+      }
+      // The list in `ExecutionFailure` must be the same size as the pools actually in the codebase: a sixth
+      // pool that reuses none of these phrases has to be noticed here rather than on the cluster.
+      ExecutionFailure.admissionPhrases.size shouldBe pools.size
+    }
+
+    "throw a typed capacity failure from a permit pool instead of a bare IllegalArgumentException" in {
+      // `open` returns null: the pool never needs a real driver for this property, and a null connection is
+      // handled by `FencedJdbc`'s own `if (conn != null)` guard. Holding the only permit from inside the body
+      // and then asking for a second one is exactly what two concurrent tables on a four-slot pool do.
+      val pool = new FencedJdbc(
+        open = () => null,
+        slots = 1,
+        acquireTimeoutSeconds = 1L,
+        acquireErrorMessage = "capture store connection admission timed out")
+      val caught = intercept[CdcExecutionException] {
+        pool.connection { _ =>
+          pool.connection(_ => ())
+        }
+      }
+      caught.failure.code shouldBe ExecutionFailure.AdmissionBusy
+      ExecutionFailure.Retryable should contain(caught.failure.code)
+      ExecutionFailure.from(caught, "bootstrap").code shouldBe ExecutionFailure.AdmissionBusy
+      // The refused attempt must not leak the permit: a healthy pool still admits one immediately.
+      pool.connection(_ => ())
+    }
+
+    "throw the same typed failure when the runner budget is full" in {
+      val admission = new BootstrapAdmission(readers = 1, writers = 1, runners = 1)
+      admission.reserveRun()
+      val caught = intercept[CdcExecutionException](admission.reserveRun())
+      caught.failure.code shouldBe ExecutionFailure.AdmissionBusy
+      admission.releaseRun()
     }
   }
 }

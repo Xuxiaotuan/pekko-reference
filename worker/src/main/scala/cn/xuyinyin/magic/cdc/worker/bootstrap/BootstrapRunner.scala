@@ -334,6 +334,16 @@ final class BootstrapRunner(
     val wait   = BootstrapRunner.recoveryBackoffMillis(reason, s.recoveryAttempts)
     if (wait > 0L) Thread.sleep(wait)
     if (s.recoveryAttempts >= budget) {
+      // Carry the reason forward. Escalating to a bare `automatic_recovery_exhausted` told the operator what
+      // happened but not why: the persisted detail read "code=automatic_recovery_exhausted:
+      // automatic_recovery_exhausted", which is exactly the field one would want to hold the last real
+      // failure. The kernel reads `lastReason` off this event when the code is the budget code.
+      emit(
+        "RECOVERY_EXHAUSTED",
+        "reason"    -> JsString(s.failure.getOrElse(ExecutionFailure.Unclassified)),
+        "lastReason" -> JsString(s.failure.getOrElse(ExecutionFailure.Unclassified)),
+        "attempts"  -> JsNumber(s.recoveryAttempts),
+        "budget"    -> JsNumber(budget))
       update(_.copy(phase = BootstrapPhase.Paused, failure = Some(ExecutionFailure.BudgetExhausted)))
     } else {
       update(_.copy(recoveryAttempts = s.recoveryAttempts + 1, failure = Some(reason)))

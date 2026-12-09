@@ -185,6 +185,7 @@ final class CdcBootstrapKernel(
 
     awaitSchemaReady().flatMap { _ =>
       @volatile var lastErrorSummary: Option[String] = None
+      @volatile var lastRecoveryCause: Option[String] = None
       val sessionFut = tableSessionFactory.createAsync(
         task,
         taskId,
@@ -194,6 +195,13 @@ final class CdcBootstrapKernel(
           if (ev == "FAILURE") {
             payload.fields.get("error").collect { case JsString(err) => err }.foreach { err =>
               lastErrorSummary = Some(err)
+            }
+          }
+          // `RECOVERY_EXHAUSTED` names the condition the budget ran out on. Without it the operator is told
+          // "automatic_recovery_exhausted: automatic_recovery_exhausted", which explains nothing.
+          if (ev == "RECOVERY_EXHAUSTED") {
+            payload.fields.get("lastReason").collect { case JsString(r) => r }.foreach { r =>
+              lastRecoveryCause = Some(r)
             }
           }
         }
@@ -216,7 +224,10 @@ final class CdcBootstrapKernel(
             Future.successful(Done)
           } else {
             val reason = current.failure.getOrElse(s"bootstrap ended in phase=${current.phase}")
-            val detail = lastErrorSummary.getOrElse(reason)
+            val detail =
+              if (reason == ExecutionFailure.BudgetExhausted)
+                lastRecoveryCause.orElse(lastErrorSummary).getOrElse(reason)
+              else lastErrorSummary.getOrElse(reason)
             val richCode =
               if (reason == ExecutionFailure.Unclassified) ExecutionFailure.classifyMessage(detail)
               else reason

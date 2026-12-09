@@ -90,6 +90,7 @@ object CdcRuntime {
     "STREAMING",
     "ONLINE_DDL_EVOLVED",
     "FAILURE",
+    "RECOVERY_EXHAUSTED",
     "SNAPSHOT_MARK",
     "SNAPSHOT_TIMELINE"
   )
