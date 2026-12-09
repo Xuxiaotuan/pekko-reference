@@ -155,7 +155,7 @@ Source(ranges)
 ```
 
 这里有两处非常务实的工程细节：
-1. **`clusterParallelism` 是集群总并发上限，而不是“每台 Worker 乘一份”**。我们在 K8s 压测时曾踩过一个真实线上故障：当目标 MySQL Pod 只有 `1Gi` 内存限制时，如果按 Worker 副本数倍增并发写入连接，16 路大批量 `rewriteBatchedStatements` 同时往里灌会直接把目标 MySQL 打到 OOMKilled。改成集群全局共享 `effectiveParallelism`（默认 8）轮询分发后，无论 Worker HPA 扩容到几个副本，打在源库和目标库上的并发流始终稳定可控；在双 Worker Pod 实测下，128,000 行全量扫描落库耗时 **`3.60s`（`35,585 rows/s`）**，端到端 `4.16s` 切入 `STREAMING`。
+1. **`clusterParallelism` 是集群总并发上限，而不是“每台 Worker 乘一份”**。我们在 K8s 压测时曾踩过一个真实线上故障：当目标 MySQL Pod 只有 `1Gi` 内存限制时，如果按 Worker 副本数倍增并发写入连接，16 路大批量 `rewriteBatchedStatements` 同时往里灌会直接把目标 MySQL 打到 OOMKilled。改成集群全局共享 `effectiveParallelism`（默认 8）轮询分发后，无论 Worker HPA 扩容到几个副本，打在源库和目标库上的并发流始终稳定可控；在双 Worker Pod 实测下，2026-12-09 同口径 128,000 行全量扫描落库耗时 **`10.81s`（`11,839 rows/s`）**，首行 `9.88s`、首行到完成只用 `0.93s` 即切入 `STREAMING`；早期多 Worker 观测的 `3.60s` / `4.16s` 在本 footprint 上不可复现。
 2. **为什么不同节点在不同时刻 $t_1, t_2 \dots t_m$ 各自开快照直写目标表，中间连 `LOW/HIGH` 都没打，最后回放一遍 `(B, F]` 就能保证一模一样？**
 
 把任意一个主键 $k$ 在 `[B, F]` 期间的生命周期摊开看就全明白了：

@@ -81,7 +81,7 @@ flowchart TB
 DataX 的核心代码集中在 `JobContainer.java`、`TaskGroupContainer.java` 与 `RdbmsRangeSplitWrap.java`：
 - **DataX 的做法**：启动时查一次 `SELECT MIN(id), MAX(id)`，按 `splitPk` 切成 $N$ 条区间 SQL（`WHERE id >= a AND id <= b`），由多个 `Reader` 线程各自在不同时间点开启独立 JDBC 查询灌入 `MemoryChannel`。
 - **致命的一致性缺口**：如果表在 10 分钟扫描期间有在线业务写入——例如某行状态在切片 1 扫描后发生了更新，或者业务发生了跨区间主键更新/删除——DataX **没有任何 Binlog 补偿阶段**，最终落库状态是**既不等于扫描开始时刻、也不等于扫描结束时刻的「时空撕裂视图（Torn Snapshot）」**。
-- **Pekko CDC 的超越**：[BootstrapSnapshotStrategy.scala](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/bootstrap/mysql/BootstrapSnapshotStrategy.scala) 同样采用短事务并行主键区间扫描（因此拿到了与 DataX 同等级的 `35,585 rows/s` 并行扫表速度且不胀 InnoDB History List），但它在扫表前先在共享日志 $L$ 中闭合了下界 $B$，扫表结束后闭合切点围栏 $F$，利用区间 $(B, F]$ 的全行镜像执行**右覆盖重放（Right-Overwrite）**，从数学上严格消除了多线程切片的时间偏斜。
+- **Pekko CDC 的超越**：[BootstrapSnapshotStrategy.scala](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/bootstrap/mysql/BootstrapSnapshotStrategy.scala) 同样采用短事务并行主键区间扫描（2026-12-09 同口径实测 `11,839 rows/s`，早期多 Worker 观测 `35,585 rows/s`，且不胀 InnoDB History List），但它在扫表前先在共享日志 $L$ 中闭合了下界 $B$，扫表结束后闭合切点围栏 $F$，利用区间 $(B, F]$ 的全行镜像执行**右覆盖重放（Right-Overwrite）**，从数学上严格消除了多线程切片的时间偏斜。
 
 ### 2. 对标 `apache/spark`（`https://github.com/apache/spark`）：计算引擎 vs. 复制状态机
 GitHub 上所有基于 Spark 的生产级 CDC 方案（如 `Debezium -> Kafka -> Spark Structured Streaming -> Iceberg/Hudi`），本质上都是**「外部日志采集 + Spark 状态化归并」**的两段式架构：

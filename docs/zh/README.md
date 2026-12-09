@@ -17,7 +17,7 @@
 
 - **单库单连接采集与双通道分发（`CaptureDomainActor`）**：`SharedMySQLCapture` 对同一上游实例仅维持 **1 条 Binlog 连接**，通过 `Link_buf` 跨回调配对器将主键变更（`DELETE old_pk + CREATE new_pk`）组装为原子事务组，使用零 AST 中间对象的 `CdcFastJson` 流式编码后写入按 `RANGE (seq)` 分区的共享日志 `L`，同时通过 **Pekko Artery TCP** 直推给下游 `TableActor`（实测 **94.6% 批次零 SQL 直推命中**）。
 - **表级分片隔离与冷表零堆驻留（`TableActor`）**：每张订阅表对应集群中唯一的一个 `TableActor` 分片实体（`TableCdcSharding`），独立持有状态机、指数退避自愈预算、在线 Schema 演进器与监控指标；任意单表遇到破坏性 DDL（如 `DROP COLUMN`）仅自身转入 `PAUSED`，**兄弟表爆炸半径为 0%**；静默满 30 分钟自动触发 `Passivate` 钝化落盘，**冷表占用 `0 B` JVM 堆内存**。
-- **无全局锁并行主键切片与 `(B, F]` 水位收敛（`SnapshotChunkWorker`）**：无需 `FLUSH TABLES WITH READ LOCK`，支持复合主键字典序与 `BIGINT UNSIGNED` 主键无锁切片，通过集群 `SnapshotChunkWorker` 并行拉取（双核 Worker 实测 **`35,585 rows/s`**），并在 `[B, F]` 闭区间上通过 `FULL` 整行幂等覆盖自愈并发写入偏斜。
+- **无全局锁并行主键切片与 `(B, F]` 水位收敛（`SnapshotChunkWorker`）**：无需 `FLUSH TABLES WITH READ LOCK`，支持复合主键字典序与 `BIGINT UNSIGNED` 主键无锁切片，通过集群 `SnapshotChunkWorker` 并行拉取（2026-12-09 单节点同口径实测 **`11,839 rows/s`**；早期多 Worker 观测的 `35,585 rows/s` 在本 footprint 上不可复现），并在 `[B, F]` 闭区间上通过 `FULL` 整行幂等覆盖自愈并发写入偏斜。
 - **无需分布式 XA 的端到端确定性语义（`D / L / J / T` 四状态域）**：目标端业务表与 `pekko_sync_cdc_group_ledger` 事务组 SHA-256 账本在同一本地事务 `T` 中原子提交，配合队列尾感知合并省去 **81.1%** 的状态库 Journal 写入，并能确定性自愈 `SQLState 08S01`（`CommitUnknown`）网络断连悬疑事务。
 
 ---
@@ -52,9 +52,11 @@
 | **上游 Binlog 连接数** | **单源实例固定 `1` 条**（`CaptureDomainSharding` 复用） | 单作业 `1` 条（拆多作业规避故障隔离则连接倍增） |
 | **故障命运共同体（毒丸 DDL 爆炸半径）** | **单表级隔离（兄弟表受影响率 `0%`）** | 整条 Pipelined Region / 整作业重启回滚 |
 | **静默冷表内存占用** | 空闲满阈值自动 `Passivate` -> **`0 B` JVM Heap** | 源端 Enumerator / Reader 持续持有全量表结构与切片元数据 |
-| **500 张表二八冷热常驻总内存** | **`~1.20 GiB`**（集群 4 Pod 容器总 RSS） | `~2.19 – 5.42 GiB`（`JM + TM` 托管与堆内存） |
-| **100 万行无锁并行全量快照** | **`35,585 rows/s`**（零 `FTWRL`，短事务 `<50 ms`） | 同级并行切片吞吐，但常驻基线内存更高 |
-| **Capture 进程 `SIGKILL` 接管耗时** | **`542 ms`**（热备节点租约接管并续跑） | 秒级至十秒级（全局算子拓扑重调度与状态恢复） |
+| **500 张表二八冷热常驻总内存** | **`~1.20 GiB`**（集群 4 Pod 容器总 RSS；四节点 HA 口径） | `~2.19 – 5.42 GiB`（`JM + TM` 托管与堆内存） |
+
+> 内存与快照两行都依赖对照规模：2026-12-09 同 cgroup 口径下 Pekko 4 Pod `1,572 MiB` vs 最小三 Pod Flink `920 MiB`（Pekko 反而高 `1.71x`），快照 `11,839 rows/s` vs Flink `parallelism=4` 的 `10,226 rows/s`（`1.16x`）。详见 [文章 05](articles/05-pekko-vs-flink-cdc.md) §3.1b。
+| **100 万行无锁并行全量快照** | **`11,839 rows/s`**（2026-12-09 同口径 12.8 万行；零 `FTWRL`，短事务 `<50 ms`；早期 `35,585 rows/s` 不可复现） | 同级并行切片吞吐，但常驻基线内存更高 |
+| **Capture 进程 `SIGKILL` 接管耗时** | **`33.9s`**（两节点 footprint 强杀主 Pod，`5 -> 40` 行追平、零丢失；早先 `542ms` 未见复现） | 秒级至十秒级（全局算子拓扑重调度与状态恢复） |
 | **共享日志空间回收机制** | **$O(1)$ `DROP PARTITION`** + 控制帧归档表保活 | Checkpoint 状态压缩 + 分布式存储文件 GC |
 
 ---

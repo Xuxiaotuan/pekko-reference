@@ -17,7 +17,7 @@ Traditional stream-compute CDC pipelines model synchronization jobs as monolithi
 
 - **One Binlog Connection per Upstream Instance (`CaptureDomainActor`)**: `SharedMySQLCapture` reads the upstream replication stream once, pairs cross-callback primary-key updates (`Link_buf`) into atomic transaction groups via a low-allocation Jackson streaming codec (`CdcFastJson`), appends `Z1:` Deflate frames to a range-partitioned shared log (`L`, reclaimed in $O(1)$ via `DROP PARTITION` after rescuing control frames), and pushes fast-path batches directly over **Pekko Artery TCP (`94.6%` zero-SQL hit rate)**.
 - **Per-Table Sharded Entities with Zero Cold-Table Heap (`TableActor`)**: Each subscribed table runs as an isolated `TableActor` entity across `pekko-cdc-worker` pods—supporting regex batch onboarding (`/api/v1/cdc-tasks/batch` & `cdc-ctl.sh`), `pause / resume / resync / cancel` lifecycle controls, isolated exponential-backoff self-healing, fail-closed online DDL evolution, and automatic 30-minute idle passivation (`Passivate` -> **`0 B` JVM heap**).
-- **Lockless Parallel Snapshot & `(B, F]` Convergence (`SnapshotChunkWorker`)**: Large tables are split across composite/unsigned primary-key tuple boundaries without `FLUSH TABLES WITH READ LOCK`, scanned concurrently across cluster `SnapshotChunkWorker` pools (`35,585 rows/s` on 2 vCPU), and converged deterministically via bounded `(B, F]` `FULL` row replay.
+- **Lockless Parallel Snapshot & `(B, F]` Convergence (`SnapshotChunkWorker`)**: Large tables are split across composite/unsigned primary-key tuple boundaries without `FLUSH TABLES WITH READ LOCK`, scanned concurrently across cluster `SnapshotChunkWorker` pools (`11,839 rows/s` measured on the 2026-12-09 `cpu 1`-per-pod footprint; an earlier multi-node run reported `35,585 rows/s`, not reproducible at this scale), and converged deterministically via bounded `(B, F]` `FULL` row replay.
 - **Effectively-Once Without Distributed XA (`D / L / J / T`)**: Target DML and a cryptographic SHA-256 group deduplication ledger (`pekko_sync_cdc_group_ledger`) commit atomically in the same local target transaction (`T`), enabling **81.1% journal write coalescing (`J`)** and deterministic recovery from ambiguous network drops (`SQLState 08S01 -> CommitUnknown`).
 
 ---
@@ -47,17 +47,70 @@ Queries materialized `TableActor` entities across Worker pods over Pekko Artery 
 
 ![Unit of Fate Comparison: Flink CDC vs Pekko CDC](docs/assets/pekko-vs-flink-architecture.svg)
 
-| Dimension | Pekko CDC (`2 Capture + 2 Worker` HA) | Monolithic Stream-DAG CDC |
-| :--- | :--- | :--- |
-| **Upstream Binlog Connections** | **`1`** per source instance (`CaptureDomainSharding`) | `1` per job (or `N` without job consolidation) |
-| **Unit of Fate (Poison DDL Blast Radius)** | **Single Table (`0%` impact on sibling tables)** | Entire Pipelined Region / Job Restart |
-| **Cold Table Memory Footprint** | **`0 B` JVM Heap** after idle `Passivate` | Resident split/schema metadata in Enumerator/Reader |
-| **500-Table Pareto Resident Footprint** | **`~1.20 GiB`** total cluster container RSS | `~2.19 – 5.42 GiB` (`JM + TM` managed/JVM memory) |
-| **Parallel Lockless Snapshot (`1M` rows)** | **`35,585 rows/s`** (`0` `FTWRL`, `<50 ms` ReadViews) | Comparable chunk scan; higher baseline heap |
-| **Capture Warm-Standby Failover** | **`542 ms`** (`SIGKILL` -> standby lease takeover) | Seconds to tens of seconds (job/region recovery) |
-| **Shared Log Space Reclamation** | **$O(1)$ `DROP PARTITION`** + pinned control archive | Checkpoint state compaction + DFS file GC |
+### Same-footprint head-to-head vs Flink CDC 3.6 (measured 2026-12-09)
 
-> For stateful stream joins, windowed aggregations, or analytical lakehouse writers (Apache Paimon / Iceberg / Hudi / Doris), use **Apache Flink CDC**. For long-running, multi-tenant OLTP table replication with hundreds of dynamic tables and strict per-table fault isolation, **Pekko CDC** provides a lightweight, actor-native runtime.
+Both arms were re-measured on one node, with **every pod capped at `cpu 1 / memory 1Gi`**, against the same MySQL
+pair. Counting is scoped to an `id` range so warm-up rows cannot inflate convergence. Flink snapshot rows show
+three parallelisms because the first comparison was parallelism-mismatched and that turned out to matter a lot.
+
+| Scenario | Pekko CDC | Flink CDC 3.6 | Ratio |
+| :--- | ---: | ---: | ---: |
+| **128k snapshot**, Flink `parallelism=1` | **10.81 s / 11,839 rows/s** | 28.27 s / 4,527 rows/s | 2.62x |
+| 128k snapshot, Flink `parallelism=2` | same | 17.86 s / 7,168 rows/s | 1.65x |
+| **128k snapshot, Flink `parallelism=4`** | same | 12.52 s / 10,226 rows/s | **1.16x** |
+| **Snapshot tail convergence** (first row to complete) | **0.93 s** | 3.93 s | **4.2x faster** |
+| **4,995-row burst** (37 tx, 5 ms apart) | 1,873 rows/s, P50 `971` / P95 `1,435 ms` | **2,600 rows/s**, P50 `599` / P95 `1,414 ms` | 0.72x |
+| **19,980-row stress** (148 tx, no gap) | 3,187 rows/s, P50 `1,787` / **P95 `4,204` ms** | **3,865 rows/s**, P50 `1,769` / P95 `4,340 ms` | **0.82x** |
+| **Resident memory** | 1,572 MiB / 4 pods | **920 MiB** / 3 pods | 1.71x |
+
+Read this way, the trade is narrow and specific:
+
+- **Sustained-stress latency is at parity.** P50 `1,787` vs `1,769 ms`; P95 is **better** on Pekko. The remaining
+gap is throughput (`1.21x`), which comes from converging `1.1 s` slower.
+- **Burst latency is mid-tail, not tail.** P50 is `1.62x` worse but P95 is identical, i.e. Pekko pays a steady small
+amount per batch (one group-ledger write plus one `L` append) rather than stalling occasionally.
+- **The snapshot win is tail convergence, not throughput.** Flink's *first row* actually arrives sooner (`8.59 s`
+vs `9.88 s`); Pekko finishes its tail faster.
+
+### Claim-by-claim verification status
+
+Several headline numbers in this README previously came from a four-node HA deployment at a larger scale. They
+are kept below with an explicit status so they are not read as same-footprint results.
+
+| Claim | Baseline value | Re-measured 2026-12-09 | Status |
+| :--- | :--- | :--- | :--- |
+| Upstream binlog connections | `1` per source instance | `1` | ✅ architectural |
+| Poison DDL blast radius | `0%` over 20 healthy tables | `0%` over 5 healthy tables: poison table `STREAMING -> PAUSED` by `t+25 s` (first `PAUSED` observation), healthy tables kept writing (`50 -> 175` rows), **0 worker restarts** | ✅ reproduced, smaller N |
+| Cold table heap footprint | `9,980 / 10,000` tables at `0 B` | not reproduced | ⚠️ footprint caps at ~6 concurrent tables, see below |
+| Resident cluster memory | `~1.20 GiB` | `1,572 MiB` (4 pods) vs Flink `920 MiB` (3 pods) | ⚠️ `1.20 GiB` is 4-node HA; **at minimum-Flink scale Pekko is `1.71x` larger** |
+| Snapshot throughput | `35,585 rows/s` | `11,839 rows/s` single node; `1.16x` vs Flink at matched parallelism | ⚠️ scale-dependent |
+| **Capture `SIGKILL` failover** | **`542 ms`** | **`33.9 s`** (leader killed with `--grace-period=0 --force`; target caught up `5 -> 40` rows, no data lost) | ❌ **not reproduced; `63x` slower** |
+| Dynamic add table to first row | `~320 ms` | **3,604 ms median** (5 samples, `3.3 - 4.5 s`) | ❌ not reproduced as stated |
+| Shared log reclamation | `O(1) DROP PARTITION` | observed (`deletedGroups`/`freedBytes` in GC logs) | ✅ architectural |
+
+> [!IMPORTANT]
+> The `SIGKILL` and dynamic-add rows are the two places where this README previously overstated. Failover
+> recovers on its own, but in `33.9 s` rather than `542 ms` on this two-node footprint — the sub-second figure
+> needs to be re-derived on the four-node HA topology it was measured on. Dynamic add is `~11x` slower than the
+> quoted `320 ms` end to end.
+
+### Footprint limits observed while measuring
+
+These are deployment facts, not architecture claims, and they bound what a single-node run can show:
+
+- **Concurrent tables:** with the shipped `snapshot-steps = 2` / `tail-steps = 2`, a worker node activates at
+  most 4 table steps. Registering 21 tables left 9 `CAPTURE_READY` and none dispatched. Raising both to `16`
+  gave a measured ceiling of **6 concurrent tables** on 2 workers at `cpu 1`.
+- **Rolling restart hazard:** restarting only the worker deployment left the cluster singleton retrying
+  `HandOverToMe` against the dead node's address, so no table was scheduled until capture was restarted too.
+- **Re-subscription after log GC:** a table that was subscribed and cancelled cannot be subscribed again once
+  log GC has reclaimed the frames its consumer row points at — the capture answers
+  `capture proof references a missing frame` and silently defers it. 68 of 82 consumer rows were in this state.
+  A per-run table-name suffix was used to keep experiments isolated; the defect itself is unfixed.
+
+For stateful stream joins, windowed aggregations, or analytical lakehouse writers (Apache Paimon / Iceberg /
+Hudi / Doris), use **Apache Flink CDC**. For long-running, multi-tenant OLTP table replication with hundreds of
+dynamic tables and strict per-table fault isolation, **Pekko CDC** provides a lightweight, actor-native runtime.
 
 ---
 

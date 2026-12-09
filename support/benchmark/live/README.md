@@ -26,6 +26,7 @@ Reproduces the 2026-12-09 measurements recorded in
 | `flink_job.sh` | Submits one Flink CDC MySQL → JDBC job for a single table. |
 | `flink-bench.yaml` | 1 × JobManager + 2 × TaskManager with the connector jars mounted from the node. |
 | `restore.sh` | Cancels benchmark tasks, drops benchmark tables, deletes the Flink stack. |
+| `chaos/` | Poison-DDL blast radius, `SIGKILL` failover, dynamic-add and concurrency-capacity probes. See [`chaos/README.md`](chaos/README.md). |
 | `env.example.sh` | Endpoint contract (`SRC_*`, `TGT_*`, `CDC_API`, `NS`, `JM`). Copy to `env.sh` and `source` it. |
 | `target_commit_probe.py` | Measures the raw MySQL cost of one Pekko-shaped batch commit (row upsert + ledger receipt) to separate database cost from Pekko-side overhead. |
 | `ledger_lookup_probe.py` | Times the bare `SELECT group_id, evidence ... WHERE group_id IN (...)` on the ledger PK, isolated from the apply engine. |

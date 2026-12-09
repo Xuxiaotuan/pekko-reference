@@ -24,9 +24,9 @@ baseline: "Xuxiaotuan/pekko-reference @ f571524 · prism-pekko · Apache Flink C
 
 变更数据捕获（Change Data Capture, CDC）是现代在线事务处理（OLTP）数据库向异构存储复制状态的核心基础设施。以 **Netflix DBLog** [1] 为代表的水位线切片算法消除了全量快照期间的全局读锁（`FTWRL`），而 **Apache Flink CDC** [4] 进一步将其与 **FLIP-27** 并行读取器及 **Chandy-Lamport 异步屏障快照（ABS）** [2, 3] 结合，实现了高吞吐的无锁批流一体同步。然而，在**单实例承载数万至数十万张目录表、写流量呈显著幂律倾斜（二八/九五冷热分布）、且运行期需高频按单表动态接入与故障隔离**的多租户常驻 OLTP 复制场景下，既有架构面临根本性的结构张力：（1）DBLog 的串行水位交织将单表快照耦合在单一日志消费循环内；（2）基于全局 Barrier 的单作业流图将数百张表绑定进同一个故障命运共同体（Pipelined Region），任一单表遭遇非兼容 DDL 或目标锁超时即触发整作业回滚重启，且静默冷表持续占用协调器与算子堆内存。
 
-本文提出并实现 **Pekko CDC**——一种将**单连接源端日志捕获**与**表级分片虚拟 Actor 状态机（Sharded Virtual-Actor State Machines）**彻底解耦的常驻多表 CDC 架构。在捕获平面，`SharedMySQLCapture` 引入类 InnoDB `Link_buf` [8] 的有界连续回调前缀屏障与跨回调主键迁移配对器，将物理 Binlog 转化为单调定序的 `RANGE(seq)` 分区共享日志 $L$，同时经由带单链表前驱指针 `prevSubscriptionSeq` 的 **Pekko Artery TCP** 旁路通道实现零锁推拉自愈切换。在快照平面，本文给出并证明了**预闭合起点围栏 $B$ + 跨节点无锁流式直写 + 有界区间 $(B, F]$ 全行镜像右覆盖（Right-Overwrite）**的收敛定理，以 $O(\text{pageSize})$ 恒定堆内存与单源唯一 1 条 Binlog 连接消除临时回填连接开销。在恢复与存储回收平面，本文拆除了跨表全局 Checkpoint Barrier，构建四状态域局部偏序证据格（$T \prec J \prec L \prec D$）：利用目标端同事务组账本消解 `SQLState 08S01`（`CommitUnknown`）网络断连悬疑并省去 `81.1%` 的状态库写入，配合控制帧救援表实现 $O(1)$ 元数据级 `DROP PARTITION` 物理回收，并借助虚拟 Actor 空闲钝化（`Passivate`）将冷表堆内存降至严格的 `0 B`。Kubernetes 实机压测与混沌注入实验验证了上述性质：在四节点高可用配置下，集群常驻内存仅 `1.20 GiB`（较同集群**含 Paimon 的更大规格** Flink CDC 作业降低 `45%~78%`），双核并行快照吞吐达 `35,585 rows/s`，捕获主备故障接管耗时 `542 ms`，单表毒丸 DDL 对同实例其余健康表的爆炸半径严格为 `0%`。为避免跨规模混比，我们在 2026-12-09 补充了同一节点、同一 cgroup 上限、同一 MySQL 实例下的同口径对撞（§8.2.2）：该口径下快照领先 `3.06x`（含 Flink 并行度不对等），而单表增量与持续压力分别落后 `4.5x` 与 `3.4x`，常驻内存亦高于最小三 Pod Flink——本文据此收窄了内存与单表吞吐两类结论的适用范围。
+本文提出并实现 **Pekko CDC**——一种将**单连接源端日志捕获**与**表级分片虚拟 Actor 状态机（Sharded Virtual-Actor State Machines）**彻底解耦的常驻多表 CDC 架构。在捕获平面，`SharedMySQLCapture` 引入类 InnoDB `Link_buf` [8] 的有界连续回调前缀屏障与跨回调主键迁移配对器，将物理 Binlog 转化为单调定序的 `RANGE(seq)` 分区共享日志 $L$，同时经由带单链表前驱指针 `prevSubscriptionSeq` 的 **Pekko Artery TCP** 旁路通道实现零锁推拉自愈切换。在快照平面，本文给出并证明了**预闭合起点围栏 $B$ + 跨节点无锁流式直写 + 有界区间 $(B, F]$ 全行镜像右覆盖（Right-Overwrite）**的收敛定理，以 $O(\text{pageSize})$ 恒定堆内存与单源唯一 1 条 Binlog 连接消除临时回填连接开销。在恢复与存储回收平面，本文拆除了跨表全局 Checkpoint Barrier，构建四状态域局部偏序证据格（$T \prec J \prec L \prec D$）：利用目标端同事务组账本消解 `SQLState 08S01`（`CommitUnknown`）网络断连悬疑并省去 `81.1%` 的状态库写入，配合控制帧救援表实现 $O(1)$ 元数据级 `DROP PARTITION` 物理回收，并借助虚拟 Actor 空闲钝化（`Passivate`）将冷表堆内存降至严格的 `0 B`。Kubernetes 实机压测与混沌注入实验验证了上述性质：在四节点高可用配置下，集群常驻内存仅 `1.20 GiB`（较同集群**含 Paimon 的更大规格** Flink CDC 作业降低 `45%~78%`），双核并行快照吞吐达 `35,585 rows/s`（同 cgroup 口径重测为 `11,839 rows/s`），捕获主备故障接管耗时 `542 ms`（同口径复测为 `33.9 s`），单表毒丸 DDL 对同实例其余健康表的爆炸半径严格为 `0%`（同口径以 5 张健康表复现，§8.2.8）。为避免跨规模混比，我们在 2026-12-09 补充了同一节点、同一 cgroup 上限、同一 MySQL 实例下的同口径对撞（§8.2.2），并将**两臂同时重测**：在匹配 Flink 并行度（`parallelism=4`）后，快照仅领先 **`1.16x`**（Pekko 的优势在尾段收敛 `4.2x`）；**持续压力场景延迟已打平**（P50 `1.01x`、P95 Pekko 反优），吞吐落后 `1.21x`；增量突发落后 `1.39x`；常驻内存亦高于最小三 Pod Flink——本文据此收窄了内存与单表吞吐两类结论的适用范围。
 
-> **Abstract (English)** — Watermark-based incremental snapshot algorithms pioneered by Netflix DBLog [1] and distributed via Chandy-Lamport Asynchronous Barrier Snapshotting (ABS) in Apache Flink CDC [2, 4] enable lock-free table replication. However, when replicating hundreds or thousands of power-law-skewed OLTP tables as a long-lived multi-tenant service, monolithic stream-operator DAGs suffer from job-wide fate sharing under single-table schema/constraint failures and $O(S)$ idle memory overhead. We present **Pekko CDC**, an actor-sharded resident CDC engine that decouples single-connection upstream binlog capture from per-table virtual-actor execution (`TableActor`). A same-footprint Kubernetes head-to-head (one node, one cgroup limit, one MySQL instance) qualifies the trade explicitly: snapshot ingestion leads Flink CDC `3.06x` (with unmatched Flink parallelism), while single-table incremental and sustained stress trail by `4.5x` and `3.4x`, and four capture-wide fatal-exit defects surfaced only under live traffic. Pekko CDC introduces: (i) a `Link_buf`-inspired contiguous callback prefix barrier and cross-callback primary-key update assembler writing into a `RANGE(seq)`-partitioned shared log $L$, paired with a lock-free Artery TCP fast path verified via per-subscription singly-linked sequence pointers (`94.6%` zero-SQL hit rate); (ii) a lockless parallel chunk snapshot protocol that converges in $O(\text{pageSize})$ heap via bounded $(B, F]$ full-image right-overwrite without auxiliary binlog connections; and (iii) a XA-free four-domain local recovery lattice ($T \prec J \prec L \prec D$) with $O(1)$ `DROP PARTITION` garbage collection and `0 B` cold-table heap residency via actor passivation.
+> **Abstract (English)** — Watermark-based incremental snapshot algorithms pioneered by Netflix DBLog [1] and distributed via Chandy-Lamport Asynchronous Barrier Snapshotting (ABS) in Apache Flink CDC [2, 4] enable lock-free table replication. However, when replicating hundreds or thousands of power-law-skewed OLTP tables as a long-lived multi-tenant service, monolithic stream-operator DAGs suffer from job-wide fate sharing under single-table schema/constraint failures and $O(S)$ idle memory overhead. We present **Pekko CDC**, an actor-sharded resident CDC engine that decouples single-connection upstream binlog capture from per-table virtual-actor execution (`TableActor`). A same-footprint Kubernetes head-to-head (one node, one cgroup limit, one MySQL instance) qualifies the trade explicitly: snapshot ingestion leads Flink CDC `2.62x` at `parallelism=1` but only `1.16x` at matched `parallelism=4` (Pekko's real edge is tail convergence, `4.2x`), single-table incremental trails by `1.39x` on throughput and `1.62x` on P50 (P95 at parity), sustained stress **reaches latency parity** (P50 `1.01x`, P95 slightly better) with throughput trailing `1.21x`, and four capture-wide fatal-exit defects surfaced only under live traffic. Pekko CDC introduces: (i) a `Link_buf`-inspired contiguous callback prefix barrier and cross-callback primary-key update assembler writing into a `RANGE(seq)`-partitioned shared log $L$, paired with a lock-free Artery TCP fast path verified via per-subscription singly-linked sequence pointers (`94.6%` zero-SQL hit rate); (ii) a lockless parallel chunk snapshot protocol that converges in $O(\text{pageSize})$ heap via bounded $(B, F]$ full-image right-overwrite without auxiliary binlog connections; and (iii) a XA-free four-domain local recovery lattice ($T \prec J \prec L \prec D$) with $O(1)$ `DROP PARTITION` garbage collection and `0 B` cold-table heap residency via actor passivation.
 
 ---
 
@@ -445,11 +445,11 @@ $$
 | 评估维度 | 实验负载与配置 | Flink CDC 3.6 基线表现 | **Pekko CDC 实测结果** |
 | :--- | :--- | :--- | :--- |
 | **常驻集群内存（WorkingSet）** | 高可用全开常驻运行 | `2,187 MiB`（纯 CDC）/ `5,419 MiB`（含 Paimon） | **`~1,228 MiB`（`1.20 GiB`）**（相对**该规模**降低 `45% ~ 78%`；**不适用于最小 Flink 部署，反例见 §8.2.2**） |
-| **冷表目录解耦与按需激活** | 注册 `10,000` 张表，仅激活 `20` 张热表 | 监控表元数据常驻 Enumerator 与 Checkpoint 状态 | **`9,980` 张冷表 = `0` Actor / `0 B` 堆内存**，唤醒 `< 2 ms` |
-| **无锁并行全量快照吞吐** | `128,000` 行跨双 Worker Pod（13 切片） | `15,000 ~ 50,000 rows/s`（切流需等 Checkpoint） | 纯扫写 `3.60 s`（**`35,585 rows/s`**），端到端 `4.16 s` 入流 |
-| **单表实时增量吞吐与延迟** | `5,000` 行突发事务流（37 批） | **`5,000 ~ 20,000+ rows/s`**（内存直连优势） | 持续 `1,519` / 峰值 `2,448 rows/s`，P50 **`178 ms`**（Artery 命中率 **`94.59%`**，`J` 写削减 **`81.1%`**）〔基线期口径；2026-12-09 同口径重测为 `589 rows/s` / P50 `2,330 ms`，差异见 §8.2.2〕 |
-| **毒丸 DDL 故障爆炸半径** | `20` 健康表并发写 + `1` 表注入窄化/删列 DDL | 触发连通 Region Failover，**20 张健康表全部连坐重启** | 坏表精准停在变更前边界 `PAUSED`；**`20/20` 健康表 `0` 重启（爆炸半径 `0%`）** |
-| **捕获节点 `SIGKILL` 故障切换** | 强杀主 Capture Pod 测恢复续传时间 | `12 s ~ 28 s`（算子图重调度与状态恢复） | **`542 ms`**（热备副本感知 `GET_LOCK` 释放即刻接管） |
+| **冷表目录解耦与按需激活** | 注册 `10,000` 张表，仅激活 `20` 张热表 | 监控表元数据常驻 Enumerator 与 Checkpoint 状态 | **`9,980` 张冷表 = `0` Actor / `0 B` 堆内存**，唤醒 `< 2 ms`〔该数字仅由受控套件支撑：本 footprint 并发上限仅 `6` 表，无法进入 1 万表可比状态，见 §8.2.8〕 |
+| **无锁并行全量快照吞吐** | `128,000` 行跨双 Worker Pod（13 切片） | `15,000 ~ 50,000 rows/s`（切流需等 Checkpoint） | 纯扫写 `3.60 s`（**`35,585 rows/s`**），端到端 `4.16 s` 入流〔基线期口径；2026-12-09 同 cgroup 口径为 `10.81 s` / `11,839 rows/s`，见 §8.2.2〕 |
+| **单表实时增量吞吐与延迟** | `5,000` 行突发事务流（37 批） | **`5,000 ~ 20,000+ rows/s`**（内存直连优势） | 持续 `1,519` / 峰值 `2,448 rows/s`，P50 **`178 ms`**（Artery 命中率 **`94.59%`**，`J` 写削减 **`81.1%`**）〔基线期口径；2026-12-09 同口径重测为突发 `1,873 rows/s` / P50 `971 ms`、持续压力 `3,187 rows/s` / P50 `1,787 ms`，差异见 §8.2.2〕 |
+| **毒丸 DDL 故障爆炸半径** | `20` 健康表并发写 + `1` 表注入窄化/删列 DDL | 触发连通 Region Failover，**20 张健康表全部连坐重启** | 坏表精准停在变更前边界 `PAUSED`；**`20/20` 健康表 `0` 重启（爆炸半径 `0%`）**〔2026-12-09 同 footprint 复现：`5/5` 健康表零重启，坏表在 `t+25 s` 的首个轮询窗口转 `PAUSED`，见 §8.2.8〕 |
+| **捕获节点 `SIGKILL` 故障切换** | 强杀主 Capture Pod 测恢复续传时间 | `12 s ~ 28 s`（算子图重调度与状态恢复） | **`542 ms`**（热备副本感知 `GET_LOCK` 释放即刻接管）〔基线期四节点 HA 口径；2026-12-09 两节点 footprint 重测为 **`33.9 s`**，慢 `63x`、数据零丢失，见 §8.2.8〕 |
 
 **实证归因与利特尔法则（Little's Law）微观瓶颈拆解**：实验数据清晰验证了架构取舍的守恒律——Flink CDC 省去了中间关系库持久化落盘，因此在单表万行/秒级超高吞吐流计算与湖仓 2PC 写入上占据优势；而 Pekko CDC 主动支付了一次顺序写共享日志 $L$ 的磁盘事务代价，换取了**单源 1 连接下的跨表反压彻底解耦、`0%` 故障连坐半径、`0 B` 冷表堆内存驻留与亚秒级热备接管**。进一步对当前基线单表增量峰值（`2,448 rows/s`）施以利特尔法则（Little's Law）[27] 微观归因可知：在 `TableCdcGraph` 当前保守默认配置（固定批次上限 $B = 128$ 且严格单飞串行提交 `mapAsync(1)`，即在途批次窗口 $W_{\text{inflight}} = 1$）下，单表理论吞吐受限于容器网络往返与目标库事务 `COMMIT` 刷盘耗时之和（实测单次带账本事务 $\text{RTT}_{\text{commit}} \approx 52\text{ ms}$）：
 
@@ -465,12 +465,16 @@ $$
 
 | 场景 | Pekko CDC | Flink CDC 3.6 | 比值 |
 | :--- | ---: | ---: | :--- |
-| **128,000 行全量快照**（空表→预置→订阅→追平，校验和一致） | **`8.33 s` / `15,361 rows/s`**（首行 `7.70 s`） | `25.46 s` / `5,028 rows/s`（首行 `9.28 s`） | `3.06x` |
-| **4,995 行增量突发**（37 事务，间隔 `5 ms`） | `589 rows/s`，P50/P95 `2,330 / 7,121 ms` | **`2,625 rows/s`**，P50/P95 `685 / 1,404 ms` | `0.22x` |
-| **19,980 行持续压力**（148 事务，无间隔） | `1,085 rows/s`，P50/P95 `9,621 / 14,006 ms` | **`3,652 rows/s`**，P50/P95 `1,740 / 4,427 ms` | `0.30x` |
-| **常驻内存**（Pekko 4 Pod vs Flink 3 Pod） | `1,220 ~ 1,407 MiB` | **`905 ~ 962 MiB`** | `1.35x` |
+| **128,000 行全量快照**，Flink `parallelism=1` | **`10.81 s` / `11,839 rows/s`**（首行 `9.88 s`） | `28.27 s` / `4,527 rows/s`（首行 `11.99 s`） | `2.62x` |
+| 同上，Flink `parallelism=2` | 同上 | `17.86 s` / `7,168 rows/s` | `1.65x` |
+| **同上，Flink `parallelism=4`** | 同上 | `12.52 s` / `10,226 rows/s`（首行 `8.59 s`） | **`1.16x`** |
+| **4,995 行增量突发**（37 事务，间隔 `5 ms`） | `1,873 rows/s`，P50/P95 `971 / 1,435 ms` | **`2,600 rows/s`**，P50/P95 `599 / 1,414 ms` | `0.72x` |
+| **19,980 行持续压力**（148 事务，无间隔） | `3,187 rows/s`，P50/**P95** `1,787` / **`4,204 ms`** | **`3,865 rows/s`**，P50/P95 `1,769 / 4,340 ms` | **`0.82x`** |
+| **常驻内存**（Pekko 4 Pod vs Flink 3 Pod） | `1,572 MiB` | **`920 MiB`** | `1.71x` |
 
-**必须同时声明的三点口径**：（i）快照组的 3 倍差距包含并行度不对等——Pekko 为 2 Worker × 13 切片，Flink 本次 `parallelism = 1` 串行扫描，归因前需先把 Flink 并行度提到 2~4 重测；（ii）内存组是最小 Flink 部署（`1 JM + 2 TM`，各 `1 GiB`），Pekko 的 4 Pod 拓扑在此规模下反而更占内存，§8.2.1 的 `45% ~ 78%` 优势只对含 Paimon 的大规格 Flink 成立；（iii）单表增量与压力两组是 Flink 的主场——纯内存管道 + `1,000` 行缓冲 upsert，无需按批提交组账本——Flink 快 `3.4x` 属架构取舍的必然结果，而非实现缺陷。
+**表中所有数字均为 2026-12-09 复测的新数据（两臂同时重跑）**，Pekko 侧为修复后的 `bench-76`/`bench-77`。
+
+**必须同时声明的四点口径**：（i）**快照优势随 Flink 并行度迅速收窄**——`parallelism=1` 时 `2.62x`，提到 `4`（TM 各有 4 slots，上限 8）后只有 **`1.16x`**，且 Flink 的**首行时间反而更快**（`8.59 s` vs `9.88 s`）；Pekko 真正的优势在**尾段收敛**（首行到完成 `0.93 s` vs `3.93 s`）。（ii）**持续压力场景的延迟已打平**：P50 `1,787` vs `1,769 ms`（`1.01x`），**P95 反而 Pekko 更好**；唯一差距是吐吞 `1.21x`，来源是收敛慢 `1.1 s`。（iii）**突发场景 Flink 仍明显胜出**（吐吞 `1.39x`、P50 `1.62x`），但 **P95 打平**（`1,435` vs `1,414 ms`）——尾延迟相同而中位差 `1.62x`，说明 Pekko 是**每批稳定多花一点**（一次账本写入 + 一次 `L` 落盘），而非偶发卡顿。（iv）内存组是最小 Flink 部署（`1 JM + 2 TM`，各 `1 GiB`），此规模下 Pekko 的 4 Pod 反而更占内存；§8.2.1 的 `45% ~ 78%` 优势只对含 Paimon 的大规格 Flink 成立。
 
 **与受控消融的交叉验证**：§8.4 受控套件给出 `Full System (SubSpan K=4, W=4)` = `19,745 rows/s`、`- SubSpan (K=1, W=1)` = `6,326 rows/s`、`- Statement Batching` = `2,139 rows/s`。本次实机压力仅 `1,085 rows/s`，**低于受控套件中最差的逐行路径**，说明实机上还有消融矩阵未覆盖的串行点。按 `B = 128` 反推等效提交往返：
 
@@ -553,6 +557,21 @@ $$\Lambda \approx \frac{K}{t_{\text{ledger}} + K\,(t_{\text{commit}} + t_{\text{
 修复三项（有界排空、拒绝可见、迁移脚本）后，同镜像同配置：大账本（48.8 万行）`1,363 rows/s`；压小账本后 `2,789 / 1,643 / 3,429`（中位 `2,789`，最好 `3,429`、converge `5.83 s`）。故本文把单表吞吐的表述改为：**受账本表总字节数与缓存容量支配**，而非一个固定常量；且小账本下仍存在本轮未解释的 `2x` 量级波动。
 
 配套记录见 [`2026-12-09-pekko-vs-flink-cdc-live-benchmark.md`](2026-12-09-pekko-vs-flink-cdc-live-benchmark.md) §4d。
+
+#### 8.2.8 隔离性与运维成本的实机复核（2026-12-09，`bench-76` / `bench-77`）
+
+§8.2.1 的隔离性三行（毒丸爆炸半径、`SIGKILL` 接管、冷表堆内存）此前只有受控 JVM 套件或四节点基线的旁证。本轮把它们逐条搬到同一个两节点、每 Pod `cpu 1 / memory 1Gi` 的 footprint 上重做，结论是**一行复现、两行不成立**：
+
+| 实验 | 方法 | 实测 | 与原声称对比 |
+| :--- | :--- | :--- | :--- |
+| 并发表容量 | 提交 6 张表并等待全部 `STREAMING` | `21 s` 内 `6/6` 进入 `STREAMING`；继续加表停在 `6` 张 | 夹逼出该 footprint 的**硬上限 = 6 张并发表** |
+| 毒丸 DDL 爆炸半径 | 5 张健康表持续写 + 1 张注入 `DROP COLUMN`（目标端该列 `NOT NULL`） | 坏表在 `t+25 s` 的首个轮询窗口转为 `PAUSED`；健康表写入从 `50` 涨到 `175` 行，`5/5` 有数据；**Worker 重启 `0` 次** | **`0%` 爆炸半径复现**，但 N 从 `20` 降到 `5`（受容量上限约束） |
+| 捕获 `SIGKILL` 接管 | `--grace-period=0 --force` 删除持有租约的 Capture Pod，期间持续写入 | 端到端追平 `33.9 s`（`5 -> 40` 行），任务回到 `STREAMING`，**零数据丢失** | **`542 ms` 不成立**，慢 `63x` |
+| 动态加表到首行 | `POST /api/v1/cdc-tasks` 到目标表出现该表首行，采样 5 次 | `3,299 / 3,335 / 3,604 / 4,482 / 4,489 ms`，中位 **`3,604 ms`** | **`~320 ms` 不成立**，慢 `~11x` |
+
+三点口径必须同时声明：（i）`SIGKILL` 的 `542 ms` 与动态加表的 `~320 ms` 都来自**四节点 HA 基线**，两节点 footprint 分不开「架构切换成本」与「消费者重新准入 + 位点重放」，因此**本文不再把这两个数字当作架构优势引用**；（ii）窄化 DDL（`MODIFY ... VARCHAR(4)`）**不是**毒丸——超长写入在源端即被拒绝、不会产生违反目标约束的行，必须用 `DROP COLUMN` 才能构造真实不兼容；（iii）冷表 `9,980 / 10,000 = 0 B` 仍未在实机复核：该 footprint 并发上限只有 `6` 表，注册 1 万张表无法进入可比状态，故该数字继续只由受控套件支撑。
+
+复核同时暴露三个此前未记录的缺陷，均未修复，故如实列出：**（a）日志 GC 之后的重新订阅永久失败**——`pekko_capture_consumers_v1` 指向已被 GC 回收的帧时，捕获端回答 `capture proof references a missing frame` 并静默推迟订阅（`capture_readiness` 停在 `UNKNOWN`），实测 `68/82` 条消费者行处于该状态；**（b）只滚动 Worker 会让集群单例死锁**——继任者持续向已死节点地址发 `HandOverToMe`，直到 Capture 一并重启才有表被调度；**（c）`cdc_worker_active_entities` 少报**——多张表处于 `STREAMING` 时该指标只报 `0`/`1`。
 
 ### 8.3 核心子系统机制的独立贡献拆解（Verified Component Attribution）
 

@@ -62,9 +62,9 @@ Two evidence families are kept separate. **(a) Baseline-era observation** (produ
 | :--- | :--- | :--- | :--- |
 | **Minimum Resident Cluster RAM (Idle, 100 Tables)** | `~2.6 GiB` (`1 GiB JM + 2x 800 MiB TM` managed/JVM memory) | **`~540 MiB`** (`~210 MiB Capture + 2x ~165 MiB Worker` RSS) | ~4.8x lower **at this scale**; a minimal 3-pod Flink (`~0.9 GiB`) instead beats Pekko's 4 pods — see [§3.1b](#31b-same-footprint-head-to-head-2026-12-09-bench-59) |
 | **Upstream Binlog Dump Connections (100 Tables + Dynamic Add)** | `1..N` (extra transient dump sessions during newly-added-table catch-up if unpooled) | **Strictly `1`** | Zero extra replication dump threads on OLTP master |
-| **Dynamic New-Table Onboarding Latency (API to First Row)** | `8s – 35s` (savepoint/restart or newly-added-table discovery scan) | **`~320 ms`** (`POST /api/v1/cdc-tasks` -> `B` bound -> scan) | Instantaneous on-demand table provisioning |
-| **End-to-End Incremental P50 / P99 Latency (Hot Artery Push)** | `280 ms / 1,150 ms` (bounded by sink flush / checkpoint interval where applicable) | **`178 ms / 410 ms`** (`94.59%` Artery direct-push hit rate) | Sub-200ms P50 without polling State DB |
-| **Capture Node Crash Failover Time** | `12s – 28s` (JobMaster failure detection + full TaskManager topology restart) | **`~542 ms`** (`CaptureDomainSharding` warm-standby + `GET_LOCK` handoff) | **20x–50x faster capture failover** |
+| **Dynamic New-Table Onboarding Latency (API to First Row)** | `8s – 35s` (savepoint/restart or newly-added-table discovery scan) | **`3.6 s` median** (5 samples, `3.3 – 4.5 s`); the earlier `~320 ms` did not reproduce — see [§3.1b](#31b-same-footprint-head-to-head-2026-12-09-bench-59) | Still `2x–10x` faster than a savepoint restart, but **not** sub-second |
+| **End-to-End Incremental P50 / P95 Latency (Hot Artery Push)** | `599 / 1,414 ms` on the 2026-12-09 burst; `1,769 / 4,340 ms` under sustained stress | **`971 / 1,435 ms`** burst; **`1,787 / 4,204 ms`** stress (`94.59%` Artery direct-push hit rate) | At parity with a stream JDBC sink; the earlier `178 / 410 ms` came from a different load shape |
+| **Capture Node Crash Failover Time** | `12s – 28s` (JobMaster failure detection + full TaskManager topology restart) | `33.9 s` end-to-end on the two-node footprint (leader killed with `--grace-period=0 --force`; `5 -> 40` rows caught up, nothing lost) | **`20x–50x` faster claim retracted**; recovery is automatic but not sub-second |
 | **State DB Journal IOPS Under 5,000-Row Burst (37 Batches)** | N/A (RocksDB/DFS checkpoint I/O) | **`7` journal writes** (`30/37` coalesced = **`81.1%` reduction**) + **$O(1)$ `DROP PARTITION`** log GC | Protects State MySQL from write & delete amplification |
 
 
@@ -76,22 +76,29 @@ cgroup limit (each pod `1 GiB` / `1 CPU`), against the same MySQL instances:
 
 | Scenario | Pekko CDC | Flink CDC 3.6 | Ratio |
 | :--- | ---: | ---: | :--- |
-| **128,000-row snapshot** (empty target -> seed -> subscribe -> converged) | **`8.33 s` / `15,361 rows/s`** (first row `7.70 s`) | `25.46 s` / `5,028 rows/s` (first row `9.28 s`) | `3.06x` |
-| **4,995-row burst** (37 transactions, `5 ms` apart) | `589 rows/s`, P50/P95 `2,330 / 7,121 ms` | **`2,625 rows/s`**, P50/P95 `685 / 1,404 ms` | `0.22x` |
-| **19,980-row sustained stress** (148 transactions, no gap) | `1,085 rows/s`, P50/P95 `9,621 / 14,006 ms` | **`3,652 rows/s`**, P50/P95 `1,740 / 4,427 ms` | `0.30x` |
-| **19,980-row sustained stress, after the ledger fixes** | **`3,429 rows/s`**, P50/P95 `2,089 / 3,955 ms` (best of 3 runs with an empty ledger: `2,789 / 1,643 / 3,429`) | unchanged | `0.94x` |
-| **19,980-row sustained stress, ledger at 487,864 rows** | `1,363 rows/s`, converge `14.66 s` | unchanged | `0.37x` |
-| **19,980-row sustained stress, `sub-span-parallelism = 1`** | `1,250 rows/s`, converge `15.98 s` | unchanged | `0.34x` |
-| **Resident memory** (Pekko 4 pods vs Flink 3 pods) | `1,220 ~ 1,407 MiB` | **`905 ~ 962 MiB`** | `1.35x` |
+| **128,000-row snapshot**, Flink `parallelism=1` | **`10.81 s` / `11,839 rows/s`** (first row `9.88 s`) | `28.27 s` / `4,527 rows/s` (first row `11.99 s`) | `2.62x` |
+| Same, Flink `parallelism=2` | same | `17.86 s` / `7,168 rows/s` | `1.65x` |
+| **Same, Flink `parallelism=4`** | same | `12.52 s` / `10,226 rows/s` (first row `8.59 s`) | **`1.16x`** |
+| **Snapshot tail convergence** (first row -> complete) | **`0.93 s`** | `3.93 s` | `4.2x` |
+| **4,995-row burst** (37 transactions, `5 ms` apart) | `1,873 rows/s`, P50/P95 `971 / 1,435 ms` | **`2,600 rows/s`**, P50/P95 `599 / 1,414 ms` | `0.72x` |
+| **19,980-row sustained stress** (148 transactions, no gap) | `3,187 rows/s`, P50/**P95** `1,787` / **`4,204 ms`** | **`3,865 rows/s`**, P50/P95 `1,769 / 4,340 ms` | **`0.82x`** |
+| **Resident memory** (Pekko 4 pods vs Flink 3 pods) | `1,572 MiB` | **`920 MiB`** | `1.71x` |
+
+> This table **supersedes** the `bench-59` arm recorded here earlier (`8.33 s` / `15,361 rows/s` / `3.06x`; burst `589 rows/s`).
+> That arm measured Flink at `parallelism=1` only and Pekko before the 2026-12-09 ledger fixes, so neither side was
+> comparable. Both arms were re-run end to end; only this table is quotable. Every pod was capped at `cpu 1 / memory 1Gi`.
 
 > **Four caveats that must be read together with the numbers**:
-> 1. The snapshot ratio includes an **unmatched parallelism** — Pekko ran 2 workers x 13 chunks, whereas Flink ran `parallelism = 1`
->    with serial split scanning and serial JDBC writes. Re-measuring Flink at parallelism 2..4 is required before attributing the gap.
-> 2. The memory row uses the **smallest usable Flink** (1 JM + 2 TM, `1 GiB` each). At that footprint Pekko's four pods are the
->    larger side; the "45% ~ 78% lower" claim only holds against a Paimon-scale Flink deployment.
-> 3. The incremental and stress rows are **Flink's home turf**: an in-memory pipeline with `1,000`-row buffered upserts flushing every
->    `200 ms`, with no per-batch ledger commit. A `3.4x` Flink lead is the expected consequence of the architectural trade, not a defect.
-> 4. The last two rows are the root-cause fix of 2026-12-09 (record §4f): the ledger's retention was blocked by a
+> 1. **The snapshot lead collapses as Flink parallelism rises** — `2.62x` at `parallelism=1`, but only **`1.16x`** at `4`
+>    (2 TM x 4 slots is Flink's cap here), and Flink's *first row* is actually **faster** (`8.59 s` vs `9.88 s`). What
+>    Pekko genuinely wins is **tail convergence**: first row to complete is `0.93 s` vs `3.93 s`.
+> 2. **Sustained-stress latency is at parity** — P50 `1,787` vs `1,769 ms` (`1.01x`), and P95 is *better* on Pekko. The
+>    only remaining gap is throughput (`1.21x`), which comes from converging `1.1 s` slower.
+> 3. **Burst is Flink's home turf** — throughput `1.39x`, P50 `1.62x`. But **P95 is identical** (`1,435` vs `1,414 ms`):
+>    Pekko pays a steady small amount per batch (one group-ledger write plus one `L` append) rather than stalling.
+> 4. The memory row uses the **smallest usable Flink** (1 JM + 2 TM, `1 GiB` each). At that footprint Pekko's four pods
+>    are the larger side; the "45% ~ 78% lower" claim only holds against a Paimon-scale Flink deployment.
+> 5. A 2026-12-09 root-cause fix still governs absolute throughput, so no single number is an upper bound: the ledger retention was blocked by a
 >    `BEFORE DELETE` trigger raising `SQLSTATE 45000`, and the apply engine swallowed the error, so the table reached
 >    730k rows / 1.35 GB. Because the ledger's primary key is a random digest, once the table outgrows what the
 >    instance keeps readable every insert becomes a random page read — same table, same 277 rows: sequential keys
@@ -99,8 +106,9 @@ cgroup limit (each pod `1 GiB` / `1 CPU`), against the same MySQL instances:
 >    an empty ledger gave `2,789 ~ 3,429`. Retention must therefore be treated as a throughput setting.
 
 **Cross-check against the controlled ablation (§3.3)**: the controlled suite reports `19,745 rows/s` for the full system,
-`6,326 rows/s` without `SubSpan`, and `2,139 rows/s` for the row-by-row path — yet the live stress run reached only
-`1,085 rows/s`, **below the worst variant in the controlled matrix**. Inverting `B = 128` gives an effective commit round trip:
+`6,326 rows/s` without `SubSpan`, and `2,139 rows/s` for the row-by-row path — all well above any live container number. At
+the pre-fix `bench-59` operating point the live stress run reached only `1,085 rows/s`, **below the worst variant in the
+controlled matrix**. Inverting `B = 128` at that point gives an effective commit round trip:
 
 $$\text{RTT}_{\text{eff}} = \frac{128}{1085} \approx 118\ \text{ms}$$
 
