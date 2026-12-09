@@ -48,6 +48,19 @@ object CaptureDomainSharding {
   private case object InitTickKey
   private case object PeriodicTickKey
 
+  /**
+   * First reconcile after this node is elected activator.
+   *
+   * This, not the lease retry, was the dominant term in failover latency: on election the activator
+   * waited 2s before sending the first `EnsureActive`, and a measured handoff spent 2.03s of its 3.49s
+   * inside exactly that window (singleton identified at `t+1.51s`, first activation attempt at
+   * `t+3.49s`). Reconciling almost immediately removes it.
+   */
+  private val InitReconcileDelay: FiniteDuration = 200.millis
+
+  /** Steady-state reconcile cadence; only needs to catch tables added out of band. */
+  private val PeriodicReconcileInterval: FiniteDuration = 5.seconds
+
   val TypeKey: EntityTypeKey[Command] = EntityTypeKey[Command]("pekko-cdc-capture-domain")
 
   private val wireInterceptor: BehaviorInterceptor[Command, InternalCmd] =
@@ -74,14 +87,14 @@ object CaptureDomainSharding {
             timers.cancel(GcTimerKey)
           }
 
-          def launchAsyncActivation(): Behavior[InternalCmd] = {
+          def launchAsyncActivation(busyAttempts: Int): Behavior[InternalCmd] = {
             cancelActiveDomainTimers()
             val fut = Future(blocking(runtime.startDomain(captureId)))(runtime.domainBlockingEc)
             context.pipeToSelf(fut) {
               case Success(acquired) => ActivationCompleted(acquired)
               case Failure(err)      => ActivationFailed(Option(err.getMessage).getOrElse(err.toString))
             }
-            activating(stopRequested = false)
+            activating(stopRequested = false, busyAttempts)
           }
 
           def launchAsyncStop(): Behavior[InternalCmd] = {
@@ -91,12 +104,12 @@ object CaptureDomainSharding {
             stopping()
           }
 
-          def standby(): Behavior[InternalCmd] = Behaviors.receiveMessage {
+          def standby(busyAttempts: Int): Behavior[InternalCmd] = Behaviors.receiveMessage {
             case Wire(EnsureActive) | Wire(RetryAcquire) =>
               if (runtime.isDomainActive(captureId)) {
                 startActiveDomainTimers()
                 active(hbInFlight = false, gcInFlight = false)
-              } else launchAsyncActivation()
+              } else launchAsyncActivation(busyAttempts)
 
             case Wire(StopDomain) =>
               launchAsyncStop()
@@ -106,7 +119,8 @@ object CaptureDomainSharding {
               Behaviors.same
           }
 
-          def activating(stopRequested: Boolean): Behavior[InternalCmd] = Behaviors.receiveMessage {
+          def activating(stopRequested: Boolean, busyAttempts: Int): Behavior[InternalCmd] =
+            Behaviors.receiveMessage {
             case ActivationCompleted(true) =>
               if (stopRequested) launchAsyncStop()
               else {
@@ -118,21 +132,29 @@ object CaptureDomainSharding {
             case ActivationCompleted(false) =>
               if (stopRequested) launchAsyncStop()
               else {
-                context.log.info("Capture lease busy during handoff; retrying in 2s captureId={}", captureId)
-                timers.startSingleTimer(RetryTimerKey, Wire(RetryAcquire), 2.seconds)
-                standby()
+                val next  = busyAttempts + 1
+                val delay = HandoffRetryPolicy.busyDelayMs(next)
+                context.log.info(
+                  "Capture lease busy during handoff; retrying in {}ms captureId={} attempts={}",
+                  Long.box(delay),
+                  captureId,
+                  Int.box(next))
+                timers.startSingleTimer(RetryTimerKey, Wire(RetryAcquire), delay.millis)
+                standby(next)
               }
 
             case ActivationFailed(reason) =>
               if (stopRequested) launchAsyncStop()
               else {
+                // An exception is not a handoff: keep the conservative cadence and do not consume the
+                // fast-retry budget, so a later genuine handoff still gets its full window.
                 context.log.warn("CaptureDomainActor activation deferred captureId={} reason={}", captureId, reason)
-                timers.startSingleTimer(RetryTimerKey, Wire(RetryAcquire), 3.seconds)
-                standby()
+                timers.startSingleTimer(RetryTimerKey, Wire(RetryAcquire), HandoffRetryPolicy.failureDelayMs.millis)
+                standby(busyAttempts)
               }
 
             case Wire(StopDomain) =>
-              activating(stopRequested = true)
+              activating(stopRequested = true, busyAttempts)
 
             case Wire(EnsureActive) | Wire(RetryAcquire) | HeartbeatTick | HeartbeatDone(_) | GcTick | GcDone |
                 StopCompleted =>
@@ -156,7 +178,8 @@ object CaptureDomainSharding {
                   if (!stillActive) {
                     cancelActiveDomainTimers()
                     timers.startSingleTimer(RetryTimerKey, Wire(RetryAcquire), 1.second)
-                    standby()
+                    // We just lost activity, most likely to a successor: a fresh handoff window is due.
+                    standby(busyAttempts = 0)
                   } else active(hbInFlight = false, gcInFlight = gcInFlight)
 
                 case GcTick =>
@@ -171,7 +194,7 @@ object CaptureDomainSharding {
                   active(hbInFlight = hbInFlight, gcInFlight = false)
 
                 case Wire(EnsureActive) | Wire(RetryAcquire) =>
-                  if (!runtime.isDomainActive(captureId)) launchAsyncActivation()
+                  if (!runtime.isDomainActive(captureId)) launchAsyncActivation(busyAttempts = 0)
                   else Behaviors.same
 
                 case Wire(StopDomain) =>
@@ -193,7 +216,7 @@ object CaptureDomainSharding {
               Behaviors.same
           }
 
-          standby()
+          standby(busyAttempts = 0)
         }
       }
     )
@@ -211,8 +234,8 @@ object CaptureDomainSharding {
 
     val activator: Behavior[ActivatorCommand] = Behaviors.setup { _ =>
       Behaviors.withTimers { timers =>
-        timers.startSingleTimer(InitTickKey, ReconcileDomainsTick, 2.seconds)
-        timers.startTimerAtFixedRate(PeriodicTickKey, ReconcileDomainsTick, 5.seconds)
+        timers.startSingleTimer(InitTickKey, ReconcileDomainsTick, InitReconcileDelay)
+        timers.startTimerAtFixedRate(PeriodicTickKey, ReconcileDomainsTick, PeriodicReconcileInterval)
         Behaviors.receiveMessage { case ReconcileDomainsTick =>
           settings.captures.foreach { c =>
             entityRef(system, c.id) ! EnsureActive

@@ -23,11 +23,9 @@ import org.apache.pekko.Done
 import org.apache.pekko.actor.typed.{ActorRef, ActorSystem}
 import org.apache.pekko.util.Timeout
 
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import scala.concurrent.duration._
 import scala.concurrent.{ExecutionContext, Future}
-import scala.jdk.CollectionConverters._
 import scala.util.control.NonFatal
 
 /**
@@ -52,12 +50,15 @@ final class ShardedCdcWorkerService(
   implicit private val ec: ExecutionContext = system.executionContext
   implicit private val askTimeout: Timeout  = Timeout(15.seconds)
   private val activeLocalEntities           = new AtomicInteger(0)
-  private val activeLocalEntitySet          = ConcurrentHashMap.newKeySet[String]()
+  private val hotness = new EntityHotness(size => {
+    activeLocalEntities.set(size)
+    cn.xuyinyin.magic.cdc.model.CdcMetrics.updateWorkerActiveEntities(size)
+  })
   @volatile private var stopping            = false
 
   def activeLocalEntityCount: Int = activeLocalEntities.get()
 
-  def activeLocalEntityIds: Vector[String] = activeLocalEntitySet.asScala.toVector.sorted
+  def activeLocalEntityIds: Vector[String] = hotness.ids
 
   initializeStores()
 
@@ -93,19 +94,9 @@ final class ShardedCdcWorkerService(
       }
     })(kernel.blockingEc)
 
-  private def markEntityHot(taskId: String): Unit = {
-    activeLocalEntitySet.add(taskId)
-    val sz = activeLocalEntitySet.size()
-    activeLocalEntities.set(sz)
-    cn.xuyinyin.magic.cdc.model.CdcMetrics.updateWorkerActiveEntities(sz)
-  }
+  private def markEntityHot(taskId: String): Unit = hotness.hot(taskId)
 
-  private def markEntityClosed(taskId: String): Unit = {
-    activeLocalEntitySet.remove(taskId)
-    val sz = activeLocalEntitySet.size()
-    activeLocalEntities.set(sz)
-    cn.xuyinyin.magic.cdc.model.CdcMetrics.updateWorkerActiveEntities(sz)
-  }
+  private def markEntityClosed(taskId: String): Unit = hotness.closed(taskId)
 
   private[worker] def buildTableGraph(taskId: String): TableCdcGraph = {
     val record = store.getRecord(taskId).getOrElse(throw new CdcPlatformException("NOT_FOUND"))
@@ -150,6 +141,8 @@ final class ShardedCdcWorkerService(
         val resetRetry = if (phase == "STREAMING") Some(0) else None
         store.updatePhase(taskId, phase, health, failureCode, System.currentTimeMillis(), failureDetail, resetRetry)
       })
+    // Releasing here is only correct for the bootstrap's *own* reference (see `EntityHotness`): on
+    // success the table keeps streaming under the graph's reference, on failure nothing is left behind.
     fut.onComplete(_ => markEntityClosed(taskId))(ec)
     fut
   }
