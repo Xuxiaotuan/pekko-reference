@@ -115,4 +115,44 @@ class AdmissionBusyClassificationSpec extends AnyWordSpec with Matchers {
       admission.releaseRun()
     }
   }
+
+  /**
+   * Matching was case-sensitive, and at 10,000 tables that cost eight tables.
+   *
+   * The two strings below are copied verbatim from the cluster run (see
+   * `docs/zh/research/2026-12-10-cold10k-control-plane.md`): six rows ended with
+   * `code=automatic_recovery_exhausted: capture_not_ready` and two with `CdcPlatformException: SCHEMA_NOT_READY`.
+   * All eight were stored as `unclassified_failure`, which is **not** retryable, so all eight were parked in
+   * `PAUSED` even though both conditions clear by themselves. The reason is that the fragments that should have
+   * matched are spelled `CAPTURE_SUBSCRIPTION_NOT_READY` (upper case) and `schema` (lower case), and the
+   * comparisons were `message.contains(fragment)` with no case folding.
+   */
+  "case folding in classification" should {
+
+    "recognise the recovery escalation's lower-case reason as a capture wait" in {
+      val detail = "IllegalStateException: bootstrap halted in phase=PAUSED " +
+        "code=automatic_recovery_exhausted: capture_not_ready"
+      ExecutionFailure.classifyMessage(detail) shouldBe ExecutionFailure.CaptureNotReady
+      ExecutionFailure.Retryable should contain(ExecutionFailure.CaptureNotReady)
+    }
+
+    "treat SCHEMA_NOT_READY as a transient 'not yet', not as an incompatible schema" in {
+      val detail = "CdcPlatformException: SCHEMA_NOT_READY"
+      ExecutionFailure.classifyMessage(detail) shouldBe ExecutionFailure.Transient
+      ExecutionFailure.Retryable should contain(ExecutionFailure.Transient)
+      // The terminal one must stay terminal even though it also contains the word "schema".
+      ExecutionFailure.classifyMessage("IllegalStateException: SCHEMA_EVOLUTION_REJECTED: SOURCE_TABLE_DROPPED") shouldBe
+        ExecutionFailure.SchemaIncompatible
+      ExecutionFailure.Retryable should not contain ExecutionFailure.SchemaIncompatible
+    }
+
+    "keep the upper-case transient fragments working after the change" in {
+      ExecutionFailure.classifyMessage("CaptureAdmissionException: CAPTURE_SUBSCRIPTION_NOT_READY") shouldBe
+        ExecutionFailure.CaptureNotReady
+      ExecutionFailure.classifyMessage("java.sql.SQLException: Lock wait timeout exceeded") shouldBe
+        ExecutionFailure.Transient
+      ExecutionFailure.classifyMessage("javax.net.SocketTimeoutException: Read timed out") shouldBe
+        ExecutionFailure.Transient
+    }
+  }
 }

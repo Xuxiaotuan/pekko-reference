@@ -18,8 +18,10 @@ tags: [benchmark, control-plane, scalability, 10000-tables, defect, timeout]
 | 目标端建镜像 | **`10,000` 张**，`287 s`（`~34.8 表/s`） |
 | 注册时的 worker 常驻 | `762 MiB`（两个 Pod 合计） |
 | 注册时的列表 API 延迟 | **`4 ms`**（空目录）→ **中位 `8 ms`**（目录约 `4,000` 行时，`min 3 / max 56`） |
+| worker 常驻峰值（受理完成后） | `1,306 MiB`（两 Pod 合计） |
 | **批量注册的 HTTP 响应** | **没有响应：`20 s` 请求超时** |
-| 服务端实际受理 | 持续进行，实测 **`28.24 表/s`**（`t=0` 时 `4,211` 行 → `t=31.3 s` 时 `5,095` 行） |
+| 最终相位分布 | `QUEUED` `9,992` + `PAUSED` `8` |
+| 服务端实际受理 | **最终 `10,000 / 10,000`，用时 `250.9 s`**，稳定期 `28 ~ 35 表/s` |
 
 ## 2. 第一个发现：批量注册在 20 秒处断开
 
@@ -64,6 +66,45 @@ tags: [benchmark, control-plane, scalability, 10000-tables, defect, timeout]
 单表快照是 `8 ~ 25 s` 量级、`CHUNKS_DONE` 是 `1 s` 量级，而**受理 `10,000` 张表是分钟量级（约 `6` 分钟）**——
 比单表快照大一个数量级，但比本文件早期草稿里的「半小时」小得多。
 
+## 3.5 第四个发现：10,000 张里有 8 张停车，原因又是**大小写敏感的字符串匹配**
+
+受理是 `10,000 / 10,000` 全部完成的，但最终相位不是全 `QUEUED`：
+
+| 相位 | 数量 |
+| :--- | ---: |
+| `QUEUED` | `9,992` |
+| `PAUSED` | **`8`** |
+
+这 `8` 张的 `failure_code` 全是 `unclassified_failure`（不可重试）。它们的 `failure_detail` 只有两种：
+
+```text
+6 张  IllegalStateException: bootstrap halted in phase=PAUSED
+      code=automatic_recovery_exhausted: capture_not_ready
+2 张  CdcPlatformException: SCHEMA_NOT_READY
+```
+
+两种都是**会自己好的条件**，却被判成永久失败。原因在 `ExecutionFailure.classifyMessage`：
+片段匹配是 `message.contains(fragment)`，**大小写敏感**。
+
+| 应匹配的片段 | 实际出现的写法 | 结果 |
+| :--- | :--- | :--- |
+| `CAPTURE_SUBSCRIPTION_NOT_READY`（大写） | `capture_not_ready`（小写，我本轮新加的升级原因） | 匹配不到 |
+| `schema`（小写） | `SCHEMA_NOT_READY`（大写） | 匹配不到 |
+
+所以这 8 张被 `PAUSED`。**这与本轮前面修掉的三个缺陷是同一个病**：
+「会自己好的条件」被升级成「永久失败」，只是这次的原因不是枚举漏项，而是**字符大小写**。
+
+修法：`classifyMessage` 改为对消息做一次 `toLowerCase(Locale.ROOT)` 再匹配（片段表也一并小写化），
+并把 `SCHEMA_NOT_READY` 明确归入瞬态（它是「schema 还没发现」，不是「schema 不兼容」）；
+终态的 `SCHEMA_EVOLUTION_REJECTED` 仍在瞬态判断**之后**才检查，以免被 `schema` 这个宽词吞掉。
+10 条单元测试，其中三条直接以本节这两行 `failureDetail` 为输入。
+
+**同时要记一个正面的验证：** 上面第一行 `code=automatic_recovery_exhausted: capture_not_ready`
+里的 `capture_not_ready` 就是本轮新增的 `RECOVERY_EXHAUSTED` 事件带来的。改之前这里是
+`automatic_recovery_exhausted: automatic_recovery_exhausted`——码和详情是同一句话，什么也没说。
+现在它在 10,000 张表的规模上明确指出了「耗尽时等的是什么」。**没有这个改动，本节这 6 张表的原因根本查不出来**，
+它们只会显示为同一个自指的字符串。
+
 ## 4. 第三个发现：我的准入分类修复在这里第一次被大规模验证
 
 所有排队中的任务，`failure_code` 都是 **`admission_busy`**：
@@ -107,5 +148,6 @@ cold_01554  QUEUED  admission_busy
 | 批量注册 `10,000` 张表会在 `20 s` HTTP 请求超时处失败，且服务端继续后台执行 | **实测**（日志 + 任务数持续增长） |
 | 受理速率 `28.24 表/s`，`10,000` 张约需 `6` 分钟 | **实测**（同一进程内按 `t` 差值计算） |
 | 排队语义现在是 `admission_busy`（可重试、可观测） | **实测**（`3,932` 行全部为该码） |
-| `10,000` 张表的完整排空时间 | **没有产出数字**（观察窗口只有 `5` 分钟，估算为小时级） |
+| `10,000` 张表里 `8` 张停车（`0.08%`），原因是大小写敏感的片段匹配 | **已定位并修复**（`toLowerCase` 归一 + `SCHEMA_NOT_READY` 归入瞬态 + 10 条测试） |
+| `10,000` 张表的完整排空时间 | **没有产出数字**（观察窗口只有 `5` 分钟，估算为小时级）。注意 `10,000` 张全部处于 `QUEUED` 且每 Pod 只允许 `4` 个并发 bootstrap，实际只会有一小部分进入快照 |
 | `10,000` 冷表的堆占用是否仍为 `0 B` | **不适用**：本部署 `passivate-idle-entity-after = 30m`，且每 Pod 只允许 `4` 个并发 bootstrap，实机不可达「万表已激活」状态。该性质只能由拥有 `ActorSystem` 的受控套件计数（`NICHE-BENCH-1`：`9,980/10,000` 钝化、冷→热 `P99 = 264.61 ms`） |

@@ -160,6 +160,43 @@ the cluster before and after.
 - The fix is to make `subscribe` drive creation, but that changes capture admission semantics and needs its own
   verification round.
 
+### Fixed — classification matched strings case-sensitively, and 8 of 10,000 tables paid for it
+- A `10,000`-table batch registration accepted `10,000/10,000` in `250.9 s`, and then `8` of them sat in
+  `PAUSED / unclassified_failure` (`0.08%`). Six said
+  `code=automatic_recovery_exhausted: capture_not_ready`, two said `SCHEMA_NOT_READY`.
+- Both are conditions that clear by themselves, but `classifyMessage` compared raw strings: the fragments that
+  should have matched are spelled `CAPTURE_SUBSCRIPTION_NOT_READY` (upper case) and `schema` (lower case), while
+  the messages were `capture_not_ready` (lower) and `SCHEMA_NOT_READY` (upper). Nothing matched, so both became
+  `unclassified_failure`, which is not retryable.
+- Fixed by folding to lower case once and matching against lower-cased fragments, and by adding
+  `SCHEMA_NOT_READY` to the transient set. The terminal `SCHEMA_EVOLUTION_REJECTED` is still checked *after* the
+  transient conditions, so the broad word `schema` cannot swallow it. 10 unit tests, three of which use the two
+  `failureDetail` strings verbatim from the cluster.
+- **This also confirms the `RECOVERY_EXHAUSTED` event added earlier the same day.** The detail now reads
+  `automatic_recovery_exhausted: capture_not_ready` instead of the self-referential
+  `automatic_recovery_exhausted: automatic_recovery_exhausted`; without it, the reason for those six tables could
+  not have been recovered at all.
+
+### Measured — 10,000 tables on the physical cluster
+- 10,000 source tables (`931 s`, `~10.7/s`) and 10,000 target mirrors (`287 s`, `~34.8/s`), then one batch
+  registration of a single regex: **`10,000/10,000` accepted, `250.9 s`**, steady `28 ~ 35 tables/s`.
+- **The control plane holds up.** The task list API stayed at `4 ms` on an empty catalog, `8 ms` median with
+  ~4,000 tasks, `4.2 ms` with 10,000 - so the `O(active)` claim holds on the read path. Worker resident set went
+  `762 -> 1,306 MiB`.
+- **But the batch endpoint cannot answer at this size.** `submitBatch` discovers the catalog, matches the regex
+  and calls `store.submit` per table inside one Future, which cannot finish inside Pekko HTTP's 20 s request
+  timeout: `Request timeout encountered for request [POST /api/v1/cdc-tasks/batch Strict(115 bytes)]`. The client
+  gets no body while the server keeps working, so the operation has neither success nor failure semantics, only
+  an unobservable side effect - and a retry duplicates it. The shape should be an async batch handle with a
+  queryable accepted/total. **Not implemented.**
+- Not measured, and stated as such: how long 10,000 tables take to *drain*. The window was five minutes and the
+  estimate is hour-scale. The `0 B` cold-table figure also stays with the controlled suite, because this
+  deployment passivates after 30m and admits only 4 concurrent bootstraps per pod.
+- The harness was wrong four times, all in the "a broken harness looks like a broken product" shape. The worst:
+  a mysql wrapper without `-e`, so every statement was read as a database name and every count came back empty -
+  an empty count is indistinguishable from "no rows". All reads now go through `cold10k_query.py`.
+- Record: `docs/zh/research/2026-12-10-cold10k-control-plane.md`.
+
 ### Measured — dynamic table addition, both arms, same footprint
 - Five tables streaming at 1 row/s each, then a sixth is added, with the sum of the five mirrors sampled every
   `2 s`. The reported number is `healthy_stall_s`: the longest interval in which that sum did not grow.

@@ -64,6 +64,10 @@ object ExecutionFailure {
   private val transientMessageFragments: Vector[String] = Vector(
     "CAPTURE_STARTING",
     "CAPTURE_SUBSCRIPTION_NOT_READY",
+    // The scanner reports `SCHEMA_NOT_READY` while a source table's columns are not yet discoverable. It is a
+    // *not yet* condition, not an incompatible schema, and it is retryable. Ten thousand registrations at once
+    // produced two of these and they ended up in `PAUSED / unclassified_failure`.
+    "SCHEMA_NOT_READY",
     "No operations allowed after",
     "Connection is closed",
     "Communications link failure",
@@ -85,6 +89,18 @@ object ExecutionFailure {
     "bootstrap registry admission timed out"
   )
 
+  /**
+   * Lower-cased view of [[transientMessageFragments]], computed once.
+   *
+   * Matching used to be **case-sensitive**, and that is a defect with a production fingerprint: at 10,000
+   * tables six rows stopped with `code=automatic_recovery_exhausted: capture_not_ready` and two with
+   * `SCHEMA_NOT_READY`, and *all eight* were reported as `unclassified_failure` (not retryable) because the
+   * fragments that should have matched are written in upper case (`CAPTURE_SUBSCRIPTION_NOT_READY`) or in
+   * lower case (`schema`). A condition that clears by itself was therefore escalated to a permanent stop - the
+   * same disease as the recovery ceiling, one layer further out.
+   */
+  private val transientLower: Vector[String] = transientMessageFragments.map(_.toLowerCase(java.util.Locale.ROOT))
+
   def sanitizeDetail(error: Throwable): String = {
     val raw = Option(error)
       .map { e =>
@@ -105,25 +121,38 @@ object ExecutionFailure {
   }
 
   def isTransientMessage(message: String): Boolean =
-    message != null && transientMessageFragments.exists(frag => message.contains(frag))
+    message != null && {
+      val lower = message.toLowerCase(java.util.Locale.ROOT)
+      transientLower.exists(lower.contains)
+    }
 
+  /**
+   * Classifies a failure message. **Case-insensitive on purpose.**
+   *
+   * The previous version compared raw strings, so `capture_not_ready` (lower case, as produced by the recovery
+   * escalation) matched none of the upper-case fragments, and `SCHEMA_NOT_READY` matched none of the lower-case
+   * ones. Both are conditions that clear by themselves, and both were parked as `unclassified_failure`.
+   */
   def classifyMessage(message: String): String =
     if (message == null) Unclassified
-    else if (message.contains("CAPTURE_STARTING") || message.contains("CAPTURE_SUBSCRIPTION_NOT_READY")) CaptureNotReady
-    else if (isAdmissionBusyMessage(message)) AdmissionBusy
-    else if (isTransientMessage(message)) Transient
-    else if (message.contains("target already belongs to another initialization")) TargetConflict
-    else if (message.contains("SUBSCRIPTION_LOG_QUOTA_EXCEEDED")) QuotaExceeded
-    else if (message.contains("schema") ||
-      message.contains("DDL") ||
-      message.contains("bootstrap key") ||
-      message.contains("bootstrap columns") ||
-      // `bootstrap target columns differ from source` is a schema incompatibility too, and used to fall
-      // through to `unclassified_failure` because it says "columns differ" rather than "bootstrap columns".
-      // Both codes are non-retryable, so this changes only what the operator is told, not what happens.
-      message.contains("target columns differ") ||
-      message.contains("SCHEMA_EVOLUTION_REJECTED")) SchemaIncompatible
-    else Unclassified
+    else {
+      val lower = message.toLowerCase(java.util.Locale.ROOT)
+      if (lower.contains("capture_starting") || lower.contains("capture_subscription_not_ready") ||
+        lower.contains("capture_not_ready")) CaptureNotReady
+      else if (isAdmissionBusyMessage(message)) AdmissionBusy
+      else if (isTransientMessage(message)) Transient
+      else if (lower.contains("target already belongs to another initialization")) TargetConflict
+      else if (lower.contains("subscription_log_quota_exceeded")) QuotaExceeded
+      // Schema *incompatibility* is checked after the transient conditions above, because `SCHEMA_NOT_READY`
+      // contains the word "schema" too and must not be mistaken for a terminal incompatibility.
+      else if (lower.contains("schema") ||
+        lower.contains("ddl") ||
+        lower.contains("bootstrap key") ||
+        lower.contains("bootstrap columns") ||
+        lower.contains("target columns differ") ||
+        lower.contains("schema_evolution_rejected")) SchemaIncompatible
+      else Unclassified
+    }
 
   def from(error: Throwable, stage: String): ExecutionFailure = {
     val chain = Iterator
