@@ -1,0 +1,107 @@
+# Dedicated benchmark target MySQL.
+#
+# Why this exists: the acceptance environment puts the control plane, the capture shared log ($L$), the
+# per-table journals ($J$) AND the target tables on one `state-mysql` pod capped at `cpu 1 / memory 1Gi`
+# with an `emptyDir` volume. Every control-plane write therefore competes with the workload being measured,
+# and the measured throughput of an unchanged binary splits into two modes roughly 1.7x apart.
+#
+# Pointing a benchmark task's target at this instance removes that contention without touching product code:
+# the worker still writes the group ledger into the same transaction as the business rows (axiom A6), it just
+# does so against a database that is not also serving the control plane.
+#
+# The durability settings below are *measurement* settings, not product recommendations:
+#   * `innodb_flush_log_at_trx_commit=2` moves the per-commit fsync to a once-per-second flush, which isolates
+#     "how much of the per-segment cost is fsync" from "how much is the ledger write itself".
+#   * `sync_binlog=0` removes the binlog fsync from the same path.
+# Never copy these into a production target; they trade crash durability for write throughput on purpose.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: cdc-bench
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: bench-target-mysql-conf
+  namespace: cdc-bench
+data:
+  bench.cnf: |
+    [mysqld]
+    skip-name-resolve
+    max_connections=400
+    innodb_buffer_pool_size=1G
+    innodb_flush_log_at_trx_commit=2
+    sync_binlog=0
+    innodb_redo_log_capacity=256M
+    character-set-server=utf8mb4
+    collation-server=utf8mb4_bin
+    default-time-zone='+00:00'
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: bench-target-mysql
+  namespace: cdc-bench
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: bench-target-mysql
+  template:
+    metadata:
+      labels:
+        app: bench-target-mysql
+    spec:
+      containers:
+        - name: mysql
+          image: mysql:8
+          args: ["--defaults-extra-file=/etc/mysql/conf.d/bench.cnf"]
+          env:
+            - name: MYSQL_ROOT_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: bench-target-mysql-secret
+                  key: root-password
+          ports:
+            - name: mysql
+              containerPort: 3306
+          resources:
+            requests:
+              cpu: 500m
+              memory: 1Gi
+            limits:
+              cpu: "2"
+              memory: 3Gi
+          volumeMounts:
+            - name: conf
+              mountPath: /etc/mysql/conf.d
+            - name: data
+              mountPath: /var/lib/mysql
+          readinessProbe:
+            exec:
+              command: ["bash", "-c", "mysqladmin ping -uroot -p$MYSQL_ROOT_PASSWORD"]
+            initialDelaySeconds: 20
+            periodSeconds: 5
+      volumes:
+        - name: conf
+          configMap:
+            name: bench-target-mysql-conf
+        # Swap for a PVC when the result has to survive a pod restart. `emptyDir` is deliberate here:
+        # benchmark tables and their ledgers are disposable, and a wiped volume gives a clean comparison.
+        - name: data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: bench-target-mysql
+  namespace: cdc-bench
+spec:
+  type: NodePort
+  selector:
+    app: bench-target-mysql
+  ports:
+    - name: mysql
+      port: 3306
+      targetPort: mysql
+      nodePort: 32374

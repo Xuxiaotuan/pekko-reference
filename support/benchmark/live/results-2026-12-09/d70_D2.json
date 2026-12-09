@@ -1,0 +1,36 @@
+{
+  "arm": "d70-D2",
+  "table": "bench_diag71",
+  "burst": {
+    "rows": 19980,
+    "txns": 148,
+    "write_seconds": 4.757,
+    "write_rows_per_sec": 4200,
+    "converge_seconds": 7.806,
+    "e2e_rows_per_sec": 2560,
+    "p50_ms": 2767.0,
+    "p95_ms": 4601.1,
+    "p99_ms": 4717.7,
+    "max_ms": 4737.5,
+    "samples": 125
+  },
+  "memory": {
+    "samples": 3,
+    "max_mib": 1433,
+    "avg_mib": 1433,
+    "series": [
+      [
+        1796754744.9534807,
+        1433
+      ],
+      [
+        1796754747.9901853,
+        1433
+      ],
+      [
+        1796754751.0237923,
+        1433
+      ]
+    ]
+  }
+}

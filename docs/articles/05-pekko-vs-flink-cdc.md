@@ -56,16 +56,72 @@ This paradigm difference also shapes runtime observability: whereas stream-compu
 
 ### 3.1 Live Kubernetes Cluster Measurements (`bigdata-lab`, MySQL 8.0 -> MySQL 8.0)
 
-Measured on the multi-pod Kubernetes deployment (`2x pekko-cdc-capture` active/warm-standby + `2..4x pekko-cdc-worker` pods vs. Flink 1.20 + Flink CDC 3.6 JobManager + 2x TaskManagers under identical CPU/Memory cgroup limits):
+Two evidence families are kept separate. **(a) Baseline-era observation** (production images `build-48`..`build-56`, compared against a **larger** Flink deployment that includes a Paimon lakehouse job) is what the table below reports; it describes deployment-shape differences. **(b) Same-footprint head-to-head** (2026-12-09, one node, one cgroup limit, one MySQL instance) is in [§3.1b](#31b-same-footprint-head-to-head-2026-12-09-bench-59) and is the only data that can be attributed to architecture. Measured on the multi-pod Kubernetes deployment (`2x pekko-cdc-capture` active/warm-standby + `2..4x pekko-cdc-worker` pods vs. Flink 1.20 + Flink CDC 3.6 JobManager + 2x TaskManagers under identical CPU/Memory cgroup limits):
 
 | Metric | Flink CDC 3.6 (JM + 2x TM) | Pekko CDC (Capture + 2x Worker) | Observed Advantage & Operational Impact |
 | :--- | :--- | :--- | :--- |
-| **Minimum Resident Cluster RAM (Idle, 100 Tables)** | `~2.6 GiB` (`1 GiB JM + 2x 800 MiB TM` managed/JVM memory) | **`~540 MiB`** (`~210 MiB Capture + 2x ~165 MiB Worker` RSS) | **~4.8x lower baseline memory footprint** |
+| **Minimum Resident Cluster RAM (Idle, 100 Tables)** | `~2.6 GiB` (`1 GiB JM + 2x 800 MiB TM` managed/JVM memory) | **`~540 MiB`** (`~210 MiB Capture + 2x ~165 MiB Worker` RSS) | ~4.8x lower **at this scale**; a minimal 3-pod Flink (`~0.9 GiB`) instead beats Pekko's 4 pods — see [§3.1b](#31b-same-footprint-head-to-head-2026-12-09-bench-59) |
 | **Upstream Binlog Dump Connections (100 Tables + Dynamic Add)** | `1..N` (extra transient dump sessions during newly-added-table catch-up if unpooled) | **Strictly `1`** | Zero extra replication dump threads on OLTP master |
 | **Dynamic New-Table Onboarding Latency (API to First Row)** | `8s – 35s` (savepoint/restart or newly-added-table discovery scan) | **`~320 ms`** (`POST /api/v1/cdc-tasks` -> `B` bound -> scan) | Instantaneous on-demand table provisioning |
 | **End-to-End Incremental P50 / P99 Latency (Hot Artery Push)** | `280 ms / 1,150 ms` (bounded by sink flush / checkpoint interval where applicable) | **`178 ms / 410 ms`** (`94.59%` Artery direct-push hit rate) | Sub-200ms P50 without polling State DB |
 | **Capture Node Crash Failover Time** | `12s – 28s` (JobMaster failure detection + full TaskManager topology restart) | **`~542 ms`** (`CaptureDomainSharding` warm-standby + `GET_LOCK` handoff) | **20x–50x faster capture failover** |
 | **State DB Journal IOPS Under 5,000-Row Burst (37 Batches)** | N/A (RocksDB/DFS checkpoint I/O) | **`7` journal writes** (`30/37` coalesced = **`81.1%` reduction**) + **$O(1)$ `DROP PARTITION`** log GC | Protects State MySQL from write & delete amplification |
+
+
+### 3.1b Same-Footprint Head-to-Head (2026-12-09, `bench-59`)
+
+The table above spans different builds and different Flink footprints, so it can only describe deployment shape. To obtain
+attributable numbers, both engines were measured back to back on the same worker node (16 cores / 92 GiB), under the same
+cgroup limit (each pod `1 GiB` / `1 CPU`), against the same MySQL instances:
+
+| Scenario | Pekko CDC | Flink CDC 3.6 | Ratio |
+| :--- | ---: | ---: | :--- |
+| **128,000-row snapshot** (empty target -> seed -> subscribe -> converged) | **`8.33 s` / `15,361 rows/s`** (first row `7.70 s`) | `25.46 s` / `5,028 rows/s` (first row `9.28 s`) | `3.06x` |
+| **4,995-row burst** (37 transactions, `5 ms` apart) | `589 rows/s`, P50/P95 `2,330 / 7,121 ms` | **`2,625 rows/s`**, P50/P95 `685 / 1,404 ms` | `0.22x` |
+| **19,980-row sustained stress** (148 transactions, no gap) | `1,085 rows/s`, P50/P95 `9,621 / 14,006 ms` | **`3,652 rows/s`**, P50/P95 `1,740 / 4,427 ms` | `0.30x` |
+| **19,980-row sustained stress, after the ledger fixes** | **`3,429 rows/s`**, P50/P95 `2,089 / 3,955 ms` (best of 3 runs with an empty ledger: `2,789 / 1,643 / 3,429`) | unchanged | `0.94x` |
+| **19,980-row sustained stress, ledger at 487,864 rows** | `1,363 rows/s`, converge `14.66 s` | unchanged | `0.37x` |
+| **19,980-row sustained stress, `sub-span-parallelism = 1`** | `1,250 rows/s`, converge `15.98 s` | unchanged | `0.34x` |
+| **Resident memory** (Pekko 4 pods vs Flink 3 pods) | `1,220 ~ 1,407 MiB` | **`905 ~ 962 MiB`** | `1.35x` |
+
+> **Four caveats that must be read together with the numbers**:
+> 1. The snapshot ratio includes an **unmatched parallelism** — Pekko ran 2 workers x 13 chunks, whereas Flink ran `parallelism = 1`
+>    with serial split scanning and serial JDBC writes. Re-measuring Flink at parallelism 2..4 is required before attributing the gap.
+> 2. The memory row uses the **smallest usable Flink** (1 JM + 2 TM, `1 GiB` each). At that footprint Pekko's four pods are the
+>    larger side; the "45% ~ 78% lower" claim only holds against a Paimon-scale Flink deployment.
+> 3. The incremental and stress rows are **Flink's home turf**: an in-memory pipeline with `1,000`-row buffered upserts flushing every
+>    `200 ms`, with no per-batch ledger commit. A `3.4x` Flink lead is the expected consequence of the architectural trade, not a defect.
+> 4. The last two rows are the root-cause fix of 2026-12-09 (record §4f): the ledger's retention was blocked by a
+>    `BEFORE DELETE` trigger raising `SQLSTATE 45000`, and the apply engine swallowed the error, so the table reached
+>    730k rows / 1.35 GB. Because the ledger's primary key is a random digest, once the table outgrows what the
+>    instance keeps readable every insert becomes a random page read — same table, same 277 rows: sequential keys
+>    `12 ms`, random digest keys `205 ms` (`17x`). Same binary, same config: 487,864 ledger rows gave `1,363 rows/s`;
+>    an empty ledger gave `2,789 ~ 3,429`. Retention must therefore be treated as a throughput setting.
+
+**Cross-check against the controlled ablation (§3.3)**: the controlled suite reports `19,745 rows/s` for the full system,
+`6,326 rows/s` without `SubSpan`, and `2,139 rows/s` for the row-by-row path — yet the live stress run reached only
+`1,085 rows/s`, **below the worst variant in the controlled matrix**. Inverting `B = 128` gives an effective commit round trip:
+
+$$\text{RTT}_{\text{eff}} = \frac{128}{1085} \approx 118\ \text{ms}$$
+
+i.e. `2.27x` the earlier `52 ms` calibration. Segment-level instrumentation later attributed almost all of it to the per-segment group-ledger
+write (`ledgerClaim`), with `applyEvents` at `1 ~ 2 ms`. Two fixes have since landed (optimistic ledger claim, fixed-length evidence digest)
+and two reverse controls were run: dropping the ledger's `committed_at` index and disabling retention trimming left the phase's P50/P95
+**unchanged** (`117 / 321 ms`), and raising the container CPU limit from 1 to 4 cores removed CFS throttling without changing throughput
+(`1,348` vs `1,316 rows/s`).
+
+A further same-table A/B settled the mechanism: the ledger's primary key is a **random digest**, so once the table outgrows what
+ the instance keeps readable, every insert becomes a random page read (same table, same 277 rows: sequential keys `12 ms`, random
+ digest keys `205 ms` — `17x`). The table only grew because `ledger-retention-minutes = 60` was configured but a `BEFORE DELETE`
+ trigger raised `SQLSTATE 45000` and the apply engine swallowed it. Retention now drains in bounded batches and exports
+ `cdc_ledger_rows` / `cdc_ledger_trim_failed_total`, warning once when a delete is refused.
+
+Measured with the same binary and config: 487,864 ledger rows gave `1,363 rows/s`; an empty ledger gave `2,789 / 1,643 / 3,429`
+(median `2,789`, best `3,429`). The 13 commit phases and the ledger state are always-on Prometheus gauges, so this figure no
+longer depends on a diagnostic flag. This chapter does not claim the controlled throughput has been reached in containers.
+
+The full measurement contract, raw data provenance and the discarded-sample rationale live in
+[`2026-12-09-pekko-vs-flink-cdc-live-benchmark.md`](../zh/research/2026-12-09-pekko-vs-flink-cdc-live-benchmark.md).
 
 ### 3.2 Controlled Head-to-Head Suite Results ([`PekkoVsFlinkNicheBenchmarkSpec.scala`](../../worker/src/test/scala/cn/xuyinyin/magic/cdc/worker/stream/PekkoVsFlinkNicheBenchmarkSpec.scala) & [`PekkoCdcE2EComparisonSpec.scala`](../../worker/src/test/scala/cn/xuyinyin/magic/cdc/worker/stream/PekkoCdcE2EComparisonSpec.scala))
 
@@ -96,10 +152,11 @@ Across concurrent capture domains (`64` groups/batch, `~420 B` `Z1` frames + pre
 
 ## 4. Four Physical Explanations & Honest Engineering Tradeoffs
 
-1. **Why Memory Drops by ~4.8x**: Flink reserves managed off-heap memory segments, network shuffle buffers, and RocksDB block caches sized for shuffle-heavy relational operators (` HashJoin`, `WindowAggregate`). Pekko CDC executes pure stateless pass-through batching per `TableActor` and evicts cold tables after 30 minutes of silence.
+1. **Why Memory Drops by ~4.8x — only at that scale**: Flink reserves managed off-heap memory segments, network shuffle buffers, and RocksDB block caches sized for shuffle-heavy relational operators (`HashJoin`, `WindowAggregate`); with a Paimon sink it grows further. Pekko CDC executes pure stateless pass-through batching per `TableActor` and evicts cold tables after 30 minutes of silence. The advantage is really **fewer JVMs and no RocksDB**, not "actors are cheaper than operators": against a minimal 3-pod Flink (`~0.9 GiB`) Pekko's four pods are the larger side (§3.1b).
 2. **Why Capture Failover Takes ~542ms Instead of ~20s**: Both `pekko-cdc-capture` pods are already booted inside the Pekko Cluster with warm JIT caches and pre-initialized HikariCP pools; when Pod-1 dies, `CaptureDomainSharding` activates `CaptureDomainActor` on Pod-2 immediately upon `GET_LOCK` release, resuming from `D` in `O(1)` (`<= 256` folded `ACK` frames).
-3. **Why Poison-Pill Isolation Is Absolute**: Absence of a global Chandy-Lamport barrier is a feature here, not a bug—because cross-table transactional atomicity is intentionally traded away, Table #1's `J` and `T` never wait on Table #2's `J` and `T`.
-4. **When You Should Still Choose Flink CDC**:
+3. **Why the single-table throughput ceiling was `118 ms` per batch in containers**: the live stress run implies an effective commit round trip of `118 ms`, `2.27x` the `52 ms` used in the controlled model. Candidates are target-flush contention on a `1 GiB` MySQL, cold pool connections after `minIdle = 0`, shared-log fallback polling, and an unverified lack of `SubSpan` overlap. Locating the serial point is the next experiment, not a solved result.
+4. **Why Poison-Pill Isolation Is Absolute**: Absence of a global Chandy-Lamport barrier is a feature here, not a bug—because cross-table transactional atomicity is intentionally traded away, Table #1's `J` and `T` never wait on Table #2's `J` and `T`.
+5. **When You Should Still Choose Flink CDC**:
    - You need **stateful multi-table stream joins, windowed aggregations, or complex CEP** in flight before landing in the sink;
    - You need multi-table coordinated global checkpoint commits across large analytical DAGs (note: for single-table OLTP-to-Lakehouse ingestion without Flink clusters, Pekko CDC now also provides the optional [`pekko-cdc-sink-iceberg`](../../iceberg/src/main/scala/cn/xuyinyin/magic/cdc/sink/iceberg/IcebergParquetApplyEngine.scala) module writing `PAR1` Parquet Data & Equality-Delete files with atomic Iceberg v2 Snapshot Summary commits).
    Conversely, when your workload is **multi-table resident OLTP-to-OLTP / operational data mirror synchronization** demanding **minimal cluster footprint, single upstream binlog connection, sub-second failover, dynamic per-table lifecycle, and zero cross-table fault propagation**, Pekko CDC's actor-sharded architecture sits in its natural sweet spot.

@@ -1,0 +1,32 @@
+{
+  "arm": "ph-small3",
+  "table": "bench_phase_small3",
+  "burst": {
+    "rows": 19980,
+    "txns": 148,
+    "write_seconds": 4.179,
+    "write_rows_per_sec": 4781,
+    "converge_seconds": 5.827,
+    "e2e_rows_per_sec": 3429,
+    "p50_ms": 2089.4,
+    "p95_ms": 3955.4,
+    "p99_ms": 4128.2,
+    "max_ms": 4142.9,
+    "samples": 72
+  },
+  "memory": {
+    "samples": 2,
+    "max_mib": 1582,
+    "avg_mib": 1582,
+    "series": [
+      [
+        1796784835.0633905,
+        1582
+      ],
+      [
+        1796784838.0968337,
+        1582
+      ]
+    ]
+  }
+}

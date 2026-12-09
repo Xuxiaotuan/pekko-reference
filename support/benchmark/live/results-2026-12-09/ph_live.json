@@ -1,0 +1,36 @@
+{
+  "arm": "ph-live",
+  "table": "bench_phase_live",
+  "burst": {
+    "rows": 19980,
+    "txns": 148,
+    "write_seconds": 3.915,
+    "write_rows_per_sec": 5104,
+    "converge_seconds": 7.567,
+    "e2e_rows_per_sec": 2640,
+    "p50_ms": 2974.9,
+    "p95_ms": 3653.8,
+    "p99_ms": 3797.6,
+    "max_ms": 3820.3,
+    "samples": 160
+  },
+  "memory": {
+    "samples": 3,
+    "max_mib": 1473,
+    "avg_mib": 1473,
+    "series": [
+      [
+        1796785163.7220397,
+        1472
+      ],
+      [
+        1796785166.753252,
+        1473
+      ],
+      [
+        1796785169.7942305,
+        1473
+      ]
+    ]
+  }
+}

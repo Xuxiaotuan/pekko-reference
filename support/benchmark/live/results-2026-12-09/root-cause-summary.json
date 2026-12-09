@@ -1,0 +1,77 @@
+{
+  "campaign": "pekko single-table throughput root cause",
+  "date": "2026-12-09",
+  "images": ["bench-63", "bench-64", "bench-65", "bench-66"],
+  "question": "Where does the per-batch time actually go?",
+  "rootCause": "Group ledger (pekko_sync_cdc_group_ledger) read + write + commit dominates, and SubSpan pays it 4 times per batch.",
+  "instrumentation": {
+    "class": "common/src/main/scala/cn/xuyinyin/magic/cdc/model/BatchShapeDiagnostics.scala",
+    "phases": [
+      "queueWait", "connAcquire", "resolveTarget", "plan1", "claim",
+      "ledgerValidate", "ledgerFetch", "ledgerInsert", "fold", "plan2", "applyEvents", "commit", "close"
+    ],
+    "gated": "cdc.diagnostics.batch-shape (default false)"
+  },
+  "measurement": {
+    "run": "G",
+    "table": "bench_g_stream (fresh)",
+    "shape": {"transactions": 148, "rowsPerTx": 135, "gapMs": 0},
+    "e2eRowsPerSecond": 681,
+    "convergeSeconds": 29.359,
+    "p50Ms": 18759.0,
+    "batches": 128,
+    "segmentCalls": 512,
+    "segmentsPerBatch": 4,
+    "avgMillisPerBatch": 132,
+    "multiLaneBatches": "191/192"
+  },
+  "segmentsPerCall": {
+    "steady_106_groups_per_batch": {
+      "ledgerFetch": {"ms": 30, "share": 0.45},
+      "commit": {"ms": 23, "share": 0.34},
+      "ledgerInsert": {"ms": 13, "share": 0.20},
+      "applyEvents": {"ms": 1, "share": 0.015},
+      "others": {"ms": 0, "share": 0.0}
+    },
+    "backlog_512_groups_per_batch": {
+      "ledgerFetch": {"ms": 230, "share": 0.58},
+      "ledgerInsert": {"ms": 115, "share": 0.29},
+      "commit": {"ms": 41, "share": 0.10},
+      "applyEvents": {"ms": 10, "share": 0.025},
+      "plan1": 2,
+      "plan2": 1
+    },
+    "ledgerToRealWorkRatio": {"at106": 43, "at512": 34}
+  },
+  "ledgerTable": {
+    "name": "pekko_sync_cdc_group_ledger",
+    "rows": 388410,
+    "indexes": ["PRIMARY(group_id)", "idx_group_ledger_committed_at(committed_at)"],
+    "evidenceColumn": "full group evidence JSON",
+    "retentionMinutesDefault": 0,
+    "retention": "never trimmed; grows monotonically"
+  },
+  "amplifiers": [
+    "Evidence JSON stored per ledger row, so each SELECT reads large payloads from a 388k-row table.",
+    "ledger-retention-minutes defaults to 0, so dedupe cost grows linearly with uptime.",
+    "SubSpanBatchPipeline runs ledgerValidate + ledgerFetch + ledgerInsert + commit per segment (4x per batch).",
+    "Measured effective parallelism of 4 segments is only 1.9x (324 ms of work inside 171 ms)."
+  ],
+  "refutedHypotheses": [
+    "SubSpan was not overlapping: false (512/128 = exactly 4 segments per batch, 191/192 batches multi-lane).",
+    "Target database is the bottleneck: false (raw 128-row upsert plus ledger receipt commits in 7.6 ms).",
+    "In-flight batch window too small: false (pipelineWindow 4 -> 8 made throughput worse)."
+  ],
+  "throughputModel": "Lambda ~ G_batch / (4 * (t_fetch + t_insert + t_commit + t_apply) / 1.9)",
+  "projectedCeiling": {
+    "afterHoistingLedgerPerBatch": "~2800 rows/s",
+    "assumptions": ["ledger dedupe + insert once per batch", "evidence replaced by fixed-length digest"]
+  },
+  "fixPlan": [
+    {"priority": "P0", "change": "Hoist ledger dedupe and insert to once per batch, before SubSpan fan-out", "expected": "~2x throughput"},
+    {"priority": "P0", "change": "Replace evidence JSON with a fixed-length hash on the hot path", "expected": "ledger fetch from 30 ms to single digits"},
+    {"priority": "P1", "change": "Enable ledger-retention-minutes and make the trim actually run", "expected": "stop unbounded growth"},
+    {"priority": "P1", "change": "Skip dedupe on the steady path, use the ACKed seq instead", "expected": "zero SELECT per batch"},
+    {"priority": "P2", "change": "Share one connection or reduce lanes when segments > 1", "expected": "less commit contention"}
+  ]
+}

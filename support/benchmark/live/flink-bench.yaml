@@ -1,0 +1,103 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: flink-bench-props
+  namespace: bigdata-lab
+data:
+  FLINK_PROPERTIES: |
+    jobmanager.rpc.address: flink-bench-jm
+    jobmanager.memory.process.size: 800m
+    taskmanager.memory.process.size: 820m
+    taskmanager.memory.managed.size: 0
+    taskmanager.memory.framework.off-heap.size: 64m
+    taskmanager.memory.network.min: 32m
+    taskmanager.memory.network.max: 32m
+    taskmanager.numberOfTaskSlots: 4
+    parallelism.default: 1
+    rest.port: 8081
+    rest.address: 0.0.0.0
+    jobmanager.execution.failover-strategy: region
+    state.backend.type: hashmap
+    execution.checkpointing.interval: 3000
+    execution.checkpointing.mode: EXACTLY_ONCE
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: flink-bench-jm
+  namespace: bigdata-lab
+  labels: {app: flink-bench-jm}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: flink-bench-jm}}
+  template:
+    metadata:
+      labels: {app: flink-bench-jm}
+    spec:
+      nodeSelector: {kubernetes.io/hostname: xjw}
+      containers:
+        - name: jobmanager
+          image: flink:1.20.0-scala_2.12
+          imagePullPolicy: IfNotPresent
+          args: ["jobmanager"]
+          envFrom:
+            - configMapRef: {name: flink-bench-props}
+          ports:
+            - {name: rpc, containerPort: 6123}
+            - {name: rest, containerPort: 8081}
+          resources:
+            requests: {cpu: 200m, memory: 512Mi}
+            limits: {cpu: "1", memory: 1Gi}
+          volumeMounts:
+            - {name: j1, mountPath: /opt/flink/lib/flink-sql-connector-mysql-cdc-3.6.0-1.20.jar, readOnly: true}
+            - {name: j2, mountPath: /opt/flink/lib/flink-connector-jdbc-3.4.0-1.20.jar, readOnly: true}
+            - {name: j3, mountPath: /opt/flink/lib/mysql-connector-j-8.4.0.jar, readOnly: true}
+      volumes:
+        - {name: j1, hostPath: {path: /tmp/flink-bench/jars/flink-sql-connector-mysql-cdc-3.6.0-1.20.jar, type: File}}
+        - {name: j2, hostPath: {path: /tmp/flink-bench/jars/flink-connector-jdbc-3.4.0-1.20.jar, type: File}}
+        - {name: j3, hostPath: {path: /tmp/flink-bench/jars/mysql-connector-j-8.4.0.jar, type: File}}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: flink-bench-jm
+  namespace: bigdata-lab
+spec:
+  selector: {app: flink-bench-jm}
+  ports:
+    - {name: rpc, port: 6123, targetPort: 6123}
+    - {name: rest, port: 8081, targetPort: 8081}
+    - {name: blob, port: 6124, targetPort: 6124}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: flink-bench-tm
+  namespace: bigdata-lab
+  labels: {app: flink-bench-tm}
+spec:
+  replicas: 2
+  selector: {matchLabels: {app: flink-bench-tm}}
+  template:
+    metadata:
+      labels: {app: flink-bench-tm}
+    spec:
+      nodeSelector: {kubernetes.io/hostname: xjw}
+      containers:
+        - name: taskmanager
+          image: flink:1.20.0-scala_2.12
+          imagePullPolicy: IfNotPresent
+          args: ["taskmanager"]
+          envFrom:
+            - configMapRef: {name: flink-bench-props}
+          resources:
+            requests: {cpu: 200m, memory: 512Mi}
+            limits: {cpu: "1", memory: 1Gi}
+          volumeMounts:
+            - {name: j1, mountPath: /opt/flink/lib/flink-sql-connector-mysql-cdc-3.6.0-1.20.jar, readOnly: true}
+            - {name: j2, mountPath: /opt/flink/lib/flink-connector-jdbc-3.4.0-1.20.jar, readOnly: true}
+            - {name: j3, mountPath: /opt/flink/lib/mysql-connector-j-8.4.0.jar, readOnly: true}
+      volumes:
+        - {name: j1, hostPath: {path: /tmp/flink-bench/jars/flink-sql-connector-mysql-cdc-3.6.0-1.20.jar, type: File}}
+        - {name: j2, hostPath: {path: /tmp/flink-bench/jars/flink-connector-jdbc-3.4.0-1.20.jar, type: File}}
+        - {name: j3, hostPath: {path: /tmp/flink-bench/jars/mysql-connector-j-8.4.0.jar, type: File}}

@@ -1,0 +1,36 @@
+{
+  "arm": "fix-POST-r2",
+  "table": "bench_fix_stream",
+  "burst": {
+    "rows": 19980,
+    "txns": 148,
+    "write_seconds": 4.237,
+    "write_rows_per_sec": 4716,
+    "converge_seconds": 7.328,
+    "e2e_rows_per_sec": 2727,
+    "p50_ms": 2714.4,
+    "p95_ms": 4141.7,
+    "p99_ms": 4263.9,
+    "max_ms": 4284.5,
+    "samples": 123
+  },
+  "memory": {
+    "samples": 3,
+    "max_mib": 1513,
+    "avg_mib": 1513,
+    "series": [
+      [
+        1796754309.127032,
+        1513
+      ],
+      [
+        1796754312.1596746,
+        1513
+      ],
+      [
+        1796754315.1910574,
+        1513
+      ]
+    ]
+  }
+}

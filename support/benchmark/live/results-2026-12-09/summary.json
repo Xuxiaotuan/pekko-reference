@@ -1,0 +1,86 @@
+{
+  "campaign": "pekko-vs-flink-cdc-live",
+  "date": "2026-12-09",
+  "cluster": "bigdata-lab (Kubernetes v1.23, node xjw)",
+  "pekkoImage": "pekko-cdc-capture/worker:bench-59",
+  "flinkVersion": "1.20.0-scala_2.12 + flink-cdc 3.6.0-1.20",
+  "cgroup": "1 GiB / 1 CPU per pod (Pekko 4 pods, Flink 1 JM + 2 TM)",
+  "source": "192.168.31.251:32372 MySQL 8.4.5 ROW binlog",
+  "target": "192.168.31.115:32373 cdc_runtime_b9f6daf (1 GiB limit)",
+  "notes": [
+    "Only id-scoped measurements are recorded. Earlier runs that counted pre-existing target rows were discarded.",
+    "Flink snapshot arm ran with parallelism.default=1; Pekko snapshot used 2 workers and 13 chunks.",
+    "Latency = commit return -> first poll where that transaction's cumulative row count is visible (20 ms poll)."
+  ],
+  "snapshot128k": {
+    "rows": 128000,
+    "pekko": {
+      "firstRowSeconds": 7.698,
+      "completeSeconds": 8.333,
+      "rowsPerSecond": 15361,
+      "checksumEqual": true,
+      "source": "runtime log of the arm-A snapshot run"
+    },
+    "flink": {
+      "firstRowSeconds": 9.281,
+      "completeSeconds": 25.46,
+      "rowsPerSecond": 5028,
+      "checksumEqual": true,
+      "source": "results-2026-12-09/armB_snapshot.json"
+    }
+  },
+  "burst5k": {
+    "rows": 4995,
+    "txns": 37,
+    "gapMs": 5,
+    "pekko": {
+      "e2eRowsPerSecond": 589,
+      "convergeSeconds": 8.483,
+      "p50Ms": 2329.5,
+      "p95Ms": 7120.5,
+      "p99Ms": 7135.8,
+      "peakMemoryMiB": 1407,
+      "source": "results-2026-12-09/burst5kA.json"
+    },
+    "flink": {
+      "e2eRowsPerSecond": 2625,
+      "convergeSeconds": 1.903,
+      "p50Ms": 685.4,
+      "p95Ms": 1403.6,
+      "p99Ms": 1491.2,
+      "peakMemoryMiB": 937,
+      "source": "results-2026-12-09/burst5kB.json"
+    }
+  },
+  "stress20k": {
+    "rows": 19980,
+    "txns": 148,
+    "gapMs": 0,
+    "pekko": {
+      "e2eRowsPerSecond": 1085,
+      "writeRowsPerSecond": 5012,
+      "convergeSeconds": 18.413,
+      "p50Ms": 9620.8,
+      "p95Ms": 14006.4,
+      "p99Ms": 14318.2,
+      "peakMemoryMiB": 1252,
+      "source": "results-2026-12-09/finalA_stress.json"
+    },
+    "flink": {
+      "e2eRowsPerSecond": 3652,
+      "writeRowsPerSecond": 4091,
+      "convergeSeconds": 5.471,
+      "p50Ms": 1739.6,
+      "p95Ms": 4427.0,
+      "p99Ms": 4750.5,
+      "peakMemoryMiB": 962,
+      "source": "results-2026-12-09/finalB_stress.json"
+    }
+  },
+  "defectsFoundAndFixed": [
+    "CaptureSubscriptionStore.bind: replayed marker escalated to FatalCaptureExitReason (barrier changed)",
+    "CaptureStartupGuard: cold-restart admission deadlock, no live consumer could ever confirm the ACK",
+    "MySQLCaptureStore.tx: InnoDB 1213/40001 deadlock treated as fatal",
+    "pekko_bootstrap_targets: stale claim blocked re-bootstrap after cancel + DROP (worked around by script)"
+  ]
+}

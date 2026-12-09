@@ -1,0 +1,79 @@
+{
+  "campaign": "pekko single-table throughput diagnosis",
+  "date": "2026-12-09",
+  "images": ["bench-59", "bench-60", "bench-61", "bench-62"],
+  "question": "Is SubSpanBatchPipeline actually overlapping lanes on the live path, and where does the per-batch time go?",
+  "answers": {
+    "subSpanOverlapping": true,
+    "batchesFull": true,
+    "databaseIsBottleneck": false,
+    "largerPipelineWindowHelps": false
+  },
+  "instrumentation": {
+    "class": "common/src/main/scala/cn/xuyinyin/magic/cdc/model/BatchShapeDiagnostics.scala",
+    "loggers": "cn.xuyinyin.magic.cdc.diagnostics.BatchShape",
+    "samples": ["batch rows + push source", "planned segments / distinct lanes", "commit wall ms", "post-commit journal+ACK wall ms"],
+    "sampling": "first 3 events then every 16th"
+  },
+  "experiments": [
+    {
+      "id": "A",
+      "shape": {"transactions": 148, "rowsPerTx": 135, "gapMs": 0},
+      "window": 4,
+      "result": {"e2eRowsPerSecond": 2066, "convergeSeconds": 9.67, "p50Ms": 2881.4, "p95Ms": 5308.6},
+      "batchShape": {
+        "batches": 160,
+        "avgGroupsPerBatch": 124,
+        "multiLaneBatches": 159,
+        "bucketHistogram": {"1": 1, "2-3": 2, "4-7": 2, "8-15": 1, "16-31": 4, "32-63": 19, "64+": 131},
+        "avgCommitMillis": 154
+      }
+    },
+    {
+      "id": "B",
+      "shape": {"transactions": 2000, "rowsPerTx": 10, "gapMs": 0},
+      "window": 4,
+      "result": {"e2eRowsPerSecond": 291, "convergeSeconds": 68.73, "p50Ms": 25596.0, "p95Ms": 45824.7},
+      "batchShape": {"note": "one transaction per batch, avgCommitMillis ~100-142 for only 10 groups"}
+    },
+    {
+      "id": "C",
+      "shape": {"transactions": 148, "rowsPerTx": 135, "gapMs": 0},
+      "window": 4,
+      "result": {"e2eRowsPerSecond": 1324, "convergeSeconds": 15.09, "p50Ms": 3696.6, "p95Ms": 4727.4}
+    },
+    {
+      "id": "D",
+      "shape": {"transactions": 148, "rowsPerTx": 135, "gapMs": 0},
+      "window": 8,
+      "result": {"e2eRowsPerSecond": 1137, "convergeSeconds": 17.578, "p50Ms": 5192.8, "p95Ms": 11139.6},
+      "batchShape": {
+        "avgGroupsPerBatch": 111,
+        "multiLaneBatches": 176,
+        "batches": 176,
+        "avgCommitMillis": 94,
+        "bestCommitMillis": 21
+      }
+    }
+  ],
+  "targetDatabaseProbe": {
+    "script": "target_commit_probe.py",
+    "host": "192.168.31.115:32373 (1 GiB limit)",
+    "medianMillis": {
+      "upsert10": 6.9,
+      "upsert10WithLedger": 7.1,
+      "upsert128": 10.7,
+      "upsert128WithLedger": 7.6
+    },
+    "conclusion": "128-row upsert plus ledger receipt commits in ~7.6 ms; 118 extra rows cost +0.5 ms"
+  },
+  "findings": [
+    "SubSpan plans multiple lanes for 159/160 (A) and 176/176 (D) batches: the pipeline is not degenerate.",
+    "Batches are full under burst load: 124 groups per batch against the 128 cap.",
+    "The target database is not the bottleneck: ~7.6 ms versus ~94 ms measured inside Pekko for the same shape.",
+    "Raising the in-flight batch window from 4 to 8 does not help, so the cost is inside one batch commit, not between batches.",
+    "Run-to-run variance is large (1137-2066 rows/s) because the 1 GiB target is shared with other resident workloads.",
+    "The earlier 1085 rows/s sample was taken right after a fatal capture exit plus deadlock restart and is not a steady-state figure."
+  ],
+  "nextStep": "Instrument MySQLCdcApplyEngine.commitBatch per segment: connection acquire, prepare, executeBatch, ledger insert, commit. Then attribute the remaining ~70-85 ms."
+}

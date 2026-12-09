@@ -12,6 +12,10 @@ console/dist/
 logs/
 __pycache__/
 
+# Benchmark harness credentials/endpoints. Copy env.example.sh to env.sh; never commit env.sh.
+support/benchmark/live/env.sh
+*.class
+
 .settings
 .project
 .classpath

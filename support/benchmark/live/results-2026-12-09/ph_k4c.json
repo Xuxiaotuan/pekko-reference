@@ -1,0 +1,36 @@
+{
+  "arm": "ph-k4c",
+  "table": "bench_phase_k4c",
+  "burst": {
+    "rows": 19980,
+    "txns": 148,
+    "write_seconds": 5.042,
+    "write_rows_per_sec": 3963,
+    "converge_seconds": 6.656,
+    "e2e_rows_per_sec": 3002,
+    "p50_ms": 2121.1,
+    "p95_ms": 4835.2,
+    "p99_ms": 4967.0,
+    "max_ms": 5001.2,
+    "samples": 67
+  },
+  "memory": {
+    "samples": 3,
+    "max_mib": 1434,
+    "avg_mib": 1434,
+    "series": [
+      [
+        1796755843.6127067,
+        1434
+      ],
+      [
+        1796755846.6509914,
+        1434
+      ],
+      [
+        1796755849.6990535,
+        1434
+      ]
+    ]
+  }
+}

@@ -30,6 +30,22 @@ mysql -h "$CDC_STATE_HOST" -P "$CDC_STATE_PORT" -u "$CDC_ADMIN_USER" -p "$CDC_ST
 
 All control-plane tables (`pekko_cdc_tasks_v1`, `pekko_cdc_runtime_leases_v1`), shared-log tables (`pekko_capture_log`, etc.), and the source fence table (`pekko_capture_control`) are initialized idempotently on startup.
 
+#### 1.2.1 Ledger retention must actually be able to delete
+
+The ledger's primary key is a random SHA-256 digest, so every inserted row lands on a different B+tree leaf page. Measured on the same table with the same 277 rows, changing only the key distribution: sequential keys `12 ms`, random digest keys `205 ms` (`17x`). Once the table stops fitting in what the instance can keep readable, that is one disk read per inserted row.
+
+Retention is therefore a **throughput** setting, not housekeeping. A deployment that also puts an immutability trigger on the ledger makes `ledger-retention-minutes` physically impossible to honour, and the ledger grows without bound. Apply the retention migration when retention is enabled:
+
+```bash
+# keeps BEFORE UPDATE (evidence is never rewritten) and removes BEFORE DELETE
+mysql -h "$CDC_STATE_HOST" -P "$CDC_STATE_PORT" -u "$CDC_ADMIN_USER" -p "$CDC_STATE_DATABASE" \
+  < common/src/main/resources/db/mysql/pekko-sync-cdc-group-ledger-retention.sql
+```
+
+Safety contract: `ledger-retention-minutes >= the longest window in which a table may stay un-replayed`. If a table can be down for 24 hours, use `1440`; expiring evidence inside that window would remove the proof that a group was already applied.
+
+The worker reports this state rather than failing silently: `cdc_ledger_rows`, `cdc_ledger_rows_overdue`, `cdc_ledger_oldest_age_seconds`, `cdc_ledger_trim_deleted_total` and `cdc_ledger_trim_failed_total` on `:9090/metrics`, plus one WARN when a delete is first refused.
+
 ---
 
 ## 2. Full HOCON Configuration Reference
@@ -106,8 +122,29 @@ pekko.cdc.cdc-platform {
       apply-parallelism = 4               # PK-hash bucketed target JDBC connections (1..16, default 1)
       coalesce-ack-batches = 8            # Coalesce J / L flushes across N batches under burst load (1..64, default 1)
       ledger-retention-minutes = 60       # Sliding-window retention for pekko_sync_cdc_group_ledger (default 0)
+      sub-span-parallelism = 4            # Intra-table PK-hash lanes K (1..32, default 4)
     }
   ]
+
+  # --- Measurement / tuning overrides (all off by default) -----------------------------------------
+  # These let one deployed image be re-shaped for an A/B without rewriting the capture list. Each one falls
+  # back to the per-capture setting above when absent, so leaving this block out changes nothing.
+  #
+  #   cdc.stream.sub-span-parallelism : override K for every table
+  #   cdc.stream.pipeline-window      : in-flight batches per TableActor stream, clamped to 1..8
+  #   cdc.stream.push-linger-ms       : bounded accumulation window before emitting an Artery-pushed batch
+  #
+  # Two measured facts to avoid repeating a dead end: raising `pipeline-window` from 4 to 8 was strictly
+  # worse (2,066 -> 1,137 rows/s), and raising the container CPU limit from 1 to 4 cores changed nothing.
+  # `push-linger-ms` matters only for low-rate single-table streams, where one transaction per few dozen
+  # milliseconds otherwise degenerates to one group per batch and the K lanes never overlap.
+  #
+  # cdc.stream.pipeline-window = 4
+  # cdc.stream.push-linger-ms = 0
+
+  # Temporary verbose instrumentation. Off by default; the Prometheus phase metrics on :9090/metrics are
+  # always on and do not need this.
+  # cdc.diagnostics.batch-shape = true
 
   # Optional named heterogeneous target sinks (routed per task via "targetId")
   targets = [

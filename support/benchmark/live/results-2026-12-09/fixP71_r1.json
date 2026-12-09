@@ -1,0 +1,36 @@
+{
+  "arm": "fix-P71-r1",
+  "table": "bench_fix_stream",
+  "burst": {
+    "rows": 19980,
+    "txns": 148,
+    "write_seconds": 4.903,
+    "write_rows_per_sec": 4075,
+    "converge_seconds": 8.904,
+    "e2e_rows_per_sec": 2244,
+    "p50_ms": 1977.1,
+    "p95_ms": 4493.7,
+    "p99_ms": 4790.5,
+    "max_ms": 4860.5,
+    "samples": 161
+  },
+  "memory": {
+    "samples": 3,
+    "max_mib": 1492,
+    "avg_mib": 1492,
+    "series": [
+      [
+        1796754946.551727,
+        1492
+      ],
+      [
+        1796754949.5863075,
+        1492
+      ],
+      [
+        1796754952.6196108,
+        1492
+      ]
+    ]
+  }
+}
