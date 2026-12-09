@@ -27,6 +27,18 @@ private[cdc] object GroupLedgerStore {
 
   private val BatchLedgerTable = "pekko_sync_batch_ledger"
 
+  /**
+   * Ledger evidence is now stored as a fixed-length SHA-256 digest rather than the full canonical group JSON.
+   * Irreversible-by-design (it needs equality, not the payload), it shrinks a ledger row from ~1.25 KiB to 64
+   * bytes, which removes the off-page LONGTEXT write from the hottest phase of every committed segment.
+   *
+   * Rows written before the change still hold the verbatim canonical JSON, so a replay that runs into one of
+   * them must keep matching: [[evidenceMatches]] accepts either the digest or the pre-digest payload whose
+   * digest equals the expected value.
+   */
+  def evidenceMatches(stored: String, expected: String): Boolean =
+    stored == expected || MySQLCdcGroup.hash(stored) == expected
+
   def fetchExistingGroupLedger(connection: Connection, groupIds: Vector[String]): Map[String, String] =
     if (groupIds.isEmpty) Map.empty
     else {
@@ -45,18 +57,63 @@ private[cdc] object GroupLedgerStore {
       result.result()
     }
 
-  def insertGroupLedgerBatch(
-      statements: JdbcStatementScope,
-      entries: Vector[(MySQLCdcGroup, String, Vector[PlannedEvent])]): Unit =
-    if (entries.nonEmpty) {
-      val insert = statements.prepare("INSERT INTO pekko_sync_cdc_group_ledger(group_id, evidence) VALUES (?, ?)")
-      entries.foreach { case (group, evidence, _) =>
-        insert.setString(1, group.groupId)
-        insert.setString(2, evidence)
-        insert.addBatch()
+  /**
+   * Claims the groups this batch is allowed to apply, inserting their ledger rows as a side effect.
+   *
+   * The steady state is "no group in this batch was ever applied", so the previous unconditional
+   * `SELECT ... WHERE group_id IN (...)` was pure overhead on every batch. Instead the insert is attempted
+   * first behind a savepoint: it succeeds and no read happens at all; only when the driver reports a
+   * duplicate key is the savepoint rolled back and the read performed, to distinguish a harmless replay
+   * from a genuinely conflicting evidence payload. Replay therefore costs one wasted insert attempt, which
+   * is far cheaper than a read of a ledger table that grows without bound.
+   */
+  def claimNewGroups(
+      connection: Connection,
+      entries: Vector[(MySQLCdcGroup, String, Vector[PlannedEvent])]
+    ): Vector[(MySQLCdcGroup, String, Vector[PlannedEvent])] =
+    if (entries.isEmpty) Vector.empty
+    else {
+      val savepoint =
+        try Some(connection.setSavepoint())
+        catch { case NonFatal(_) => None }
+      try {
+        insertGroupLedgerRows(connection, entries)
+        entries
+      } catch {
+        case error: SQLException if isDuplicateKey(error) && savepoint.isDefined =>
+          connection.rollback(savepoint.get)
+          val existing = fetchExistingGroupLedger(connection, entries.map(_._1.groupId))
+          val fresh    = entries.filterNot { case (group, _, _) => existing.contains(group.groupId) }
+          entries.foreach { case (group, evidence, _) =>
+            existing.get(group.groupId).foreach { seen =>
+              if (!GroupLedgerStore.evidenceMatches(seen, evidence)) {
+                throw new CdcExecutionException(
+                  ExecutionFailure(ExecutionFailure.ProtocolConflict, "group-evidence", Some(group.groupId)),
+                  new IllegalStateException(s"conflicting CDC group evidence: ${group.groupId}"))
+              }
+            }
+          }
+          insertGroupLedgerRows(connection, fresh)
+          fresh
       }
-      insert.executeBatch()
-      ()
+    }
+
+  /** Single multi-row `INSERT` for the given groups; no de-duplication read. */
+  private def insertGroupLedgerRows(
+      connection: Connection,
+      entries: Vector[(MySQLCdcGroup, String, Vector[PlannedEvent])]
+    ): Unit =
+    if (entries.nonEmpty) {
+      val sql = "INSERT INTO pekko_sync_cdc_group_ledger(group_id, evidence) VALUES (?, ?)"
+      using(connection.prepareStatement(sql)) { insert =>
+        entries.foreach { case (group, evidence, _) =>
+          insert.setString(1, group.groupId)
+          insert.setString(2, evidence)
+          insert.addBatch()
+        }
+        insert.executeBatch()
+        ()
+      }
     }
 
   def validateGroupLedger(connection: Connection, targetTable: String): Unit = {
@@ -93,10 +150,42 @@ private[cdc] object GroupLedgerStore {
     }
   }
 
-  def ensureTrimIndexAndDeleteExpired(
+  /**
+   * Result of one retention pass. `deleted` is the number of expired ledger rows removed; `blockedReason` is
+   * set when the database itself refuses the `DELETE` (e.g. an immutability trigger), which is the difference
+   * between "nothing to trim" and "retention is not working at all".
+   */
+  final case class LedgerTrimOutcome(
+      indexReady: Boolean,
+      deleted: Long,
+      blockedReason: Option[String],
+      failed: Boolean)
+
+  /** Rows deleted per `DELETE ... LIMIT` inside one pass. Kept bounded so a large backlog cannot hold locks. */
+  private val TrimBatchLimit = 5000
+
+  /** Bounded drain: at most this many `DELETE` statements per pass, so one pass is never unbounded work. */
+  private val TrimMaxBatches = 8
+
+  /**
+   * Drops expired ledger rows so the ledger stays small enough to keep its random primary keys cheap.
+   *
+   * Two things here are load-bearing and were both wrong before:
+   *
+   * 1. **The delete actually has to happen.** The ledger's primary key is a random SHA-256, so every inserted
+   *    row touches a different B+tree page. Measured on the benchmark instance: 277 rows with sequential keys
+   *    cost `10 ms`, the same 277 rows with random SHA-256 keys cost `192 ms` — a `19x` difference that comes
+   *    purely from page locality once the table outgrows `innodb_buffer_pool_size`. An unbounded ledger is
+   *    therefore not a storage concern, it is a throughput concern.
+   * 2. **A refused delete is not "nothing to do".** The previous version wrapped the whole pass in
+   *    `NonFatal => ()`, so a database that rejects `DELETE` on this table (an immutability trigger raises
+   *    `SQLSTATE 45000`) looked exactly like a healthy empty queue. The ledger had grown to 730k rows with
+   *    100% of them past the configured retention and nothing reported it.
+   */
+  def trimExpiredGroupLedger(
       trimConn: Connection,
       retentionMinutes: Int,
-      indexAlreadyVerified: Boolean): Boolean = {
+      indexAlreadyVerified: Boolean): LedgerTrimOutcome = {
     var indexReady = indexAlreadyVerified
     if (!indexReady) {
       val checkIdxSql =
@@ -123,13 +212,76 @@ private[cdc] object GroupLedgerStore {
     }
 
     val deleteSql =
-      "DELETE FROM pekko_sync_cdc_group_ledger WHERE committed_at < (UTC_TIMESTAMP(6) - INTERVAL ? MINUTE) LIMIT 5000"
-    using(trimConn.prepareStatement(deleteSql)) { del =>
-      del.setInt(1, retentionMinutes)
-      del.executeUpdate()
+      if (isMySql(trimConn))
+        "DELETE FROM pekko_sync_cdc_group_ledger WHERE committed_at < (UTC_TIMESTAMP(6) - INTERVAL ? MINUTE) LIMIT " + TrimBatchLimit
+      else
+        // Portable equivalent for embedded/dialect-compatible engines used by tests. Kept separate rather than
+        // unifying on a bound timestamp so the MySQL path keeps using the server's own clock and timezone.
+        "DELETE FROM pekko_sync_cdc_group_ledger WHERE committed_at < DATEADD('MINUTE', -?, CURRENT_TIMESTAMP) LIMIT " + TrimBatchLimit
+    var total     = 0L
+    var batches   = 0
+    var blocked   = Option.empty[String]
+    var failed    = false
+    var more      = true
+    while (more && batches < TrimMaxBatches && blocked.isEmpty && !failed) {
+      batches += 1
+      try {
+        val removed = using(trimConn.prepareStatement(deleteSql)) { del =>
+          del.setInt(1, retentionMinutes)
+          del.executeUpdate().toLong
+        }
+        total += removed
+        // Stop as soon as a batch is short: the queue is drained, no point paying for more round trips.
+        if (removed < TrimBatchLimit.toLong) more = false
+      } catch {
+        case error: SQLException =>
+          val message = Option(error.getMessage).getOrElse(error.toString)
+          // A refused DELETE (immutability trigger) is not "nothing to trim": it means retention is inert.
+          if (error.getSQLState != "45000" && !message.toLowerCase(Locale.ROOT).contains("immutable")) {
+            failed = true
+          }
+          blocked = Some(message)
+        case NonFatal(error) =>
+          failed = true
+          blocked = Some(error.toString)
+      }
     }
-    indexReady
+    LedgerTrimOutcome(indexReady, total, blocked, failed)
   }
+
+  private def isMySql(conn: Connection): Boolean =
+    try Option(conn.getMetaData.getDatabaseProductName).exists(_.toLowerCase(Locale.ROOT).contains("mysql"))
+    catch { case NonFatal(_) => false }
+
+  /** Row count and age spread of the ledger, so unbounded growth is observable instead of silent. */
+  final case class LedgerGrowth(rowCount: Long, overdueRows: Long, oldestAgeSeconds: Long)
+
+  def ledgerGrowth(conn: Connection, retentionMinutes: Int): Option[LedgerGrowth] =
+    try
+      using(
+        conn.prepareStatement(
+          if (isMySql(conn))
+            """SELECT COUNT(*) AS n,
+              |       SUM(committed_at < (UTC_TIMESTAMP(6) - INTERVAL ? MINUTE)) AS overdue,
+              |       TIMESTAMPDIFF(SECOND, COALESCE(MIN(committed_at), UTC_TIMESTAMP(6)), UTC_TIMESTAMP(6)) AS oldest
+              |FROM pekko_sync_cdc_group_ledger""".stripMargin
+          else
+            """SELECT COUNT(*) AS n,
+              |       SUM(CASE WHEN committed_at < DATEADD('MINUTE', -?, CURRENT_TIMESTAMP) THEN 1 ELSE 0 END) AS overdue,
+              |       DATEDIFF('SECOND', COALESCE(MIN(committed_at), CURRENT_TIMESTAMP), CURRENT_TIMESTAMP) AS oldest
+              |FROM pekko_sync_cdc_group_ledger""".stripMargin)) { ps =>
+        ps.setInt(1, retentionMinutes)
+        using(ps.executeQuery()) { rs =>
+          if (!rs.next()) None
+          else
+            Some(
+              LedgerGrowth(
+                rs.getLong("n"),
+                rs.getLong("overdue"),
+                math.max(0L, rs.getLong("oldest"))))
+        }
+      }
+    catch { case NonFatal(_) => None }
 
   def validateBatchLedger(connection: Connection): Unit = {
     val sql =

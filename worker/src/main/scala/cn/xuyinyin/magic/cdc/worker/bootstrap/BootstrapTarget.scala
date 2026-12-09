@@ -4,6 +4,7 @@ import cn.xuyinyin.magic.cdc.jdbc.BootstrapJdbc
 import cn.xuyinyin.magic.cdc.model.MySQLCdcGroup
 import cn.xuyinyin.magic.cdc.schema.{BootstrapSchemaCompatibility, CdcColumnProjection, CdcTableSchema}
 import cn.xuyinyin.magic.cdc.worker.bootstrap.mysql.BootstrapRowCodec
+import cn.xuyinyin.magic.cdc.worker.sink.mysql.{GroupLedgerStore, MySQLCdcApplyEngine}
 import cn.xuyinyin.magic.cdc.worker.sink.postgres.PostgresSinkApplyEngine
 
 import java.sql.Connection
@@ -398,9 +399,12 @@ final class BootstrapTarget(
     val g   = group.parseJson.asJsObject
     val gid = g.fields("groupId").asInstanceOf[JsString].value
     val r   = query(c, "SELECT evidence FROM pekko_sync_cdc_group_ledger WHERE group_id=?", gid).head
+    val expected = MySQLCdcApplyEngine.groupEvidenceCanonical(
+      canonical(g),
+      canonical(identity.parseJson),
+      JsString(table).compactPrint)
     require(
-      r("evidence") == canonical(
-        JsObject("identity" -> identity.parseJson, "targetTable" -> JsString(table), "group" -> g)),
+      GroupLedgerStore.evidenceMatches(r("evidence"), expected),
       "replay target group proof missing/conflicting")
   }
 

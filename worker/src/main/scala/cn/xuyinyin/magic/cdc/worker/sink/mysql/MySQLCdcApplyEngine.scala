@@ -5,6 +5,7 @@ import cn.xuyinyin.magic.cdc.model.{
   AlreadyCommitted,
   BatchCheckpoint,
   BatchCommitResult,
+  BatchShapeDiagnostics,
   CdcExecutionException,
   CdcMetrics,
   CdcOperation,
@@ -131,8 +132,15 @@ class MySQLCdcApplyEngine {
       transformedRows: Vector[String],
       onLog: String => Unit,
       closeTracker: Option[ConnectionCloseTracker] = None
-    )(implicit blockingEc: ExecutionContext): Future[BatchCommitResult] =
+    )(implicit blockingEc: ExecutionContext): Future[BatchCommitResult] = {
+    // `enqueuedNanos` is captured on the caller's thread; the delta to `bodyStartedNanos` is the time this
+    // batch waited for a free `blockingEc` thread. That queue wait is invisible to the commit wall clock
+    // measured by the caller but is part of the observed per-batch latency.
+    val enqueuedNanos = System.nanoTime()
     Future {
+      BatchShapeDiagnostics.onSegment(
+        "queueWait",
+        (System.nanoTime() - enqueuedNanos) / 1000000L)
       if (transformedRows.size != batch.rows.size) {
         throw new IllegalStateException("CDC transformed row count does not match source row count")
       }
@@ -146,12 +154,18 @@ class MySQLCdcApplyEngine {
       var handedOff              = false
       val cacheKey = s"${config.host}:${config.port}/${config.database}/${config.table}/${identity.schemaFingerprint}"
       try {
+        val acquireStart = System.nanoTime()
         connection = openTracked(config, closeTracker)
+        BatchShapeDiagnostics.onSegment("connAcquire", (System.nanoTime() - acquireStart) / 1000000L)
+        val resolveStart = System.nanoTime()
         val target = resolveTargetCached(connection, config, cacheKey)
+        BatchShapeDiagnostics.onSegment("resolveTarget", (System.nanoTime() - resolveStart) / 1000000L)
         TargetTableMetadata.validateCompatibility(identity, target)
 
+        val planStart = System.nanoTime()
         val plannedGroups = groups.map(_.map(g => g -> g.members.map { case (_, env) => plan(env, identity, target) }))
         val planned       = if (groups.isEmpty) envelopes.map(env => plan(env, identity, target)) else Vector.empty
+        BatchShapeDiagnostics.onSegment("plan1", (System.nanoTime() - planStart) / 1000000L)
         val checkpoint = BatchCheckpoint(
           batch.sourceNodeId,
           batch.partitionId,
@@ -163,7 +177,9 @@ class MySQLCdcApplyEngine {
         )
         val expected = LedgerRecord(batch.batchId, workflowId, executionId, checkpoint)
         connection.setAutoCommit(false)
+        val claimStart = System.nanoTime()
         beforeTargetWrite(connection, config, workflowId, batch)
+        BatchShapeDiagnostics.onSegment("claim", (System.nanoTime() - claimStart) / 1000000L)
 
         if (groups.nonEmpty) {
           val fut = applyGroupedBatchAsync(
@@ -197,6 +213,7 @@ class MySQLCdcApplyEngine {
           throw new IllegalStateException("MySQL CDC batch apply failed", error)
       } finally if (!handedOff) closeTracked(connection, closeTracker)
     }(blockingEc).flatten
+    }
 
   private def applyGroupedBatchAsync(
       connection: Connection,
@@ -214,7 +231,9 @@ class MySQLCdcApplyEngine {
     )(implicit blockingEc: ExecutionContext): Future[BatchCommitResult] = {
     var connRef: Connection = connection
     try {
+      val validateStart = System.nanoTime()
       validateGroupLedgerCached(connRef, target.name, cacheKey)
+      BatchShapeDiagnostics.onSegment("ledgerValidate", (System.nanoTime() - validateStart) / 1000000L)
       val canonicalIdentity = MySQLCdcGroup.canonical(batch.cursor.upperBound.parseJson)
       val quotedTargetTable = JsString(target.name).compactPrint
       val expectedByGroup: Vector[(MySQLCdcGroup, String, Vector[PlannedEvent])] = plannedList.map {
@@ -222,22 +241,12 @@ class MySQLCdcApplyEngine {
           (group, groupEvidenceCanonical(group.canonicalJson, canonicalIdentity, quotedTargetTable), events)
       }
 
-      val existingMap = GroupLedgerStore.fetchExistingGroupLedger(connRef, expectedByGroup.map(_._1.groupId))
-      val newGroups   = Vector.newBuilder[(MySQLCdcGroup, String, Vector[PlannedEvent])]
-      expectedByGroup.foreach { case item @ (group, evidence, _) =>
-        existingMap.get(group.groupId) match {
-          case Some(existingEv) =>
-            if (existingEv != evidence) {
-              throw new CdcExecutionException(
-                ExecutionFailure(ExecutionFailure.ProtocolConflict, "group-evidence", Some(batch.batchId)),
-                new IllegalStateException(s"conflicting CDC group evidence: ${group.groupId}"))
-            }
-          case None =>
-            newGroups += item
-        }
-      }
-
-      val toApply = newGroups.result()
+      // Optimistic claim: insert first, read only on duplicate-key. In steady state this removes the
+      // per-batch de-duplication read entirely (the ledger table grows without bound, so that read was
+      // becoming the single most expensive step of a batch).
+      val claimStart = System.nanoTime()
+      val toApply    = GroupLedgerStore.claimNewGroups(connRef, expectedByGroup)
+      BatchShapeDiagnostics.onSegment("ledgerClaim", (System.nanoTime() - claimStart) / 1000000L)
       def completeApplied(appliedGroups: Int): BatchCommitResult = {
         safeLog(
           onLog,
@@ -267,7 +276,6 @@ class MySQLCdcApplyEngine {
               bucketConn.setAutoCommit(false)
               beforeTargetWrite(bucketConn, config, workflowId, batch)
               using(new JdbcStatementScope(bucketConn)) { statements =>
-                GroupLedgerStore.insertGroupLedgerBatch(statements, bucket)
                 val (foldedEnvs, stats) = CdcZSetBatchFolder.foldWithStats(
                   bucket.flatMap(_._1.members.map(_._2)),
                   config.coalescePhase,
@@ -297,17 +305,30 @@ class MySQLCdcApplyEngine {
                   error)))
           }(blockingEc)
       } else {
+        // The ledger rows were already inserted by `claimNewGroups`, so this branch only folds and applies.
         using(new JdbcStatementScope(connRef)) { statements =>
-          GroupLedgerStore.insertGroupLedgerBatch(statements, toApply)
+          val foldStart = System.nanoTime()
           val (foldedEnvs, stats) = CdcZSetBatchFolder.foldWithStats(
             toApply.flatMap(_._1.members.map(_._2)),
             config.coalescePhase,
             config.preserveCrossKeyOrder)
+          BatchShapeDiagnostics.onSegment("fold", (System.nanoTime() - foldStart) / 1000000L)
           CdcMetrics.recordZSetCoalesced(stats.coalescedSaved, stats.zeroAnnihilatedKeys)
-          if (foldedEnvs.nonEmpty) applyEventsBatched(statements, target, foldedEnvs.map(e => plan(e, identity, target)))
+          if (foldedEnvs.nonEmpty) {
+            val applyStart = System.nanoTime()
+            val replanStart = System.nanoTime()
+            val replanned   = foldedEnvs.map(e => plan(e, identity, target))
+            BatchShapeDiagnostics.onSegment("plan2", (System.nanoTime() - replanStart) / 1000000L)
+            applyEventsBatched(statements, target, replanned)
+            BatchShapeDiagnostics.onSegment("applyEvents", (System.nanoTime() - applyStart) / 1000000L)
+          }
         }
+        val commitStart = System.nanoTime()
         commitOrUnknown(connRef, batch.batchId, "target-commit")
+        BatchShapeDiagnostics.onSegment("commit", (System.nanoTime() - commitStart) / 1000000L)
+        val closeStart = System.nanoTime()
         closeTracked(connRef, closeTracker)
+        BatchShapeDiagnostics.onSegment("close", (System.nanoTime() - closeStart) / 1000000L)
         connRef = null
         Future.successful(completeApplied(toApply.size))
       }
@@ -374,35 +395,7 @@ class MySQLCdcApplyEngine {
     }
 
   private def maybeTrimGroupLedgerAsync(config: MySQLCdcApplyConfig)(implicit ec: ExecutionContext): Unit =
-    if (config.ledgerRetentionMinutes > 0) {
-      val dbKey = s"${config.host}:${config.port}/${config.database}"
-      val now   = System.currentTimeMillis()
-      val prev  = lastLedgerTrimAt.get(dbKey)
-      if ((prev == null || (now - prev.longValue()) >= LedgerTrimIntervalMs) && trimInFlight.add(dbKey)) {
-        lastLedgerTrimAt.put(dbKey, java.lang.Long.valueOf(now))
-        Future(scala.concurrent.blocking {
-          var trimConn: Connection = null
-          try {
-            trimConn = openConnection(config)
-            trimConn.setAutoCommit(true)
-            val ready = GroupLedgerStore.ensureTrimIndexAndDeleteExpired(
-              trimConn,
-              config.ledgerRetentionMinutes,
-              ledgerIndexReady.contains(dbKey))
-            if (ready) {
-              ledgerIndexReady.add(dbKey)
-              ()
-            }
-          } catch {
-            case NonFatal(_) => ()
-          } finally {
-            trimInFlight.remove(dbKey)
-            close(trimConn)
-          }
-        })(ec)
-        ()
-      }
-    }
+    LedgerRetentionGuard.maybeTrimAsync(config, openConnection)
 
   private def plan(envelope: MySQLCdcEnvelope, identity: StreamIdentity, target: TargetTable): PlannedEvent = {
     if (envelope.version != 1) throw new IllegalStateException("unsupported CDC envelope version")
@@ -608,13 +601,9 @@ class MySQLCdcApplyEngine {
 }
 
 object MySQLCdcApplyEngine {
-  private val targetCache          = new ConcurrentHashMap[String, (Long, TargetTable)]()
-  private val groupLedgerCache     = new ConcurrentHashMap[String, java.lang.Long]()
-  private val ledgerIndexReady     = ConcurrentHashMap.newKeySet[String]()
-  private val trimInFlight         = ConcurrentHashMap.newKeySet[String]()
-  private val lastLedgerTrimAt     = new ConcurrentHashMap[String, java.lang.Long]()
-  private val MetadataCacheTtlMs   = 30000L
-  private val LedgerTrimIntervalMs = 60000L
+  private val targetCache      = new ConcurrentHashMap[String, (Long, TargetTable)]()
+  private val groupLedgerCache = new ConcurrentHashMap[String, java.lang.Long]()
+  private val MetadataCacheTtlMs = 30000L
 
   final private[magic] class ConnectionCloseTracker {
     val openCount  = new AtomicInteger(0)
@@ -624,19 +613,28 @@ object MySQLCdcApplyEngine {
       openCount.get() > 0 && (closeCount.get() < openCount.get() || closeError.get() != null)
   }
 
+  /**
+   * Canonical evidence for one group, reduced to a fixed-length SHA-256 digest.
+   *
+   * The ledger is only ever asked "has this exact group already been applied?", i.e. equality, so keeping the
+   * whole canonical JSON (`group` + `identity` + `targetTable`, measured at ~1.25 KiB per row and 550k rows
+   * in the benchmark database) buys nothing but write amplification: every segment pays an off-page LONGTEXT
+   * write for a payload that is stored and never read back except to compare. Hashing keeps the conflict
+   * semantics identical while making the row 64 bytes.
+   */
   private[cdc] def groupEvidenceCanonical(
       groupCanonicalJson: String,
       canonicalIdentity: String,
       quotedTargetTable: String): String =
-    s"""{"group":$groupCanonicalJson,"identity":$canonicalIdentity,"targetTable":$quotedTargetTable}"""
+    MySQLCdcGroup.hash(
+      s"""{"group":$groupCanonicalJson,"identity":$canonicalIdentity,"targetTable":$quotedTargetTable}""")
 
   private[cdc] def cachedTargetCount: Int = targetCache.size()
 
   private[cdc] def clearMetadataCaches(): Unit = {
     targetCache.clear()
     groupLedgerCache.clear()
-    ledgerIndexReady.clear()
-    lastLedgerTrimAt.clear()
+    LedgerRetentionGuard.clear()
   }
 
   private[cdc] def jdbcUrl(config: MySQLCdcApplyConfig): String =

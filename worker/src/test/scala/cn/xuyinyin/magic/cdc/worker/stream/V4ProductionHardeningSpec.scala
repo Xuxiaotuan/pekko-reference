@@ -252,7 +252,10 @@ final class V4ProductionHardeningSpec extends AnyWordSpec with Matchers with Sca
           "identity"    -> rawIdentity.parseJson,
           "targetTable" -> JsString(targetTable),
           "group"       -> group.canonicalJson.parseJson))
-      fastEvidence shouldBe legacyEvidence
+      // Evidence is stored as a fixed-length digest; the fast path must hash exactly the same canonical
+      // payload the reference path builds, so a digest written by either path compares equal.
+      fastEvidence shouldBe MySQLCdcGroup.hash(legacyEvidence)
+      fastEvidence.length shouldBe 64
     }
 
     "track unconfirmed closes via ConnectionCloseTracker without dynamic Proxy reflection" in {
