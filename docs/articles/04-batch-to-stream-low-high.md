@@ -77,3 +77,33 @@ Pekko CDC coordinates three components cleanly:
 3. **Pre-commit `TargetSchemaEvolver` hook**: Before `sink.commit` runs in `TableCdcGraph`'s `mapAsync(1)` pipeline, [`OnlineDdlTableGraphEvolver.scala`](../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/bootstrap/mysql/OnlineDdlTableGraphEvolver.scala) (implementing [`TargetSchemaEvolver`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/spi/TargetSchemaEvolver.scala)) diffs `current` vs. `latest` via [`CdcSchemaEvolution.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/schema/CdcSchemaEvolution.scala):
    - **Compatible additive/widening changes** (`ADD NULLABLE COLUMN`, `INT -> BIGINT`, `VARCHAR(32) -> VARCHAR(128)`): generates idempotent MySQL DDL, executes it on Target DB, updates `activeSchema`, and lets the batch commit cleanly;
    - **Destructive or narrowing changes** (`DROP COLUMN`, PK change, `BIGINT -> INT`): throws `CdcSchemaEvolutionException`, cleanly pausing **only** that table (`schema_incompatible`) while all sibling tables keep streaming uninterrupted.
+
+---
+
+## 3.5 Where an Initialization Actually Goes (measured 2026-12-10)
+
+The mechanisms above explain *how* a table moves from snapshot to streaming, but "how long does it take" cannot be
+answered with one end-to-end number. With every phase timestamped, six independent initializations of a
+128,000-row table give:
+
+| Measurement | Median | Range |
+| :--- | ---: | ---: |
+| end-to-end (submit -> `STREAMING`) | `7.66 s` | `7.24 .. 11.64 s` |
+| of which bootstrap itself | `7.06 s` | - |
+| of which chunk execution | `0.97 s` | `0.09 .. 1.78 s` |
+| of which commit/activation | `0.46 s` | `0.42 .. 0.55 s` |
+
+1. **The snapshot is about one second.** Moving 128,000 rows is bounded by the network and by batched writes, not by
+   the planner or the coordinator. The rest is subscription readiness, phase finalisation and activation.
+2. **The variance is wave quantisation, not throughput jitter.** 128,000 rows at 10,000 rows/chunk is 13 chunks;
+   with four chunks in flight that is four waves, and the last one carries a single 8,000-row chunk — pure tail.
+   The log shows it directly: the first six chunks take `650 ~ 710 ms` each, the last three `2,668 ~ 2,675 ms`
+   because they are queued behind the others. Aligning the chunk count to whole waves (`13 -> 12`, four waves ->
+   three) and widening the chunks to keep coverage cut the maximum from `3,393 ms` to `1,850 ms` (`-45%`) with the
+   median unchanged, which is exactly what trimming a tail should do.
+
+**One counter-intuitive result is recorded too.** After fixing "a cancelled task never releases its target claim"
+and "a queued task is never woken again", end-to-end dropped from `10.87 s` to `7.14 s` (`-34%`) — but the snapshot
+phase did **not** get faster. What disappeared was the `6 ~ 11 s` silent stall between accepting the task and its
+first bootstrap step. Meanwhile `B_READY` (subscription readiness) went from `90 ms` to a `5,388 ms` median, because
+the subscription row is now waited on rather than assumed. That is a trade, not a pure gain.
