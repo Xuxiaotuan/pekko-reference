@@ -101,6 +101,7 @@ class SnapshotTimelineSpec extends AnyWordSpec with Matchers {
 class CaptureNotReadyRecoveryBudgetSpec extends org.scalatest.wordspec.AnyWordSpec
     with org.scalatest.matchers.should.Matchers {
 
+  import cn.xuyinyin.magic.cdc.journal.BootstrapPhases
   import cn.xuyinyin.magic.cdc.model.ExecutionFailure
 
   "capture_not_ready recovery" should {
@@ -129,6 +130,25 @@ class CaptureNotReadyRecoveryBudgetSpec extends org.scalatest.wordspec.AnyWordSp
       (0 until 12).foreach { i =>
         BootstrapRunner.recoveryBackoffMillis(ExecutionFailure.CaptureNotReady, i) should be > 0L
       }
+    }
+
+    "never configure a budget the journal will refuse" in {
+      // This is the regression that produced PAUSED/checkpoint_rejected on cold start: the runner waited out
+      // `capture_not_ready` for eight attempts while the journal's write validation still capped
+      // `recoveryAttempts` at the literal 3, so attempts 4..8 made *every* write invalid and the table could
+      // no longer advance any phase. Both limits must come from the same constant.
+      val reasons = Seq(
+        ExecutionFailure.CaptureNotReady,
+        ExecutionFailure.Transient,
+        ExecutionFailure.Interrupted,
+        ExecutionFailure.CommitUnknown,
+        ExecutionFailure.ProgressUnknown)
+      for (r <- reasons) {
+        withClue(r + ": ") {
+          BootstrapRunner.recoveryBudget(r) should be <= BootstrapPhases.MaxRecoveryAttempts
+        }
+      }
+      BootstrapPhases.MaxRecoveryAttempts should be >= 3
     }
 
     "leave every other reason on the immediate three-attempt budget" in {

@@ -1,74 +1,78 @@
-# 冷启动可靠性缺陷：新表落到 `PAUSED / checkpoint_rejected`（2026-12-10）
+# 冷启动 `PAUSED / checkpoint_rejected`：根因是两处上限不一致（2026-12-10）
 
-> 状态：**未修复**。它直接阻断了两项待补的对照（动态加表、万级冷表驻留），因此单独记录。
-> 全部结论来自集群实测，没有任何一项是推测后写成的定论。
+> 状态：**已定位、已修复、已在集群验证**（`1/6` → `5/6`，journal 拒绝 0 条）。
+> 这个缺陷是我本轮自己引入的，所以整条链都写下来，包括我错在哪一步。
 
 ## 1. 现象
 
-为「动态加表」对照准备五张热表时，一次性注册 `dyn_h1..dyn_h5`：
+准备「动态加表」对照时，一次性注册 5 张热表：`1/5` 健康，其余 `PAUSED / checkpoint_rejected`。
+改成逐张注册仍然失败，说明与并发无关。随后用 6 张表复现，稳定得到 `1/6`。
 
-```
-dyn_h1  PAUSED     checkpoint_rejected
-dyn_h2  STREAMING  -
-dyn_h3  PAUSED     checkpoint_rejected
-dyn_h4  PAUSED     checkpoint_rejected
-dyn_h5  PAUSED     checkpoint_rejected
-→ 1/5 健康
-```
+## 2. 诊断方法（先观测，不猜）
 
-改成**逐张**注册（去掉并发冷启动这个变量）后重新测，`dyn_h1` 仍然落到 `checkpoint_rejected`，
-只有此前已经成功过的 `dyn_h2` 是 `STREAMING`。也就是说：**这不是"并发才出问题"，是单表冷启动本身就会失稳。**
+`checkpoint_rejected` 只在一个地方产生：`BootstrapJournal.update` 以读到的 `revision` 提交写入，
+被拒后重读重试共 `9` 次（`loop(8)`），全被拒即抛错。而 `Write` 的合法性是**八个谓词的合取**，
+错误信息本身无法指出是哪一个。
 
-此前同一环境里还出现过另一种表现：`FAILURE code=capture_not_ready
-(CaptureAdmissionException: CAPTURE_SUBSCRIPTION_NOT_READY)` 连续重试后转 `PAUSED`。
-两者的共同点是——**一个瞬态条件被升级为永久失败**，只是失败点不同。
+于是加了 `BootstrapJournalWriteRejections`（`common/.../journal/`）：纯观测，把失败的谓词分类命名，
+每个原因在一个进程内只打一条 WARN。分类先判 `revision`，再判相位/身份，因此能区分
+「版本竞争」与「相位或身份不匹配」——这两者的修法完全不同。
 
-## 2. `checkpoint_rejected` 的来源（已定位到代码）
+部署后一次复现就给出答案：
 
-`common/src/main/scala/cn/xuyinyin/magic/cdc/journal/BootstrapJournal.scala`（`update` 的尾部）：
-
-```scala
-ref.ask[BootstrapJournal.Result](r => BootstrapJournal.Write(s.revision, n, r)).flatMap { x =>
-  if (x.accepted) Future.successful(x.state)
-  else if (x.state.revision != s.revision && left > 0) loop(left - 1)
-  else Future.failed(new CdcExecutionException(
-    ExecutionFailure("checkpoint_rejected", "bootstrap-journal"), ...))
-}
+```text
+bootstrap journal write rejected bootstrapId=primary-11ca8ba2…
+  reason=recovery_attempts_out_of_range
+  expectedRevision=4 actualRevision=4 currentPhase=QUEUED proposedPhase=QUEUED
 ```
 
-语义是：以读到的 `revision` 提交写入，被拒后重新读再试，**共 9 次**（`loop(8)`）。
-9 次全部被拒 → 抛 `checkpoint_rejected` → `handleRunFailure` 把表置为 `PAUSED`。
+`expected == actual`：**不是版本竞争**。
 
-所以现象等价于：**该表的 journal 在冷启动窗口内被另一个写入者持续抢占**，而这两个写入者都不是"错误"，
-都是合法路径。候选是 bootstrap 的相位推进与流式尾图的进度写入——两者都会对同一个 journal 提交新 revision。
-未做进一步的确证实验，因此这里只写"候选"，不写"根因"。
+## 3. 根因：重试预算与 journal 上限是两处独立编辑的数字
 
-## 3. 与我自己的改动的关系（必须自查）
+| 位置 | 本轮之前 | 本轮我改成 | 结果 |
+| :--- | :--- | :--- | :--- |
+| `BootstrapRunner.recoveryBudget` | `3` | `capture_not_ready` → `8` | 允许把 `recoveryAttempts` 推到 8 |
+| `BootstrapJournal` 的 `Write` 校验 | `n.recoveryAttempts <= 3`（字面量） | **没改** | 第 4 次起，任何写入都非法 |
 
-我在本轮把 `isEligibleToWake` 改成「worker 同时参考实时观测到的 capture 就绪状态」，
-并在 capture 侧移除了排队闸门。效果是**更多 `QUEUED` 任务会更早被唤醒**。如果尾图在 bootstrap 尚未接管时
-就已经开始写 journal，那么"更早唤醒"会把两个写入者的重叠窗口拉长。
+于是：一旦某张表累计了 4 次恢复尝试，它的**每一次** journal 写入都被拒——相位再也无法推进，
+9 次重试耗尽后转 `PAUSED / checkpoint_rejected`。表现是"神秘冷启动 bug"，实质是两个上限不一致。
 
-这条怀疑没有被证实，也**没有反向证据**；但因为它是我本轮引入的，必须先列出来，不能默认它无关。
+这也解释了时间线：`bench-104`/`105` 之前失败罕见，因为预算 3 与上限 3 恰好一致；我把预算提到 8 之后，
+任何经历 4 次以上 `capture_not_ready` 的表都会永久卡死。**是我这一轮引入的回归。**
 
-## 4. 为什么停下来而不是继续测
+## 4. 修法：把上限变成唯一常量
 
-- 动态加表这一项的核心指标是「加第六张表时，前五张的写入有没有断」。前五张本身起不来，这个指标没有意义。
-- 万级冷表驻留同理：如果单表冷启动就不稳，10,000 张的结论只会被这个缺陷污染。
-- 继续跑只会产出"看起来像架构结论、实际是缺陷"的数字，这正是本轮明确要避免的。
+`BootstrapPhases.MaxRecoveryAttempts = 8`，三处统一引用：
+- `BootstrapJournal` 的写入校验（原字面量 `3`）
+- `BootstrapJournalWriteRejections.classify`（诊断口径必须与实际校验一致，否则诊断会撒谎）
+- `BootstrapRunner.recoveryBudget`（预算不得超过上限）
 
-## 5. 复现
+并加回归测试：`recoveryBudget(reason) <= MaxRecoveryAttempts` 对**所有** reason 成立；
+诊断器对"合法的第 8 次"不得报 `recovery_attempts_out_of_range`（这正是旧诊断器会犯的错）。
+
+## 5. 集群验证（同一复现条件：6 张 2,000 行的表一次性提交）
+
+| 镜像 | 健康表 | `checkpoint_rejected` | journal 拒绝条数 | 95 s 后镜像总行数 |
+| :--- | :---: | :---: | :---: | ---: |
+| `bench-106`（改前） | **1/6** | 5 张 | `recovery_attempts_out_of_range`（限流后 2 条） | `1,438`（目标 `12,000`） |
+| `bench-107`（改后） | **5/6** | **0 张** | **0** | `7,282` |
+
+`bench-107` 的 `t=+10s → +20s` 从 `1,466` 跳到 `7,282`，说明其余 5 张在同时推进；
+`bench-106` 全程停在 `1,438`（只有那 1 张健康的在写）。
+
+## 6. 仍未闭合的残余（不掩饰）
+
+`cq_3` 仍落到 `PAUSED / unclassified_failure`，日志里只有 `Bootstrap starting ... initialPhase=QUEUED`
+一行，之后既无相位推进、也无 `FAILURE`、也没有我加的 `Bootstrap idle` 告警（说明它不在
+`stepAsync` 的空转路径上，卡在更早的会话构建或准入等待）。这与本轮修的缺陷不同因，**未诊断完**。
+
+因此「动态加表」与「万级冷表」两项对照仍**没有产出数字**。下一步应先定位 `cq_3` 这一类
+（`1/6` 的单例卡死），再谈这两项对照。
+
+## 7. 复现
 
 ```bash
-# 单表冷启动（重复多次，观察是否出现 PAUSED/checkpoint_rejected）
-python3 support/benchmark/live/p9_4_dynamic_add.py --arm pekko --rep 1 --out /tmp/x.json
-python3 support/benchmark/live/p9_phases.py dyn_h     # 打印每张表的最新相位与 failureCode
+# 6 张表一次性提交，95 s 后打印相位、journal 拒绝原因、halted 事件
+support/benchmark/live/coldstart_probe.sh 6 cq
 ```
-
-## 6. 下一步（明确、可执行）
-
-1. **确证写入者**：给 `BootstrapJournal` 的 `Write` 拒绝路径加计数与来源标记（相位推进 / 尾图进度），
-   跑 20 次单表冷启动，看拒绝来自哪里。这是纯观测改动，不改语义。
-2. **按证据修**：若是 bootstrap 与尾图的窗口重叠，正确做法是让尾图在 bootstrap 进入 `STREAMING`
-   之前不写 journal 进度（闸门在相位上，而不是在唤醒时机上），而不是继续放大 journal 重试次数。
-3. **补回被阻断的两项对照**：动态加表、万级冷表驻留。两项都已写好脚本，只等这个缺陷闭合。

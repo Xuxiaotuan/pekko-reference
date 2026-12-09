@@ -179,9 +179,22 @@ object BootstrapJournal {
                   .allowed(s.phase, n.phase) &&
                   (!s.cancelRequested || n.cancelRequested) && (s.definition.isEmpty || n.definition == s.definition) &&
                   (s.executionId.isEmpty || n.executionId == s.executionId) && n.recoveryPermit == s.recoveryPermit && n.recoveryReceiptDigest == s.recoveryReceiptDigest &&
-                  n.recoveryAttempts >= s.recoveryAttempts && n.recoveryAttempts <= 3 && n.gcCheckpoint == s.gcCheckpoint
+                  n.recoveryAttempts >= s.recoveryAttempts && n.recoveryAttempts <= BootstrapPhases.MaxRecoveryAttempts && n.gcCheckpoint == s.gcCheckpoint
               if (valid) Effect.persist(Advanced(n)).thenReply(r)(x => Result(true, x))
-              else Effect.reply(r)(Result(false, s))
+              else {
+                // Observation only: name the predicate that refused, so a cold-start run says which of
+                // "revision race" / "phase or identity mismatch" is actually happening instead of only
+                // reporting nine rejections and a generic `checkpoint_rejected`.
+                val reason = BootstrapJournalWriteRejections.classify(s, expected, n)
+                BootstrapJournalWriteRejections
+                  .record(
+                    reason,
+                    id,
+                    s"expectedRevision=$expected actualRevision=${s.revision} " +
+                      s"currentPhase=${s.phase} proposedPhase=${n.phase}")
+                  .foreach(ctx.log.warn)
+                Effect.reply(r)(Result(false, s))
+              }
             case SealGcCheckpoint(expected, proof, r) =>
               val valid = scala.util.Try(BootstrapGcCheckpoint.validate(proof, id, s)).isSuccess
               if (s.phase == "STREAMING" && !s.cancelRequested && expected == s.revision && valid)

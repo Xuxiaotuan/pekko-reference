@@ -2,7 +2,7 @@ package cn.xuyinyin.magic.cdc.worker.bootstrap
 
 import cn.xuyinyin.magic.cdc.config.{BootstrapAdmission, BootstrapLimits, BootstrapPhase}
 import cn.xuyinyin.magic.cdc.jdbc.BootstrapJdbc
-import cn.xuyinyin.magic.cdc.journal.{BootstrapJournalAccess, BootstrapJournalProgressVerifier, BootstrapProgress}
+import cn.xuyinyin.magic.cdc.journal.{BootstrapJournalAccess, BootstrapJournalProgressVerifier, BootstrapPhases, BootstrapProgress}
 import cn.xuyinyin.magic.cdc.model.{CdcExecutionException, CdcReplaySink, ExecutionFailure, MySQLCdcGroup}
 import cn.xuyinyin.magic.cdc.sharedlog.ack.CaptureConsumerIdentity
 import cn.xuyinyin.magic.cdc.sharedlog.client.{CaptureControlClient, CapturedLogReader}
@@ -30,7 +30,7 @@ object BootstrapRunner {
    * spacing below rather than three immediate retries.
    */
   def recoveryBudget(reason: String): Int =
-    if (reason == ExecutionFailure.CaptureNotReady) 8 else 3
+    if (reason == ExecutionFailure.CaptureNotReady) BootstrapPhases.MaxRecoveryAttempts else 3
 
   /**
    * Spacing before the next attempt.

@@ -113,36 +113,38 @@ the cluster before and after.
 - Records: `docs/zh/research/2026-12-10-p9-poison-3reps.md`, raw logs under
   `support/benchmark/live/p9/results/poison-3reps/`.
 
-### Known, not fixed — new-table cold start can land in `PAUSED / checkpoint_rejected`
-- Observed while preparing the dynamic-addition comparison: registering five hot tables at once gave
-  `1/5` healthy (`dyn_h2` `STREAMING`, the other four `PAUSED / checkpoint_rejected`), and registering them
-  **one at a time** still failed, so this is not a concurrency-of-cold-starts problem.
-- Located to `BootstrapJournal.update`: a write is submitted against the revision it read, retried 9 times
-  (`loop(8)`), and a permanent rejection raises `checkpoint_rejected`, which `handleRunFailure` turns into
-  `PAUSED`. In other words the table's journal is continuously out-competed during the cold-start window by
-  another **legitimate** writer — candidates are the bootstrap phase advance and the streaming tail graph's
-  progress write. Not confirmed, so recorded as a candidate, not a root cause.
-- Must be stated because this round changed wake-up eligibility: waking `QUEUED` tasks earlier can only
-  *widen* the overlap between those two writers. No evidence either way yet; it is not being assumed innocent.
-- Consequence: the **dynamic-addition** and **10k cold-table** comparisons produced **no numbers** this round
-  rather than numbers polluted by this defect. Records:
-  `docs/zh/research/2026-12-10-defect-cold-start-paused.md`.
+### Fixed — cold start parked in `PAUSED / checkpoint_rejected` (self-inflicted regression)
+- New tables could land in `PAUSED / checkpoint_rejected`: `1/6` healthy when six were submitted at once, and
+  one-at-a-time registration failed too, so it was not a concurrency problem.
+- Diagnosed by adding observation instead of guessing: `checkpoint_rejected` is only raised after nine rejected
+  journal writes, and a write is valid only if a conjunction of eight predicates holds, so the error could not
+  say which. `BootstrapJournalWriteRejections` now names the failing predicate and warns once per reason per
+  process. One reproduction gave the answer: `reason=recovery_attempts_out_of_range expectedRevision=4
+  actualRevision=4` - `expected == actual`, so it was **not** a revision race.
+- Root cause: **two independently edited limits.** This round raised the `capture_not_ready` recovery budget
+  from `3` to `8` while the journal's write validation still capped `recoveryAttempts` at the literal `3`. After
+  the fourth attempt every write for that table was invalid, so no phase could advance and nine retries ended
+  in `PAUSED`. It presented as a mysterious cold-start bug; it was my own regression.
+- Fix: a single shared constant `BootstrapPhases.MaxRecoveryAttempts`, referenced by the validation, the
+  diagnostic classifier and the runner's budget, plus tests that the budget can never exceed the ceiling and
+  that a legal eighth attempt is not reported as a rejection.
+- Cluster verification, same reproduction (six 2,000-row tables at once): `1/6` -> **`5/6`** healthy,
+  `checkpoint_rejected` from 5 tables to 0, journal rejections from some to 0.
+- **Still open:** one table (`cq_3`) still ends in `PAUSED / unclassified_failure` with only a
+  `Bootstrap starting` line - no phase advance, no failure, no idle warning, so it is stuck earlier (session
+  construction or admission wait). Different cause, not diagnosed. **Dynamic-addition and 10k cold-table
+  therefore still produced no numbers.**
 
-### Known, not fixed — subscription visibility is a race
-- `CaptureControlClient.subscribe` only *looks up* the subscription row, and the server-side path that creates it,
+### Known, not fixed — `subscribe` only looks the row up
+- `SharedMySQLCapture.subscribe` and `CaptureControlClient.subscribe` both *look up* the subscription row and
+  throw `CAPTURE_SUBSCRIPTION_NOT_READY` when it is absent, while the server-side path that creates it,
   `CdcCaptureRuntime.ensureSubscription`, has **no call site anywhere in the repository**. Whether a newly
   submitted table can subscribe therefore depends on the task store's submit-time upsert being visible to the
-  capture already. The fix is to make `subscribe` drive creation, but that changes capture admission semantics
-  and needs its own verification round.
-
-### Blocked (recovered) — capture restart leaves new tables unable to subscribe
-- Tracked down to `SharedMySQLCapture.subscribe`: in shared-log-only mode it only *looks up* the subscription row and
-  throws `CAPTURE_SUBSCRIPTION_NOT_READY` when absent, while that row is created asynchronously by the capture's
-  subscription reconciler. After a capture rollout the reconciler did not materialise rows for newly submitted
-  tables, so every new table was refused, and once the retry budget was spent it parked as
-  `PAUSED / checkpoint_rejected`. Same family as the two defects above — a transient escalated to a permanent
-  failure — but the fix belongs to the capture admission path and is **not done**. No numbers from `bench-105` are
-  reported.
+  capture already - a race, which is why a capture rollout briefly refused every new table.
+- This is *not* the same defect as the recovery-ceiling bug fixed above, and it did not invalidate the
+  `bench-105` numbers: those repetitions all completed 6/6.
+- The fix is to make `subscribe` drive creation, but that changes capture admission semantics and needs its own
+  verification round.
 
 ## [1.0.0-rc2] — 2026-12-09
 

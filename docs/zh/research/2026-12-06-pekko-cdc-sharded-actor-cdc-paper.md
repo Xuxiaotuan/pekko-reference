@@ -776,14 +776,27 @@ IllegalArgumentException: requirement failed: bootstrap replay target claim miss
 **把 `6 ~ 11 s` 的静默停摆换成 `~5 s` 的可见等待**，净收益 `-3.7 s`，且不再产生永久悬置的任务。
 `CHUNKS_DONE` 的最小值 `87 ms` 是异常样本（分片极小或复用已完成分片），三轮都出现过，不应当作正常分片耗时。
 
-**紧接着补测「动态加表」时，又暴露了一个更严重的阻塞缺陷，本文如实记录而不掩盖**：新表的冷启动会失稳。
-一次性注册五张热表时 `1/5` 健康（其余 `PAUSED / checkpoint_rejected`）；改成逐张注册后仍然失稳，
-说明与"并发冷启动"无关。定位到 `BootstrapJournal.update` 的写入拒绝路径：以读到的 `revision` 提交，
-被拒后重读重试共 `9` 次，全部被拒即抛 `checkpoint_rejected` 并把表置 `PAUSED`——即该表的 journal
-在冷启动窗口内被另一个**合法**写入者持续抢占（候选：bootstrap 相位推进与流式尾图进度写入，未确证）。
-这一点也必须写进来：本轮为修「排队不唤醒」而放宽了唤醒条件，可能延长了两者的重叠窗口，尚未排除。
-因此**动态加表与万级冷表两项对照本轮没有产出数字**，而不是产出被缺陷污染的数字。
-完整记录：[`2026-12-10-defect-cold-start-paused.md`](2026-12-10-defect-cold-start-paused.md)。
+**补测「动态加表」时暴露的冷启动缺陷，已定位并修复，但它是我自己引入的回归**：新表会落到
+`PAUSED / checkpoint_rejected`（6 表同时提交时 `1/6` 健康，逐张注册也失败，故与并发无关）。
+诊断方式是先加观测而不是猜：`checkpoint_rejected` 只在 `BootstrapJournal.update` 的九次重试全被拒时抛出，
+而写入合法性是八个谓词的合取，于是新增 `BootstrapJournalWriteRejections` 给失败的谓词命名，
+一次复现即得：
+
+```text
+reason=recovery_attempts_out_of_range expectedRevision=4 actualRevision=4 currentPhase=QUEUED
+```
+
+`expected == actual`，排除版本竞争。根因是**两处独立编辑的上限**：本轮把 `capture_not_ready` 的重试预算
+从 `3` 提到 `8`，而 journal 的写入校验仍把 `recoveryAttempts` 硬编码上限 `3`——
+于是第 `4` 次尝试之后该表的**每一次**写入都非法，相位无法推进，九次重试耗尽转 `PAUSED`。
+修法是把上限收敛为唯一常量 `BootstrapPhases.MaxRecoveryAttempts`，三处（校验、诊断、预算）统一引用，
+并用测试钉住「预算不得超过上限」「合法的第 8 次不得被判为拒绝」。
+集群验证（同一复现条件，6 张 2,000 行表）：`1/6` → **`5/6`**，`checkpoint_rejected` 从 5 张降到 0 张，
+journal 拒绝从有到 0。完整记录：[`2026-12-10-defect-cold-start-paused.md`](2026-12-10-defect-cold-start-paused.md)。
+
+**残余缺陷仍未闭合，因此「动态加表」与「万级冷表」两项对照本轮没有产出数字**：修复后 `cq_3` 这一张
+仍以 `PAUSED / unclassified_failure` 停下，日志只有 `Bootstrap starting` 一行，既无相位推进、
+无 `FAILURE`、也无空闲告警——它卡在会话构建或准入等待，与本轮修的不是同一个因，未诊断完。
 
 **本轮更早还暴露了另一个阻塞缺陷，本文如实记录而不掩盖**：capture 滚动重启后，所有新提交的表都被拒——
 `SharedMySQLCapture.subscribe` 在 shared-log-only 分支下**只查订阅行、不建行**，而该行由 capture 侧

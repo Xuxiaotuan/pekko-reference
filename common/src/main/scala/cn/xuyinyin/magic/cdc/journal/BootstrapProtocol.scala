@@ -8,6 +8,20 @@ import spray.json._
 import scala.collection.mutable
 
 object BootstrapPhases {
+
+  /**
+   * Upper bound on `BootstrapProgress.recoveryAttempts`, and therefore on the retry budget any caller may
+   * configure.
+   *
+   * This must be a single shared constant. It used to be the literal `3` inside the journal's write
+   * validation while the runner chose its own budget; once the runner started waiting out
+   * `capture_not_ready` for up to eight attempts, attempts 4..8 made **every** journal write invalid, so the
+   * table could no longer advance any phase and parked in `PAUSED / checkpoint_rejected` after nine
+   * rejections. The failure presented as a mysterious cold-start bug; it was two independently edited limits
+   * disagreeing.
+   */
+  val MaxRecoveryAttempts: Int = 8
+
   private val edges = Map(
     "RECOVERY_PENDING" -> Set.empty[String],
     "QUEUED"           -> Set("SCANNING"),
