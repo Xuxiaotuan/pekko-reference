@@ -15,8 +15,42 @@ ssh xjw 'chmod +x /tmp/flink-bench/t*.sh && /tmp/flink-bench/t0_capacity.sh 6'
 | :--- | :--- | :--- |
 | `t0_capacity.sh <n>` | How many tables this footprint can actually carry to `STREAMING` | **6** (`6/6` in `21 s`); 21 tables left 9 `CAPTURE_READY` and none dispatched |
 | `t1_poison_ddl.sh <n>` | Poison-DDL blast radius: `n` healthy tables + 1 poisoned | **0% blast radius** — poison table `STREAMING -> PAUSED` by `t+25 s` (first `PAUSED` poll), healthy tables kept writing (`50 -> 175` rows), `0` worker restarts |
-| `t2_sigkill.sh` | Capture leader `SIGKILL` -> replication resume | **`33.9 s`** to catch up (`5 -> 40` rows, no data lost) |
+| `t2_sigkill.sh` | Capture leader `SIGKILL` -> **end-to-end catch-up at the target** | **`33.9 s`** to catch up (`5 -> 40` rows, no data lost) |
+| `t2b_rolling_takeover.sh` | Graceful `SIGTERM` rollout -> **binlog takeover** (the standby owning the source) | **`3,570 ms` median** (n=5: `2,971 / 3,315 / 3,570 / 3,669 / 4,950`) |
 | `t4_dynamic_add.sh` | POST subscribe -> first row visible in target | **`3,604 ms` median** (5 samples, `3.3 - 4.5 s`) |
+
+## Two failover numbers, two different questions
+
+`t2_sigkill.sh` and `t2b_rolling_takeover.sh` deliberately measure different things, and the repository
+used to quote only the second while everyone read it as the first:
+
+| Script | Trigger | Stops the clock at | Measured |
+| :--- | :--- | :--- | ---: |
+| `t2b_rolling_takeover.sh` | `SIGTERM` (normal rollout) | `CDC capture owner recovered after source lock release` | `3,570 ms` median |
+| `t2_sigkill.sh` | `SIGKILL` (`--grace-period=0 --force`) | target table row count catches up | `33.9 s` |
+
+The gap between them is *not* the graceful shutdown. It is:
+
+- **consumer re-admission** — the replacement capture has to re-register every consumer before the worker
+  can read, and
+- **replay** — everything written during the outage has to flow through `L` to the target.
+
+### Why even the narrow number is `3.5 s` and not `542 ms`
+
+The handoff is not event-driven. `CaptureDomainSharding` drives it with two timers:
+
+- `HeartbeatTick` every **1 s** (`CaptureDomainSharding.scala:68`)
+- on `ActivationCompleted(false)` — the lease is still busy — a **single** `RetryAcquire` timer at **2 s**
+  (`:122`), and **3 s** on `ActivationFailure` (`:130`)
+
+So the standby usually arrives while the old owner still holds `GET_LOCK`, backs off for two full seconds,
+and only then acquires. That is the ~2 s component in every sample above. `542 ms` is reachable **only** if
+the 1 s heartbeat happens to land after the lock is already free, i.e. it was a single optimistic sample
+inside one tick window rather than the median.
+
+Which also names the fix: retrying at heartbeat granularity during handoff (or making lock release the
+event rather than a poll) should cut this by roughly the 2 s backoff. Not done here — this commit only
+records the measurement.
 
 ## Things that will bite you
 
