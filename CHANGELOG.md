@@ -160,6 +160,43 @@ the cluster before and after.
 - The fix is to make `subscribe` drive creation, but that changes capture admission semantics and needs its own
   verification round.
 
+### Fixed — a reconcile tick that never returns is now reported
+- **Reconciliation is the only producer of capture-side subscriptions**, and it runs on the domain heartbeat. It
+  was coalesced with a bare `ConcurrentHashMap.newKeySet`: `if (busy.add(id)) { try reconcile finally busy.remove }`.
+  That is correct only if a tick always finishes. One tick that blocks stops every later tick **with no log line**,
+  so newly submitted tables sit in `QUEUED` while the worker retries `CAPTURE_SUBSCRIPTION_NOT_READY`
+  (`250 ms -> 8 s`) until its budget runs out. Observed: `dyn_h1` was materialised, `dyn_h2` and `dyn_h3` were
+  submitted seconds later and never were, neither capture pod logged anything for fifteen minutes, and only a
+  restart resumed reconciliation.
+- Replaced with `ReconcileGate`, which answers one question - how long has this tick been running - and returns
+  `Admit` / `Coalesced(ms)` / `Stuck(ms)`. **A stuck tick is reported, never re-entered**: at `30 s` it warns
+  `reconcile appears wedged ... ticks are being dropped until it returns`, repeating every fifth tick and always
+  once past `300 s`. Concurrency stays at exactly one tick.
+- **The first version of this fix made things worse and was reverted.** It returned `TakeOver` and started a fresh
+  `reconcileSubscriptions` beside the wedged one; each takeover opened another control connection, the master pool
+  is `maxPoolSize = 3`, and once it was exhausted every API request that touched the store blocked. The public API
+  then accepted TCP connections and answered nothing for minutes. Seven tests now pin the property that matters:
+  a tick past its deadline is reported and **not** admitted.
+- Writing the tests first paid twice: `ConcurrentHashMap[String, Long]` unboxes `putIfAbsent`'s `null` to `0L`, so
+  the first tick of a capture looked like one that had started at epoch 0 and was reported stuck immediately.
+  Seven tests failed on that; the value type is now boxed with a comment saying why.
+
+### Known, not fixed — the public API hangs while the state database is unavailable
+- With the state MySQL restarting (`SHOW GLOBAL STATUS LIKE 'Uptime'` -> `13`), `http://<node>:31380/api/v1/...`
+  accepted the connection, received the request (verbose curl shows `GET /health HTTP/1.1` sent) and then returned
+  **zero bytes** until the client gave up. Even `/api/v1/cdc-captures`, which only reads an in-memory map, hung.
+- **`/ready` still returned `200` throughout**, measured every ~25 s: `03:17:52 ready=2 api=000`, `03:18:21 ready=2
+  api=000`, and `03:19:37 ready=2 api=200` once the database was back. So Kubernetes keeps routing to a control
+  plane whose API cannot answer.
+- Three separable causes, all unfixed: (i) the API's read path has no deadline, so a missing connection blocks a
+  request thread forever instead of returning `503`; (ii) the API and the reconciler share one small pool
+  (`maxPoolSize = 3`) with no isolation; (iii) `/ready` checks cluster membership only, never a real HTTP route.
+- The runtime image also ships no `jcmd`/`jstack` (only `jfr`, `jrunscript`), so no thread dump was obtainable
+  while it was happening. That is why this is a hypothesis and not a diagnosis.
+- **Attribution, since it matters for the numbers:** the dynamic-add repetition that failed at `03:10 ~ 03:14`
+  failed because of this, not because of the reconcile change (the change was reverted in `bench-111` and the
+  symptom reproduced identically). The Flink arm of the comparison therefore has **no measurement at all**.
+
 ## [1.0.0-rc2] — 2026-12-09
 
 Kernel fixes found by running the system under load, plus a same-footprint re-measurement that corrected

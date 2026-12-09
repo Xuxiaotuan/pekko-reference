@@ -4,52 +4,59 @@ import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
 
 /**
- * The property under test is liveness, not correctness of a value: a single wedged reconcile tick must not be
- * able to stop reconciliation for good.
+ * The property under test is liveness reporting, not a value: a wedged reconcile tick must be *visible*.
  *
- * That is what happened on the cluster. `dyn_h1` got its capture subscription at `03:04:07`; `dyn_h2` and
- * `dyn_h3` were submitted seconds later and never did. The worker kept retrying
- * `CAPTURE_SUBSCRIPTION_NOT_READY` (backoff `250 ms -> 8 s`) until its budget ran out and paused the tables, and
- * neither capture pod logged a single line for fifteen minutes. The old coalescer was
+ * On the cluster it was not. `dyn_h1` got its capture subscription; `dyn_h2` and `dyn_h3`, submitted seconds
+ * later, never did. The worker retried `CAPTURE_SUBSCRIPTION_NOT_READY` (`250 ms -> 8 s`) until its budget ran
+ * out, and neither capture pod logged a single line for fifteen minutes. The old coalescer was
  * `if (busy.add(id)) { try reconcile finally busy.remove(id) }`, so a tick that never returned kept the flag set
- * and every later heartbeat dropped its tick silently. A capture restart was the only thing that cleared it.
+ * and every later heartbeat dropped its tick silently.
+ *
+ * The second property is the one I got wrong first: **the gate must not start a second tick.** My initial version
+ * returned `TakeOver` and ran a fresh `reconcileSubscriptions` beside the wedged one; each takeover opened
+ * another control connection, and once the small master pool was exhausted every API call that touched the
+ * store blocked forever — the public API accepted TCP connections and answered nothing, `/health` included,
+ * while `/ready` still returned 200. The `bench-110` image did that within two minutes; `bench-93` had not.
+ * So the deadline only changes what is reported, never how many ticks run.
  */
 class ReconcileGateSpec extends AnyWordSpec with Matchers {
   import ReconcileGate._
 
-  private val Stuck = 30000L
+  private val DeadlineMillis = 30000L
 
   "reconcile gate" should {
 
     "admit the first tick" in {
-      val gate = new ReconcileGate(Stuck)
+      val gate = new ReconcileGate(DeadlineMillis)
       gate.tryEnter("primary", 1000L) shouldBe Admit
     }
 
     "coalesce a tick that arrives while a healthy one is running" in {
-      val gate = new ReconcileGate(Stuck)
+      val gate = new ReconcileGate(DeadlineMillis)
       gate.tryEnter("primary", 1000L) shouldBe Admit
       gate.tryEnter("primary", 2000L) shouldBe Coalesced(1000L)
     }
 
-    "take over a tick that has been running past the deadline, instead of dropping the new one" in {
-      val gate = new ReconcileGate(Stuck)
+    "report a tick past the deadline as stuck rather than admitting a second one" in {
+      val gate = new ReconcileGate(DeadlineMillis)
       gate.tryEnter("primary", 1000L) shouldBe Admit
-      gate.tryEnter("primary", 1000L + Stuck) shouldBe TakeOver(Stuck)
+      val decision = gate.tryEnter("primary", 1000L + DeadlineMillis)
+      decision shouldBe ReconcileGate.Stuck(DeadlineMillis)
+      // The decisive assertion: no second tick may run, because a second tick is what exhausted the pool.
+      decision should not be Admit
+      gate.runningForMillis("primary", 1000L + DeadlineMillis) shouldBe Some(DeadlineMillis)
     }
 
-    "keep admitting after a takeover, so a wedged tick cannot stop the control plane" in {
-      val gate = new ReconcileGate(Stuck)
+    "keep reporting stuck on every later tick, so a wedge cannot become quiet again" in {
+      val gate = new ReconcileGate(DeadlineMillis)
       gate.tryEnter("primary", 1000L) shouldBe Admit
-      gate.tryEnter("primary", 31000L) shouldBe TakeOver(Stuck)
-      // The takeover tick is now the running one; a tick just after it coalesces against *it*, not the corpse.
-      gate.tryEnter("primary", 32000L) shouldBe Coalesced(1000L)
-      gate.exit("primary")
-      gate.tryEnter("primary", 33000L) shouldBe Admit
+      gate.tryEnter("primary", 31000L) shouldBe ReconcileGate.Stuck(DeadlineMillis)
+      gate.tryEnter("primary", 61000L) shouldBe ReconcileGate.Stuck(60000L)
+      gate.tryEnter("primary", 91000L) shouldBe ReconcileGate.Stuck(90000L)
     }
 
     "release the slot when the tick finishes, so the next heartbeat runs" in {
-      val gate = new ReconcileGate(Stuck)
+      val gate = new ReconcileGate(DeadlineMillis)
       gate.tryEnter("primary", 1000L) shouldBe Admit
       gate.exit("primary")
       gate.tryEnter("primary", 1500L) shouldBe Admit
@@ -57,7 +64,7 @@ class ReconcileGateSpec extends AnyWordSpec with Matchers {
     }
 
     "keep captures independent, because one wedged capture must not wedge the other" in {
-      val gate = new ReconcileGate(Stuck)
+      val gate = new ReconcileGate(DeadlineMillis)
       gate.tryEnter("a", 1000L) shouldBe Admit
       gate.tryEnter("b", 1000L) shouldBe Admit
       gate.tryEnter("a", 2000L) shouldBe Coalesced(1000L)
@@ -66,12 +73,13 @@ class ReconcileGateSpec extends AnyWordSpec with Matchers {
       gate.runningForMillis("b", 2500L) shouldBe Some(1500L)
     }
 
-    "report nothing running once released, even if it was taken over" in {
-      val gate = new ReconcileGate(Stuck)
+    "report nothing running once released, even if it had been reported stuck" in {
+      val gate = new ReconcileGate(DeadlineMillis)
       gate.tryEnter("primary", 1000L) shouldBe Admit
-      gate.tryEnter("primary", 41000L) shouldBe TakeOver(40000L)
+      gate.tryEnter("primary", 41000L) shouldBe ReconcileGate.Stuck(40000L)
       gate.exit("primary")
       gate.runningForMillis("primary", 42000L) shouldBe None
+      gate.tryEnter("primary", 43000L) shouldBe Admit
     }
   }
 }

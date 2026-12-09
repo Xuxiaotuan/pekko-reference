@@ -4,33 +4,34 @@ import java.util.concurrent.ConcurrentHashMap
 
 private[runtime] object ReconcileGate {
   sealed trait Decision
-  case object Admit                                extends Decision
+  case object Admit                                  extends Decision
   final case class Coalesced(runningForMillis: Long) extends Decision
-  final case class TakeOver(runningForMillis: Long)  extends Decision
+  final case class Stuck(runningForMillis: Long)     extends Decision
 }
 
 /**
- * Admission control for one reconciliation tick per capture, with a *deadline* on the tick.
+ * Detects a reconcile tick that has been running far longer than it should, and reports it.
  *
- * Why this exists at all: reconciliation is coalesced so that a burst of heartbeats cannot run several ticks
- * over the same projection rows at once. The previous implementation was a bare
- * `ConcurrentHashMap.newKeySet` — `add` refused a second tick, and `remove` in a `finally` released it.
+ * Reconciliation is coalesced so that a burst of heartbeats cannot run several ticks over the same projection
+ * rows at once. The original implementation was a bare
+ * `ConcurrentHashMap.newKeySet` — `add` refused a second tick, `remove` in a `finally` released it — which is
+ * correct only if a tick always finishes.
  *
- * That is correct only if a tick always finishes. It is the *only* producer of capture-side subscriptions
- * (`CaptureSubscriptionReconciler.reconcileSubscriptions` calls `reader.subscribe`), and it runs on the domain
- * heartbeat path (`CdcCaptureRuntime.tickDomainHeartbeatAsync`). So one tick that blocks on a JDBC call or a
- * reader handshake stops every later tick **permanently and silently**: the busy flag is never released, every
- * subsequent `scheduleReconcile` is dropped without a log line, and newly submitted tables sit in `QUEUED`
- * while the worker retries `CAPTURE_SUBSCRIPTION_NOT_READY` until its recovery budget runs out.
+ * It is the *only* producer of capture-side subscriptions (`reconcileSubscriptions` calls `reader.subscribe`) and
+ * it runs on the domain heartbeat path, so one tick that never returns means every later tick is dropped, with no
+ * log line at all, and newly submitted tables sit in `QUEUED` while the worker retries
+ * `CAPTURE_SUBSCRIPTION_NOT_READY` until its budget runs out. Observed on the cluster: `dyn_h1` was materialised,
+ * `dyn_h2` and `dyn_h3` were submitted seconds later and never were, both capture pods logged nothing for fifteen
+ * minutes, and only a restart resumed reconciliation.
  *
- * Observed exactly that on the cluster: `dyn_h1` was materialised at `03:04:07`, `dyn_h2` and `dyn_h3` were
- * submitted afterwards and never were, both capture pods logged nothing at all for fifteen minutes, and only a
- * capture restart resumed reconciliation.
- *
- * A lease fixes both halves: a tick that has been running longer than [[stuckAfterMillis]] no longer blocks a
- * new one (the new tick wins and the caller is told it took over, so the stall is *reported* rather than
- * silently tolerated), and while a healthy tick runs, dropped ticks are counted so a burst is distinguishable
- * from a wedge.
+ * **This gate reports the stall; it deliberately does not start a second tick.** My first version did — a
+ * `TakeOver` decision ran a fresh `reconcileSubscriptions` beside the wedged one — and that made the outage worse:
+ * each takeover opened another control-database connection, the pool is small (`maxPoolSize = 3` for the master
+ * control pool), and once it was exhausted every API call that touched the store blocked forever. The public API
+ * then accepted TCP connections and never answered a single request, including `/health`, while `/ready` still
+ * returned 200 — the capture `bench-110` image did exactly that within two minutes, and `bench-93` had not. So the
+ * concurrency here must stay at one tick, and the real fix belongs in the tick: its JDBC work needs bounded
+ * statement and connection-acquire timeouts so that "running forever" is not reachable in the first place.
  */
 private[runtime] final class ReconcileGate(stuckAfterMillis: Long = 30000L) {
   import ReconcileGate._
@@ -42,35 +43,21 @@ private[runtime] final class ReconcileGate(stuckAfterMillis: Long = 30000L) {
    *
    * The value type is `java.lang.Long`, not `Long`, on purpose: with `ConcurrentHashMap[String, Long]` the
    * compiler unboxes `putIfAbsent`'s `null` ("no previous value") into `0L`, which made the *first* tick of a
-   * capture look like a tick that had started at epoch 0 and therefore was taken over immediately. Seven tests
-   * failed on exactly that before the value type was boxed, which is the point of writing them first.
+   * capture look like a tick that had started at epoch 0 and therefore was reported as stuck immediately.
    */
   private val running = new ConcurrentHashMap[String, java.lang.Long]()
 
-  /**
-   * Attempts to become the running tick for `captureId`.
-   *
-   * `TakeOver` is returned when the recorded tick is older than the deadline. It is deliberately not a silent
-   * `Admit`: the caller must log it, because a takeover means the previous tick is presumed wedged, and that is
-   * the single most useful fact an operator can be given here.
-   */
+  /** Attempts to become the running tick for `captureId`. */
   def tryEnter(captureId: String, nowMillis: Long): Decision = {
     val previous = running.putIfAbsent(captureId, java.lang.Long.valueOf(nowMillis))
     if (previous == null) Admit
     else {
-      val startedAt  = previous.longValue()
-      val runningFor = math.max(0L, nowMillis - startedAt)
-      if (runningFor >= stuckAfterMillis) {
-        // Replace only if nobody else replaced it in the meantime; if the value moved, another caller already
-        // took over and this one is a plain coalesce.
-        if (running.replace(captureId, java.lang.Long.valueOf(startedAt), java.lang.Long.valueOf(nowMillis)))
-          TakeOver(runningFor)
-        else Coalesced(runningFor)
-      } else Coalesced(runningFor)
+      val runningFor = math.max(0L, nowMillis - previous.longValue())
+      if (runningFor >= stuckAfterMillis) Stuck(runningFor) else Coalesced(runningFor)
     }
   }
 
-  /** Releases the tick. Safe to call even if the ticket was taken over. */
+  /** Releases the tick. Safe to call even if the tick was reported stuck. */
   def exit(captureId: String): Unit = { running.remove(captureId); () }
 
   /** Milliseconds the tick for `captureId` has been running, if one is recorded. */

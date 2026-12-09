@@ -39,6 +39,9 @@ final private[runtime] class CaptureSubscriptionReconciler(
   /** Ticks dropped because a healthy one was already running. Reported so a burst is distinguishable from a wedge. */
   @volatile private var reconcileCoalesced = 0L
 
+  /** Ticks dropped because the running one is past its deadline. This is the number an operator needs. */
+  @volatile private var reconcileStuck = 0L
+
   def resetDomainWake(captureId: String): Unit = {
     startupWakeState.put(captureId, (System.currentTimeMillis(), 0, 0L))
     lastReconciledUpdatedAt.remove(captureId)
@@ -166,17 +169,6 @@ final private[runtime] class CaptureSubscriptionReconciler(
           try reconcileSubscriptions(entry)
           finally reconcileGate.exit(entry.config.id)
         }
-      case TakeOver(runningFor) =>
-        // The previous tick is presumed wedged. Take the slot rather than dropping this tick: a stuck reconcile
-        // must not stop the control plane, and the operator needs to know it happened.
-        logger.warn(
-          "CDC capture reconcile took over a wedged tick capture={} stuckForMs={}",
-          entry.config.id,
-          Long.box(runningFor))
-        Future {
-          try reconcileSubscriptions(entry)
-          finally reconcileGate.exit(entry.config.id)
-        }
       case Coalesced(runningFor) =>
         reconcileCoalesced += 1L
         if (reconcileCoalesced % 50L == 1L)
@@ -185,6 +177,18 @@ final private[runtime] class CaptureSubscriptionReconciler(
             entry.config.id,
             Long.box(runningFor),
             Long.box(reconcileCoalesced))
+      case Stuck(runningFor) =>
+        // Loud, and still no second tick. Starting one beside the wedged tick is what exhausted the control
+        // pool and took the public API down with it (see [[ReconcileGate]]); the tick itself is what has to be
+        // bounded, so this reports the condition instead of adding pressure to a pool that cannot take it.
+        reconcileStuck += 1L
+        if (reconcileStuck % 5L == 1L || runningFor >= 300000L)
+          logger.warn(
+            "CDC capture reconcile appears wedged capture={} runningForMs={} warnings={} " +
+              "- ticks are being dropped until it returns; subscriptions stay QUEUED",
+            entry.config.id,
+            Long.box(runningFor),
+            Long.box(reconcileStuck))
     }
   }
 
