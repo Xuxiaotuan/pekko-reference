@@ -291,16 +291,19 @@ object CdcCaptureRuntimeMain {
       if (config.hasPath("pekko.cdc.metrics.port")) config.getInt("pekko.cdc.metrics.port") else 0
     val auxMetricsServerOpt = startAuxiliaryMetricsServer(metricsPort, httpPort, logger)
 
-    // Position in the shutdown sequence is deliberate, and moving it is NOT proven to help.
+    // Runs last, and that is not the bottleneck - verified, not assumed.
     //
-    // Measured on a static four-member cluster: Debezium closes (freeing the source GET_LOCK) 115-178 ms
-    // after SIGTERM, but this task - which releases the owner row - runs last, so the row stays ACTIVE with
-    // a live heartbeat until the JVM exits (~2.0-2.2 s). A successor then takes over 255 ms later.
+    // A takeover has three intervals, measured on a settled four-member cluster:
     //
-    // Moving this to PhaseBeforeServiceUnbind was tried and reverted: the one sample taken afterwards read
-    // 10 s, but that run had only one ready capture pod (the others were still starting after a rollout), so
-    // it proved nothing either way. Do not move it on the strength of a contaminated sample; re-measure on a
-    // settled cluster first.
+    //   t0 delete -> member removed   ~2.1 s   cluster leave convergence (gossip)
+    //   member removed -> lease back  ~0.25 s  shard re-allocation + `acquireLease` fallback
+    //   lease back -> actually streaming ~2.5 s store init, startup GC, Debezium engine start
+    //
+    // Moving this task earlier was tried and measured: no change (2,089 ms vs a 2,002 ms median
+    // baseline), because `CaptureDomainSharding` is a Cluster Sharding entity with a single active
+    // incarnation. The "standby" pod hosts no entity at all, so there is nothing on the other side to
+    // notice an earlier release; the successor's entity is only created after the cluster removes the
+    // dead member. See docs/guide/deployment.md for what that means for the warm-standby claim.
     CoordinatedShutdown(system).addTask(
       CoordinatedShutdown.PhaseBeforeActorSystemTerminate,
       "stop-cdc-capture-master") { () =>

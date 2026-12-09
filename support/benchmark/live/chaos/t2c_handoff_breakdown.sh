@@ -76,11 +76,20 @@ takeover_line() {
   done | tail -1
 }
 
-OWNER=$(kubectl -n bigdata-lab get pods -l app=pekko-cdc-capture -o json | python3 -c "
-import json,sys
-ps=sorted(json.load(sys.stdin)['items'], key=lambda p: p['metadata']['creationTimestamp'])
-print(ps[0]['metadata']['name'])
-")
+owner_pod() {
+  # The owner is the pod whose log carries the most recent `activated captureId=` line. Matching on
+  # source-MySQL sessions does not work: the capture's connections are SNATed to the node IP
+  # (observed as `192.168.31.251:<port>`), so a pod cannot be identified by its own address. Choosing the
+  # oldest pod also fails, because ownership drifts - one run "measured" 382 ms simply because the
+  # deleted pod had never held the lease.
+  kubectl -n bigdata-lab get pods -l app=pekko-cdc-capture -o name | sed 's|pod/||' | while read -r p; do
+    ts=$(kubectl -n bigdata-lab logs "$p" --since=30m 2>/dev/null |
+      grep -E "activated captureId=primary|owner recovered after source lock release" |
+      tail -1 | awk '{print $1}')
+    [ -n "$ts" ] && echo "$ts $p"
+  done | sort | tail -1 | awk '{print $2}'
+}
+OWNER=$(owner_pod) || exit 4
 # Pre-flight gate. Every contaminated sample in this campaign had one of these smells, and a slow reading
 # is worthless if the cluster was still settling:
 #   - fewer than two ready capture pods (a rollout is mid-flight, so the "standby" is not actually up);

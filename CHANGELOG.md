@@ -58,6 +58,31 @@ three claims the previous release note had inherited from a larger deployment.
 - Poison-DDL blast radius **did** reproduce: 5 healthy tables kept writing with zero worker restarts while the
   poisoned table reached `PAUSED`.
 
+### Corrected — there is no warm-standby entity, and two of my own fixes were reverted
+Splitting a takeover into intervals on a settled four-member cluster shows what the single number hid:
+
+| interval | measured |
+| --- | ---: |
+| delete -> member removed | ~2.1 s (cluster leave convergence) |
+| member removed -> lease recovered | ~0.25 s (shard re-allocation + acquire fallback) |
+| lease recovered -> domain usable | ~2.5 s (store init, startup GC, Debezium start) |
+
+`CaptureDomainSharding` is a Cluster Sharding entity with a single active incarnation: after a takeover one
+capture pod logs `activated captureId=primary` and the other logs nothing. The standby hosts no entity, so
+nothing there can observe a lock release, and the documented "warm standby, instant handoff" describes an
+intent rather than the implementation.
+
+Two changes were therefore tried, measured and reverted: moving the lease-release shutdown task to the first
+phase (2,089 ms vs a 2,002 ms baseline median - no effect, and there is no entity to consume an earlier
+release), and, earlier, a self-driven standby probe whose apparent 3.57 s -> 1.86 s improvement came from a
+contaminated baseline rather than from the change. What does help is keeping the bounded fast-retry inside the
+~250 ms re-allocation window and reconciling 200 ms after election instead of 2 s.
+
+Two measurement-protocol defects were found and are now blocked in the harness: measuring during a rollout
+(the 27.7 s and 34.3 s outliers both had `ready-captures=1` and `Member removed` spaced exactly 20 s apart,
+i.e. SBR `stable-after`), and picking the victim as "the oldest pod" when ownership had drifted (one run
+"measured" 382 ms by deleting a pod that held no lease).
+
 ### Fixed — failover latency was driven by two timers, not by the architecture
 Measured handoff spent **2.03 s of its 3.49 s** waiting for the activator to send its first `EnsureActive`
 after election, and the remaining time waiting out a fixed 2 s lease-busy backoff. Neither is inherent.

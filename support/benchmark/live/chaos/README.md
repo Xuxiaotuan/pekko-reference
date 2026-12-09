@@ -19,6 +19,46 @@ ssh xjw 'chmod +x /tmp/flink-bench/t*.sh && /tmp/flink-bench/t0_capacity.sh 6'
 | `t2b_rolling_takeover.sh` | Graceful `SIGTERM` rollout -> **binlog takeover** (the standby owning the source) | **`1,857 ms` median** (n=5: `1,612 / 1,784 / 1,857 / 2,777 / 27,770`) after the handoff fix; `3,570 ms` before it |
 | `t4_dynamic_add.sh` | POST subscribe -> first row visible in target | **`3,604 ms` median** (5 samples, `3.3 - 4.5 s`) |
 
+## Three intervals, and a fourth number that was never measured
+
+`t2c_handoff_breakdown.sh` splits a takeover into its parts and `t2d_takeover_e2e.sh` measures what a user
+actually experiences. On a settled four-member cluster (2 capture + 2 worker, every pod `cpu 1 / 1Gi`):
+
+| Interval | Measured | What it is |
+| :--- | ---: | :--- |
+| delete -> member removed | **~2.1 s** | cluster leave convergence (gossip) |
+| member removed -> lease recovered | **~0.25 s** | shard re-allocation + `acquireLease` fallback |
+| lease recovered -> domain usable | **~2.5 s** | state store init, startup GC, Debezium engine start |
+| **delete -> table STREAMING** | **10.3 s** (n=1, owner victim) | everything above plus worker-side stream re-materialisation |
+
+Two consequences:
+
+1. **The number this repository quoted as its end-to-end failsafe (`542 ms`) is not reproducible under any of
+   these definitions.** The closest definition - delete to lease recovered - is ~2.4 s.
+2. **The number that matters is the last row.** A table stays down for roughly ten seconds, and the lease
+   protocol accounts for a quarter of that.
+
+### Why there is no "warm standby" to hand to
+
+`CaptureDomainSharding` is a Cluster Sharding entity with a single active incarnation. Verified directly:
+after a takeover, `grep -c "activated captureId=primary"` returns `1` on one capture pod and `0` on the other.
+The standby pod hosts **no entity at all** - it is a pod that *can* host the shard, not one that is running
+it. So:
+
+- nothing on the standby side can notice the source `GET_LOCK` being released, because there is no actor
+  there to notice anything;
+- a successor's entity is created only after the cluster removes the dead member, which is why the first
+  interval is cluster gossip rather than anything in this codebase;
+- an earlier release of the lease row cannot help, because the row is not what gates the successor.
+
+Two changes were tried against this and both were reverted on evidence:
+
+- moving the lease-release shutdown task from the last phase to `PhaseBeforeServiceUnbind`: no effect
+  (`2,089 ms` vs a `2,002 ms` median baseline), because there is no entity to consume the earlier release;
+- the self-driven standby probe (`HandoffRetryPolicy`) does still matter, but only inside the ~250 ms window
+  after re-allocation - it is not the 2 s, and its earlier 3.57 s -> 1.86 s improvement was against a
+  contaminated baseline (see below).
+
 ## Two failover numbers, two different questions
 
 `t2_sigkill.sh` and `t2b_rolling_takeover.sh` deliberately measure different things, and the repository
@@ -63,17 +103,18 @@ still not polled forever. The activator's first reconcile dropped from 2 s to 20
 
 Every non-outlier sample is now under 2.8 s, against a floor of 2.97 s before.
 
-> [!NOTE]
-> The `27,770 ms` sample was originally blamed on SBR, and that turned out to be wrong. The script now records
-> cluster shape at handoff time, and five further runs gave `984 / 1,420 / 2,281 / 2,347 / 3,168 ms` — including
-> one at `984 ms` where the deleted pod was still listed as **`unreachable`**. A takeover therefore does not wait
-> for downing at all: the lease moves independently of membership.
+> [!WARNING]
+> **Two protocol errors were found in the earlier measurements, and both are now guarded against.**
 >
-> So the single `27,770 ms` sample remains **unexplained**, not diagnosed. The leading suspicion is a stale
-> terminating pod from the rollout that had just completed, but that is not proven and should not be quoted as
-> if it were. What changed is that it can now be attributed in one line: every run logs
-> `membership at takeover: members=N unreachable=M`, so a recurrence will show immediately whether downing was
-> involved.
+> 1. *Measuring during a rollout.* The `27.7 s` and `34.3 s` samples own logs show a rollout pod still starting
+>    when the delete was issued, `Member removed` arriving exactly 20 s after the previous one (= SBR
+>    `stable-after`), and `ready-captures=1`. That is a measurement defect, not a product defect.
+>    `wait_for_settled_cluster` now refuses to measure unless two capture pods are ready, no member is
+>    unreachable, and the previous takeover is at least 25 s old.
+> 2. *Killing a pod that did not hold the lease.* The victim was chosen as "the oldest pod", but ownership
+>    drifts. One run reported a triumphant `382 ms` end-to-end because the deleted pod had never been the
+>    owner - it measured nothing. Both scripts now pick the pod that actually holds a source MySQL session, and
+>    refuse to run when no pod has one. Under that rule the same measurement gives `10.3 s`.
 
 ## Things that will bite you
 

@@ -84,19 +84,23 @@ are kept below with an explicit status so they are not read as same-footprint re
 | Cold table heap footprint | `9,980 / 10,000` tables at `0 B` | not reproduced | ⚠️ footprint caps at ~6 concurrent tables, see below |
 | Resident cluster memory | `~1.20 GiB` | `1,572 MiB` (4 pods) vs Flink `920 MiB` (3 pods) | ⚠️ `1.20 GiB` is 4-node HA; **at minimum-Flink scale Pekko is `1.71x` larger** |
 | Snapshot throughput | `35,585 rows/s` | `11,839 rows/s` single node; `1.16x` vs Flink at matched parallelism | ⚠️ scale-dependent |
-| **Capture failover** | **`542 ms`** | Two definitions, both measured. **Binlog takeover** after a graceful `SIGTERM` rollout: **`1,857 ms` median** (n=5; `3,570 ms` before the handoff fix). **Target catch-up** after `SIGKILL`: **`33.9 s`** (`5 -> 40` rows, no data lost). | ❌ neither reproduces `542 ms` — see below |
+| **Capture failover** | **`542 ms`** | Split into intervals on a settled cluster: delete -> member removed **~2.1 s**, member removed -> lease recovered **~0.25 s**, lease -> domain usable **~2.5 s**. Graceful `SIGTERM`: **~2.4 s** to lease recovery. `SIGKILL` -> target catch-up: **`33.9 s`** (no data lost). | ❌ `542 ms` not reproducible under any of these definitions |
 | Dynamic add table to first row | `~320 ms` | **3,604 ms median** (5 samples, `3.3 - 4.5 s`) | ❌ not reproduced as stated |
 | Shared log reclamation | `O(1) DROP PARTITION` | observed (`deletedGroups`/`freedBytes` in GC logs) | ✅ architectural |
 
 > [!IMPORTANT]
-> **`542 ms` measured a different, narrower event, and even then only the best case.** The claim's original
-> wording (commit `aabd46e`) was "rolling switchover -> binlog takeover", not `SIGKILL -> target catch-up`.
-> Under its own definition it measured `3,570 ms` median, because the handoff was poll-driven: a 1 s heartbeat,
-> a 2 s lease-busy backoff, and — dominant at 2.03 s of 3.49 s — the activator waiting 2 s after election
-> before sending the first `EnsureActive`. `542 ms` fits inside one heartbeat window, so it was a lucky sample.
-> Retrying a busy lease every 200 ms inside a bounded handoff window, and reconciling 200 ms after election,
-> brings the same measurement to **`1,857 ms` median**. The 10x between the two definitions is consumer
-> re-admission plus replay, not switchover cost.
+> **There is no warm-standby entity, so `542 ms` could never have been an end-to-end figure.** The claim's
+> original wording (commit `aabd46e`) was "rolling switchover -> binlog takeover". Measurement reframes it:
+> `CaptureDomainSharding` is a Cluster Sharding entity with a **single active incarnation** — after a takeover,
+> one capture pod logs `activated captureId=primary` and the other logs nothing, because it hosts no entity.
+> A "standby" here is a pod that *can* host the shard, not one that is watching the source lock. The successor's
+> entity only exists after the cluster removes the dead member, so the first ~2.1 s of a handoff is cluster
+> gossip, not this codebase, and nothing on the standby side can react to a lock release.
+>
+> Two changes were tried against that and reverted on evidence: moving lease release to the first shutdown phase
+> (no effect: `2,089 ms` vs a `2,002 ms` baseline median) and — before that — a self-driven standby probe whose
+> apparent improvement came from a contaminated baseline. What does still help is the bounded fast-retry inside
+> the ~250 ms re-allocation window, plus the activator reconciling 200 ms after election instead of 2 s.
 >
 > **CPU was tested and ruled out.** Re-running every experiment with each pod at `cpu 4 / memory 4Gi`
 > (4x the limits, same 4-pod topology) gave `SIGKILL` catch-up `33.0 s` and dynamic-add median
