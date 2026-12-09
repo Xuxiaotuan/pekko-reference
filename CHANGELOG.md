@@ -100,6 +100,19 @@ the cluster before and after.
 - **`CHUNKS_DONE` minimum of `87 ms` is an outlier**, seen in every round: a chunk that is tiny or reused from
   an already-completed split. It must not be read as a normal per-chunk cost.
 
+### Measured — poison-DDL blast radius, three repetitions (Flink side)
+- **Data flow is not fate-shared; job health is.** Six pipelines in one job graph, `region` failover,
+  `ALTER TABLE p9_p1 DROP COLUMN payload` with the mirror still declaring `payload NOT NULL`. All three
+  repetitions: the poisoned table's mirror froze at `204` rows, the five healthy tables advanced `+311 ~ +315`
+  rows over the 80 s window (`+7 ~ +8` per table per 10 s) with **no plateau**, and the exception count was `10`
+  every time (`Column 'payload' cannot be null`, then `Writing records to JDBC failed`).
+- **Two job-health shapes, not one.** `1/3` stayed `RESTARTING` after the first failure; `2/3` flapped
+  `RUNNING <-> RESTARTING` (`+40 s` down, `+50 s` recovered, `+60 s` down again). So the correct statement is
+  "zero fate sharing in the data plane, continuous flapping in the control plane" — not "isolation", and not
+  "fate sharing".
+- Records: `docs/zh/research/2026-12-10-p9-poison-3reps.md`, raw logs under
+  `support/benchmark/live/p9/results/poison-3reps/`.
+
 ### Known, not fixed — subscription visibility is a race
 - `CaptureControlClient.subscribe` only *looks up* the subscription row, and the server-side path that creates it,
   `CdcCaptureRuntime.ensureSubscription`, has **no call site anywhere in the repository**. Whether a newly

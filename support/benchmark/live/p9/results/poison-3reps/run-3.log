@@ -1,0 +1,46 @@
+=== 0. cancel any leftover p9 jobs ===
+cancelled a4b807e82ea991c4da89a8df6161e728
+=== 1. schema ===
+mysql: [Warning] Using a password on the command line interface can be insecure.
+mysql: [Warning] Using a password on the command line interface can be insecure.
+mysql: [Warning] Using a password on the command line interface can be insecure.
+mysql: [Warning] Using a password on the command line interface can be insecure.
+mysql: [Warning] Using a password on the command line interface can be insecure.
+mysql: [Warning] Using a password on the command line interface can be insecure.
+mysql: [Warning] Using a password on the command line interface can be insecure.
+mysql: [Warning] Using a password on the command line interface can be insecure.
+mysql: [Warning] Using a password on the command line interface can be insecure.
+mysql: [Warning] Using a password on the command line interface can be insecure.
+mysql: [Warning] Using a password on the command line interface can be insecure.
+mysql: [Warning] Using a password on the command line interface can be insecure.
+created p9_p1 p9_p2 p9_p3 p9_p4 p9_p5 p9_p6
+=== 2. seed 200 rows/table ===
+mysql: [Warning] Using a password on the command line interface can be insecure.
+mysql: [Warning] Using a password on the command line interface can be insecure.
+mysql: [Warning] Using a password on the command line interface can be insecure.
+mysql: [Warning] Using a password on the command line interface can be insecure.
+mysql: [Warning] Using a password on the command line interface can be insecure.
+mysql: [Warning] Using a password on the command line interface can be insecure.
+seeded
+=== 3. submit one job with six pipelines ===
+submit pid 49970
+=== 4. wait for all six mirrors to receive 200 rows ===
+  t=8s mirrors_ready=0/6
+  t=18s mirrors_ready=0/6
+  t=28s mirrors_ready=6/6
+job=043ab8a184a7770b5901d995c360c32a
+=== 5. steady write to the five healthy tables, then poison p9_p1 ===
+mysql: [Warning] Using a password on the command line interface can be insecure.
+poisoning at t=0 (payload column present=1)
+mysql: [Warning] Using a password on the command line interface can be insecure.
+DDL applied
+=== 6. observe 90s ===
+t=+10s job=RUNNING None vertices[RUNNING=6] p1=204 healthy: p9_p2=212 p9_p3=212 p9_p4=212 p9_p5=212 p9_p6=211
+t=+20s job=RUNNING None vertices[RUNNING=6] p1=204 healthy: p9_p2=219 p9_p3=219 p9_p4=219 p9_p5=219 p9_p6=219
+t=+30s job=RUNNING None vertices[RUNNING=6] p1=204 healthy: p9_p2=227 p9_p3=227 p9_p4=227 p9_p5=227 p9_p6=227
+t=+40s job=RESTARTING None vertices[FAILED=1,RUNNING=5] p1=204 healthy: p9_p2=235 p9_p3=235 p9_p4=235 p9_p5=235 p9_p6=235
+t=+50s job=RUNNING None vertices[RUNNING=6] p1=204 healthy: p9_p2=242 p9_p3=242 p9_p4=242 p9_p5=242 p9_p6=242
+t=+60s job=RESTARTING None vertices[FAILED=1,RUNNING=5] p1=204 healthy: p9_p2=250 p9_p3=250 p9_p4=250 p9_p5=250 p9_p6=250
+t=+70s job=RESTARTING None vertices[FAILED=1,RUNNING=5] p1=204 healthy: p9_p2=258 p9_p3=258 p9_p4=258 p9_p5=258 p9_p6=258
+t=+80s job=RESTARTING None vertices[FAILED=1,RUNNING=5] p1=204 healthy: p9_p2=266 p9_p3=266 p9_p4=266 p9_p5=266 p9_p6=266
+t=+90s job=RESTARTING None vertices[FAILED=1,RUNNING=5] p1=204 healthy: p9_p2=274 p9_p3=274 p9_p4=274 p9_p5=274 p9_p6=274

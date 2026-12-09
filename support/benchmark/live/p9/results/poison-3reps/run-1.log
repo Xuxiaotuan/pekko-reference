@@ -1,0 +1,54 @@
+=== 0. cancel any leftover p9 jobs ===
+=== 1. schema ===
+mysql: [Warning] Using a password on the command line interface can be insecure.
+mysql: [Warning] Using a password on the command line interface can be insecure.
+mysql: [Warning] Using a password on the command line interface can be insecure.
+mysql: [Warning] Using a password on the command line interface can be insecure.
+mysql: [Warning] Using a password on the command line interface can be insecure.
+mysql: [Warning] Using a password on the command line interface can be insecure.
+mysql: [Warning] Using a password on the command line interface can be insecure.
+mysql: [Warning] Using a password on the command line interface can be insecure.
+mysql: [Warning] Using a password on the command line interface can be insecure.
+mysql: [Warning] Using a password on the command line interface can be insecure.
+mysql: [Warning] Using a password on the command line interface can be insecure.
+mysql: [Warning] Using a password on the command line interface can be insecure.
+created p9_p1 p9_p2 p9_p3 p9_p4 p9_p5 p9_p6
+=== 2. seed 200 rows/table ===
+mysql: [Warning] Using a password on the command line interface can be insecure.
+mysql: [Warning] Using a password on the command line interface can be insecure.
+mysql: [Warning] Using a password on the command line interface can be insecure.
+mysql: [Warning] Using a password on the command line interface can be insecure.
+mysql: [Warning] Using a password on the command line interface can be insecure.
+mysql: [Warning] Using a password on the command line interface can be insecure.
+seeded
+=== 3. submit one job with six pipelines ===
+submit pid 4206
+=== 4. wait for all six mirrors to receive 200 rows ===
+  t=8s mirrors_ready=0/6
+  t=18s mirrors_ready=0/6
+  t=28s mirrors_ready=6/6
+job=5507c467463ce10a0683fe506b2856ea
+=== 5. steady write to the five healthy tables, then poison p9_p1 ===
+mysql: [Warning] Using a password on the command line interface can be insecure.
+poisoning at t=0 (payload column present=1)
+mysql: [Warning] Using a password on the command line interface can be insecure.
+DDL applied
+=== 6. observe 90s ===
+t=+10s job=RUNNING None vertices[RUNNING=6] p1=204 healthy: p9_p2=212 p9_p3=212 p9_p4=212 p9_p5=211 p9_p6=211
+t=+20s job=RUNNING None vertices[RUNNING=6] p1=204 healthy: p9_p2=220 p9_p3=219 p9_p4=219 p9_p5=219 p9_p6=219
+t=+30s job=RESTARTING None vertices[FAILED=1,RUNNING=5] p1=204 healthy: p9_p2=228 p9_p3=227 p9_p4=227 p9_p5=227 p9_p6=227
+t=+40s job=RESTARTING None vertices[FAILED=1,RUNNING=5] p1=204 healthy: p9_p2=235 p9_p3=235 p9_p4=235 p9_p5=235 p9_p6=235
+t=+50s job=RESTARTING None vertices[FAILED=1,RUNNING=5] p1=204 healthy: p9_p2=243 p9_p3=243 p9_p4=243 p9_p5=243 p9_p6=243
+t=+60s job=RESTARTING None vertices[FAILED=1,RUNNING=5] p1=204 healthy: p9_p2=251 p9_p3=251 p9_p4=251 p9_p5=251 p9_p6=251
+t=+70s job=RESTARTING None vertices[FAILED=1,RUNNING=5] p1=204 healthy: p9_p2=259 p9_p3=259 p9_p4=259 p9_p5=259 p9_p6=258
+t=+80s job=RESTARTING None vertices[FAILED=1,RUNNING=5] p1=204 healthy: p9_p2=267 p9_p3=267 p9_p4=266 p9_p5=266 p9_p6=266
+t=+90s job=RESTARTING None vertices[FAILED=1,RUNNING=5] p1=204 healthy: p9_p2=275 p9_p3=275 p9_p4=274 p9_p5=274 p9_p6=274
+=== 7. exceptions ===
+history entries: 10
+- java.lang.Exception :: Caused by: [CIRCULAR REFERENCE: java.io.IOException: java.sql.BatchUpdateException: Column 'payload' cannot be null]
+- java.lang.RuntimeException :: Caused by: java.sql.SQLIntegrityConstraintViolationException: Column 'payload' cannot be null
+- java.lang.RuntimeException :: Caused by: java.sql.SQLIntegrityConstraintViolationException: Column 'payload' cannot be null
+current root: java.lang.Exception: Could not perform checkpoint 20 for operator Source: src_p9_p1[1] -> DropUpdateBefore[2] -> ConstraintEnforcer[3] -> Sink: sink_p9_p1[3] (1/1)#9.
+=== 8. restart count ===
+job 5507c467463ce10a0683fe506b2856ea restarts None state RESTARTING
+POISON_DONE poison_at_ms=1796840423321
