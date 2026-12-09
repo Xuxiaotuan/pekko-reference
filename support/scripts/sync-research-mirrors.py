@@ -33,6 +33,9 @@ MIRRORED = [
     "2026-12-06-pekko-cdc-roadmap.md",
     "2026-12-10-defect-cold-start-paused.md",
     "2026-12-10-admission-classification-mechanism.md",
+    "2026-12-10-defect-api-unresponsive.md",
+    "2026-12-10-defect-measurement-harness.md",
+    "2026-12-10-p9-dynamic-add.md",
 ]
 
 

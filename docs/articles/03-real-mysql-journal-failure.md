@@ -119,3 +119,58 @@ chunks in flight that is four waves, the last carrying a single 8,000-row chunk.
 `954 .. 3,393 ms` on identical row counts. The planner now rounds the chunk count down to a whole number of waves
 (`13 -> 12`, four waves -> three) and widens the chunks to keep full coverage — see
 `BootstrapSnapshot.alignedChunkStep` and its 7 unit tests.
+
+### 3.5 A third silent defect: one wedged reconcile tick can stop the control plane for good (2026-12-10)
+
+The two defects above are on the worker side. This one is on the **capture** side, and its blast radius is larger:
+**it is the only producer of capture-side subscriptions.**
+
+`CaptureSubscriptionReconciler.scheduleReconcile` coalesced ticks with a bare set:
+
+```scala
+if (reconcileBusy.add(id)) { try reconcileSubscriptions(entry) finally reconcileBusy.remove(id) }
+```
+
+That is correct only if a tick always returns. It runs on the domain heartbeat, so one tick blocked on a JDBC call
+or a reader handshake keeps the flag set and **every later tick is dropped without a log line**: no error, no
+warning, new tables sit in `QUEUED`, and the worker retries `CAPTURE_SUBSCRIPTION_NOT_READY` (`250 ms -> 8 s`) until
+its budget runs out and parks the table in `PAUSED`.
+
+The cluster evidence was decisive: `dyn_h1` got its subscription, `dyn_h2` and `dyn_h3` were submitted seconds
+later and never did, **neither capture pod logged a single line for fifteen minutes**, and only a restart resumed
+reconciliation. The fixed image then captured the real duration of that stall:
+
+```text
+CDC capture reconcile coalesced capture=primary runningForMs=25469 droppedSoFar=51
+```
+
+**One tick ran for 25.5 seconds.** It never crashed; it simply did not return.
+
+The fix is `ReconcileGate`, which answers one question - how long has this tick been running - with
+`Admit` / `Coalesced(ms)` / `Stuck(ms)`. Past `30 s` it **still allows only one tick**, but warns
+"ticks are being dropped until it returns; subscriptions stay QUEUED" every fifth occurrence, and on every
+occurrence once the tick is `>= 300 s` old.
+
+**My first version of this fix was wrong, and worse.** It returned `TakeOver` and started a *second*
+`reconcileSubscriptions` beside the wedged one, on the reasoning that a stuck tick should not stop the control
+plane. Each takeover opened another control-database connection, the master pool is `maxPoolSize = 3`, and once it
+was exhausted **every API request that touched the store blocked forever** - the public API accepted TCP
+connections and answered nothing, including the in-memory read routes and `/health`. Reverted. Seven unit tests now
+pin the property that actually matters:
+
+```scala
+decision shouldBe ReconcileGate.Stuck(DeadlineMillis)
+decision should not be Admit   // a second tick is what exhausted the pool
+```
+
+**Writing the tests first paid twice.** `ConcurrentHashMap[String, Long]` unboxes `putIfAbsent`'s `null` into `0L`,
+so the *first* tick of a capture looked like one that had started at epoch 0 and was reported stuck immediately;
+seven tests went red together. The value type is now the boxed `java.lang.Long`, with a comment saying why.
+
+**One unfixed defect has to be recorded alongside.** Removing the takeover only returned the fault to "silent, but
+now warnable"; it did not make the tick faster. The real fix is inside the tick - a statement timeout on every JDBC
+call, and a bounded permit for connection acquisition - and it is not done. The same run also showed that the
+control plane is not isolated: while the state database was restarting (`Uptime = 13 s`), the public API answered
+nothing for two minutes while `ready` reported `2`, i.e. **the readiness probe cannot see that the API is down**,
+so Kubernetes keeps routing to it. All three causes (no deadline on the read path, the API sharing the reconciler's
+small pool, `/ready` never hitting a real route) are registered and unfixed.

@@ -37,8 +37,14 @@ import time
 API = os.environ.get("CDC_API", "http://127.0.0.1:31380")
 NS = "bigdata-lab"
 JM = "deploy/flink-bench-jm"
-HOT = ["dyn_h1", "dyn_h2", "dyn_h3", "dyn_h4", "dyn_h5"]
-NEW = "dyn_n1"
+# Per-repetition table names. Reusing one set of names across repetitions does not work: cancelling a task
+# leaves its capture subscription row behind, and a re-registration of the same table then collides with it -
+# observed as `TABLE_ALREADY_SUBSCRIBED` plus `target claim ...` on the fourth registration of `dyn_h4`, which
+# made the whole repetition unmeasurable. `p10b_measure.py` uses `_rN` names for the same reason.
+_BASE_HOT = ["dyn_h1", "dyn_h2", "dyn_h3", "dyn_h4", "dyn_h5"]
+_BASE_NEW = "dyn_n1"
+HOT: list[str] = list(_BASE_HOT)
+NEW = _BASE_NEW
 NEW_ROWS = 20_000
 DDL = ("(id BIGINT NOT NULL, grp INT NOT NULL, payload VARCHAR(256) NOT NULL, "
        "sent_ms BIGINT NOT NULL, PRIMARY KEY(id)) ENGINE=InnoDB")
@@ -244,6 +250,15 @@ def submit_flink(tables: list[str], rep: int) -> None:
             f"  'password'='{os.environ['SRC_PASS']}','database-name'='{os.environ['SRC_DB']}',"
             f"'table-name'='{t}',",
             "  'scan.startup.mode'='initial','scan.incremental.snapshot.enabled'='true',"
+            # `server-time-zone` is not optional. Without it the mysql-cdc source compares the server's
+            # `@@system_time_zone` offset (CST, +08:00 here) against its own default `Etc/UTC` and fails
+            # inside `SourceCoordinator.start` with `ValidationException: The MySQL server has a timezone
+            # offset (28800 seconds ahead of UTC) which does not match the configured timezone Etc/UTC`.
+            # Flink surfaces that as `Global failure triggered by OperatorCoordinator`, which says nothing
+            # about a timezone. This is also what I earlier recorded as `p9_1b` - "cause not located, path
+            # abandoned" - and it was my own script missing this one option. Every working Flink script in
+            # this repository sets it.
+            "  'server-time-zone'='Asia/Shanghai',"
             f"'server-id'='{sid}');",
             f"CREATE TABLE sink_{t} (id BIGINT, grp INT, payload STRING, sent_ms BIGINT, "
             "PRIMARY KEY (id) NOT ENFORCED) WITH (",
@@ -278,6 +293,10 @@ def main() -> int:
     ap.add_argument("--rep", type=int, default=1)
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
+
+    global HOT, NEW
+    HOT = [f"{t}_r{args.rep}" for t in _BASE_HOT]
+    NEW = f"{_BASE_NEW}_r{args.rep}"
 
     os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
     report: dict = {"arm": args.arm, "rep": args.rep, "new_rows": NEW_ROWS,
@@ -378,6 +397,13 @@ def main() -> int:
     if len(window) >= 2:
         report["healthy_rows_during_add"] = window[-1][1] - window[0][1]
     report["healthy_stall_s"] = longest_stall(samples, 0.0, args.after_s)
+    # Ordering guard. `add_first_row_s` is "first row visible" and `add_synced_s` is "all rows visible",
+    # so synced can never precede first_row. A sample that violates it was written by two processes into
+    # one file (observed: `first=47.34 synced=19.94`), which is exactly the contamination that made six
+    # earlier rounds unusable. Flag it here rather than letting a malformed pair reach the tables.
+    if first_row is not None and synced is not None and synced < first_row:
+        report["invalid"] = f"add_synced_s {synced} < add_first_row_s {first_row}: concurrent writer?"
+        first_row = synced = None
     report["add_first_row_s"] = first_row
     report["add_synced_s"] = synced
     report["samples"] = samples

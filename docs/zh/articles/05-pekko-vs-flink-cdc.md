@@ -183,7 +183,7 @@ $$\text{RTT}_{\text{eff}} = \frac{128}{1085} \approx 118\ \text{ms}$$
 | **流同步下动态插入新表并行快照**<br/>（`PekkoCdcE2EComparisonSpec:52-125, 291-405`） | **`10`** 张活跃流表持续高频提交期间，动态加入第 **`11`** 张表跑 4 路并行快照（`16,000 ~ 20,000` 行） | 原有 10 张表 **0 中断**，提交延迟保持微秒级无明显抖动；4 路并行快照与串行快照的 **Merkle 完成根哈希 100% 字节级一致** | 若未预配通配符发现，需打 Savepoint 重启作业；若在同一 TM 内大并发拉取宽表 Split，易与增量流争抢堆内存 |
 | **运行期在线加列（Online DDL）**<br/>（K8s 线上 `source_v4_ddl` 实测） | `STREAMING` 中执行 `ALTER TABLE ADD COLUMN remark VARCHAR(255)` 并紧跟写入 `2,001` 行新数据 | 自动按 `schemaId` 切批，目标表在线补齐 `remark` 列，新旧共 **`4,001` 行零丢失完整落库，全程 `0` 停机** | Flink CDC Pipeline 模式（配合支持 Schema Evolution 的特定 Sink 如 Doris/StarRocks/Paimon）同样支持；普通 DataStream JDBC Sink 需自行开发演进逻辑 |
 
-> **本表与 §3.1b 实机口径的关系**：前三行是**受控 JVM 套件**（进程内、无真实 cgroup 限制、无 Kubernetes 调度），它们证明的是机制正确性而非部署容量。在实机两节点、每 Pod `cpu 1 / 1Gi` 的 footprint 上，并发上限只有 **`6` 张表**，因此：毒丸隔离以 `5` 张健康表复现（`5/5` 零重启，坏表在首个轮询窗口转 `PAUSED`）；`9,980 / 10,000` 冷表 `0 B` **仍未在实机复核**；动态加表到首行中位 **`3.6s`**（而非 `~320ms`）；捕获 `SIGKILL` 端到端追平 **`33.9s`**（而非 `542ms`）。完整复现方法与三项未修缺陷见配套记录 [`2026-12-09-pekko-vs-flink-cdc-live-benchmark.md`](../research/2026-12-09-pekko-vs-flink-cdc-live-benchmark.md) §5c 与 `support/benchmark/live/chaos/`。
+> **本表与 §3.1b 实机口径的关系**：前三行是**受控 JVM 套件**（进程内、无真实 cgroup 限制、无 Kubernetes 调度），它们证明的是机制正确性而非部署容量。在实机两节点、每 Pod `cpu 1 / 1Gi` 的 footprint 上，并发上限只有 **`6` 张表**，因此：毒丸隔离以 `5` 张健康表复现（`5/5` 零重启，坏表在首个轮询窗口转 `PAUSED`）；`9,980 / 10,000` 冷表 `0 B` **仍未在实机复核**；动态加表到首行中位 **`4.98 s`**，且更关键的是**已运行的 5 张表停写 `0.0 s`**（而 Flink 的等价动作停写 `14.2 s`）；捕获 `SIGKILL` 端到端追平 **`33.9s`**（而非 `542ms`）。完整复现方法与三项未修缺陷见配套记录 [`2026-12-09-pekko-vs-flink-cdc-live-benchmark.md`](../research/2026-12-09-pekko-vs-flink-cdc-live-benchmark.md) §5c 与 `support/benchmark/live/chaos/`。
 
 ### 3.2b 受控单变量五组消融矩阵与共享日志 $L$ 多域扩展实测（[`CdcPaperAblationAndCeilingSpec.scala`](../../../worker/src/test/scala/cn/xuyinyin/magic/cdc/worker/stream/CdcPaperAblationAndCeilingSpec.scala)）
 
@@ -216,11 +216,12 @@ $$\text{RTT}_{\text{eff}} = \frac{128}{1085} \approx 118\ \text{ms}$$
 | 多表规模（**`4` 表已测**；`200 ~ 1,000` 未测） | 4 表 × 2 万行中位 `10,546 ms` | **已测**：同作业 4 条 pipeline，中位 `16,256 ms` | 中（仅 `N=4`） |
 | 毒丸 DDL 隔离 | `5/5` 健康表零影响 | **已测**：健康表 `90 s` 内 `211 → 276` 行无平台期，作业持续翻转 | 中，且推翻了旧结论 |
 | 捕获 `SIGKILL` 接管 | 用户可见 `5,308 ms`、零丢失 | **已测**：中位 `3,997 ms`、零丢失 | 中（Flink 略快） |
-| 动态加表到首行 | 中位 `3,604 ms` | **无** | 缺失 |
+| 动态加表到首行 | 首行中位 `4.98 s`，且**已运行 5 张表停写 `0.0 s`**（`n=3`） | **已测**：取消 + 重提 6 条 pipeline，首行中位 `16.85 s`，同一动作下已运行表**停写 `14.2 s`** `[12.1 .. 14.2]`（`n=3`） | 中（定性成立） |
 | `10,000` 冷表 `0 B` | 仅受控套件 | **无** | 仅受控 |
 | 单源 1 条 Binlog 连接 | 架构事实，可静态核验 | 每作业 `1` 条，随作业数倍增 | 架构差异，非基准 |
 
 最后三行已于 2026-12-09 补齐，其中两行**推翻了本文原先的说法**。**Flink 的数据流并不连坐**：在 `failover-strategy: region` 下，六条 pipeline 的同一个作业里给一张表下毒，其余五张仍持续写入 90 秒。Flink 输掉的是**作业级健康度**——它在 `RUNNING` 与 `RESTARTING` 之间反复翻转，坏 pipeline 无限重试。**Flink 接管也不慢**：强杀承载 pipeline 的 TaskManager，中位 `3,997 ms`，Pekko 是 `5,308 ms`；别处引用的 `8 ~ 35 s` 是 savepoint 重启，不是同一件事。多表的领先幅度是 `1.54x`，不是"数倍"。真正仍缺的是规模：`N = 4` 是这台 footprint 的上限，`200` 表需要 13 个 TaskManager。
+2026-12-10 又补上了「动态加表」这一行，结论是**定性**的：在两臂各自的等价动作下（Pekko 原地注册一个只匹配新表的正则；Flink 取消作业并重提 6 条 pipeline），Pekko 加表期间已运行的 5 张表**停写 `0.0 s`**（采样分辨率 `2 s` 下无任何静默窗口，`n=3`，另有 `n=3` 一致），Flink 则必然打断它们 `12 ~ 14 s`（`n=3`）。这不是实现缺陷，而是「pipeline 集合在提交时固定」的直接后果。**首行 `3.4x` 这个倍数不要引用**：它包含 Flink 取消 + 重提整个作业的成本，不是调度性能之比。
 
 ## 3.3 为什么实测数字呈现出这样的差异？（逐项底层成因解释）
 

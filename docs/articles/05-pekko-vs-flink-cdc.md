@@ -151,7 +151,8 @@ Reproducible automated benchmarks comparing Pekko CDC's sharded execution model 
 > two-node, `cpu 1`-per-pod footprint the concurrent-table ceiling is **`6`**, which means: poison-pill isolation reproduces
 > with `5` healthy tables (`5/5` zero restarts, poisoned table reaching `PAUSED` within the first poll window); the
 > `9,980 / 10,000` cold-table figure is **still only supported by the controlled suite**; dynamic add to first row is
-> **`3.6 s` median** rather than `~320 ms`; and failover is **`1.86 s`** (binlog takeover) / **`6.0 s`** (delete the lease owner -> a row written after the kill becomes visible) / **`33.9 s`** (target catch-up after `SIGKILL`) rather than `542 ms`. Reproduction steps and
+> **`4.98 s` median** (and, more to the point, the five already-running tables **do not stop writing** - `0.0 s`
+> `healthy_stall_s` - whereas Flink's equivalent action stops them for `14.2 s`); and failover is **`1.86 s`** (binlog takeover) / **`6.0 s`** (delete the lease owner -> a row written after the kill becomes visible) / **`33.9 s`** (target catch-up after `SIGKILL`) rather than `542 ms`. Reproduction steps and
 > the three defects found along the way are in
 > [`2026-12-09-pekko-vs-flink-cdc-live-benchmark.md`](../zh/research/2026-12-09-pekko-vs-flink-cdc-live-benchmark.md) §5c and
 > `support/benchmark/live/chaos/`.
@@ -189,11 +190,19 @@ Ten claims are made somewhere in this series; only four have a same-footprint Fl
 | Multi-table scale (`4` tables measured; `200 ~ 1,000` not) | `10,546 ms` median for 4 x 20k rows | **measured**: `16,256 ms` median, same job | medium (N=4 only) |
 | Poison-DDL isolation | `5/5` healthy tables unaffected | **measured**: healthy tables kept writing (`211 -> 276`), job flapped | medium, contradicts the old claim |
 | Capture `SIGKILL` takeover | `5,308 ms` user-visible, no loss | **measured**: `3,997 ms` median, no loss | medium (Flink slightly faster) |
-| Dynamic add to first row | `3,604 ms` median | **none** | missing |
+| Dynamic add to first row | first row `4.98 s` median, and the five **already-running tables never stop writing (`0.0 s`, `n=3`)** | **measured**: cancel + resubmit 6 pipelines, first row `16.85 s` median, and the already-running tables **stop writing for `14.2 s`** `[12.1 .. 14.2]` (`n=3`) | medium (qualitative) |
 | `10,000` cold tables at `0 B` | controlled suite only | **none** | controlled only |
 | One binlog connection per source | architectural, statically verifiable | `1` per job, scales with job count | architectural, not a benchmark |
 
 The last three rows were measured on 2026-12-09 and two of them disagree with the story this article used to tell. **Flink's data flow does not share fate**: with `failover-strategy: region`, poisoning one table in a six-pipeline job left the other five writing continuously for 90 s. What Flink loses is job-level health — it flaps between `RUNNING` and `RESTARTING` while the poisoned pipeline retries forever. **Flink's takeover is not slow either**: killing the TaskManager that hosts the pipeline costs `3,997 ms` median, against Pekko's `5,308 ms`; the `8 ~ 35 s` savepoint range quoted elsewhere is a different operation. And the multi-table lead is `1.54x`, not "several times". What remains genuinely unmeasured is scale: `N = 4` is this footprint's ceiling, and `200` tables would need 13 TaskManagers.
+The dynamic-add row was closed on 2026-12-10, and its result is **qualitative**: under each arm's own equivalent
+action (Pekko registers a regex that matches only the new table; Flink cancels the job and resubmits six
+pipelines), the five tables that were already streaming **never stop writing under Pekko** - `healthy_stall_s`
+is `0.0 s`, meaning no 2 s sampling window saw zero aggregate growth, across `n=3` (with three further
+observations agreeing) - whereas Flink **necessarily interrupts them for `12 ~ 14 s`** (`n=3`). That is not an
+implementation defect: with a pipeline set fixed at submission there is no such thing as an in-place add.
+**Do not quote the `3.4x` first-row ratio**: it includes the cost of cancelling and resubmitting Flink's whole
+job, which is not a scheduling comparison.
 
 ---
 

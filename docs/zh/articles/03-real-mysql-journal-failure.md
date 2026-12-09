@@ -272,6 +272,55 @@ val candidates = rows(c,
 端到端 `-34%` 全部来自"受理 → 首个 step"那一段消失，快照阶段三轮都是 `~1 s`；bootstrap 内部反而变慢，
 因为 `B_READY` 现在要等订阅行可见。**这是用"可见的 5 秒等待"换掉"6~11 秒的静默停摆"，不是把快照变快了。**
 
+### 3.5 第三个静默缺陷：一个卡住的 reconcile tick 能让控制面永久停摆（2026-12-10）
+
+前两个缺陷都在 worker 侧。第三个在 **capture** 侧，而且它的破坏范围更大：**它是 capture 订阅的唯一生产者。**
+
+`CaptureSubscriptionReconciler.scheduleReconcile` 原本用一个裸集合做合并：
+
+```scala
+if (reconcileBusy.add(id)) { try reconcileSubscriptions(entry) finally reconcileBusy.remove(id) }
+```
+
+这个写法只在「tick 一定会返回」时成立。它跑在 domain heartbeat 上，所以一个阻塞在 JDBC 或
+reader 握手上的 tick 会永久占住标志位，之后**每次心跳的 tick 都被静默丢弃**：不报错、不打日志，
+新提交的表停在 `QUEUED`，worker 反复重试 `CAPTURE_SUBSCRIPTION_NOT_READY`（`250 ms → 8 s`）直到预算耗尽转 `PAUSED`。
+
+集群证据是决定性的：`dyn_h1` 拿到了订阅，`dyn_h2`/`dyn_h3` 在其后几秒提交却始终没有，
+**两个 capture Pod 十五分钟内一行日志都没有**，只有重启 capture 才恢复。事后在修复版上抓到了
+这次卡住的真实时长：
+
+```text
+CDC capture reconcile coalesced capture=primary runningForMs=25469 droppedSoFar=51
+```
+
+**一次 tick 跑了 25.5 秒。** 它没有崩溃，只是不返回。
+
+修法是 `ReconcileGate`：只回答「这个 tick 跑了多久」，返回 `Admit` / `Coalesced(ms)` / `Stuck(ms)`。
+超过 `30 s` 时**仍然只允许一个 tick**，但会告警「ticks are being dropped until it returns;
+subscriptions stay QUEUED」，每 5 次重复，且 `≥ 300 s` 时每次都报。
+
+**我第一版改错了，而且更糟。** 第一版在超时后返回 `TakeOver` 并**再起一个** `reconcileSubscriptions`
+与卡住的 tick 并行，理由是「卡住的不该让控制面停摆」。代价是每次接管多开一条控制库连接，
+而主控制池只有 `maxPoolSize = 3`；池一满，**所有经过 store 的 API 请求就永久排队**——
+公开 API 接受 TCP 连接却一个字节都不返回，连纯内存读路由和 `/health` 都不响应。已撤回。
+7 条单元测试现在钉住真正要保的性质：
+
+```scala
+decision shouldBe ReconcileGate.Stuck(DeadlineMillis)
+decision should not be Admit   // 第二个 tick 才是把池子打满的原因
+```
+
+**写测试先行在这里赚了两次。** `ConcurrentHashMap[String, Long]` 会把 `putIfAbsent` 的 `null`
+拆箱成 `0L`，于是某个 capture 的**第一个** tick 看起来像「从 epoch 0 开始跑」、立刻被判为卡死，
+7 条测试同时红。值类型改成装箱的 `java.lang.Long`，并在注释里写明原因。
+
+**仍有一个未修的缺陷要一起记下。** 撤掉接管只让故障变回「有告警的静默」，没让 tick 变快。
+真实修法在 tick 内部——每条 JDBC 调用要有 statement timeout，连接获取要有上限——本轮未做。
+同一批还暴露了控制面的隔离性问题：状态库重启期间（`Uptime=13 s`），公开 API 连续两分钟
+`ready=2` 但 `api=000`，即**就绪探针看不见 API 不可用**，K8s 不会摘流量。三条原因（读路径无期限、
+API 与 reconcile 共用小池、`/ready` 不覆盖真实路由）都已登记、都未修。
+
 ---
 
 ## 小结

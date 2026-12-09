@@ -160,6 +160,37 @@ the cluster before and after.
 - The fix is to make `subscribe` drive creation, but that changes capture admission semantics and needs its own
   verification round.
 
+### Measured — dynamic table addition, both arms, same footprint
+- Five tables streaming at 1 row/s each, then a sixth is added, with the sum of the five mirrors sampled every
+  `2 s`. The reported number is `healthy_stall_s`: the longest interval in which that sum did not grow.
+- **Pekko: the five running tables never stopped writing.** `healthy_stall_s = 0.0 s` in `6/6` observations
+  (`bench-108` x3, `bench-109` x3); first row `4.98 s` median, `STREAMING` at `5.02 s` median (`n=3`, the three
+  `bench-108` runs agree at `4.53 ~ 4.74 s`).
+- **Flink: the same action necessarily interrupts them for `12 ~ 14 s`.** Cancelling and resubmitting the six
+  pipelines (there is no in-place add) gave `healthy_stall_s` `14.2 / 14.2 / 12.1 s`, first row
+  `16.79 ~ 16.91 s` median `16.85 s`, full sync `18.90 ~ 19.87 s`.
+- **Do not quote the `3.4x` ratio as a scheduling comparison.** It includes the cost of cancelling and
+  resubmitting Flink's whole job, which is the thing being measured, not an implementation detail.
+- **`healthy_rows_during_add` has no discriminative power and is not used:** both arms land at `265 ~ 270` rows
+  because it counts up to the end of the window and therefore includes the catch-up writes after a stall.
+- Records: `docs/zh/research/2026-12-10-p9-dynamic-add.md`, raw JSON under `support/benchmark/live/results/p9_4b/`.
+
+### Fixed — three defects in the measurement harness itself, all of which looked like product failures
+- **A missing `server-time-zone` was reported as a Flink job failure.** Without it the `mysql-cdc` source fails
+  inside `SourceCoordinator.start` with `ValidationException: The MySQL server has a timezone offset (28800
+  seconds ahead of UTC) which does not match the configured timezone Etc/UTC`, and Flink surfaces that as
+  `Global failure triggered by OperatorCoordinator` - a sentence with no mention of a timezone. Six rounds were
+  spent on this. It also re-labels an older entry: `p9_1b` was recorded as "cause not located, path abandoned"
+  and the cause was this single missing option, so the path I abandoned was one that worked.
+- **Two drivers writing one output file.** `pekko-rep1.json` ended up with old table names,
+  `healthy_stall_s = 64.8` and `healthy_rows_during_add = -2084`, while its own `.log` said `0.0 / 265` -
+  a negative delta is only possible if the tables were dropped and recreated mid-sampling. `run_dyn.sh` now takes
+  the output directory from the caller and refuses to start without a `mkdir` lock.
+- **`pkill` did not kill a `setsid nohup` driver**, which then ran for another ten minutes and overwrote the new
+  result. Killing is now verified by PID rather than assumed.
+- All three share one shape: **when the harness is broken, it produces the same signal as a broken product.**
+  Records: `docs/zh/research/2026-12-10-defect-measurement-harness.md`.
+
 ### Fixed — a reconcile tick that never returns is now reported
 - **Reconciliation is the only producer of capture-side subscriptions**, and it runs on the domain heartbeat. It
   was coalesced with a bare `ConcurrentHashMap.newKeySet`: `if (busy.add(id)) { try reconcile finally busy.remove }`.
