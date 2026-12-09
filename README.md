@@ -84,21 +84,25 @@ are kept below with an explicit status so they are not read as same-footprint re
 | Cold table heap footprint | `9,980 / 10,000` tables at `0 B` | not reproduced | ⚠️ footprint caps at ~6 concurrent tables, see below |
 | Resident cluster memory | `~1.20 GiB` | `1,572 MiB` (4 pods) vs Flink `920 MiB` (3 pods) | ⚠️ `1.20 GiB` is 4-node HA; **at minimum-Flink scale Pekko is `1.71x` larger** |
 | Snapshot throughput | `35,585 rows/s` | `11,839 rows/s` single node; `1.16x` vs Flink at matched parallelism | ⚠️ scale-dependent |
-| **Capture `SIGKILL` failover** | **`542 ms`** | **`33.9 s`** (leader killed with `--grace-period=0 --force`; target caught up `5 -> 40` rows, no data lost) | ❌ **not reproduced; `63x` slower** |
+| **Capture failover** | **`542 ms`** | Two definitions, both measured. **Binlog takeover** after a graceful `SIGTERM` rollout: **`3,570 ms` median** (n=5, `2,971 - 4,950`). **Target catch-up** after `SIGKILL`: **`33.9 s`** (`5 -> 40` rows, no data lost). | ❌ neither reproduces `542 ms` — see below |
 | Dynamic add table to first row | `~320 ms` | **3,604 ms median** (5 samples, `3.3 - 4.5 s`) | ❌ not reproduced as stated |
 | Shared log reclamation | `O(1) DROP PARTITION` | observed (`deletedGroups`/`freedBytes` in GC logs) | ✅ architectural |
 
 > [!IMPORTANT]
-> **Capitalisation of CPU was tested and ruled out.** Re-running both experiments with every pod at
-> `cpu 4 / memory 4Gi` (4x the limits, on the same 4-pod topology) gave `SIGKILL` catch-up `33.0 s`
-> and dynamic-add median `3,405 ms` — statistically identical to the `cpu 1` numbers below. So the gap
-> to `542 ms` / `~320 ms` is **not** resource starvation; those figures must have been measured on a
-> different definition (lease handoff only) or a genuinely different topology.
+> **`542 ms` measured a different, narrower event, and even then only the best case.** The claim's original
+> wording (commit `aabd46e`) was "rolling switchover -> binlog takeover", not `SIGKILL -> target catch-up`.
+> Re-measured under its own definition it is `3,570 ms` median, because the handoff is poll-driven:
+> `HeartbeatTick` every 1 s, plus a single `RetryAcquire` backoff of 2 s (lease busy) or 3 s (activation
+> failed) in `CaptureDomainSharding`. `542 ms` fits inside one heartbeat tick window, so it was a lucky
+> sample, not the median. The 10x between the two definitions is consumer re-admission plus replay.
 >
-> The `SIGKILL` and dynamic-add rows are the two places where this README previously overstated. Failover
-> recovers on its own, but in `33.9 s` rather than `542 ms` on this two-node footprint — the sub-second figure
-> needs to be re-derived on the four-node HA topology it was measured on. Dynamic add is `~11x` slower than the
-> quoted `320 ms` end to end.
+> **CPU was tested and ruled out.** Re-running every experiment with each pod at `cpu 4 / memory 4Gi`
+> (4x the limits, same 4-pod topology) gave `SIGKILL` catch-up `33.0 s` and dynamic-add median
+> `3,405 ms` — identical within noise to the `cpu 1` numbers. So neither gap is resource starvation.
+>
+> The failover and dynamic-add rows are the two places where this README previously overstated. Recovery is
+> automatic and lossless, but it is seconds, not milliseconds — and dynamic add is `~11x` slower end to end
+> than the quoted `320 ms`.
 
 ### Footprint limits observed while measuring
 

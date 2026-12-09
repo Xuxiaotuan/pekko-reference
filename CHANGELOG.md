@@ -47,7 +47,9 @@ three claims the previous release note had inherited from a larger deployment.
 - Snapshot `35,585 rows/s` -> **`11,839 rows/s`** (`10.81 s` for 128k rows). Against Flink at matched parallelism
   the lead is **`1.16x`**, not `3.06x`; Flink's first row is faster (`8.59 s` vs `9.88 s`) and Pekko's real edge is
   tail convergence (`0.93 s` vs `3.93 s`).
-- Capture `SIGKILL` failover `542 ms` -> **`33.9 s`** (no data loss). Dynamic add `~320 ms` -> **`3,604 ms`** median.
+- Capture failover: `542 ms` measured graceful rollout to binlog takeover, not end-to-end. Under its own definition
+  it is **`3,570 ms`** median; `SIGKILL` to target catch-up is **`33.9 s`** (no data loss). Dynamic add `~320 ms` ->
+  **`3,604 ms`** median.
   Both are still faster than a Flink savepoint restart, but neither is sub-second and both must be re-derived on the
   four-node HA topology they originally came from.
 - Sustained-stress latency is at parity (P50 `1,787` vs `1,769 ms`, P95 better on Pekko); burst throughput remains
@@ -55,6 +57,21 @@ three claims the previous release note had inherited from a larger deployment.
   3 pods), so the `45%~78% lower` claim only holds against a Paimon-scale Flink.
 - Poison-DDL blast radius **did** reproduce: 5 healthy tables kept writing with zero worker restarts while the
   poisoned table reached `PAUSED`.
+
+### Failover: the old figure measured a different event
+`542 ms` was introduced in `aabd46e` as "rolling switchover -> **binlog takeover**" — a graceful `SIGTERM`
+rollout, stopping the clock when the standby owns the source stream. It was never `SIGKILL` -> target catch-up.
+Re-measured under its own definition (`chaos/t2b_rolling_takeover.sh`, timed off the capture's own
+`owner recovered after source lock release` line): **`3,570 ms` median**, n=5, `2,971 - 4,950 ms`.
+
+The cause is structural, not noise: handoff is poll-driven. `CaptureDomainSharding` ticks a heartbeat every
+1 s, and when the lease is still held it arms a *single* 2 s `RetryAcquire` timer (3 s on activation failure),
+so the standby almost always waits out the full backoff. `542 ms` is only reachable when the 1 s heartbeat
+happens to land after the lock is already free — a lucky sample, not the median. The ~10x between the two
+definitions is consumer re-admission plus replay, not switchover cost.
+
+Named improvement, not implemented here: retry at heartbeat granularity during handoff (or make lock release
+an event rather than a poll) to remove the 2 s backoff.
 
 ### Confirmed by a 4x-resource control
 Re-running both retracted experiments with every pod at `cpu 4 / memory 4Gi` on the same 4-pod topology gave
