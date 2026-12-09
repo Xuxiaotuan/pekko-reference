@@ -38,8 +38,38 @@ while True:
 PY
 }
 
+# Phase of the newest RUNNING task for a table.
+#
+# A table name is reused across runs and cancelled rows are never deleted, so a plain "first row for
+# this table" lookup returns a stale `CANCELED` and every wait loop times out while the task it cares
+# about is already streaming. Ordering by `observedAt` with RUNNING first is what makes the poll
+# idempotent across repeated experiments on the same table.
 phase_of() {
-  all_tasks | awk -F'\t' -v t="$1" '$1==t {print $2; exit}'
+  python3 - "$1" <<'PY'
+import json, os, subprocess, sys
+table = sys.argv[1]
+base = os.environ.get("CDC_API", "http://127.0.0.1:31380")
+items, after = [], None
+while True:
+    url = f"{base}/api/v1/cdc-tasks?pageSize=100"
+    if after:
+        url += f"&after={after}"
+    out = subprocess.run(["curl", "-s", "-m", "20", url], capture_output=True, text=True).stdout
+    try:
+        d = json.loads(out)
+    except Exception:
+        break
+    page = d.get("items") or []
+    items += page
+    after = d.get("nextAfter")
+    if not after or not page:
+        break
+rows = [i for i in items if i.get("table") == table]
+running = [i for i in rows if i.get("desiredState") == "RUNNING"]
+pool = running or rows
+pool.sort(key=lambda i: (i.get("observedAt") or 0), reverse=True)
+print(pool[0].get("phase", "") if pool else "")
+PY
 }
 
 task_id_of() {
