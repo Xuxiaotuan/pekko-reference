@@ -91,3 +91,54 @@ class SnapshotTimelineSpec extends AnyWordSpec with Matchers {
     }
   }
 }
+
+/**
+ * The recovery budget is expressed in attempts, but `capture_not_ready` is bounded in *time*: it clears
+ * when the capture reconciler materialises the subscription row, which is a reconcile tick away. With the
+ * old uniform budget of three immediate attempts a one-second transient became a permanent `PAUSED`, which
+ * is exactly what happened to every newly submitted table right after a capture rollout.
+ */
+class CaptureNotReadyRecoveryBudgetSpec extends org.scalatest.wordspec.AnyWordSpec
+    with org.scalatest.matchers.should.Matchers {
+
+  import cn.xuyinyin.magic.cdc.model.ExecutionFailure
+
+  "capture_not_ready recovery" should {
+
+    "start fast so a sub-second transient costs about a second" in {
+      // A fixed 5 s first step pushed the measured `B_READY` phase from 90 ms to a 6,170 ms median: the
+      // first attempt failed and the retry waited the whole step. The schedule must start small.
+      BootstrapRunner.recoveryBackoffMillis(ExecutionFailure.CaptureNotReady, 0) shouldBe 250L
+      BootstrapRunner.recoveryBackoffMillis(ExecutionFailure.CaptureNotReady, 1) shouldBe 500L
+      BootstrapRunner.recoveryBackoffMillis(ExecutionFailure.CaptureNotReady, 2) shouldBe 1000L
+    }
+
+    "still cover a reconcile tick in total before pausing" in {
+      val budget = BootstrapRunner.recoveryBudget(ExecutionFailure.CaptureNotReady)
+      budget shouldBe 8
+      val window = (0 until budget - 1)
+        .map(i => BootstrapRunner.recoveryBackoffMillis(ExecutionFailure.CaptureNotReady, i))
+        .sum
+      // 0.25 + 0.5 + 1 + 2 + 4 + 8 + 8 = 23.75 s across the seven waits the budget allows, which covers
+      // the capture's subscription reconcile period observed on the cluster (a few seconds) with margin.
+      window should be >= 20000L
+    }
+
+    "never shrink back to zero, and cap the step" in {
+      BootstrapRunner.recoveryBackoffMillis(ExecutionFailure.CaptureNotReady, 99) shouldBe 8000L
+      (0 until 12).foreach { i =>
+        BootstrapRunner.recoveryBackoffMillis(ExecutionFailure.CaptureNotReady, i) should be > 0L
+      }
+    }
+
+    "leave every other reason on the immediate three-attempt budget" in {
+      for (reason <- Seq(ExecutionFailure.Transient, ExecutionFailure.Interrupted, ExecutionFailure.CommitUnknown)) {
+        withClue(s"$reason: ") {
+          BootstrapRunner.recoveryBackoffMillis(reason, 0) shouldBe 0L
+          BootstrapRunner.recoveryBackoffMillis(reason, 5) shouldBe 0L
+          BootstrapRunner.recoveryBudget(reason) shouldBe 3
+        }
+      }
+    }
+  }
+}

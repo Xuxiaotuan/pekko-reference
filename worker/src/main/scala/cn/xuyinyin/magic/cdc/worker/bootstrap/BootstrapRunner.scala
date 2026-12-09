@@ -23,6 +23,29 @@ import scala.concurrent.{Await, ExecutionContext, Future}
 object BootstrapRunner {
 
   /**
+   * Recovery attempts allowed for `reason` before the table is parked in `PAUSED`.
+   *
+   * Most failures are bounded in attempts; a subscription that is not ready yet is bounded in time (the
+   * capture reconciler has to materialise the row), so it gets enough attempts to cover that window at the
+   * spacing below rather than three immediate retries.
+   */
+  def recoveryBudget(reason: String): Int =
+    if (reason == ExecutionFailure.CaptureNotReady) 8 else 3
+
+  /**
+   * Spacing before the next attempt.
+   *
+   * A fixed 5 s first step made every transient cost the full step: after introducing the time budget, the
+   * measured `B_READY` phase (subscribe -> capture offset sealed) went from `90 ms` to a `6,170 ms` median,
+   * because the first attempt failed and the retry waited the whole 5 s. The schedule below starts at
+   * `250 ms` and doubles, so a sub-second transient costs about a second while a genuinely slow capture is
+   * still covered for ~30 s in total before the table is paused.
+   */
+  def recoveryBackoffMillis(reason: String, attempt: Int): Long =
+    if (reason != ExecutionFailure.CaptureNotReady) 0L
+    else Vector(250L, 500L, 1000L, 2000L, 4000L, 8000L).lift(math.max(0, attempt)).getOrElse(8000L)
+
+  /**
    * Minimum gap between two re-sends of the same `F` fence control frame (`2 s`).
    *
    * Long enough that a genuinely un-coverable fence costs four small upserts per second rather than a
@@ -280,9 +303,25 @@ final class BootstrapRunner(
     f
   }
 
+  /**
+   * Consumes one recovery attempt for `reason`, pausing when the budget is exhausted.
+   *
+   * The budget is counted in *attempts*, but not every failure is bounded in attempts: a
+   * `CAPTURE_SUBSCRIPTION_NOT_READY` clears only when the capture's reconciler materialises the
+   * subscription row for this task, which is bounded in *time* (a reconcile tick), not in how many times
+   * this worker asks. With the old `3` immediate attempts (50-250 ms apart) a one-second transient was
+   * escalated to a permanent `PAUSED` with `automatic_recovery_exhausted` — observed right after a capture
+   * rollout, where every newly submitted table paused within a second and never started.
+   *
+   * So the wait-bounded reasons get a longer budget *and* are spaced out, which turns the same condition
+   * into a wait the runner can ride out.
+   */
   private[bootstrap] def recover(reason: String): Unit = {
-    val s = state
-    if (s.recoveryAttempts >= 3) {
+    val budget = BootstrapRunner.recoveryBudget(reason)
+    val s      = state
+    val wait   = BootstrapRunner.recoveryBackoffMillis(reason, s.recoveryAttempts)
+    if (wait > 0L) Thread.sleep(wait)
+    if (s.recoveryAttempts >= budget) {
       update(_.copy(phase = BootstrapPhase.Paused, failure = Some(ExecutionFailure.BudgetExhausted)))
     } else {
       update(_.copy(recoveryAttempts = s.recoveryAttempts + 1, failure = Some(reason)))

@@ -79,11 +79,23 @@ the cluster before and after.
   `parallelism=1` number moved `25.23` -> `24.788 s` (`1.3%`) between rounds while Pekko's six samples span
   `7.493 ~ 11.746 s` (`57%`), so the ratio should be read as "about 3x", never to two decimals.
 
-### Not measured — stated so it is not mistaken for done
-- The post-fix A/B on `bench-103` + `capture:bench-93` did **not** complete: after the capture rollout, newly
-  submitted tables stopped inside bootstrap with `PAUSED / unclassified_failure`
-  (`automatic_recovery_exhausted`) and no worker log line for that table, so the measurement was aborted rather
-  than reported. The numbers above are pre-alignment.
+### Measured — the first post-fix A/B, and what it did not fix
+- **`bench-104` (wave-aligned planning + dispatch/readiness fixes), 6/6 completed.** `rows_complete` median
+  `7.78 s [7.49 .. 12.66]` versus `10.87 s [7.50 .. 15.28]` on `bench-101`. **Wave alignment only trims the tail,
+  as designed:** `CHUNKS_DONE` median stayed `1,042 -> 1,043 ms` while its maximum fell `3,393 -> 1,850 ms` (`-45%`).
+- **The same round made `B_READY` the bottleneck (`90 -> 6,170 ms` median), and that was my regression.** The new
+  time-budgeted recovery used a fixed 5 s backoff, so one transient `CAPTURE_SUBSCRIPTION_NOT_READY` cost the full
+  step. Replaced with an increasing schedule (`250 ms -> 500 ms -> 1 s -> 2 s -> 4 s -> 8 s`, ~24 s window, budget 8,
+  4 unit tests). **Its effect was not measured.**
+
+### Blocked — capture restart leaves new tables unable to subscribe
+- Tracked down to `SharedMySQLCapture.subscribe`: in shared-log-only mode it only *looks up* the subscription row and
+  throws `CAPTURE_SUBSCRIPTION_NOT_READY` when absent, while that row is created asynchronously by the capture's
+  subscription reconciler. After a capture rollout the reconciler did not materialise rows for newly submitted
+  tables, so every new table was refused, and once the retry budget was spent it parked as
+  `PAUSED / checkpoint_rejected`. Same family as the two defects above — a transient escalated to a permanent
+  failure — but the fix belongs to the capture admission path and is **not done**. No numbers from `bench-105` are
+  reported.
 
 ## [1.0.0-rc2] — 2026-12-09
 

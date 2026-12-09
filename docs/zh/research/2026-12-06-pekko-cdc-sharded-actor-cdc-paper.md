@@ -748,10 +748,24 @@ IllegalArgumentException: requirement failed: bootstrap replay target claim miss
 | **派发 60 次后静默放弃** | `dispatchWhenCaptureReady` / `dispatchWakeWhenReady` 的守卫 `attempt < 60`，第 61 次落到 `case _ => ()` | 重试永不终止（`1 s` → `5 s` 退避），每 `30` 次 `WARN` 带 `phase / readiness`。**capture 与 worker 两处都有，只改一处无效** |
 | **就绪判定自锁** | `QUEUED` 要求 `captureReadiness == READY`，而该值只由任务**自己的**订阅行刷新，订阅行又要任务启动后才存在 | worker 同时参考本进程实时观测的 capture 状态；capture 不再用该快照给排队设闸，代价是 worker 的 `90 s` 准入等待失败关闭为带原因的 `PAUSED` |
 
-**修复后的 A/B 尚未完成**，本文不给出数字：capture 滚动重启后，新提交的表在 bootstrap 内部以
-`PAUSED / unclassified_failure` 停下（`automatic_recovery_exhausted`），且 worker 日志中没有该表任何一行，
-说明失败发生在会话构建早期。为避免把环境故障写成修复收益，本轮中止测量。完整记录：
-[`2026-12-10-snapshot-latency-decomposition.md`](2026-12-10-snapshot-latency-decomposition.md)。
+**修复后的第一轮 A/B（`bench-104`，6/6 完成）只证实了波次对齐，没有改善中位端到端：**
+
+| 口径 | 修复前（`bench-101`，6 次） | 修复后（`bench-104`，6 次） |
+| :--- | ---: | ---: |
+| `rows_complete` 中位 | `10.87 s` | **`7.78 s`** |
+| `CHUNKS_DONE` 中位 | `1,042 ms` | `1,043 ms` |
+| **`CHUNKS_DONE` 最大值** | **`3,393 ms`** | **`1,850 ms`**（降 `45%`） |
+
+这与预期一致：波次对齐只削掉多余的那一波，不动中位。**但同一轮里 `B_READY` 从 `90 ms` 升到 `6,170 ms`
+中位**——原因是我把 `CAPTURE_SUBSCRIPTION_NOT_READY` 的退避写成了固定 `5 s`，一次瞬态就付满 5 秒。
+已改为递增退避（`250 ms → 8 s`，总窗口约 `24 s`，4 条单元测试钉住），但**其效果未测到**：部署后环境进入
+下面的阻塞缺陷。完整记录：[`2026-12-10-snapshot-latency-decomposition.md`](2026-12-10-snapshot-latency-decomposition.md)。
+
+**这一轮还暴露了一个阻塞缺陷，本文如实记录而不掩盖**：capture 滚动重启后，所有新提交的表都被拒——
+`SharedMySQLCapture.subscribe` 在 shared-log-only 分支下**只查订阅行、不建行**，而该行由 capture 侧
+reconciler 异步创建。重启后 reconciler 未为新任务建行，于是每次订阅抛 `CAPTURE_SUBSCRIPTION_NOT_READY`，
+重试预算耗尽后表转为 `PAUSED / checkpoint_rejected`。这与本节修掉的两个缺陷同源——**瞬态条件被放大成永久失败**，
+但修复点在 capture 的 admission 路径，本轮未完成。
 
 ### 8.3 核心子系统机制的独立贡献拆解（Verified Component Attribution）
 

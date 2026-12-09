@@ -88,12 +88,60 @@ case _ => ()          // 第 61 次起，链路就在这里结束，没有任何
 `128,000` 行、`10,000` 行/片、`waveWidth = 4`：`13` 片 → `12` 片，`4` 波 → `3` 波，覆盖不变。
 单元测试 `BootstrapSnapshotChunkAlignmentSpec`（7 条）钉住：完整覆盖、整波性、不因对齐退化成单片、退化输入无操作。
 
+## 5b. 修复后实测（`bench-104`，6/6 完成）
+
+`bench-104` = 波次对齐 + 派发/就绪修复，capture `bench-93`，表名 `bench_s7` 之前的一轮（`p10r`，前缀 `bench_s6_snap`）：
+
+| 口径 | 修复前（`bench-101`，6 次） | 修复后（`bench-104`，6 次） |
+| :--- | ---: | ---: |
+| `rows_complete` 中位 | `10.87 s` | **`7.78 s`** |
+| `rows_complete` 极差 | `7.50 .. 15.28 s` | `7.49 .. 12.66 s` |
+| `CHUNKS_DONE` 中位 | `1,042 ms` | `1,043 ms`（不变，符合预期） |
+| **`CHUNKS_DONE` 最大值** | **`3,393 ms`** | **`1,850 ms`**（降 `45%`） |
+| `CHUNKS_DONE` 极差 | `2,439 ms` | `1,783 ms` |
+
+**波次对齐按预期只压缩尾部，不动中位。** 这是它该有的行为：3 波与 4 波的中位差别不大，被削掉的是
+"多出来的那一波"（`3,393 → 1,850 ms`）。同时 `CHUNKS_DONE` 出现过一次 `67 ms`——那是分片极小或复用了已完成分片，
+不应当作正常样本。
+
+**但 `B_READY` 变成了新的瓶颈**：修复后该相位中位 `6,170 ms [5,426 .. 11,200]`（修复前 `90 ms`）。
+原因是 5 s 的固定退避：第一次 `capture.subscribe` 撞上 `CAPTURE_SUBSCRIPTION_NOT_READY`，然后整整等 5 s。
+已改为递增退避 `250 ms → 500 ms → 1 s → 2 s → 4 s → 8 s`（总窗口 `~24 s`，预算 `8` 次），
+单元测试 4 条钉住"起点小、总窗口够、封顶 8 s、其他原因不受影响"。
+**这一改动的效果未测到**——部署 `bench-105` 后环境进入下一节的阻塞状态。
+
+## 5c. 阻塞缺陷：capture 重启后新表无法建立订阅
+
+`bench-105` 上第一次提交即失败，日志序列：
+
+```text
+Bootstrap starting taskId=df90145d table=bench_s7_snap_r1 initialPhase=QUEUED
+FAILURE code=capture_not_ready  CaptureAdmissionException: CAPTURE_SUBSCRIPTION_NOT_READY   (x4, 按新退避 0.3/0.5/0.8/1.3 s)
+-> PAUSED, failureCode=checkpoint_rejected
+```
+
+定位到的代码路径（`SharedMySQLCapture.subscribe`，`sharedLogOnly` 分支）：
+
+```scala
+if (sharedLogOnly.get()) {
+  store.subscription(id).map(...).getOrElse(throw new CaptureAdmissionException("CAPTURE_SUBSCRIPTION_NOT_READY"))
+}
+```
+
+即：在 shared-log-only 模式下，**订阅行必须由 capture 侧的 reconciler 预先建好**，`subscribe` 只做查表，
+查不到就拒绝。capture 重启后，reconciler 没有为新任务建行，于是所有新表都被拒；重试预算耗尽后转为
+`checkpoint_rejected`（另一个相位）。这是**可用性缺陷**，与本文修掉的两个"静默"缺陷同源：
+瞬态条件被放大成永久失败。
+
+未能继续定位的原因很直接：这需要改动 capture 的 reconciler/admission 路径并重新验证一轮，
+不在"确认修复即报数"的剩余时间内。**在环境恢复前，本文不给 `bench-105` 的任何数字。**
+
 ## 6. 未完成的部分（不许当成已完成）
 
 | 项 | 状态 |
 | :--- | :--- |
-| 对齐后的 A/B（`bench-103` + capture `bench-93`） | **未完成**。capture 滚动重启后，新提交的表在 bootstrap 内部以 `PAUSED / unclassified_failure`（`automatic_recovery_exhausted`）停下，worker 日志中没有任何该表行，说明失败发生在会话构建早期。为避免把环境故障报成修复效果，本轮**中止**测量，不产出数字。 |
-| 上述失败本身 | 未定位。候选：capture 重启后 schema 目录未就绪（`SCHEMA_NOT_READY`），或旧消费者的 `journal_floor` 帧已被回收（CHANGELOG 记录过同类问题）。 |
+| 递增退避（`bench-105`）的效果 | **未测到**：环境进入 §5c 的阻塞缺陷，第一次提交即 `PAUSED / checkpoint_rejected`。 |
+| §5c 的阻塞缺陷 | 未修。已在代码里定位到 `SharedMySQLCapture.subscribe` 的 shared-log-only 分支只查表、不建行；需要修 capture 侧 reconciler/admission 并重新验证。 |
 | `6 ~ 11 s` 的受理段细分 | 只测到"在首个 step 之前"，未再细分到"派发等待"与"会话构建"。`SUBMITTED` 标记落在接收请求的 Pod，本次运行的日志里没有出现，说明该段主要在 capture 侧。 |
 | 三阶段路线图的 P2（单表多流水线并发、状态库写入下沉）、P3 长尾对照（动态加表、万级冷表实机） | 未开始。注：万级冷表**已有受控套件**数据（`NICHE-BENCH-1`：`10,000` 表目录索引 `137 ms`，`9,980` 冷表激活 `0` 个 Actor，冷→热 `P99 = 264.61 ms`），但未在物理集群拉满。 |
 
