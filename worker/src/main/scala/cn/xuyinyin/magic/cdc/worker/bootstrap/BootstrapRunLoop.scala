@@ -53,6 +53,7 @@ private[bootstrap] object BootstrapRunLoop {
 
   private def prepareRun(runner: BootstrapRunner, stop: () => Boolean): Boolean = {
     import runner._
+    mark("REGISTERED")
     registerRetention(state)
     spool.initialize(boundDefinition, state.definition.nonEmpty)
     source.validate(Some(logStore.lineage))
@@ -82,6 +83,7 @@ private[bootstrap] object BootstrapRunLoop {
           else {
             if (!canceled) capture.subscribe(id, table, generation)
             if (!canceled) poll("B") { logStore.subscription(id).exists(_.b.nonEmpty) }
+            if (!canceled && logStore.subscription(id).exists(_.b.nonEmpty)) mark("B_READY")
             if (!canceled && !state.planned) {
               val upper = source.maximum()
               update(_.copy(phase = BootstrapPhase.Scanning, upper = upper, planned = true))
@@ -126,7 +128,7 @@ private[bootstrap] object BootstrapRunLoop {
           if (recovering) {
             val current = state
             if (BootstrapStepContinuation.requiresBaselineReset(current, hasContinuation = false)) {
-              resetBaselineAfterRestart(current)
+              resetBaselineAfterRestart(runner, current)
             }
             recovering = false
           }
@@ -138,6 +140,34 @@ private[bootstrap] object BootstrapRunLoop {
       }
     }
     releaseConfirmed
+  }
+
+  private[bootstrap] def resetBaselineAfterRestart(runner: BootstrapRunner, before: BootstrapProgress): Unit = {
+    import runner._
+    require(
+      before.phase != BootstrapPhase.Streaming &&
+        before.phase != BootstrapPhase.Canceled &&
+        before.phase != BootstrapPhase.Paused,
+      "baseline reset is only valid before streaming")
+    val epoch = (before.revision + 1).toInt
+    spool.resetForRescan()
+    target.resetForRescan(epoch)
+    update(
+      _.copy(
+        phase = BootstrapPhase.Scanning,
+        planned = false,
+        upper = None,
+        nextLower = None,
+        index = 0,
+        attempt = 0,
+        window = None,
+        manifest = None,
+        appliedPage = 0,
+        deltaAfter = 0,
+        batchSequence = 0,
+        completionRoot = "",
+        failure = None))
+    emit("BASELINE_RESET_AFTER_RESTART", "epoch" -> JsNumber(epoch))
   }
 
   private def advanceRunPhase(runner: BootstrapRunner): Unit = {

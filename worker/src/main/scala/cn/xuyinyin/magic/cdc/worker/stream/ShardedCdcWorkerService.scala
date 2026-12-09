@@ -16,7 +16,10 @@ import cn.xuyinyin.magic.cdc.config.{
 }
 import cn.xuyinyin.magic.cdc.control.{CdcMetricsRegistry, CdcTaskStore}
 import cn.xuyinyin.magic.cdc.model.CdcLifecycleTypes.{CaptureReadiness, DesiredState, TaskPhase}
+import cn.xuyinyin.magic.cdc.worker.bootstrap.SnapshotTimeline
 import cn.xuyinyin.magic.cdc.worker.kernel.CdcBootstrapKernel
+
+import spray.json._
 
 import com.typesafe.scalalogging.Logger
 import org.apache.pekko.Done
@@ -177,15 +180,31 @@ final class ShardedCdcWorkerService(
         logger.debug("Failed to record permanent pause for taskId={}: {}", taskId, e.getMessage)
     }
 
+  /**
+   * Can this task be handed to its sharded actor now?
+   *
+   * A `QUEUED` task used to require the *stored* `captureReadiness` to be `READY`. That value is written
+   * once, when the task is submitted, and is only refreshed by a join against the capture subscription
+   * table - which has no row for a task that has never started. A task submitted while the capture was
+   * momentarily `CAPTURE_STOPPED` was therefore permanently ineligible: its readiness could never become
+   * `READY`, because becoming ready requires starting, and starting requires being ready. Observed as a
+   * task sitting in `QUEUED` for over ten minutes while every other repetition of the same benchmark ran
+   * in nine seconds.
+   *
+   * The live capture state breaks the cycle: the worker knows the captures it is attached to right now.
+   */
   private def isEligibleToWake(t: CdcTaskView): Boolean = {
-    val desired   = DesiredState.fromWire(t.desiredState)
-    val phase     = TaskPhase.fromWire(t.phase)
-    val readiness = CaptureReadiness.fromWire(t.captureReadiness)
+    val desired = DesiredState.fromWire(t.desiredState)
+    val phase   = TaskPhase.fromWire(t.phase)
     desired.contains(DesiredState.Running) &&
     !phase.contains(TaskPhase.Paused) &&
     !phase.contains(TaskPhase.Canceled) &&
-    (!phase.contains(TaskPhase.Queued) || readiness == CaptureReadiness.Ready)
+    ShardedCdcWorkerService.queuedEligible(t.phase, t.captureReadiness, liveCaptureReady(t.captureId))
   }
+
+  /** `true` when this worker currently observes the task's capture as ready to accept a subscription. */
+  private def liveCaptureReady(captureId: String): Boolean =
+    kernel.captures.exists(c => c.captureId == captureId && c.readiness == "CAPTURE_READY")
 
   private[worker] def reconcileRunningTasks(log: org.slf4j.Logger): Unit =
     try {
@@ -265,25 +284,78 @@ final class ShardedCdcWorkerService(
     else kernel.discoverTables(captureId, pattern)
   }
 
+  /**
+   * Marks `ACCEPTED` / `SUBMITTED` and logs them as `SNAPSHOT_MARK`.
+   *
+   * These phases happen in the pod that accepted the request, which is not necessarily the pod that owns
+   * the table entity (the capture API forwards, and the entity is sharded independently). The mark is
+   * therefore also written to the log with an epoch millisecond, so the phase analysis can join the two
+   * JVMs by task id instead of silently losing the admission wait.
+   */
+  private def markAndLog(taskId: String, phase: String): Unit = {
+    val timeline = SnapshotTimeline.of(taskId)
+    val elapsed  = timeline.mark(phase)
+    logger.info(
+      "CDC event=SNAPSHOT_MARK detail={}",
+      JsObject(
+        "bootstrapId"   -> JsString(taskId),
+        "phase"         -> JsString(phase),
+        "atMillis"      -> JsNumber(timeline.wallClock(phase).getOrElse(System.currentTimeMillis())),
+        "elapsedMillis" -> JsNumber(elapsed)).compactPrint)
+  }
+
   private def dispatchWhenCaptureReady(taskId: String, attempt: Int): Unit =
     if (!stopping) {
       store.get(taskId) match {
         case Some(view) if isEligibleToWake(view) =>
+          // First dispatch is the start of the user-visible initialization: everything between here and
+          // `REGISTERED` (actor spawn, kernel build, journal supervision, JDBC pool warm-up) is time the
+          // caller waits for but none of the bootstrap phases can see.
+          markAndLog(taskId, "SUBMITTED")
           val ref = TableCdcSharding.entityRef(system, taskId)
           ref.ask[TableActor.Reply](replyTo => TableActor.Start(replyTo)).foreach { reply =>
             logger.info("Submitted task routed to sharded TableActor taskId={} reply={}", taskId, reply)
           }
         case Some(view)
             if DesiredState.fromWire(view.desiredState).contains(DesiredState.Running) &&
-              TaskPhase.fromWire(view.phase).contains(TaskPhase.Queued) && attempt < 60 =>
-          system.scheduler.scheduleOnce(1.second, () => dispatchWhenCaptureReady(taskId, attempt + 1))(ec)
-        case _ => ()
+              TaskPhase.fromWire(view.phase).contains(TaskPhase.Queued) =>
+          // Never give up. The previous version stopped after 60 one-second attempts and fell through to
+          // `case _ => ()`, so a task that stayed `QUEUED` for a minute (capture not ready yet, or a stale
+          // capture-consumer row from an earlier cancel of the same table) was never dispatched again and
+          // sat in `QUEUED` with no error and no log line - observed for over ten minutes on the
+          // benchmark. Retrying is cheap (one state-database read); a stranded task is not recoverable
+          // without operator action.
+          val delay = ShardedCdcWorkerService.dispatchDelay(attempt)
+          if (attempt % 30 == 0) {
+            logger.warn(
+              "CDC dispatch waiting taskId={} attempt={} phase={} readiness={} desired={}",
+              taskId,
+              attempt,
+              view.phase,
+              view.captureReadiness,
+              view.desiredState)
+          }
+          system.scheduler.scheduleOnce(delay, () => dispatchWhenCaptureReady(taskId, attempt + 1))(ec)
+        case Some(view) =>
+          if (attempt % 30 == 0)
+            logger.warn(
+              "CDC dispatch skipped taskId={} attempt={} phase={} readiness={} desired={}",
+              taskId,
+              attempt,
+              view.phase,
+              view.captureReadiness,
+              view.desiredState)
+        case None => ()
       }
     }
 
   override def submit(request: CdcTaskRequest): Future[CdcTaskAcceptance] = Future {
     request.targetId.foreach(settings.target)
     val acceptance = store.submit(request, System.currentTimeMillis())
+    // Marks the instant the request was durably accepted, before any admission wait. Everything between
+    // here and `SUBMITTED` is the task sitting in `QUEUED` waiting for a snapshot permit - time the
+    // caller pays and the bootstrap phases cannot see.
+    markAndLog(acceptance.task.taskId, "ACCEPTED")
     dispatchWhenCaptureReady(acceptance.task.taskId, 0)
     acceptance
   }
@@ -319,6 +391,7 @@ final class ShardedCdcWorkerService(
           targetId = request.targetId
         )
         val acc = store.submit(singleReq, now)
+        markAndLog(acc.task.taskId, "ACCEPTED")
         dispatchWhenCaptureReady(acc.task.taskId, 0)
         acc
       }
@@ -416,4 +489,29 @@ private[worker] object ShardedCdcWorkerService {
    */
   def wakeWithRecovery(phase: String, initializationEvidence: Option[String]): Boolean =
     initializationEvidence.nonEmpty || TaskPhase.fromWire(phase).contains(TaskPhase.Streaming)
+
+  /**
+   * Delay before the next dispatch attempt for a task that is still `QUEUED`.
+   *
+   * Fast at first (a normal task becomes eligible within a second or two), then backed off, but **never
+   * terminal**. The previous implementation encoded "give up after 60 attempts" as a guard in the match,
+   * which turned a slow admission into a permanently stranded task with no error and no log line.
+   */
+  /**
+   * Eligibility of a `QUEUED` task, with the readiness cycle removed.
+   *
+   * `stored` is the readiness recorded when the task was submitted; `live` is what this worker observes
+   * right now. Either being ready is enough: the stored value is a snapshot that nothing refreshes until
+   * the task's own subscription exists, and that subscription can only be created by starting the task.
+   */
+  def queuedEligible(phase: String, stored: String, live: Boolean): Boolean = {
+    val p = TaskPhase.fromWire(phase)
+    !p.contains(TaskPhase.Queued) ||
+    CaptureReadiness.fromWire(stored) == CaptureReadiness.Ready ||
+    live
+  }
+
+  def dispatchDelay(attempt: Int): scala.concurrent.duration.FiniteDuration =
+    if (attempt < 60) scala.concurrent.duration.DurationInt(1).second
+    else scala.concurrent.duration.DurationInt(5).seconds
 }

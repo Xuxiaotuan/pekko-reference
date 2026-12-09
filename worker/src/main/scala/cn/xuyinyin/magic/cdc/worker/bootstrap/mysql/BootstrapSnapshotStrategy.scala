@@ -39,13 +39,24 @@ private[bootstrap] object BootstrapSnapshotStrategy {
     )(implicit ec: ExecutionContext): Future[Unit] = {
     import runner.{distributedChunkExecutor, emit, id, limits, source, target}
     val isCanceled = () => runner.canceled
-    val ranges     = source.planChunks(current.upper.get, limits.chunkRows)
+    // Chunks in flight across the cluster is what the plan is aligned to. When the distributed executor is
+    // unavailable only this JVM's parallelism can run, so the local width is the honest hint.
+    val waveWidth =
+      if (distributedChunkExecutor.isDefined) limits.snapshotParallelism * snapshotPods
+      else limits.snapshotParallelism
+    val tPlan0     = System.nanoTime()
+    runner.mark("PLAN_START")
+    val ranges     = source.planChunks(current.upper.get, limits.chunkRows, waveWidth)
+    val planMillis = (System.nanoTime() - tPlan0) / 1000000L
+    runner.mark("PLAN_DONE")
     emit(
       "PARALLEL_SNAPSHOT_START",
       "chunks"      -> JsNumber(ranges.size),
       "parallelism" -> JsNumber(limits.snapshotParallelism),
       "chunkRows"   -> JsNumber(limits.chunkRows),
-      "pageRows"    -> JsNumber(limits.pageRows))
+      "waveWidth"   -> JsNumber(waveWidth),
+      "pageRows"    -> JsNumber(limits.pageRows),
+      "planMillis"  -> JsNumber(planMillis))
 
     val tDist0 = System.nanoTime()
 
@@ -64,12 +75,16 @@ private[bootstrap] object BootstrapSnapshotStrategy {
         val root      = ParallelChunkSnapshotExecutor.foldCompletionRoot(current.completionRoot, completedChunks)
         val totalRows = completedChunks.map(_.rowCount.toLong).sum
         val elapsedMs = math.max(1L, (System.nanoTime() - tDist0) / 1000000L)
+        runner.mark("CHUNKS_DONE")
         emit(
           "DISTRIBUTED_SNAPSHOT_COMPLETE",
           "chunks"        -> JsNumber(completedChunks.size),
           "totalRows"     -> JsNumber(totalRows),
           "workerNodes"   -> JsArray(workerNodes.toVector.sorted.map(JsString(_))),
-          "elapsedMillis" -> JsNumber(elapsedMs))
+          "elapsedMillis" -> JsNumber(elapsedMs),
+          "chunkMinMs"    -> JsNumber(completedChunks.map(_.elapsedMillis).min),
+          "chunkMaxMs"    -> JsNumber(completedChunks.map(_.elapsedMillis).max),
+          "chunkSkew"     -> JsNumber(chunkSkew(completedChunks)))
         Future.successful(ParallelSnapshotResult(completedChunks, root, totalRows, elapsedMs))
 
       case None =>
@@ -104,6 +119,7 @@ private[bootstrap] object BootstrapSnapshotStrategy {
             canceled = isCanceled
           )(chunkEc)
           .andThen { case _ => pool.shutdown() }(ec)
+          .andThen { case _ => runner.mark("CHUNKS_DONE") }(ec)
     }(ec)
 
     resultFut.map { parallelResult =>
@@ -136,6 +152,14 @@ private[bootstrap] object BootstrapSnapshotStrategy {
       }
     }(ec)
   }
+
+  /**
+   * Worker pods that can execute chunks for one table: a planning hint only.
+   *
+   * Over-estimating makes chunks slightly wider (fewer, fuller waves); under-estimating falls back toward
+   * the old behaviour, so neither direction can break coverage.
+   */
+  private def snapshotPods: Int = 2
 
   def executeFastParallel(runner: BootstrapRunner, current: BootstrapProgress): Unit = {
     val coordPool = Executors.newSingleThreadExecutor { (r: Runnable) =>
@@ -268,9 +292,26 @@ private[bootstrap] object BootstrapSnapshotStrategy {
         }
         emit("WINDOW_COMPLETE", "window" -> JsString(w))
         if (runner.state.nextLower == runner.state.upper) {
+          runner.mark("CHUNKS_DONE")
           emit("LAST_WINDOW_COMPLETE", "window" -> JsString(w))
         }
       }
+    }
+  }
+
+  /**
+   * Max-over-median of per-chunk elapsed time.
+   *
+   * One slow chunk extends the whole snapshot regardless of how fast its siblings ran, so a wide
+   * `DISTRIBUTED_SNAPSHOT_COMPLETE` (`chunkMaxMs` far above the median) is the signature of a straggler
+   * rather than of a slow aggregate — which is exactly the distinction the 7.5 s .. 11.7 s spread needs.
+   */
+  private def chunkSkew(chunks: Vector[ChunkSealResult]): Double = {
+    if (chunks.isEmpty) 0.0
+    else {
+      val sorted = chunks.map(_.elapsedMillis).sorted
+      val median = sorted(sorted.size / 2).toDouble
+      if (median <= 0.0) 0.0 else sorted.last.toDouble / median
     }
   }
 }

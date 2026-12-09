@@ -209,11 +209,43 @@ final class BootstrapRunner(
     "recoveryPermit"   -> s.recoveryPermit.map(JsString(_)).getOrElse(JsNull)
   )
 
+  private[bootstrap] def mark(phase: String): Long = {
+    val timeline = SnapshotTimeline.of(id)
+    val elapsed  = timeline.mark(phase)
+    // Cross-pod correlatable: the task API runs on capture pods while the entity runs here, so the
+    // analysis joins marks by `bootstrapId` on epoch millis instead of trusting one JVM's clock.
+    observe(
+      "SNAPSHOT_MARK",
+      JsObject(
+        "bootstrapId"  -> JsString(id),
+        "phase"        -> JsString(phase),
+        "atMillis"     -> JsNumber(timeline.wallClock(phase).getOrElse(System.currentTimeMillis())),
+        "elapsedMillis" -> JsNumber(elapsed)))
+    elapsed
+  }
+
   private[bootstrap] def healthy(): Unit   = capture.failure.foreach(throw _)
   private[bootstrap] def canceled: Boolean = state.cancelRequested
 
-  private[bootstrap] def emit(kind: String, fields: (String, JsValue)*): Unit =
+  /**
+   * Emits a progress event.
+   *
+   * `STREAMING` additionally closes the phase clock: the whole point of [[SnapshotTimeline]] is to answer
+   * "which phase moved" for a snapshot that took 7.5 s once and 11.7 s the next time, and the answer is
+   * only complete once every phase has been reached. The timeline is emitted before the phase event so a
+   * log reader sees the breakdown first, and the registry entry is dropped afterwards.
+   */
+  private[bootstrap] def emit(kind: String, fields: (String, JsValue)*): Unit = {
     observe(kind, JsObject(fields.toMap))
+    if (kind == BootstrapPhase.Streaming) {
+      // `mark` (not `timeline.mark`): the phase must also appear as a `SNAPSHOT_MARK` line, otherwise the
+      // cross-pod analysis sees a chain that never reaches STREAMING and drops the whole initialization.
+      mark("STREAMING")
+      val timeline = SnapshotTimeline.of(id)
+      observe("SNAPSHOT_TIMELINE", timeline.toJson)
+      SnapshotTimeline.drop(id)
+    }
+  }
 
   private[bootstrap] def poll(label: String)(ready: => Boolean): Unit = {
     val deadline = System.nanoTime() + 30000000000L
@@ -227,6 +259,7 @@ final class BootstrapRunner(
   private[bootstrap] def requestCoveredFence(name: String, action: String, ctx: String): CaptureFence = {
     capture.requestFence(name, id, action, ctx)
     poll(action) { logStore.fence(name).exists(_.covered) }
+    if (action == "F") mark("F_READY")
     val f = logStore.fence(name).get
     emit(
       action + "_COVERED",
@@ -308,33 +341,6 @@ final class BootstrapRunner(
       update(_.copy(deltaAfter = consumedLastSeq, batchSequence = s.batchSequence + 1))
       true
     } else false
-  }
-
-  private[bootstrap] def resetBaselineAfterRestart(before: BootstrapProgress): Unit = {
-    require(
-      before.phase != BootstrapPhase.Streaming &&
-        before.phase != BootstrapPhase.Canceled &&
-        before.phase != BootstrapPhase.Paused,
-      "baseline reset is only valid before streaming")
-    val epoch = (before.revision + 1).toInt
-    spool.resetForRescan()
-    target.resetForRescan(epoch)
-    update(
-      _.copy(
-        phase = BootstrapPhase.Scanning,
-        planned = false,
-        upper = None,
-        nextLower = None,
-        index = 0,
-        attempt = 0,
-        window = None,
-        manifest = None,
-        appliedPage = 0,
-        deltaAfter = 0,
-        batchSequence = 0,
-        completionRoot = "",
-        failure = None))
-    emit("BASELINE_RESET_AFTER_RESTART", "epoch" -> JsNumber(epoch))
   }
 
   /**
@@ -478,6 +484,7 @@ final class BootstrapRunner(
   }
 
   private[bootstrap] def prepareStep(continuation: Option[BootstrapProgress]): Unit = {
+    mark("REGISTERED")
     val before = state
     require(before.phase != BootstrapPhase.RecoveryPending, "bootstrap recovery receipt has not been consumed")
     val proof = stepLastClean.orElse(continuation)
@@ -493,7 +500,7 @@ final class BootstrapRunner(
         require(before.definition == MySQLCdcGroup.hash(boundDefinition), "bootstrap definition changed")
         if (proof.isEmpty) {
           if (BootstrapStepContinuation.requiresBaselineReset(before, hasContinuation = false)) {
-            resetBaselineAfterRestart(state)
+            BootstrapRunLoop.resetBaselineAfterRestart(this, state)
           } else {
             recover(ExecutionFailure.Interrupted)
           }
@@ -553,6 +560,7 @@ final class BootstrapRunner(
         } else if (logStore.subscription(id).exists(_.b.isEmpty)) {
           work.complete = false
         } else if (!state.planned) {
+          mark("B_READY")
           val upper = source.maximum()
           update(_.copy(phase = BootstrapPhase.Scanning, upper = upper, planned = true))
           work.didWork = true

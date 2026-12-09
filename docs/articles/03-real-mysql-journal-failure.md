@@ -89,3 +89,20 @@ Startup admission (`CaptureStartupGuard`) verifies a cryptographic parent-linked
 ### 3.3 Tier 3: Physical InnoDB Tablespace Reclamation & Target Ledger Sliding Purge
 - **State DB Fragmentation Reclaimer**: Deleting millions of InnoDB rows frees pages internally (`DATA_FREE`) without shrinking `.ibd` files on disk when large `LONGTEXT` blobs fragment extents. Every 10 minutes, `CdcCaptureRuntime` invokes [`CaptureLogPhysicalReclaimer.scala`](../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/gc/CaptureLogPhysicalReclaimer.scala): when `DATA_FREE >= 32 MiB` and fragmentation ratio `>= 25%`, it runs online `ALTER TABLE pekko_capture_log ENGINE=InnoDB` (`INPLACE` rebuild in MySQL 8.0) to return disk blocks to the OS.
 - **Target Ledger Sliding-Window Purge**: When `ledger-retention-minutes > 0` (e.g., `60` minutes), [`GroupLedgerStore.scala`](../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/sink/mysql/GroupLedgerStore.scala) (`trimExpiredGroupLedger`) deletes expired `pekko_sync_cdc_group_ledger` entries (`committed_at < cutoff` and `LIMIT 500`) throttled to at most once every 30 seconds per target table—keeping target storage flat over multi-year resident operation.
+
+### 3.4 Two silent liveness defects found while decomposing snapshot latency (2026-12-10)
+
+Both of these had the same signature: **no error, no log line, and a task that never moves**. They matter more than
+any of the crash paths above, because a crash is visible and a stranded task is not.
+
+| Defect | Mechanism | Fix |
+| :--- | :--- | :--- |
+| **Dispatch gave up after 60 attempts** | The retry guard was `attempt < 60`; the 61st attempt fell through to `case _ => ()`, ending the only retry chain. A task observed in `QUEUED` for over ten minutes while its five siblings finished in nine seconds. | Retry is unbounded (`1 s`, then `5 s`), with a `WARN` every 30 attempts carrying `phase` / `readiness`. Present in **both** the capture and the worker dispatcher — fixing one alone changes nothing, because the capture serves the task API. |
+| **Readiness gate was circular** | A `QUEUED` task required `captureReadiness == READY`. That column is written once at submit and only refreshed by the task's *own* capture subscription, which cannot exist until the task starts. A task submitted while the capture was briefly `CAPTURE_STOPPED` could therefore never start. Proven on the cluster: the task's stored readiness stayed `CAPTURE_STOPPED` while `/api/v1/cdc-captures` reported `ADMISSION_READY / HEALTHY`. | The worker also consults the capture state it observes live; the capture no longer gates queueing on the stored snapshot. The failure is now bounded and visible: the worker's 90 s admission wait fails closed into `PAUSED` with a reason. |
+
+A third, non-liveness finding belongs here too: the snapshot phase that actually varies is chunk execution, and the
+variation is **wave quantisation**, not throughput. `128,000` rows at `10,000` rows/chunk is 13 chunks; with four
+chunks in flight that is four waves, the last carrying a single 8,000-row chunk. Measured `CHUNKS_DONE` ranged
+`954 .. 3,393 ms` on identical row counts. The planner now rounds the chunk count down to a whole number of waves
+(`13 -> 12`, four waves -> three) and widens the chunks to keep full coverage — see
+`BootstrapSnapshot.alignedChunkStep` and its 7 unit tests.

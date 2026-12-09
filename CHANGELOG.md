@@ -4,10 +4,45 @@ All notable architectural milestones and releases of **Pekko CDC** are documente
 
 ## [Unreleased] — 2026-12-10
 
-Two liveness defects found by running the same benchmark repeatedly, plus the measurement that proves the second
-one is gone. Both were reproduced on the cluster before and after the change.
+Two liveness defects found by running the same benchmark repeatedly — plus two more found while decomposing the
+snapshot latency into phases — and the instrumentation that made them visible. Every change here was reproduced on
+the cluster before and after.
 
-### Fixed
+### Added — snapshot latency is now decomposeable
+- **`SnapshotTimeline` + `SNAPSHOT_MARK` / `SNAPSHOT_TIMELINE` events.** Every phase of an initialization
+  (`ACCEPTED -> SUBMITTED -> REGISTERED -> B_READY -> PLAN_START -> PLAN_DONE -> CHUNKS_DONE -> F_READY -> STREAMING`)
+  is timestamped in epoch milliseconds, which is what makes the marks joinable across pods: the task API is served by
+  the capture pods while the table entity lives on a worker pod, so a `nanoTime` delta cannot cross that boundary.
+  `support/benchmark/live/p10i_timelines.py` joins the marks by task id and reports per-phase median/range.
+- **The measurement this enables, on `bench-101`** (6 initializations, 128,000 rows each): end-to-end
+  `8.0 ~ 16.0 s`, bootstrap-internal `1.48 ~ 4.45 s`. Inside bootstrap: `B_READY` `90 ms`, planning `34 ms`
+  (of which pure slicing `8 ms`), **chunk execution `1,042 ms` median `[954 .. 3,393]`**, fence/replay/activate
+  `498 ms`. Two corrections follow: the snapshot ratio in the paper is a **time-to-first-stream** number, not a
+  scan-throughput number; and the long-standing `planChunks` discrepancy (`34.95` vs `63.77 ms`) was cold JDBC, not
+  a slower planner.
+
+### Fixed — two silent liveness defects (no error, no log line, task never moves)
+- **Dispatch gave up after 60 attempts.** `dispatchWakeWhenReady` (capture) and `dispatchWhenCaptureReady` (worker)
+  guarded retries with `attempt < 60` and fell through to `case _ => ()`, ending the only retry chain. A task was
+  observed in `QUEUED` for more than ten minutes while its five siblings finished in nine seconds. Retry is now
+  unbounded (`1 s`, then `5 s`) and warns every 30 attempts with `phase` / `readiness`. Both sites had to change:
+  the capture serves the task API, so fixing the worker alone has no effect.
+- **The readiness gate was circular.** A `QUEUED` task required the *stored* `captureReadiness` to be `READY`, but
+  that column is written once at submit and only refreshed by the task's own capture subscription, which cannot
+  exist until the task starts. A task submitted while the capture was briefly `CAPTURE_STOPPED` could never start
+  (observed: stored readiness `CAPTURE_STOPPED` while `/api/v1/cdc-captures` reported `ADMISSION_READY / HEALTHY`).
+  The worker now also consults the capture state it observes live, and the capture no longer gates queueing on that
+  snapshot. The failure is bounded and visible instead: the worker's 90 s admission wait fails closed into `PAUSED`
+  with a reason.
+
+### Changed — chunk planning is aligned to execution waves
+- **`BootstrapSnapshot.alignedChunkStep`.** 128,000 rows at 10,000 rows/chunk is 13 chunks; with four chunks in
+  flight that is four waves, the last carrying a single 8,000-row chunk — pure tail. Measured `CHUNKS_DONE` varied
+  `954 .. 3,393 ms` on identical row counts, and the variation was the wave count, not throughput. The planner now
+  rounds the chunk count down to a whole number of waves (`13 -> 12`) and widens the chunks to keep full coverage,
+  so every run executes three full waves. Covered by 7 unit tests (`BootstrapSnapshotChunkAlignmentSpec`).
+
+### Fixed — fence resend and claim adoption
 - **A snapshot that finished could sit in `SCANNING` forever, silently.** `BootstrapRunner` wrote the `F` fence
   control frame exactly once. If that write raced a capture restart (or the frame was collected before capture read
   it), `scheduledScan` answered `false` on every tick while the fence row existed but was not `covered`, and the
@@ -43,6 +78,12 @@ one is gone. Both were reproduced on the cluster before and after the change.
 - **The Pekko snapshot ratio is `2.85x ~ 3.17x` depending on the round, and that spread is Pekko's.** Flink's
   `parallelism=1` number moved `25.23` -> `24.788 s` (`1.3%`) between rounds while Pekko's six samples span
   `7.493 ~ 11.746 s` (`57%`), so the ratio should be read as "about 3x", never to two decimals.
+
+### Not measured — stated so it is not mistaken for done
+- The post-fix A/B on `bench-103` + `capture:bench-93` did **not** complete: after the capture rollout, newly
+  submitted tables stopped inside bootstrap with `PAUSED / unclassified_failure`
+  (`automatic_recovery_exhausted`) and no worker log line for that table, so the measurement was aborted rather
+  than reported. The numbers above are pre-alignment.
 
 ## [1.0.0-rc2] — 2026-12-09
 

@@ -88,6 +88,12 @@ cgroup limit (each pod `1 GiB` / `1 CPU`), against the same MySQL instances:
 > That arm measured Flink at `parallelism=1` only and Pekko before the 2026-12-09 ledger fixes, so neither side was
 > comparable. Both arms were re-run end to end; only this table is quotable. Every pod was capped at `cpu 1 / memory 1Gi`.
 
+> 0. **The snapshot row is cold-start latency, not raw scan throughput (added 2026-12-10).** Phase instrumentation
+>    (`SNAPSHOT_MARK` / `SNAPSHOT_TIMELINE`) shows that of the `8.0 ~ 16.0 s` end-to-end on `bench-101`
+>    (`128,000` rows, six initialisations), only `1.5 ~ 4.5 s` is bootstrap work and `6 ~ 11 s` is spent between
+>    accepting the task and the first bootstrap step. Flink's counterpart is job submission plus scheduling, so the
+>    ratio is a valid **user-visible time-to-first-stream** comparison and is **not** a scan-throughput comparison.
+
 > **Five caveats that must be read together with the numbers**:
 > 1. **The lead at matched parallelism is `1.47x`, not `1.16x` — and the ranges overlap.** Flink was re-measured at `parallelism = 1 / 2 / 4`, three runs each (`p10g`, 2026-12-10): `24.788 s` `[24.672 .. 25.001]`, `16.667 s` `[16.623 .. 21.778]` and `12.835 s` `[12.403 .. 14.572]`. Pekko's own snapshot took `8.706 s` median over six runs (`[7.493 .. 11.746]`). At `parallelism=4` the medians give `1.47x`, but the slowest Pekko sample (`11.746 s`) against the fastest Flink `p4` sample (`12.403 s`) is only `1.06x`. With `n = 3 ~ 6` the honest statement is "Pekko still leads on the median, and the lower bound is near parity" — not "the advantage disappears", and not "it is unchanged". The old `1.16x` came from a round where Pekko took about `10.8 s`, so it cannot be subtracted from today's number. `4` is Flink's parallelism cap here (2 TaskManagers x 4 slots).
 > 2. **Sustained-stress latency is at parity** — P50 `1,787` vs `1,769 ms` (`1.01x`), and P95 is *better* on Pekko. The

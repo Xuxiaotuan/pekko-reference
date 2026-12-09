@@ -130,14 +130,26 @@ final class CdcCaptureControlService(
       }
     }
 
+  /**
+   * Can this task be handed to its sharded actor now?
+   *
+   * A `QUEUED` task used to require the *stored* `captureReadiness` to be `READY`. That value is written
+   * once at submit time and is only refreshed by a join against the capture subscription table, which has
+   * no row for a task that has never started - so a task submitted while the capture was momentarily
+   * `CAPTURE_STOPPED` could never become eligible, because becoming ready requires starting and starting
+   * requires being ready. Observed as a benchmark repetition sitting in `QUEUED` long after its siblings
+   * finished in nine seconds.
+   *
+   * Queueing is therefore no longer gated on that snapshot. The consequence is bounded and observable: the
+   * worker's own admission wait (`poll("B")`, 90 s deadline) fails closed into `PAUSED` with a reason,
+   * which an operator can see, instead of the task being stranded in `QUEUED` with nothing in the log.
+   */
   private def isEligibleToWake(view: CdcTaskView): Boolean = {
-    val desired   = DesiredState.fromWire(view.desiredState)
-    val phase     = TaskPhase.fromWire(view.phase)
-    val readiness = CaptureReadiness.fromWire(view.captureReadiness)
+    val desired = DesiredState.fromWire(view.desiredState)
+    val phase   = TaskPhase.fromWire(view.phase)
     desired.contains(DesiredState.Running) &&
     !phase.contains(TaskPhase.Canceled) &&
-    !phase.contains(TaskPhase.Paused) &&
-    (!phase.contains(TaskPhase.Queued) || readiness == CaptureReadiness.Ready)
+    !phase.contains(TaskPhase.Paused)
   }
 
   private def dispatchWakeWhenReady(taskId: String, attempt: Int): Unit =
@@ -147,11 +159,32 @@ final class CdcCaptureControlService(
           sendToWorkerEntity(taskId, TablePushProtocol.WakeStart())
         case Some(view)
             if DesiredState.fromWire(view.desiredState).contains(DesiredState.Running) &&
-              TaskPhase.fromWire(view.phase).contains(TaskPhase.Queued) && attempt < 60 =>
-          shardingSystemOpt.foreach { sys =>
-            sys.scheduler.scheduleOnce(1.second, () => dispatchWakeWhenReady(taskId, attempt + 1))(ec)
+              TaskPhase.fromWire(view.phase).contains(TaskPhase.Queued) =>
+          // Never give up: the old guard stopped after 60 one-second attempts and fell through to
+          // `case _ => ()`, which left the task `QUEUED` for as long as the deployment lived, with no
+          // error and no log line. One state-database read every few seconds is a far better trade.
+          if (attempt % 30 == 0) {
+            logger.warn(
+              "CDC dispatch waiting taskId={} attempt={} phase={} readiness={}",
+              taskId,
+              attempt,
+              view.phase,
+              view.captureReadiness)
           }
-        case _ => ()
+          val delay = if (attempt < 60) 1.second else 5.seconds
+          shardingSystemOpt.foreach { sys =>
+            sys.scheduler.scheduleOnce(delay, () => dispatchWakeWhenReady(taskId, attempt + 1))(ec)
+          }
+        case Some(view) =>
+          if (attempt % 30 == 0) {
+            logger.warn(
+              "CDC dispatch skipped taskId={} attempt={} phase={} desired={}",
+              taskId,
+              attempt,
+              view.phase,
+              view.desiredState)
+          }
+        case None => ()
       }
     }
 

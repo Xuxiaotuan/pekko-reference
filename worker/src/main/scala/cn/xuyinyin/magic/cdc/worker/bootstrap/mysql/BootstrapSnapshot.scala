@@ -129,7 +129,21 @@ final class BootstrapSnapshot(
     }
   }
 
-  def planChunks(frozenUpper: String, chunkRows: Int): Vector[ChunkRange] = {
+  /**
+   * Splits `(-inf, frozenUpper]` into primary-key ranges.
+   *
+   * `waveWidth` is the number of chunks the cluster can execute at once (pods x per-pod chunk
+   * parallelism). When it is greater than one the plan is *aligned* to it: a partial last wave is folded
+   * into the preceding chunks instead of being executed as its own wave.
+   *
+   * Why this matters: 128,000 rows in 10,000-row chunks is 13 chunks. At four chunks in flight that is
+   * four waves, and the last wave carries a single 8,000-row chunk - pure tail. Measured `CHUNKS_DONE` for
+   * exactly this table ranged `954 .. 3,393 ms` across repetitions with identical row counts, and the
+   * spread was wave quantisation, not throughput: the same work executed in three waves instead of four.
+   * Aligning to 12 chunks makes every run three full waves, which removes that variance without changing
+   * the row count, the page size, or the concurrency.
+   */
+  def planChunks(frozenUpper: String, chunkRows: Int, waveWidth: Int = 1): Vector[ChunkRange] = {
     val fastOpt =
       if (codec.isCompositeKey) None
       else {
@@ -172,7 +186,7 @@ final class BootstrapSnapshot(
                     var curMin                = minVal
                     var lower: Option[String] = None
                     var idx                   = 0L
-                    val step                  = BigInt(chunkRows)
+                    val step                  = alignedStep(span, BigInt(chunkRows), waveWidth)
                     while (curMin <= maxVal) {
                       val bound = (curMin + step - 1).min(maxVal)
                       val upStr = bound.toString
@@ -191,6 +205,17 @@ final class BootstrapSnapshot(
       }
     fastOpt.getOrElse(ParallelChunkSnapshotExecutor.planRanges(frozenUpper, chunkRows, nextUpper))
   }
+
+  /**
+   * Chunk width aligned to the execution wave width.
+   *
+   * `span` is the key range and `chunkRows` the configured chunk size. The natural chunk count is
+   * `ceil(span / chunkRows)`; when that leaves a partial wave (`n % waveWidth != 0`) the count is rounded
+   * *down* to a whole number of waves and the width widened to cover the same span, so rows are still
+   * fully covered while the wave count becomes deterministic. At least one wave is always kept.
+   */
+  private[bootstrap] def alignedStep(span: BigInt, chunkRows: BigInt, waveWidth: Int): BigInt =
+    BootstrapSnapshot.alignedChunkStep(span, chunkRows, waveWidth)
 
   def nextUpper(lower: Option[String], upper: String, rows: Int): String = connection { c =>
     require(rows > 0, "snapshot chunk rows must be positive")
@@ -352,5 +377,28 @@ final class BootstrapSnapshot(
       }
       total
     } finally c.rollback()
+  }
+}
+
+/** Pure planning arithmetic, kept out of the JDBC-bound class so it can be asserted directly. */
+object BootstrapSnapshot {
+
+  /**
+   * Chunk width aligned to the execution wave width.
+   *
+   * See `BootstrapSnapshot.alignedStep`: the wave count is rounded down to a whole number of waves and the
+   * width widened to keep the same coverage, which bounds the number of sequential waves deterministically.
+   */
+  private[bootstrap] def alignedChunkStep(span: BigInt, chunkRows: BigInt, waveWidth: Int): BigInt = {
+    if (waveWidth <= 1 || chunkRows <= 0 || span <= 0) chunkRows
+    else {
+      val natural = (span + chunkRows - 1) / chunkRows
+      val waves   = natural / waveWidth
+      if (waves <= 0) chunkRows
+      else {
+        val aligned = BigInt(waveWidth) * waves
+        (span + aligned - 1) / aligned
+      }
+    }
   }
 }

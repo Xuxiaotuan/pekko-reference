@@ -89,7 +89,9 @@ object CdcRuntime {
     "ACTIVATION_T",
     "STREAMING",
     "ONLINE_DDL_EVOLVED",
-    "FAILURE"
+    "FAILURE",
+    "SNAPSHOT_MARK",
+    "SNAPSHOT_TIMELINE"
   )
 
   def start(config: Config): Future[Running] = {
