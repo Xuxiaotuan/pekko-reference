@@ -1,0 +1,8 @@
+{
+  "table": "bench_f_snap_mirror",
+  "target_rows": 128000,
+  "first_row_seconds": 11.991,
+  "complete_seconds": 28.272,
+  "rows_per_sec_from_first": 7862,
+  "rows_per_sec_total": 4527
+}
