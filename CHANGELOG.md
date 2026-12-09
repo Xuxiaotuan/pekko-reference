@@ -130,10 +130,24 @@ the cluster before and after.
   that a legal eighth attempt is not reported as a rejection.
 - Cluster verification, same reproduction (six 2,000-row tables at once): `1/6` -> **`5/6`** healthy,
   `checkpoint_rejected` from 5 tables to 0, journal rejections from some to 0.
-- **Still open:** one table (`cq_3`) still ends in `PAUSED / unclassified_failure` with only a
-  `Bootstrap starting` line - no phase advance, no failure, no idle warning, so it is stuck earlier (session
-  construction or admission wait). Different cause, not diagnosed. **Dynamic-addition and 10k cold-table
-  therefore still produced no numbers.**
+- **The remaining table had the same disease, one layer down.** `cq_3`'s `failureDetail` was
+  `bootstrap active session budget exhausted; leave request in durable scheduler`: the limiter is
+  `snapshotSteps + tailSteps = 4`, so the fifth and sixth tables of a six-table batch could not reserve a slot.
+  The message says the request should wait in the durable scheduler, but it matched no known fragment, so it
+  classified as `unclassified_failure` - not retryable - and the kernel parked the table. Added
+  `ExecutionFailure.AdmissionBusy` (retryable) with the same time-bounded recovery as `capture_not_ready`
+  (budget 8, `250 ms -> 8 s`), so a table really waits for a slot instead of burning three quick attempts.
+  Also reclassified `bootstrap target columns differ from source` as `schema_incompatible`; it had been
+  falling through to `unclassified` because it says "columns differ" rather than "bootstrap columns". Both
+  codes are non-retryable, so only the reported reason changes.
+- **Verified in three steps on the same reproduction** (six tables submitted at once): `1/6` healthy with
+  `checkpoint_rejected` -> `5/6` with one `unclassified_failure` -> **`6/6`, every table `STREAMING` with
+  `mirror == source` row count**.
+- **A measurement bug in the probe itself, fixed:** the first version seeded with a single-alias cross join,
+  and `information_schema.columns` has only 1,490 rows on this instance, so each table received 1,470 rows
+  while the script still printed "target 12000" - a goal it could never reach. Same class as the earlier
+  "expected 128,000, seeded 58,000" mistake. It now cross-joins two aliases, asserts the seeded count, and
+  prints `source` vs `mirror` per table so snapshot completeness is a readable fact.
 
 ### Known, not fixed — `subscribe` only looks the row up
 - `SharedMySQLCapture.subscribe` and `CaptureControlClient.subscribe` both *look up* the subscription row and

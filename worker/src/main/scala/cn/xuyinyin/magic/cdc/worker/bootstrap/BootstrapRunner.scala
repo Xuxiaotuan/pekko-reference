@@ -30,7 +30,19 @@ object BootstrapRunner {
    * spacing below rather than three immediate retries.
    */
   def recoveryBudget(reason: String): Int =
-    if (reason == ExecutionFailure.CaptureNotReady) BootstrapPhases.MaxRecoveryAttempts else 3
+    if (BootstrapRunner.waitBoundedFor(reason)) BootstrapPhases.MaxRecoveryAttempts else 3
+
+  /**
+   * Failures that clear in *time*, not in attempts: `capture_not_ready` waits for the capture reconciler to
+   * materialise a subscription row, and `admission_busy` waits for a running table to release its bootstrap
+   * slot. Both need several spaced attempts, not three immediate ones.
+   *
+   * `admission_busy` is the second half of the same story as the shared recovery ceiling: the limiter is
+   * `snapshotSteps + tailSteps`, so submitting six tables against a limit of four used to park two of them in
+   * `PAUSED / unclassified_failure` before this was classified at all.
+   */
+  def waitBoundedFor(reason: String): Boolean =
+    reason == ExecutionFailure.CaptureNotReady || reason == ExecutionFailure.AdmissionBusy
 
   /**
    * Spacing before the next attempt.
@@ -42,7 +54,7 @@ object BootstrapRunner {
    * still covered for ~30 s in total before the table is paused.
    */
   def recoveryBackoffMillis(reason: String, attempt: Int): Long =
-    if (reason != ExecutionFailure.CaptureNotReady) 0L
+    if (!waitBoundedFor(reason)) 0L
     else Vector(250L, 500L, 1000L, 2000L, 4000L, 8000L).lift(math.max(0, attempt)).getOrElse(8000L)
 
   /**

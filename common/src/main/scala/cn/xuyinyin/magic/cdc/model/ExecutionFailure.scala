@@ -20,11 +20,24 @@ object ExecutionFailure {
   val TargetConflict         = "target_owner_conflict"
   val QuotaExceeded          = "subscription_log_quota_exceeded"
   val CaptureNotReady        = "capture_not_ready"
+
+  /**
+   * The worker's own per-pod bootstrap budget is full (`BootstrapAdmission.reserveRun`).
+   *
+   * This is a *capacity* condition, not a fault: the limiter is `snapshotSteps + tailSteps` and it clears as
+   * soon as a running table finishes. `reserveRun` fails fast with the message "...leave request in durable
+   * scheduler", and the request is indeed supposed to wait there — but because the message matched no known
+   * fragment it classified as `unclassified_failure` and the table parked in `PAUSED`. Submitting six tables
+   * to a limit of four therefore left two of them permanently dead, which is exactly what happened on the
+   * cluster (`1/6` healthy in a six-table cold start).
+   */
+  val AdmissionBusy          = "admission_busy"
   val Unclassified           = "unclassified_failure"
   val ReleaseUnknown         = "local_release_unconfirmed"
   val BudgetExhausted        = "automatic_recovery_exhausted"
   val Interrupted            = "execution_interrupted"
-  val Retryable: Set[String] = Set(CommitUnknown, ProgressUnknown, Transient, CaptureNotReady, Interrupted)
+  val Retryable: Set[String] =
+    Set(CommitUnknown, ProgressUnknown, Transient, CaptureNotReady, AdmissionBusy, Interrupted)
 
   private val transientMessageFragments: Vector[String] = Vector(
     "CAPTURE_STARTING",
@@ -75,6 +88,7 @@ object ExecutionFailure {
   def classifyMessage(message: String): String =
     if (message == null) Unclassified
     else if (message.contains("CAPTURE_STARTING") || message.contains("CAPTURE_SUBSCRIPTION_NOT_READY")) CaptureNotReady
+    else if (message.contains("bootstrap active session budget exhausted")) AdmissionBusy
     else if (isTransientMessage(message)) Transient
     else if (message.contains("target already belongs to another initialization")) TargetConflict
     else if (message.contains("SUBSCRIPTION_LOG_QUOTA_EXCEEDED")) QuotaExceeded
@@ -82,6 +96,10 @@ object ExecutionFailure {
       message.contains("DDL") ||
       message.contains("bootstrap key") ||
       message.contains("bootstrap columns") ||
+      // `bootstrap target columns differ from source` is a schema incompatibility too, and used to fall
+      // through to `unclassified_failure` because it says "columns differ" rather than "bootstrap columns".
+      // Both codes are non-retryable, so this changes only what the operator is told, not what happens.
+      message.contains("target columns differ") ||
       message.contains("SCHEMA_EVOLUTION_REJECTED")) SchemaIncompatible
     else Unclassified
 

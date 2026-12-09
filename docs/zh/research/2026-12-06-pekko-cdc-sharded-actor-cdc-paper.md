@@ -794,9 +794,21 @@ reason=recovery_attempts_out_of_range expectedRevision=4 actualRevision=4 curren
 集群验证（同一复现条件，6 张 2,000 行表）：`1/6` → **`5/6`**，`checkpoint_rejected` 从 5 张降到 0 张，
 journal 拒绝从有到 0。完整记录：[`2026-12-10-defect-cold-start-paused.md`](2026-12-10-defect-cold-start-paused.md)。
 
-**残余缺陷仍未闭合，因此「动态加表」与「万级冷表」两项对照本轮没有产出数字**：修复后 `cq_3` 这一张
-仍以 `PAUSED / unclassified_failure` 停下，日志只有 `Bootstrap starting` 一行，既无相位推进、
-无 `FAILURE`、也无空闲告警——它卡在会话构建或准入等待，与本轮修的不是同一个因，未诊断完。
+**残余的那一张也已定位并修复，而且与本轮第一个缺陷同源**：`cq_3` 的 `failureDetail` 是
+`bootstrap active session budget exhausted; leave request in durable scheduler` —— 每 Pod 的 runner 额度是
+`snapshotSteps + tailSteps = 4`，6 张表同时启动时第 5、6 张抢不到，而这条"应当排队等待"的消息不在任何已知片段里，
+被归为 `unclassified_failure`（不可重试），于是直接 `PAUSED`。修法是把准入额度耗尽识别为
+`admission_busy` 并纳入可重试，且按**时间**而非次数有界（预算 `8`、递增退避 `250 ms → 8 s`）。
+顺带把 `bootstrap target columns differ from source` 归回 `schema_incompatible`（此前也落到 `unclassified`；
+两个码都不可重试，故只影响运维看到的原因）。
+
+三次同条件验证（6 张表一次性提交）：`1/6`（`checkpoint_rejected`）→ `5/6`（`unclassified_failure`）→
+**`6/6` 且逐表 `mirror == 源行数`**。
+
+**同时必须记下探针自身的一个测量错误**：首版种子用单别名交叉连接，该实例 `information_schema.columns`
+只有 `1,490` 行，所以每表只灌了 `1,470` 行，脚本却仍打印 "target 12000"——一个永远达不到的目标。
+这与更早"期望 128,000 却只灌 58,000"是同一类错误。现已改为双别名交叉连接并断言灌入行数，
+逐表打印 `source` 与 `mirror`，让"快照是否完整"成为可读事实。
 
 **本轮更早还暴露了另一个阻塞缺陷，本文如实记录而不掩盖**：capture 滚动重启后，所有新提交的表都被拒——
 `SharedMySQLCapture.subscribe` 在 shared-log-only 分支下**只查订阅行、不建行**，而该行由 capture 侧

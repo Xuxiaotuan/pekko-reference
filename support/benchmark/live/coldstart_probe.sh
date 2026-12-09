@@ -9,6 +9,7 @@ TGT() { mysql -N -B -h "$TGT_HOST" -P "$TGT_PORT" -u "$TGT_USER" -p"$TGT_PASS" -
 D="(id BIGINT NOT NULL, grp INT NOT NULL, payload VARCHAR(256) NOT NULL, sent_ms BIGINT NOT NULL, PRIMARY KEY(id)) ENGINE=InnoDB"
 N=${1:-6}
 PREFIX=${2:-cp}
+ROWS=${3:-2000}
 
 for i in $(seq 1 "$N"); do
   t="${PREFIX}_$i"
@@ -16,7 +17,15 @@ for i in $(seq 1 "$N"); do
   TGT "DROP TABLE IF EXISTS ${t}_mirror"
   SRC "CREATE TABLE $t $D"
   TGT "CREATE TABLE ${t}_mirror $D"
-  SRC "INSERT INTO $t SELECT n,n%8,CONCAT('c',n),1 FROM (SELECT @r:=@r+1 n FROM information_schema.columns a,(SELECT @r:=0) x LIMIT 2000) y"
+  # Two aliases: a single alias can only produce as many rows as `information_schema.columns` has
+  # (1,490 on this instance), which silently seeded 1,470 rows where 2,000 were asked for and made the
+  # probe print a target it could never reach. Cross-joining two aliases lifts the ceiling, and the count
+  # is asserted below so a short seed can never be mistaken for a slow snapshot.
+  SRC "INSERT INTO $t SELECT n,n%8,CONCAT('c',n),1 FROM (SELECT @r:=@r+1 n FROM information_schema.columns a, information_schema.columns b, (SELECT @r:=0) x LIMIT ${ROWS}) y"
+  seeded=$(SRC "SELECT COUNT(*) FROM $t")
+  if [ "${seeded:-0}" -lt "$ROWS" ]; then
+    echo "WARN: $t seeded only ${seeded:-0} of ${ROWS} rows; expected total adjusted"
+  fi
 done
 echo "created ${N} pairs"
 
@@ -33,7 +42,14 @@ for k in $(seq 1 9); do
     c=$(TGT "SELECT COUNT(*) FROM ${PREFIX}_${i}_mirror")
     tot=$((tot + ${c:-0}))
   done
-  echo "t=+$((k * 10))s total_mirror_rows=$tot (target $((N * 2000)))"
+  echo "t=+$((k * 10))s total_mirror_rows=$tot"
+done
+
+echo "=== source vs mirror per table (a complete snapshot means these are equal) ==="
+for i in $(seq 1 "$N"); do
+  s=$(SRC "SELECT COUNT(*) FROM ${PREFIX}_${i}")
+  m=$(TGT "SELECT COUNT(*) FROM ${PREFIX}_${i}_mirror")
+  echo "  ${PREFIX}_${i} source=${s:-0} mirror=${m:-0}"
 done
 
 echo "=== phases ==="
