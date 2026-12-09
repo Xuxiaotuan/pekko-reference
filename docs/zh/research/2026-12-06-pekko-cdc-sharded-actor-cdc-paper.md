@@ -761,6 +761,21 @@ IllegalArgumentException: requirement failed: bootstrap replay target claim miss
 已改为递增退避（`250 ms → 8 s`，总窗口约 `24 s`，4 条单元测试钉住），但**其效果未测到**：部署后环境进入
 下面的阻塞缺陷。完整记录：[`2026-12-10-snapshot-latency-decomposition.md`](2026-12-10-snapshot-latency-decomposition.md)。
 
+**第三轮（`bench-105`，递增退避，6/6）把端到端从 `10.87 s` 压到 `7.14 s`（`-34%`），但归因必须写清：**
+
+| 口径 | `bench-101`（改前） | `bench-104`（固定 5 s 退避） | `bench-105`（递增退避） |
+| :--- | ---: | ---: | ---: |
+| `rows_complete` 中位 | `10.87 s` | `7.78 s` | **`7.14 s`** |
+| `to_streaming` 中位 | `11.48 s` | `8.63 s` | **`7.66 s`** |
+| bootstrap 内部中位 | `1.75 s` | `8.03 s` | `7.06 s` |
+| `B_READY` 中位 | `90 ms` | `6,170 ms` | `5,388 ms` |
+| `CHUNKS_DONE` 中位 | `1,042 ms` | `1,043 ms` | `974 ms` |
+
+即：**变快的是"受理 → 首个 step"那一段（原来 `6 ~ 11 s`，现在几乎消失），快照本身没有变快，bootstrap 内部反而变慢。**
+`B_READY` 的几秒几乎全部花在 `CAPTURE_SUBSCRIPTION_NOT_READY` 的递增重试上。本交易的本质是：
+**把 `6 ~ 11 s` 的静默停摆换成 `~5 s` 的可见等待**，净收益 `-3.7 s`，且不再产生永久悬置的任务。
+`CHUNKS_DONE` 的最小值 `87 ms` 是异常样本（分片极小或复用已完成分片），三轮都出现过，不应当作正常分片耗时。
+
 **这一轮还暴露了一个阻塞缺陷，本文如实记录而不掩盖**：capture 滚动重启后，所有新提交的表都被拒——
 `SharedMySQLCapture.subscribe` 在 shared-log-only 分支下**只查订阅行、不建行**，而该行由 capture 侧
 reconciler 异步创建。重启后 reconciler 未为新任务建行，于是每次订阅抛 `CAPTURE_SUBSCRIPTION_NOT_READY`，

@@ -100,6 +100,19 @@ any of the crash paths above, because a crash is visible and a stranded task is 
 | **Dispatch gave up after 60 attempts** | The retry guard was `attempt < 60`; the 61st attempt fell through to `case _ => ()`, ending the only retry chain. A task observed in `QUEUED` for over ten minutes while its five siblings finished in nine seconds. | Retry is unbounded (`1 s`, then `5 s`), with a `WARN` every 30 attempts carrying `phase` / `readiness`. Present in **both** the capture and the worker dispatcher — fixing one alone changes nothing, because the capture serves the task API. |
 | **Readiness gate was circular** | A `QUEUED` task required `captureReadiness == READY`. That column is written once at submit and only refreshed by the task's *own* capture subscription, which cannot exist until the task starts. A task submitted while the capture was briefly `CAPTURE_STOPPED` could therefore never start. Proven on the cluster: the task's stored readiness stayed `CAPTURE_STOPPED` while `/api/v1/cdc-captures` reported `ADMISSION_READY / HEALTHY`. | The worker also consults the capture state it observes live; the capture no longer gates queueing on the stored snapshot. The failure is now bounded and visible: the worker's 90 s admission wait fails closed into `PAUSED` with a reason. |
 
+Three rounds of the same benchmark pin this down, and the attribution is not flattering to the snapshot:
+
+| Image | `rows_complete` median | bootstrap-internal median | `B_READY` median |
+| :--- | ---: | ---: | ---: |
+| before (`bench-101`) | `10.87 s` | `1.75 s` | `90 ms` |
+| wave-aligned + fixed 5 s backoff (`bench-104`) | `7.78 s` | `8.03 s` | `6,170 ms` |
+| wave-aligned + increasing backoff (`bench-105`) | **`7.14 s`** | `7.06 s` | `5,388 ms` |
+
+The `-34%` end-to-end gain comes entirely from the `6 ~ 11 s` between accepting a task and its first bootstrap step
+disappearing; `CHUNKS_DONE` is `~1 s` in all three rounds. Bootstrap-internal time got *worse*, because `B_READY` now
+waits for the subscription row to become visible. **This traded a `6 ~ 11 s` silent stall for a `~5 s` visible wait;
+it did not make the snapshot faster.** Quote the ratio as time-to-first-stream, never as scan throughput.
+
 A third, non-liveness finding belongs here too: the snapshot phase that actually varies is chunk execution, and the
 variation is **wave quantisation**, not throughput. `128,000` rows at `10,000` rows/chunk is 13 chunks; with four
 chunks in flight that is four waves, the last carrying a single 8,000-row chunk. Measured `CHUNKS_DONE` ranged

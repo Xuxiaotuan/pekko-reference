@@ -88,7 +88,26 @@ the cluster before and after.
   step. Replaced with an increasing schedule (`250 ms -> 500 ms -> 1 s -> 2 s -> 4 s -> 8 s`, ~24 s window, budget 8,
   4 unit tests). **Its effect was not measured.**
 
-### Blocked — capture restart leaves new tables unable to subscribe
+### Measured — the increasing schedule, and what actually got faster
+- **`bench-105` (wave-aligned planning + increasing backoff), 6/6 completed:** `rows_complete` median
+  `7.14 s [6.72 .. 11.13]`, `to_streaming` median `7.66 s [7.24 .. 11.64]` — down from `10.87 s` / `11.48 s`
+  before this work (`-34%`) and from `7.78 s` / `8.63 s` with the fixed 5 s step.
+- **The gain is not in the snapshot, and saying otherwise would be wrong.** `CHUNKS_DONE` stayed ~`1 s` in all
+  three rounds. What disappeared is the `6 ~ 11 s` between accepting a task and its first bootstrap step
+  (the 60-attempt give-up plus the readiness self-lock). Bootstrap-internal time actually got **worse**
+  (`1.75 -> 7.06 s`) and its bottleneck moved to `B_READY` (`5,388 ms` median), which is almost entirely the
+  `CAPTURE_SUBSCRIPTION_NOT_READY` retries. Net: a `6 ~ 11 s` silent stall became a `~5 s` visible wait.
+- **`CHUNKS_DONE` minimum of `87 ms` is an outlier**, seen in every round: a chunk that is tiny or reused from
+  an already-completed split. It must not be read as a normal per-chunk cost.
+
+### Known, not fixed — subscription visibility is a race
+- `CaptureControlClient.subscribe` only *looks up* the subscription row, and the server-side path that creates it,
+  `CdcCaptureRuntime.ensureSubscription`, has **no call site anywhere in the repository**. Whether a newly
+  submitted table can subscribe therefore depends on the task store's submit-time upsert being visible to the
+  capture already. The fix is to make `subscribe` drive creation, but that changes capture admission semantics
+  and needs its own verification round.
+
+### Blocked (recovered) — capture restart leaves new tables unable to subscribe
 - Tracked down to `SharedMySQLCapture.subscribe`: in shared-log-only mode it only *looks up* the subscription row and
   throws `CAPTURE_SUBSCRIPTION_NOT_READY` when absent, while that row is created asynchronously by the capture's
   subscription reconciler. After a capture rollout the reconciler did not materialise rows for newly submitted
