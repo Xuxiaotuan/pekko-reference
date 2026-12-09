@@ -29,8 +29,8 @@ OUT=${2:-results/cold10k}
 PREFIX=${PREFIX:-cold}
 mkdir -p "$OUT"
 
-SRC() { mysql -N -B -h "$SRC_HOST" -P "$SRC_PORT" -u "$SRC_USER" -p"$SRC_PASS" -D "$SRC_DB" "$@"; }
-TGT() { mysql -N -B -h "$TGT_HOST" -P "$TGT_PORT" -u "$TGT_USER" -p"$TGT_PASS" -D "$TGT_DB" "$@"; }
+SRC() { mysql -N -B -h "$SRC_HOST" -P "$SRC_PORT" -u "$SRC_USER" -p"$SRC_PASS" -D "$SRC_DB" -e "$1"; }
+TGT() { mysql -N -B -h "$TGT_HOST" -P "$TGT_PORT" -u "$TGT_USER" -p"$TGT_PASS" -D "$TGT_DB" -e "$1"; }
 SRC_RAW() { mysql -h "$SRC_HOST" -P "$SRC_PORT" -u "$SRC_USER" -p"$SRC_PASS" -D "$SRC_DB" "$@"; }
 TGT_RAW() { mysql -h "$TGT_HOST" -P "$TGT_PORT" -u "$TGT_USER" -p"$TGT_PASS" -D "$TGT_DB" "$@"; }
 
@@ -87,12 +87,16 @@ reg0=$(date +%s%3N)
 resp=$(curl -s -m 3600 -X POST "$CDC_API/api/v1/cdc-tasks/batch" -H 'Content-Type: application/json' \
   -d "{\"captureId\":\"primary\",\"generation\":\"cold10k-$(date +%s)\",\"tablePattern\":\"^${PREFIX}_[0-9]{5}$\",\"targetSuffix\":\"_mirror\"}")
 reg1=$(date +%s%3N)
-printf '%s' "$resp" | python3 -c '
-import json,sys
+printf '%s' "$resp" > "$OUT/accept.json"
+python3 - "$OUT/accept.json" <<'PY'
+import json, sys
 try:
-    d=json.load(sys.stdin); print(f"  api accept: submitted={d.get(\"submitted\")} created={d.get(\"created\")} skippedNoPk={len(d.get(\"skippedNoPrimaryKey\") or [])}")
-except Exception as e:
-    print(f"  api response unparseable: {e}")'
+    d = json.load(open(sys.argv[1]))
+    print("  api accept: submitted=%s created=%s skippedNoPk=%s"
+          % (d.get("submitted"), d.get("created"), len(d.get("skippedNoPrimaryKey") or [])))
+except Exception as exc:
+    print("  api response unparseable: %s" % exc)
+PY
 echo "  wall clock for the accept call: $(( (reg1 - reg0) / 1000 ))s"
 echo "  catalog rows after: $(TGT "SELECT COUNT(*) FROM pekko_cdc_tasks_v1")   api list latency: $(api_latency) ms"
 

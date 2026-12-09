@@ -36,6 +36,7 @@ MIRRORED = [
     "2026-12-10-defect-api-unresponsive.md",
     "2026-12-10-defect-measurement-harness.md",
     "2026-12-10-p9-dynamic-add.md",
+    "2026-12-10-cold10k-control-plane.md",
 ]
 
 
