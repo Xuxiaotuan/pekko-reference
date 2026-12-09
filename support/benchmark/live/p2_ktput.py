@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+"""Does `sub-span-parallelism = K` actually overlap K lanes on the live path, and what does it cost?
+
+The paper's P3 claim is that a single `TableActor` fans one batch across `K` primary-key lanes with an
+async FIFO per lane, so a slow lane cannot head-of-line-block its siblings. That claim has unit tests but
+never a speedup curve, and two earlier guesses about where the time goes (the ledger's de-duplication
+`SELECT`, and "each of the 4 segments pays the ledger four times") were both later retracted. So this
+script measures the curve directly instead of arguing about it.
+
+Per repetition it reports:
+  * `ingest_rows_per_sec` - rows committed to the source / seconds to write them
+  * `e2e_rows_per_sec`    - rows / seconds until every row is visible in the target
+  * `p50/p95/p99_ms`      - per-transaction visibility latency
+  * `ledger_rows_per_row` - group-ledger rows inserted per business row (structural, not sampled)
+  * `target_write_rows`   - `Innodb_rows_inserted + updated` on the instance per business row
+
+Why the target instance doubles as the "state store": `CDC_STATE_HOST` and `TGT_HOST` are the same MySQL
+(`192.168.31.115:32373`), so the group ledger, the offset store and the business table share one buffer
+pool. That is a property of this deployment, not a design claim, and it is why the ledger's digest change
+matters for throughput rather than only for storage.
+
+Usage: ./p2_ktput.py --lane 4 --reps 5 --rows-per-tx 100 --txns 100 --out results/p2/k4.json
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.request
+
+API = os.environ.get("CDC_API", "http://127.0.0.1:31380")
+DDL = ("(id BIGINT NOT NULL, grp INT NOT NULL, payload VARCHAR(256) NOT NULL, "
+       "sent_ms BIGINT NOT NULL, PRIMARY KEY(id)) ENGINE=InnoDB")
+SEED_ROWS = 5000
+LEDGER = "pekko_sync_cdc_group_ledger"
+STATE_TABLES = [LEDGER, "capture_offsets", "capture_history", "pekko_cdc_tasks_v1"]
+
+
+def mysql(which: str, sql: str) -> str:
+    p = "SRC" if which == "src" else "TGT"
+    cmd = ["mysql", "-N", "-B", "-h", os.environ[f"{p}_HOST"], "-P", os.environ[f"{p}_PORT"],
+           "-u", os.environ[f"{p}_USER"], f"-p{os.environ[f'{p}_PASS']}",
+           "-D", os.environ[f"{p}_DB"], "-e", sql]
+    out = subprocess.run(cmd, capture_output=True, text=True)
+    return (out.stdout or "").strip()
+
+
+def status_counters() -> dict[str, int]:
+    """Instance-wide row counters, so write amplification is measured rather than inferred."""
+    raw = mysql("tgt", "SHOW GLOBAL STATUS WHERE Variable_name IN "
+                       "('Innodb_rows_inserted','Innodb_rows_updated','Innodb_rows_deleted',"
+                       "'Com_insert','Com_update','Com_select')")
+    out = {}
+    for line in raw.splitlines():
+        parts = line.split("\t")
+        if len(parts) == 2:
+            try:
+                out[parts[0]] = int(parts[1])
+            except ValueError:
+                pass
+    return out
+
+
+def table_sizes() -> dict[str, int]:
+    names = ",".join(f"'{t}'" for t in STATE_TABLES)
+    raw = mysql("tgt", f"SELECT table_name, IFNULL(data_length,0)+IFNULL(index_length,0) "
+                       f"FROM information_schema.tables "
+                       f"WHERE table_schema='{os.environ['TGT_DB']}' AND table_name IN ({names})")
+    out = {}
+    for line in raw.splitlines():
+        parts = line.split("\t")
+        if len(parts) == 2:
+            out[parts[0]] = int(parts[1])
+    return out
+
+
+def http(path: str, method: str = "GET", body: dict | None = None) -> dict:
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(API + path, data=data, method=method,
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            return json.loads(resp.read() or b"{}")
+    except Exception:
+        return {}
+
+
+def all_tasks() -> list[dict]:
+    items, after = [], None
+    while True:
+        doc = http(f"/api/v1/cdc-tasks?pageSize=100" + (f"&after={after}" if after else ""))
+        page = doc.get("items") or []
+        items += page
+        after = doc.get("nextAfter")
+        if not after or not page:
+            break
+    return items
+
+
+def phase_of(table: str) -> str:
+    rows = [t for t in all_tasks() if (t.get("table") or "") == table]
+    running = [t for t in rows if t.get("desiredState") == "RUNNING"]
+    pool = running or rows
+    pool.sort(key=lambda t: t.get("observedAt") or 0, reverse=True)
+    return (pool[0].get("phase") or "") if pool else ""
+
+
+def wait_streaming(table: str, timeout_s: int = 240) -> float | None:
+    t0 = time.time()
+    while time.time() - t0 < timeout_s:
+        if phase_of(table) == "STREAMING":
+            return round(time.time() - t0, 2)
+        time.sleep(2)
+    return None
+
+
+def seed(table: str, rows: int) -> None:
+    mysql("src", f"DELETE FROM `{table}`")
+    mysql("src", f"INSERT INTO `{table}` (id,grp,payload,sent_ms) "
+                 f"SELECT n, n%97, CONCAT('seed-',n), 1 FROM ("
+                 f"SELECT @r := @r + 1 AS n FROM information_schema.columns a, "
+                 f"information_schema.columns b, (SELECT @r := 0) x LIMIT {rows}) y")
+
+
+def burst(table: str, txns: int, rows_per_tx: int, id_base: int, timeout_s: int = 300) -> dict:
+    """Writes `txns` transactions back to back and follows the target until it catches up."""
+    commits, total = [], 0
+    t_start = time.time()
+    for i in range(txns):
+        vals = []
+        for j in range(rows_per_tx):
+            rid = id_base + i * rows_per_tx + j
+            vals.append(f"({rid},{rid % 97},'burst-{rid:012d}',{int(time.time() * 1000)})")
+        mysql("src", "START TRANSACTION; INSERT INTO `" + table + "` (id,grp,payload,sent_ms) VALUES "
+                     + ",".join(vals) + "; COMMIT;")
+        total += rows_per_tx
+        commits.append((time.time(), total))
+    t_written = time.time()
+
+    hi = id_base + total
+    samples = []
+    t0 = time.time()
+    while time.time() - t0 < timeout_s:
+        cnt = int(mysql("tgt", f"SELECT COUNT(*) FROM `{table}_mirror` WHERE id >= {id_base} AND id < {hi}") or 0)
+        samples.append((time.time(), cnt))
+        if cnt >= total:
+            break
+        time.sleep(0.02)
+    t_done = samples[-1][0] if samples else time.time()
+
+    lat = []
+    for commit_t, expected in commits:
+        seen = next((t for t, c in samples if c >= expected), None)
+        if seen is not None:
+            lat.append(max(0.0, (seen - commit_t) * 1000.0))
+    lat.sort()
+
+    def pct(p: float):
+        if not lat:
+            return None
+        k = min(len(lat) - 1, max(0, int(round(p / 100.0 * len(lat))) - 1))
+        return round(lat[k], 1)
+
+    return {
+        "rows": total,
+        "write_seconds": round(t_written - t_start, 3),
+        "ingest_rows_per_sec": round(total / max(1e-6, t_written - t_start)),
+        "converge_seconds": round(t_done - t_start, 3),
+        "e2e_rows_per_sec": round(total / max(1e-6, t_done - t_start)),
+        "p50_ms": pct(50), "p95_ms": pct(95), "p99_ms": pct(99),
+        "max_ms": round(lat[-1], 1) if lat else None,
+        "lagging_rows": total - (samples[-1][1] if samples else 0),
+    }
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--lane", type=int, required=True, help="the K the deployment is currently running")
+    ap.add_argument("--reps", type=int, default=5)
+    ap.add_argument("--txns", type=int, default=100)
+    ap.add_argument("--rows-per-tx", type=int, default=100)
+    ap.add_argument("--out", required=True)
+    args = ap.parse_args()
+
+    os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
+    report = {"lane": args.lane, "reps": args.reps, "rows_per_tx": args.rows_per_tx,
+              "txns": args.txns, "samples": [], "started": time.strftime("%Y-%m-%dT%H:%M:%S")}
+    for rep in range(1, args.reps + 1):
+        table = f"bench_k{args.lane}_r{rep}"
+        print(f"########## K={args.lane} rep {rep}/{args.reps} ({table}) ##########", flush=True)
+        for db, name in (("src", table), ("tgt", f"{table}_mirror")):
+            mysql(db, f"DROP TABLE IF EXISTS `{name}`")
+            mysql(db, f"CREATE TABLE `{name}` {DDL}")
+        seed(table, SEED_ROWS)
+
+        http("/api/v1/cdc-tasks/batch", "POST",
+             {"captureId": "primary", "generation": f"p2-k{args.lane}-{int(time.time())}",
+              "tablePattern": f"^{table}$", "targetSuffix": "_mirror"})
+        to_stream = wait_streaming(table)
+        if to_stream is None:
+            print("  FAIL: never reached STREAMING", flush=True)
+            report["samples"].append({"rep": rep, "error": "never_streaming"})
+            continue
+        print(f"  STREAMING after {to_stream}s", flush=True)
+        time.sleep(5)
+
+        before_c, before_s = status_counters(), table_sizes()
+        ledger_before = int(mysql("tgt", f"SELECT COUNT(*) FROM {LEDGER}") or 0)
+        res = burst(table, args.txns, args.rows_per_tx, id_base=1_000_000)
+        after_c, after_s = status_counters(), table_sizes()
+        ledger_after = int(mysql("tgt", f"SELECT COUNT(*) FROM {LEDGER}") or 0)
+
+        res["rep"] = rep
+        res["table"] = table
+        res["to_streaming_s"] = to_stream
+        res["ledger_rows_added"] = ledger_after - ledger_before
+        res["ledger_rows_per_row"] = round((ledger_after - ledger_before) / max(1, res["rows"]), 4)
+        res["ledger_bytes_added"] = after_s.get(LEDGER, 0) - before_s.get(LEDGER, 0)
+        res["state_write_rows"] = (after_c.get("Innodb_rows_inserted", 0) - before_c.get("Innodb_rows_inserted", 0)
+                                   + after_c.get("Innodb_rows_updated", 0) - before_c.get("Innodb_rows_updated", 0))
+        res["state_write_rows_per_row"] = round(res["state_write_rows"] / max(1, res["rows"]), 4)
+        res["counter_delta"] = {k: after_c.get(k, 0) - before_c.get(k, 0) for k in after_c}
+        report["samples"].append(res)
+        print(f"  e2e {res['e2e_rows_per_sec']} rows/s, p99 {res['p99_ms']} ms, "
+              f"ledger +{res['ledger_rows_added']} rows / {res['ledger_bytes_added']} B, "
+              f"state writes {res['state_write_rows']}", flush=True)
+        time.sleep(5)
+
+    ok = [s for s in report["samples"] if "e2e_rows_per_sec" in s]
+    if ok:
+        vals = sorted(s["e2e_rows_per_sec"] for s in ok)
+        report["e2e_median"] = vals[len(vals) // 2]
+        report["e2e_min"], report["e2e_max"] = vals[0], vals[-1]
+        lr = sorted(s["ledger_rows_per_row"] for s in ok)
+        report["ledger_rows_per_row_median"] = lr[len(lr) // 2]
+        sw = sorted(s["state_write_rows_per_row"] for s in ok)
+        report["state_write_rows_per_row_median"] = sw[len(sw) // 2]
+    with open(args.out, "w") as fh:
+        json.dump(report, fh, indent=2)
+    print(f"=== K={args.lane} e2e median {report.get('e2e_median')} rows/s "
+          f"[{report.get('e2e_min')} .. {report.get('e2e_max')}], wrote {args.out}", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

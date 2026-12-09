@@ -104,16 +104,19 @@ class Sampler(threading.Thread):
     def __init__(self) -> None:
         super().__init__(daemon=True)
         self.samples: list[tuple[float, int]] = []
-        self._stop = threading.Event()
+        # NOT `_stop`: `threading.Thread.join` calls `self._stop()` internally, so an attribute of that
+        # name shadows the method and every join raises "TypeError: 'Event' object is not callable" -
+        # after the measurement is over, losing the whole run's JSON.
+        self._halt = threading.Event()
 
     def run(self) -> None:
         t0 = time.time()
-        while not self._stop.is_set():
+        while not self._halt.is_set():
             self.samples.append((round(time.time() - t0, 2), healthy_sum()))
-            self._stop.wait(2.0)
+            self._halt.wait(2.0)
 
     def stop(self) -> None:
-        self._stop.set()
+        self._halt.set()
         self.join(timeout=10)
 
 
