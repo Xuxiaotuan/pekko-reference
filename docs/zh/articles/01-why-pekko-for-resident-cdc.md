@@ -78,7 +78,7 @@ JVM 上的高并发框架（无论是 Pekko Actor 还是 Netty EventLoop）都�
 ![Pekko CDC 集群物理 Pod 与 Actor 分片驻留实时控制台](../../assets/ui-cluster-topology.png)
 
 两类服务进程的职责与依赖切分极其纯粹：
-- **`pekko-cdc-capture`（捕获与全局控制面集群，入口 [`CaptureMain.scala`](../../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/CaptureMain.scala)，`role=capture`）**：全仓**唯一**携带 `io.debezium` 与 `pekko-http` 依赖的角色。对源库通过 `CaptureDomainSharding` 主备租约抢占单条物理 Binlog 连接、经 `Pending` 前缀屏障拼装事件组写入状态库 `pekko_capture_log`（`L`）并经 Artery TCP 向活跃 Worker 旁路直推；对运维与外部系统承载全局汇总的 REST API（`CdcTaskRoutes`）、双层 Actor 控制台（`/ui`）与集群聚合 Prometheus `/metrics`（`CdcCaptureControlService`）。它**绝不触碰任何目标表 DML，也不参与全量快照扫描**。
+- **`pekko-cdc-capture`（捕获与全局控制面集群，入口 [`CaptureMain.scala`](../../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/CaptureMain.scala)，`role=capture`）**：全仓**唯一**携带 `io.debezium` 与 `pekko-http` 依赖的角色。对源库通过 `LocalCaptureDomains` 在**每个** capture Pod 上本地竞选（租约行 + 前任会话的 `GET_LOCK`，`200 ms` 探针一次）取得单条物理 Binlog 连接、经 `Pending` 前缀屏障拼装事件组写入状态库 `pekko_capture_log`（`L`）并经 Artery TCP 向活跃 Worker 旁路直推；对运维与外部系统承载全局汇总的 REST API（`CdcTaskRoutes`）、双层 Actor 控制台（`/ui`）与集群聚合 Prometheus `/metrics`（`CdcCaptureControlService`）。它**绝不触碰任何目标表 DML，也不参与全量快照扫描**。
 - **`pekko-cdc-worker`（纯计算分片执行集群，入口 [`WorkerMain.scala`](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/WorkerMain.scala)，`role=worker`）**：彻底剥离 HTTP 与 Debezium（**运行期零 `io.debezium`、零 `pekko-http` JAR**）。集群最老 Worker 节点自动运行 `ClusterSingleton` 单例 `ShardedTaskActivator` 周期巡检活跃任务目录，配合来自 Capture 控制面的 Artery `EntityRef` 指令按需唤醒 100 个哈希分片上的 `TableActor`，并通过 Pekko `Receptionist` 在每个 Worker Pod 注册 `SnapshotChunkWorker` 组成跨节点并行快照算力池，支持按 CPU / 吞吐负载无状态 HPA 弹性扩缩容。
 
 ### 2.2 三条核心运行通路
@@ -126,7 +126,7 @@ require(query(owner, s"SELECT GET_LOCK('$lockName', 0)").head == "1",
 
 这里有两处细节值得注意：
 1. **为什么强制检查 `stateUuid != sourceUuid`？** 因为 Debezium 开启了 `provide.transaction.metadata = true` 来追踪事务结束边界（`END`）。如果把状态库建在源库同一个 MySQL 实例里，`SharedMySQLCapture` 每次往 `pekko_capture_log` 写日志本身就会产生新的 MySQL 事务，这些事务又会通过 Binlog 流回 `SharedMySQLCapture`，形成死循环式的事务元数据自激反馈。
-2. **`GET_LOCK` 绑定在长连接 `owner` 的会话生命周期上**。如果旧节点抢占锁尚未释放，`tryActivate()` 拿到 `false`，`CaptureDomainActor` 不会报错崩溃，而是退回 `standby()` 状态通过 `timers.startSingleTimer("retry-acquire", RetryAcquire, 2.seconds)`（`CaptureDomainSharding.scala:46`）轮询等待旧连接断开释放。同时，在同 JVM 内发生分片迁出再迁入时，`CaptureSnapshotMonitor.beforeStart()` 会在拿到 `GET_LOCK` 后主动注销残留的 `debezium.mysql` JMX MBean，避免嵌入式引擎报命名空间冲突。
+2. **`GET_LOCK` 绑定在长连接 `owner` 的会话生命周期上，但它只是旁路**。旧节点尚未退出时锁仍被持有，`startDomain` 返回 "lease busy"，`CaptureDomainActor` 不报错也不阻塞，回到 `standby()` 由 `HandoffRetryPolicy` 继续探：前 `15` 次按 `200 ms` 重试（覆盖正常 Pod 退出的时间窗，`handoffWindowMs = 3 s`），之后回落到 `2 s` 稳态；探针本身异常则走 `3 s` 保守退避且**不消耗**交接预算（[`HandoffRetryPolicy.scala:46-60`](../../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/runtime/HandoffRetryPolicy.scala#L46-L60)）。要注意 `IS_USED_LOCK` **测不出**被强杀的 owner——MySQL 会为静默死去的客户端保留用户锁（实测 Pod 消失 51 秒后锁仍被连接 `48531` 持有），所以权威判据是租约 TTL（`2 s`，心跳 `500 ms`），锁只能"允许"接管，永远不能"阻止"接管。同时，在同 JVM 内发生分片迁出再迁入时，`CaptureSnapshotMonitor.beforeStart()` 会在拿到 `GET_LOCK` 后主动注销残留的 `debezium.mysql` JMX MBean，避免嵌入式引擎报命名空间冲突。
 
 ### 3.2 回调前缀屏障：为什么很像 InnoDB 8.0 的 `Link_buf`？
 
@@ -273,6 +273,6 @@ private val graphBlockingEc: ExecutionContext =
 
 ## 小结
 
-第一篇把常驻 CDC 的骨架立了起来：捕获端靠 `CaptureDomainSharding` + `GET_LOCK` 守住单源单写者，靠 `pending` 前缀屏障把源端位点推进与下游慢表彻底解耦；执行端靠 `TableActor` 管住单表状态与故障隔离，把阻塞 SQL 关进有界线程池与角色连接池。
+第一篇把常驻 CDC 的骨架立了起来：捕获端靠 `LocalCaptureDomains` 的租约 + `GET_LOCK` 守住单源单写者，靠 `pending` 前缀屏障把源端位点推进与下游慢表彻底解耦；执行端靠 `TableActor` 管住单表状态与故障隔离，把阻塞 SQL 关进有界线程池与角色连接池。
 
 骨架拆开之后，数据不再是在同一个线程调用栈里从头跑到尾了。下一篇我们跟着一条具体的 `UPDATE` 语句钻进数据面内核，看它怎么跨回调组装成事件组、怎么穿过双路队列，并在没有跨库 XA 的条件下完成精确落库——见[第二篇：一条行变更的内核生命周期](02-source-and-recovery-contract.md)。

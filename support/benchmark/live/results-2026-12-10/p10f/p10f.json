@@ -1,0 +1,19 @@
+{
+  "table": "bench_adopt",
+  "rows": 20000,
+  "started": "2026-12-10T01:03:00",
+  "first_ok": true,
+  "first_phase": "STREAMING",
+  "first_task": "612d59e1767d0fe5e62cc8796e77c71fff439736c4c9f99f2ffb337247985144",
+  "owners_after_cancel": [
+    "612d59e1767d0fe5e62cc8796e77c71fff439736c4c9f99f2ffb337247985144"
+  ],
+  "second_ok": true,
+  "second_phase": "STREAMING",
+  "second_task": "fe0687ec889c7dcd8cf8a312d0eca91e96a8c465e2aa63238d312b9511b9092e",
+  "second_detail": "",
+  "owners_after_retry": [
+    "fe0687ec889c7dcd8cf8a312d0eca91e96a8c465e2aa63238d312b9511b9092e"
+  ],
+  "verdict": "PASS"
+}

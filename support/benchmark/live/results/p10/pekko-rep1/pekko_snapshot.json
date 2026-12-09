@@ -1,0 +1,70 @@
+{
+  "arm": "pekko",
+  "table": "bench_full_snap",
+  "snapshot": {
+    "rows": 128000,
+    "first_row_seconds": 4.461,
+    "complete_seconds": 5.383,
+    "rows_per_sec": 23780,
+    "checksum_equal": true,
+    "source_checksum": "128000\t1742414518",
+    "target_checksum": "128000\t1742414518",
+    "register_response": {
+      "created": 1,
+      "skippedNoPrimaryKey": [],
+      "submitted": 1,
+      "tasks": [
+        {
+          "created": true,
+          "task": {
+            "cancelAllowed": true,
+            "cancellationEvidence": null,
+            "captureId": "primary",
+            "captureReadiness": "UNKNOWN",
+            "columnProjection": null,
+            "controlRevision": 1,
+            "definitionFingerprint": "ec58278dc8247691ffca89cbd853977f166df5be37952253b6756b64f40b562e",
+            "desiredState": "RUNNING",
+            "executionId": null,
+            "failureCode": null,
+            "failureDetail": null,
+            "generation": "full-snap-1796832418",
+            "initializationEvidence": null,
+            "journalRevision": 0,
+            "lastVerifiedAt": null,
+            "observedAt": 1796832419254,
+            "phase": "QUEUED",
+            "releaseStatus": "RELEASED",
+            "requestId": "batch-bench_full_snap-full-snap-1796832418",
+            "retryCount": 0,
+            "runtimeHealth": "WAITING",
+            "table": "bench_full_snap",
+            "targetId": null,
+            "targetTable": "bench_full_snap_mirror",
+            "taskId": "25cfd435e6b64843d633b1d6c02f91eeb4738337325287eeff19a8b2f5ce3b9d"
+          }
+        }
+      ]
+    }
+  },
+  "phase": "STREAMING",
+  "memory": {
+    "samples": 3,
+    "max_mib": 1628,
+    "avg_mib": 1628,
+    "series": [
+      [
+        1796832419.0505078,
+        1628
+      ],
+      [
+        1796832422.0950623,
+        1628
+      ],
+      [
+        1796832425.1564991,
+        1628
+      ]
+    ]
+  }
+}

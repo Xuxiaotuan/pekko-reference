@@ -1,0 +1,13 @@
+date: 2026-12-09T17:07:33Z
+node: xjw cores=16
+rows: 128000 reps: 3
+flink image: flink:1.20.0-scala_2.12
+load:  01:07:47 up 74 days,  9:16,  2 users,  load average: 1.99, 2.69, 2.44
+load:  01:08:28 up 74 days,  9:17,  3 users,  load average: 2.16, 2.65, 2.43
+load:  01:09:05 up 74 days,  9:17,  3 users,  load average: 2.68, 2.77, 2.49
+load:  01:09:33 up 74 days,  9:18,  2 users,  load average: 2.55, 2.74, 2.49
+load:  01:10:14 up 74 days,  9:18,  2 users,  load average: 1.89, 2.57, 2.44
+load:  01:10:52 up 74 days,  9:19,  2 users,  load average: 1.70, 2.43, 2.40
+load:  01:11:22 up 74 days,  9:19,  2 users,  load average: 1.75, 2.37, 2.38
+load:  01:12:03 up 74 days,  9:20,  2 users,  load average: 1.81, 2.32, 2.36
+load:  01:12:35 up 74 days,  9:21,  2 users,  load average: 1.93, 2.31, 2.35

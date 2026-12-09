@@ -7,13 +7,38 @@ cd /tmp/flink-bench
 R=results/full
 mkdir -p "$R"
 
+# Cancel every live `bench_*` task. The first version of this helper wrote the JSON keys unquoted
+# (`json.load(...).get(items,[])`, `t[table]`), so Python raised NameError on every call and nothing was
+# ever cancelled — the shell ignored the traceback and the run continued with stale tables still
+# STREAMING. With `snapshot-steps = 2` that silently starves later repetitions of table slots.
 cancel_bench() {
-  curl -fsS "http://127.0.0.1:31380/api/v1/cdc-tasks?pageSize=100" 2>/dev/null | python3 -c "
-import sys,json
-for t in json.load(sys.stdin).get(items,[]):
-    if t[table].startswith(bench_) and t[phase] != CANCELED: print(t[taskId])
-" | while read -r id; do [ -z "$id" ] || curl -fsS -X POST "http://127.0.0.1:31380/api/v1/cdc-tasks/$id/cancel" -o /dev/null 2>/dev/null || true; done
-  sleep 4
+  curl -fsS "${CDC_API:-http://127.0.0.1:31380}/api/v1/cdc-tasks?pageSize=100" 2>/dev/null | python3 -c '
+import json, sys
+try:
+    tasks = json.load(sys.stdin).get("items", [])
+except Exception:
+    tasks = []
+for t in tasks:
+    table = t.get("table") or ""
+    if table.startswith("bench_") and t.get("phase") not in ("CANCELED", "COMPLETED", "FAILED"):
+        print(t.get("taskId") or "")
+' | while read -r id; do
+      [ -z "$id" ] || curl -fsS -X POST "${CDC_API:-http://127.0.0.1:31380}/api/v1/cdc-tasks/$id/cancel" -o /dev/null 2>/dev/null || true
+    done
+  # Cancellation is asynchronous; wait until the table slots are actually free instead of guessing.
+  for _ in $(seq 1 20); do
+    live=$(curl -fsS "${CDC_API:-http://127.0.0.1:31380}/api/v1/cdc-tasks?pageSize=100" 2>/dev/null | python3 -c '
+import json, sys
+try:
+    tasks = json.load(sys.stdin).get("items", [])
+except Exception:
+    tasks = []
+print(sum(1 for t in tasks if (t.get("table") or "").startswith("bench_")
+          and t.get("phase") not in ("CANCELED", "COMPLETED", "FAILED")))
+' 2>/dev/null || echo 0)
+    [ "${live:-1}" = "0" ] && break
+    sleep 2
+  done
 }
 
 echo "=== truncate ledger to a known state ==="

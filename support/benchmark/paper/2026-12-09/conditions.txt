@@ -1,0 +1,10 @@
+date: 2026-12-09T15:59:10Z
+host: Darwin arm64
+cpus: 8
+load_before: 23:59  up 8 days, 13:17, 1 user, load averages: 6.42 5.67 5.81
+load_before rep 1: 23:59  up 8 days, 13:17, 1 user, load averages: 6.42 5.67 5.81
+load_after  rep 1: 23:59  up 8 days, 13:17, 1 user, load averages: 5.97 5.61 5.78
+load_before rep 2: 23:59  up 8 days, 13:17, 1 user, load averages: 5.97 5.61 5.78
+load_after  rep 2: 23:59  up 8 days, 13:17, 1 user, load averages: 5.97 5.63 5.78
+load_before rep 3: 23:59  up 8 days, 13:17, 1 user, load averages: 5.97 5.63 5.78
+load_after  rep 3: 23:59  up 8 days, 13:17, 1 user, load averages: 8.77 6.26 6.00

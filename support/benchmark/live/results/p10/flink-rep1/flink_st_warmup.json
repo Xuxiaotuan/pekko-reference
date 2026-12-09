@@ -1,0 +1,28 @@
+{
+  "arm": "warmup",
+  "table": "bench_f_st",
+  "burst": {
+    "rows": 2025,
+    "txns": 15,
+    "write_seconds": 0.704,
+    "write_rows_per_sec": 2876,
+    "converge_seconds": 1.024,
+    "e2e_rows_per_sec": 1977,
+    "p50_ms": 406.0,
+    "p95_ms": 580.1,
+    "p99_ms": 652.9,
+    "max_ms": 652.9,
+    "samples": 16
+  },
+  "memory": {
+    "samples": 1,
+    "max_mib": 925,
+    "avg_mib": 925,
+    "series": [
+      [
+        1796832391.0632858,
+        925
+      ]
+    ]
+  }
+}

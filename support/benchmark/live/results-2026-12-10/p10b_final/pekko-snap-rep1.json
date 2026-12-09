@@ -1,0 +1,9 @@
+{
+  "rep": 1,
+  "table": "bench_clean_snap_r1",
+  "rows": 128000,
+  "created": 1,
+  "first_row_s": 7.086,
+  "rows_complete_s": 7.493,
+  "to_streaming_s": 7.977
+}

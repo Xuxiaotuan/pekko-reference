@@ -49,12 +49,12 @@
 
 | 对比维度 | Pekko CDC（`2 Capture + 2 Worker` 高可用） | 传统全局流式算子图 CDC |
 | :--- | :--- | :--- |
-| **上游 Binlog 连接数** | **单源实例固定 `1` 条**（`CaptureDomainSharding` 复用） | 单作业 `1` 条（拆多作业规避故障隔离则连接倍增） |
+| **上游 Binlog 连接数** | **单源实例固定 `1` 条**（`LocalCaptureDomains` 复用） | 单作业 `1` 条（拆多作业规避故障隔离则连接倍增） |
 | **故障命运共同体（毒丸 DDL 爆炸半径）** | **单表级隔离（兄弟表受影响率 `0%`）** | 整条 Pipelined Region / 整作业重启回滚 |
 | **静默冷表内存占用** | 空闲满阈值自动 `Passivate` -> **`0 B` JVM Heap** | 源端 Enumerator / Reader 持续持有全量表结构与切片元数据 |
 | **500 张表二八冷热常驻总内存** | **`~1.20 GiB`**（集群 4 Pod 容器总 RSS；四节点 HA 口径） | `~2.19 – 5.42 GiB`（`JM + TM` 托管与堆内存） |
 
-> 内存与快照两行都依赖对照规模：2026-12-09 同 cgroup 口径下 Pekko 4 Pod `1,572 MiB` vs 最小三 Pod Flink `920 MiB`（Pekko 反而高 `1.71x`），快照 `11,839 rows/s` vs Flink `parallelism=4` 的 `10,226 rows/s`（`1.16x`）。详见 [文章 05](articles/05-pekko-vs-flink-cdc.md) §3.1b。
+> 内存与快照两行都依赖对照规模：2026-12-09 同 cgroup 口径下 Pekko 4 Pod `1,572 MiB` vs 最小三 Pod Flink `920 MiB`（Pekko 反而高 `1.71x`），快照 `14,703 rows/s`（2026-12-10，`6` 次中位 `8.706 s`）vs Flink `parallelism=4` 的 `9,972 rows/s`（`1.47x`，见 [文章 05](articles/05-pekko-vs-flink-cdc.md) §3.1b 注 1）。
 | **100 万行无锁并行全量快照** | **`11,839 rows/s`**（2026-12-09 同口径 12.8 万行；零 `FTWRL`，短事务 `<50 ms`；早期 `35,585 rows/s` 不可复现） | 同级并行切片吞吐，但常驻基线内存更高 |
 | **Capture 故障切换耗时** | binlog 接管 **`1.86s` 中位**（优雅滚动，n=5；修复前 `3.57s`）；端到端追平 **`33.9s`**（两节点强杀主 Pod，零丢失） | 秒级至十秒级（全局算子拓扑重调度与状态恢复） |
 | **共享日志空间回收机制** | **$O(1)$ `DROP PARTITION`** + 控制帧归档表保活 | Checkpoint 状态压缩 + 分布式存储文件 GC |

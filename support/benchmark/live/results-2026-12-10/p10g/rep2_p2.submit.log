@@ -1,0 +1,67 @@
+WARNING: Unknown module: jdk.compiler specified to --add-exports
+WARNING: Unknown module: jdk.compiler specified to --add-exports
+WARNING: Unknown module: jdk.compiler specified to --add-exports
+WARNING: Unknown module: jdk.compiler specified to --add-exports
+WARNING: Unknown module: jdk.compiler specified to --add-exports
+Dec 09, 2026 5:10:18 PM org.jline.utils.Log logr
+WARNING: Unable to create a system terminal, creating a dumb terminal (enable debug logging for more information)
+[34;1m[INFO] Executing SQL from file.[0m
+
+Command history file path: /root/.flink-sql-history
+Flink SQL> [34;1m[INFO] Execute statement succeeded.[0m
+
+Flink SQL> [34;1m[INFO] Execute statement succeeded.[0m
+
+Flink SQL> [34;1m[INFO] Execute statement succeeded.[0m
+
+Flink SQL> [34;1m[INFO] Execute statement succeeded.[0m
+
+Flink SQL> [34;1m[INFO] Execute statement succeeded.[0m
+
+Flink SQL> 
+> CREATE TABLE src_bench_p2_r2 (
+>   id BIGINT,
+>   grp INT,
+>   payload STRING,
+>   sent_ms BIGINT,
+>   PRIMARY KEY (id) NOT ENFORCED
+> ) WITH (
+>   'connector' = 'mysql-cdc',
+>   'hostname' = '192.168.31.251',
+>   'port' = '32372',
+>   'username' = 'pekko_cdc_runtime',
+>   'password' = 'b3750394440bf6594bbdee02d9f9f0e0c6d93089d966a1f6',
+>   'database-name' = 'pekko_cdc_runtime_acceptance',
+>   'table-name' = 'bench_p2_r2',
+>   'scan.startup.mode' = 'initial',
+>   'scan.incremental.snapshot.enabled' = 'true',
+>   'server-id' = '6221-6224',
+>   'server-time-zone' = 'Asia/Shanghai'
+> )[34;1m[INFO] Execute statement succeeded.[0m
+
+Flink SQL> 
+> CREATE TABLE sink_bench_p2_r2 (
+>   id BIGINT,
+>   grp INT,
+>   payload STRING,
+>   sent_ms BIGINT,
+>   PRIMARY KEY (id) NOT ENFORCED
+> ) WITH (
+>   'connector' = 'jdbc',
+>   'url' = 'jdbc:mysql://192.168.31.115:32373/cdc_runtime_b9f6daf?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC',
+>   'username' = 'cdc_control',
+>   'password' = 'd0632f24b846e7b97443c863d08adc0e0fc0a71d52347d0c',
+>   'table-name' = 'bench_p2_r2_mirror',
+>   'sink.buffer-flush.max-rows' = '1000',
+>   'sink.buffer-flush.interval' = '200ms',
+>   'sink.max-retries' = '3'
+> )[34;1m[INFO] Execute statement succeeded.[0m
+
+Flink SQL> [34;1m[INFO] Submitting SQL update statement to the cluster...[0m
+[34;1m[INFO] SQL update statement has been successfully submitted to the cluster:[0m
+Job ID: d22df83ccb73b68307ff4cd3cc4943c0
+
+
+Flink SQL> 
+Shutting down the session...
+done.

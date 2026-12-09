@@ -1,0 +1,6 @@
+=== seed prefix p9k_235230 ===
+seeded 20000 rows/table
+=== register (pattern ^p9k_235230_[0-9]+$) ===
+submitted 4 created 4
+  t=10s mirrors=4/4
+PEKKO_MULTI prefix=p9k_235230 n=4 rows_per_table=20000 complete=4/4 elapsed_ms=10546

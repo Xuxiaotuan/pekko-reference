@@ -1,0 +1,31 @@
+=== 0. cancel leftover p9 jobs ===
+cancelled acc10534c61b2377b5ddae5b5f9e71a2
+=== 1. schema + seed ===
+mysql: [Warning] Using a password on the command line interface can be insecure.
+mysql: [Warning] Using a password on the command line interface can be insecure.
+mysql: [Warning] Using a password on the command line interface can be insecure.
+seeded 2000
+=== 2. submit one pipeline ===
+  t=7s mirror=0/2000
+  t=12s mirror=0/2000
+  t=17s mirror=2000/2000
+job=c715b5e88eebe4fbc642526da3846d20
+=== 3. pre-kill sanity: a row written now must appear ===
+mysql: [Warning] Using a password on the command line interface can be insecure.
+pre-kill row visible in 476 ms
+=== 4. find the TaskManager running the pipeline and SIGKILL it ===
+  candidate flink-bench-tm-86d4bdcfdb-59nsq: log hits for p9_t1 = 0
+  candidate flink-bench-tm-86d4bdcfdb-wqxsj: log hits for p9_t1 = 53
+victim TM: flink-bench-tm-86d4bdcfdb-wqxsj
+killed at t=0
+mysql: [Warning] Using a password on the command line interface can be insecure.
+marker 910093 written at +1039 ms
+=== 5. poll until the marker lands (max 180 s) ===
+RESULT kill_to_row_ms=3997 write_to_row_ms=2958
+=== 6. job state / restarts ===
+state RUNNING restarts None
+jobs-running 1 failed 0 cancelled 14 tm 1
+=== 7. loss check: rows written during the outage ===
+mysql: [Warning] Using a password on the command line interface can be insecure.
+mysql: [Warning] Using a password on the command line interface can be insecure.
+source=2002 target=2002

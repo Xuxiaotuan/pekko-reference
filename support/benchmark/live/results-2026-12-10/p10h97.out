@@ -1,0 +1,18 @@
+########## rep 1/3 ##########
+  seeded 128000 rows
+  registered (created=1)
+  rep 1: {'rep': 1, 'table': 'bench_clean_snap_r1', 'rows': 128000, 'created': 1, 'first_row_s': 10.445, 'rows_complete_s': 10.867, 'to_streaming_s': 11.354}
+########## rep 2/3 ##########
+  seeded 128000 rows
+  registered (created=1)
+  rep 2: {'rep': 2, 'table': 'bench_clean_snap_r2', 'rows': 128000, 'created': 1, 'first_row_s': 8.144, 'rows_complete_s': 8.694, 'to_streaming_s': 9.178}
+########## rep 3/3 ##########
+  seeded 128000 rows
+  registered (created=1)
+  rep 3: {'rep': 3, 'table': 'bench_clean_snap_r3', 'rows': 128000, 'created': 1, 'first_row_s': 8.163, 'rows_complete_s': 8.59, 'to_streaming_s': 9.072}
+
+=== summary ===
+completed 3/3
+  first_row_s: median 8.163s [8.144 .. 10.445] n=3
+  rows_complete_s: median 8.694s [8.590 .. 10.867] n=3
+  to_streaming_s: median 9.178s [9.072 .. 11.354] n=3

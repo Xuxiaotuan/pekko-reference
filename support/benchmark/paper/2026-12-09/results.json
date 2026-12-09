@@ -1,0 +1,412 @@
+{
+  "generated_by": "support/benchmark/paper/aggregate-paper-bench.py",
+  "repetitions": 3,
+  "runs": [
+    {
+      "log": "run-1.log",
+      "attempts": 1,
+      "ablation": {
+        "Full System (Artery + Coalesce K_c=8 + SubSpan K=4 + Batch SQL)": {
+          "rows_per_s": 22273,
+          "p50_ms": 5.55,
+          "p95_ms": 6.66,
+          "p99_ms": 6.88,
+          "state_db_writes": 10,
+          "attempt": 1
+        },
+        "- SubSpan (K=1 Sequential Lane)": {
+          "rows_per_s": 6802,
+          "p50_ms": 16.77,
+          "p95_ms": 25.32,
+          "p99_ms": 33.41,
+          "state_db_writes": 10,
+          "attempt": 1
+        },
+        "- Artery Direct Push (JDBC L Polling Fallback)": {
+          "rows_per_s": 13296,
+          "p50_ms": 8.59,
+          "p95_ms": 15.14,
+          "p99_ms": 23.51,
+          "state_db_writes": 10,
+          "attempt": 1
+        },
+        "- Coalesced Journal J (Per-Batch Flush K_c=1)": {
+          "rows_per_s": 21524,
+          "p50_ms": 5.49,
+          "p95_ms": 7.75,
+          "p99_ms": 9.18,
+          "state_db_writes": 64,
+          "attempt": 1
+        },
+        "- Statement Batching (Row-by-Row Unbatched Apply)": {
+          "rows_per_s": 2181,
+          "p50_ms": 55.66,
+          "p95_ms": 68.39,
+          "p99_ms": 81.79,
+          "state_db_writes": 10,
+          "attempt": 1
+        }
+      },
+      "shared_log": [
+        {
+          "domains": 1,
+          "groups_per_s": 5189,
+          "mib_per_s": 2.08,
+          "p99_ms": 19.15
+        },
+        {
+          "domains": 2,
+          "groups_per_s": 23877,
+          "mib_per_s": 9.56,
+          "p99_ms": 7.31
+        },
+        {
+          "domains": 4,
+          "groups_per_s": 33733,
+          "mib_per_s": 13.51,
+          "p99_ms": 17.27
+        },
+        {
+          "domains": 8,
+          "groups_per_s": 35406,
+          "mib_per_s": 14.18,
+          "p99_ms": 42.43
+        },
+        {
+          "domains": 16,
+          "groups_per_s": 61920,
+          "mib_per_s": 24.8,
+          "p99_ms": 46.26
+        }
+      ],
+      "snapshot": {
+        "rows": 100000,
+        "chunks": 10,
+        "plan_ms": 63.77,
+        "scan_rows_per_s": 965616,
+        "heap_before_mib": 217.6,
+        "heap_peak_mib": 335.6,
+        "heap_delta_mib": 118.0
+      }
+    },
+    {
+      "log": "run-2.log",
+      "attempts": 1,
+      "ablation": {
+        "Full System (Artery + Coalesce K_c=8 + SubSpan K=4 + Batch SQL)": {
+          "rows_per_s": 20671,
+          "p50_ms": 5.68,
+          "p95_ms": 7.21,
+          "p99_ms": 7.7,
+          "state_db_writes": 10,
+          "attempt": 1
+        },
+        "- SubSpan (K=1 Sequential Lane)": {
+          "rows_per_s": 7284,
+          "p50_ms": 16.69,
+          "p95_ms": 19.56,
+          "p99_ms": 21.19,
+          "state_db_writes": 10,
+          "attempt": 1
+        },
+        "- Artery Direct Push (JDBC L Polling Fallback)": {
+          "rows_per_s": 20587,
+          "p50_ms": 5.37,
+          "p95_ms": 7.19,
+          "p99_ms": 19.34,
+          "state_db_writes": 10,
+          "attempt": 1
+        },
+        "- Coalesced Journal J (Per-Batch Flush K_c=1)": {
+          "rows_per_s": 23218,
+          "p50_ms": 5.21,
+          "p95_ms": 6.17,
+          "p99_ms": 6.73,
+          "state_db_writes": 64,
+          "attempt": 1
+        },
+        "- Statement Batching (Row-by-Row Unbatched Apply)": {
+          "rows_per_s": 2194,
+          "p50_ms": 58.06,
+          "p95_ms": 63.41,
+          "p99_ms": 64.77,
+          "state_db_writes": 10,
+          "attempt": 1
+        }
+      },
+      "shared_log": [
+        {
+          "domains": 1,
+          "groups_per_s": 4704,
+          "mib_per_s": 1.88,
+          "p99_ms": 26.01
+        },
+        {
+          "domains": 2,
+          "groups_per_s": 24522,
+          "mib_per_s": 9.82,
+          "p99_ms": 7.35
+        },
+        {
+          "domains": 4,
+          "groups_per_s": 40297,
+          "mib_per_s": 16.14,
+          "p99_ms": 11.06
+        },
+        {
+          "domains": 8,
+          "groups_per_s": 23920,
+          "mib_per_s": 9.58,
+          "p99_ms": 42.93
+        },
+        {
+          "domains": 16,
+          "groups_per_s": 61065,
+          "mib_per_s": 24.46,
+          "p99_ms": 46.14
+        }
+      ],
+      "snapshot": {
+        "rows": 100000,
+        "chunks": 10,
+        "plan_ms": 39.2,
+        "scan_rows_per_s": 1014293,
+        "heap_before_mib": 217.8,
+        "heap_peak_mib": 336.8,
+        "heap_delta_mib": 119.0
+      }
+    },
+    {
+      "log": "run-3.log",
+      "attempts": 1,
+      "ablation": {
+        "Full System (Artery + Coalesce K_c=8 + SubSpan K=4 + Batch SQL)": {
+          "rows_per_s": 18799,
+          "p50_ms": 5.62,
+          "p95_ms": 16.09,
+          "p99_ms": 18.33,
+          "state_db_writes": 10,
+          "attempt": 1
+        },
+        "- SubSpan (K=1 Sequential Lane)": {
+          "rows_per_s": 7041,
+          "p50_ms": 18.02,
+          "p95_ms": 19.72,
+          "p99_ms": 19.89,
+          "state_db_writes": 10,
+          "attempt": 1
+        },
+        "- Artery Direct Push (JDBC L Polling Fallback)": {
+          "rows_per_s": 21633,
+          "p50_ms": 5.5,
+          "p95_ms": 6.92,
+          "p99_ms": 7.47,
+          "state_db_writes": 10,
+          "attempt": 1
+        },
+        "- Coalesced Journal J (Per-Batch Flush K_c=1)": {
+          "rows_per_s": 21652,
+          "p50_ms": 5.29,
+          "p95_ms": 9.59,
+          "p99_ms": 15.87,
+          "state_db_writes": 64,
+          "attempt": 1
+        },
+        "- Statement Batching (Row-by-Row Unbatched Apply)": {
+          "rows_per_s": 2116,
+          "p50_ms": 58.11,
+          "p95_ms": 63.22,
+          "p99_ms": 106.04,
+          "state_db_writes": 10,
+          "attempt": 1
+        }
+      },
+      "shared_log": [
+        {
+          "domains": 1,
+          "groups_per_s": 5090,
+          "mib_per_s": 2.04,
+          "p99_ms": 18.93
+        },
+        {
+          "domains": 2,
+          "groups_per_s": 19946,
+          "mib_per_s": 7.99,
+          "p99_ms": 13.01
+        },
+        {
+          "domains": 4,
+          "groups_per_s": 47967,
+          "mib_per_s": 19.21,
+          "p99_ms": 7.71
+        },
+        {
+          "domains": 8,
+          "groups_per_s": 31221,
+          "mib_per_s": 12.51,
+          "p99_ms": 24.95
+        },
+        {
+          "domains": 16,
+          "groups_per_s": 60310,
+          "mib_per_s": 24.16,
+          "p99_ms": 36.66
+        }
+      ],
+      "snapshot": {
+        "rows": 100000,
+        "chunks": 10,
+        "plan_ms": 77.64,
+        "scan_rows_per_s": 946872,
+        "heap_before_mib": 216.9,
+        "heap_peak_mib": 335.9,
+        "heap_delta_mib": 119.0
+      }
+    }
+  ],
+  "aggregate": {
+    "full_system_rows_per_s": {
+      "samples": [
+        22273,
+        20671,
+        18799
+      ],
+      "n": 3,
+      "median": 20671,
+      "min": 18799,
+      "max": 22273
+    },
+    "full_system_p50_ms": {
+      "samples": [
+        5.55,
+        5.68,
+        5.62
+      ],
+      "n": 3,
+      "median": 5.62,
+      "min": 5.55,
+      "max": 5.68
+    },
+    "full_system_p99_ms": {
+      "samples": [
+        6.88,
+        7.7,
+        18.33
+      ],
+      "n": 3,
+      "median": 7.7,
+      "min": 6.88,
+      "max": 18.33
+    },
+    "subspan_speedup": {
+      "samples": [
+        3.27,
+        2.84,
+        2.67
+      ],
+      "n": 3,
+      "median": 2.84,
+      "min": 2.67,
+      "max": 3.27
+    },
+    "batching_speedup": {
+      "samples": [
+        10.21,
+        9.42,
+        8.88
+      ],
+      "n": 3,
+      "median": 9.42,
+      "min": 8.88,
+      "max": 10.21
+    },
+    "state_db_writes_full": {
+      "samples": [
+        10,
+        10,
+        10
+      ],
+      "n": 3,
+      "median": 10,
+      "min": 10,
+      "max": 10
+    },
+    "state_db_writes_uncoalesced": {
+      "samples": [
+        64,
+        64,
+        64
+      ],
+      "n": 3,
+      "median": 64,
+      "min": 64,
+      "max": 64
+    },
+    "artery_rows_per_s": {
+      "samples": [
+        13296,
+        20587,
+        21633
+      ],
+      "n": 3,
+      "median": 20587,
+      "min": 13296,
+      "max": 21633
+    },
+    "coalesced_rows_per_s": {
+      "samples": [
+        21524,
+        23218,
+        21652
+      ],
+      "n": 3,
+      "median": 21652,
+      "min": 21524,
+      "max": 23218
+    },
+    "plan_ms": {
+      "samples": [
+        63.77,
+        39.2,
+        77.64
+      ],
+      "n": 3,
+      "median": 63.77,
+      "min": 39.2,
+      "max": 77.64
+    },
+    "scan_rows_per_s": {
+      "samples": [
+        965616,
+        1014293,
+        946872
+      ],
+      "n": 3,
+      "median": 965616,
+      "min": 946872,
+      "max": 1014293
+    },
+    "heap_delta_mib": {
+      "samples": [
+        118.0,
+        119.0,
+        119.0
+      ],
+      "n": 3,
+      "median": 119.0,
+      "min": 118.0,
+      "max": 119.0
+    },
+    "shared_log_max_ratio": {
+      "samples": [
+        11.93,
+        12.98,
+        11.85
+      ],
+      "n": 3,
+      "median": 11.93,
+      "min": 11.85,
+      "max": 12.98
+    }
+  }
+}

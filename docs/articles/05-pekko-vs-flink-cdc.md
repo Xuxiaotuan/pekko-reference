@@ -68,7 +68,7 @@ Two evidence families are kept separate. **(a) Baseline-era observation** (produ
 | **State DB Journal IOPS Under 5,000-Row Burst (37 Batches)** | N/A (RocksDB/DFS checkpoint I/O) | **`7` journal writes** (`30/37` coalesced = **`81.1%` reduction**) + **$O(1)$ `DROP PARTITION`** log GC | Protects State MySQL from write & delete amplification |
 
 
-### 3.1b Same-Footprint Head-to-Head (2026-12-09)
+### 3.1b Same-Footprint Head-to-Head (2026-12-09, extended 2026-12-10)
 
 The table above spans different builds and different Flink footprints, so it can only describe deployment shape. To obtain
 attributable numbers, both engines were measured back to back on the same worker node (16 cores / 92 GiB), under the same
@@ -76,10 +76,10 @@ cgroup limit (each pod `1 GiB` / `1 CPU`), against the same MySQL instances:
 
 | Scenario | Pekko CDC | Flink CDC 3.6 | Ratio |
 | :--- | ---: | ---: | :--- |
-| **128,000-row snapshot**, Flink `parallelism=1` | **`10.81 s` / `11,839 rows/s`** (first row `9.88 s`) | `28.27 s` / `4,527 rows/s` (first row `11.99 s`) | `2.62x` |
-| Same, Flink `parallelism=2` | same | `17.86 s` / `7,168 rows/s` | `1.65x` |
-| **Same, Flink `parallelism=4`** | same | `12.52 s` / `10,226 rows/s` (first row `8.59 s`) | **`1.16x`** |
-| **Snapshot tail convergence** (first row -> complete) | **`0.93 s`** | `3.93 s` | `4.2x` |
+| **128,000-row snapshot**, Flink `parallelism=1` | **`7.97 s`** [`7.16 .. 8.25`] (first row `7.05 s`) | `25.23 s` [`24.96 .. 25.65`] (first row `9.18 s`) | **`3.17x`** |
+| Same, Flink `parallelism=2` | `8.71 s` (6 reps, `[7.49 .. 11.75]`) | `16.67 s` `[16.62 .. 21.78]` / `7,680 rows/s` | `1.91x` |
+| **Same, Flink `parallelism=4`** | `8.71 s` (6 reps) | `12.84 s` `[12.40 .. 14.57]` / `9,972 rows/s` | **`1.47x`** (median; the two sides' ranges overlap: `1.06x .. 1.94x`) |
+| **Snapshot tail convergence** (first row -> complete) | **`0.92 s`** | `3.93 s` | `4.2x` |
 | **4,995-row burst** (37 transactions, `5 ms` apart) | `1,873 rows/s`, P50/P95 `971 / 1,435 ms` | **`2,600 rows/s`**, P50/P95 `599 / 1,414 ms` | `0.72x` |
 | **19,980-row sustained stress** (148 transactions, no gap) | `3,187 rows/s`, P50/**P95** `1,787` / **`4,204 ms`** | **`3,865 rows/s`**, P50/P95 `1,769 / 4,340 ms` | **`0.82x`** |
 | **Resident memory** (Pekko 4 pods vs Flink 3 pods) | `1,572 MiB` | **`920 MiB`** | `1.71x` |
@@ -89,9 +89,7 @@ cgroup limit (each pod `1 GiB` / `1 CPU`), against the same MySQL instances:
 > comparable. Both arms were re-run end to end; only this table is quotable. Every pod was capped at `cpu 1 / memory 1Gi`.
 
 > **Five caveats that must be read together with the numbers**:
-> 1. **The snapshot lead collapses as Flink parallelism rises** — `2.62x` at `parallelism=1`, but only **`1.16x`** at `4`
->    (2 TM x 4 slots is Flink's cap here), and Flink's *first row* is actually **faster** (`8.59 s` vs `9.88 s`). What
->    Pekko genuinely wins is **tail convergence**: first row to complete is `0.93 s` vs `3.93 s`.
+> 1. **The lead at matched parallelism is `1.47x`, not `1.16x` — and the ranges overlap.** Flink was re-measured at `parallelism = 1 / 2 / 4`, three runs each (`p10g`, 2026-12-10): `24.788 s` `[24.672 .. 25.001]`, `16.667 s` `[16.623 .. 21.778]` and `12.835 s` `[12.403 .. 14.572]`. Pekko's own snapshot took `8.706 s` median over six runs (`[7.493 .. 11.746]`). At `parallelism=4` the medians give `1.47x`, but the slowest Pekko sample (`11.746 s`) against the fastest Flink `p4` sample (`12.403 s`) is only `1.06x`. With `n = 3 ~ 6` the honest statement is "Pekko still leads on the median, and the lower bound is near parity" — not "the advantage disappears", and not "it is unchanged". The old `1.16x` came from a round where Pekko took about `10.8 s`, so it cannot be subtracted from today's number. `4` is Flink's parallelism cap here (2 TaskManagers x 4 slots).
 > 2. **Sustained-stress latency is at parity** — P50 `1,787` vs `1,769 ms` (`1.01x`), and P95 is *better* on Pekko. The
 >    only remaining gap is throughput (`1.21x`), which comes from converging `1.1 s` slower.
 > 3. **Burst is Flink's home turf** — throughput `1.39x`, P50 `1.62x`. But **P95 is identical** (`1,435` vs `1,414 ms`):
@@ -154,7 +152,11 @@ Reproducible automated benchmarks comparing Pekko CDC's sharded execution model 
 
 ### 3.3 Single-Variable Controlled Ablation & Shared-Log $L$ Scalability ([`CdcPaperAblationAndCeilingSpec.scala`](../../worker/src/test/scala/cn/xuyinyin/magic/cdc/worker/stream/CdcPaperAblationAndCeilingSpec.scala))
 
-To isolate each Phase 1/Phase 2 kernel mechanism under controlled network/commit RTT (`4,096` rows, `32` batches, `B = 128`, C2 JIT warmed):
+To isolate each Phase 1/Phase 2 kernel mechanism under controlled network/commit RTT (`4,096` rows, `32` batches, `B = 128`, C2 JIT warmed).
+
+> **These numbers were re-measured three times on 2026-12-09 (Apple M3, 8 cores, `load ≈ 6`).** The values in the table all fall inside the 3-run ranges: `Full System` `20,671 [18,799 .. 22,273] rows/s`, `SubSpan` `2.84 [2.67 .. 3.27]x`, batch-vs-row `9.42 [8.88 .. 10.21]x`, state-DB writes `10 / 64` identical every run, snapshot heap delta `119 [118 .. 119] MiB`. One value does not: `planChunks` is `63.77 [39.20 .. 77.64] ms` against the `34.95 ms` below, so that paragraph keeps only its structural claim. Raw logs: `support/benchmark/paper/2026-12-09/`.
+>
+> A single contended run earlier produced `7,751 rows/s` and `1.31x`; that was an outlier from a concurrent build, **not** a reproducible figure. Reporting it as the truth would have been as wrong as ignoring the spread.
 
 | Variant (Flipping Exactly One Mechanism vs. Full System) | Throughput (`rows/s`) | Commit `P50 / P95 / P99` | State DB Writes (`J + L`) | Attribution |
 | :--- | :---: | :---: | :---: | :--- |
@@ -168,10 +170,31 @@ Across concurrent capture domains (`64` groups/batch, `~420 B` `Z1` frames + pre
 
 ---
 
+## 3.4 What This Comparison Actually Covers
+
+Ten claims are made somewhere in this series; only four have a same-footprint Flink counterpart. Listing the other six is not modesty, it is the only way to keep the four from being read as ten.
+
+| Claim | Pekko evidence | Flink counterpart | Strength |
+| :--- | :--- | :--- | :--- |
+| Snapshot throughput | §3.1b, `128k` rows at `parallelism = 1 / 2 / 4` | **same footprint** | medium (single sample) |
+| Burst throughput / latency | §3.1b, `4,995` rows | **same footprint** | medium |
+| Sustained stress | §3.1b, `19,980` rows | **same footprint** | medium (latency parity, throughput `1.21x` behind) |
+| Resident memory | §3.1b, 4 pods vs `1 JM + 2 TM` | **same footprint** | medium (and against Pekko: `1.71x` larger) |
+| Multi-table scale (`4` tables measured; `200 ~ 1,000` not) | `10,546 ms` median for 4 x 20k rows | **measured**: `16,256 ms` median, same job | medium (N=4 only) |
+| Poison-DDL isolation | `5/5` healthy tables unaffected | **measured**: healthy tables kept writing (`211 -> 276`), job flapped | medium, contradicts the old claim |
+| Capture `SIGKILL` takeover | `5,308 ms` user-visible, no loss | **measured**: `3,997 ms` median, no loss | medium (Flink slightly faster) |
+| Dynamic add to first row | `3,604 ms` median | **none** | missing |
+| `10,000` cold tables at `0 B` | controlled suite only | **none** | controlled only |
+| One binlog connection per source | architectural, statically verifiable | `1` per job, scales with job count | architectural, not a benchmark |
+
+The last three rows were measured on 2026-12-09 and two of them disagree with the story this article used to tell. **Flink's data flow does not share fate**: with `failover-strategy: region`, poisoning one table in a six-pipeline job left the other five writing continuously for 90 s. What Flink loses is job-level health — it flaps between `RUNNING` and `RESTARTING` while the poisoned pipeline retries forever. **Flink's takeover is not slow either**: killing the TaskManager that hosts the pipeline costs `3,997 ms` median, against Pekko's `5,308 ms`; the `8 ~ 35 s` savepoint range quoted elsewhere is a different operation. And the multi-table lead is `1.54x`, not "several times". What remains genuinely unmeasured is scale: `N = 4` is this footprint's ceiling, and `200` tables would need 13 TaskManagers.
+
+---
+
 ## 4. Four Physical Explanations & Honest Engineering Tradeoffs
 
 1. **Why Memory Drops by ~4.8x — only at that scale**: Flink reserves managed off-heap memory segments, network shuffle buffers, and RocksDB block caches sized for shuffle-heavy relational operators (`HashJoin`, `WindowAggregate`); with a Paimon sink it grows further. Pekko CDC executes pure stateless pass-through batching per `TableActor` and evicts cold tables after 30 minutes of silence. The advantage is really **fewer JVMs and no RocksDB**, not "actors are cheaper than operators": against a minimal 3-pod Flink (`~0.9 GiB`) Pekko's four pods are the larger side (§3.1b).
-2. **Why Capture Failover Is Poll-Driven, Not Warm-Standby — and Four Numbers**: Both `pekko-cdc-capture` pods are booted cluster members with warm JIT caches and pre-initialized HikariCP pools, but the standby is **not running the entity**. `CaptureDomainSharding` has a single active incarnation, so the idle pod hosts no `CaptureDomainActor` and nothing there can observe a `GET_LOCK` release; the successor's actor exists only after the cluster removes the dead member. Measured on one settled four-member cluster: delete -> member removed **`~2.1 s`** (cluster gossip, not this codebase), member removed -> lease recovered **`~0.25 s`**, lease -> domain usable **`~2.5 s`**. None of those waits for a row written during the gap, so the definition a user experiences is the fourth: delete the pod that holds the lease, then time a row written 400 ms later until it is visible in the target = **`6,021 ms` median** (3/3 samples, `6,017 / 6,496 / 6,021`). Hard-killing the leader and measuring until the target caught up took **`33.9 s`** on a two-node, `cpu 1`-per-pod footprint (`5 -> 40` rows, nothing lost). The `542 ms` this section used to quote was the binlog-takeover definition, sampled inside one 1 s heartbeat window.
+2. **Why Capture Failover Is Two Numbers, Not One — Election and Data Path**: Election used to wait for gossip. Every capture pod now runs a *local* domain actor that probes the lease row plus the previous owner's session-scoped `GET_LOCK` every 200 ms (`LocalCaptureDomains`), so deleting the pod that holds the lease hands the lease over in **`514 ms` median** (graceful) / **`245 - 466 ms`** (`SIGKILL`). A lease is not a usable domain, though: the successor's own `startDomain` costs a further **`~2.0 s`** (`acquire 29 - 72 ms` + `store init `50 - 80 ms` + `startup GC 200 - 311 ms` + **Debezium engine start `1,528 - 2,087 ms`**), so delete -> usable domain is **`2,523 ms`** (was `4,621 ms` under cluster sharding) and delete -> a post-kill row visible in the target is **`5,308 ms`** (was `6,021 ms`). Hard-`SIGKILL` end-to-end catch-up measured **`33.9 s`** on a two-node, `cpu 1`-per-pod footprint (`5 -> 40` rows, nothing lost). Two things this section will not hide: (i) the `542 ms` quoted here before was the *binlog-takeover* definition sampled inside one 1 s heartbeat window, under a design whose standby hosted no entity at all; (ii) MySQL keeps a `GET_LOCK` for a silently dead client - a lock was still held by connection `48531` **51 s** after the pod disappeared - so the lease TTL (`2 s`, heartbeat `500 ms`) is the authority and the lock is only a fast path that can *enable* a takeover, never block one. Election is sub-second; the data path is not, and the remaining ~2 s is engine start, not ownership. Going lower would mean opening a second binlog connection, which this design refuses.
 3. **Why the pre-fix single-table throughput ceiling was `118 ms` per batch in containers**: that live stress run implied an effective commit round trip of `118 ms`, `2.27x` the `52 ms` used in the controlled model. The serial point was later located: the group-ledger's retention was blocked by a `BEFORE DELETE` trigger and the apply engine swallowed the error, so the table grew to 730k rows / 1.35 GB; because its primary key is a random digest, every insert became a random page read (`17x` on the same 277 rows). With retention actually draining, the same binary reached `3,187 rows/s` under sustained stress. Retention is a throughput setting, not a housekeeping one.
 4. **Why Poison-Pill Isolation Is Absolute**: Absence of a global Chandy-Lamport barrier is a feature here, not a bug—because cross-table transactional atomicity is intentionally traded away, Table #1's `J` and `T` never wait on Table #2's `J` and `T`. Measured on the same footprint: five healthy tables kept writing (`50 -> 175` rows) with **zero worker restarts** while the poisoned table reached `PAUSED`.
 5. **When You Should Still Choose Flink CDC**:

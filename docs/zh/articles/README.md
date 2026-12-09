@@ -46,7 +46,7 @@ pekko-cdc-worker (Cluster Sharding, role=worker, 0 HTTP / 0 Debezium)          �
 
 | 篇目 | 拆解的核心问题 | 涉及的核心结构与源码 |
 |---|---|---|
-| **[一：从连接绑定到分片解耦：多表常驻 CDC 的执行模型与资源边界](01-why-pekko-for-resident-cdc.md)** | 静态管道在多表常驻下哪里失配；`Capture`（采集+全局控制面）与无头部 `Worker` 如何通过 Artery 协同；单源 Binlog 怎么摆脱慢表反压，跨节点 `InspectActor` 如何做到对钝化冷表零唤醒内省 | `CaptureMain` · `WorkerMain` · `CaptureDomainSharding` · `SharedMySQLCapture` · `TableActor` · `TablePushProtocol` |
+| **[一：从连接绑定到分片解耦：多表常驻 CDC 的执行模型与资源边界](01-why-pekko-for-resident-cdc.md)** | 静态管道在多表常驻下哪里失配；`Capture`（采集+全局控制面）与无头部 `Worker` 如何通过 Artery 协同；单源 Binlog 怎么摆脱慢表反压，跨节点 `InspectActor` 如何做到对钝化冷表零唤醒内省 | `CaptureMain` · `WorkerMain` · `LocalCaptureDomains` · `SharedMySQLCapture` · `TableActor` · `TablePushProtocol` |
 | **[二：一条行变更的内核生命周期：事件组组装、双路队列与目标账本](02-source-and-recovery-contract.md)** | 主键更新跨回调拆包怎么配对成不可变组 $I_g$；`CdcFastJson` 如何消除热路径 AST 分配；Artery 直推与持久日志 `L` 怎么靠单链表指针无锁切换；MySQL 与 PostgreSQL `UNNEST` 如何共享同一套幂等账本 | `MySQLCdcGroupAssembler` · `CdcFastJson` · `CaptureTableGraphAccess` · `MySQLCdcApplyEngine` · `PostgresSinkApplyEngine` |
 | **[三：跨存储域崩溃恢复与日志 Purge：T / J / D 如何对齐与 O(1) 分区回收](03-real-mysql-journal-failure.md)** | `T / J / D` 在宕机或 `08S01` 提交未知时怎么裁决；`Resync` 竞态与 `EventSourcedBehavior` 包重构迁移如何无损闭环；`RANGE (seq)` 滚动分区 `DROP PARTITION` 如何配合控制帧归档表实现 $O(1)$ 零碎片回收 | `CaptureLogPartitionManager` · `CaptureAckChainStore` · `BootstrapJournalProgressVerifier` · `LegacyBootstrapJournalMigration` |
 | **[四：无锁全量转流与多版本 Schema：从一致性快照切分到在线加列](04-batch-to-stream-low-high.md)** | 跨连接 `REPEATABLE READ` 续扫游标为什么会漏行；跨节点并行直扫 + `(B, F]` 全镜像回放为何精确收敛；快照撞上并发 DDL 报 `MySQL 1412` 如何切片自愈；流内 `schemaId` 切批如何零停机加列 | `BootstrapSnapshot` · `SnapshotChunkWorker` · `OnlineDdlTableGraphEvolver` · `ExecutionFailure` (`1412`) |

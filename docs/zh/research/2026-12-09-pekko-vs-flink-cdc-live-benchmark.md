@@ -311,10 +311,10 @@ $$\Lambda \approx \frac{G_{\text{batch}}}{4 \times \left(t_{\text{ledgerFetch}} 
 
 | 编号 | 改动 | 位置 |
 | :--- | :--- | :--- |
-| P0-1 | 账本查重由「先 `SELECT` 再 `INSERT`」改为「先 `INSERT`；撞重复键才回滚到 savepoint 并回读一次，用回读结果判定重放/冲突」 | [`GroupLedgerStore.claimNewGroups`](../../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/sink/mysql/GroupLedgerStore.scala) |
-| P0-2 | `evidence` 由完整 canonical JSON（实测均值 **1,254 B**）改为定长 **SHA-256（64 字符）**；旧行仍以「原文或原文摘要」双向匹配，避免升级期误报 `ProtocolConflict` | [`MySQLCdcApplyEngine.groupEvidenceCanonical`](../../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/sink/mysql/MySQLCdcApplyEngine.scala) + `GroupLedgerStore.evidenceMatches` |
-| 结构 | `BootstrapTarget.verifyGroup` 复用同一摘要函数，保证 bootstrap 重放与流式写入对同一组得到同一证据 | [`BootstrapTarget`](../../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/bootstrap/BootstrapTarget.scala) |
-| 观测 | 新增 `srcGap` 段（流头相邻两批到达间隔），用于区分「读端供不上」与「写端来不及」 | [`TableCdcGraph`](../../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/stream/TableCdcGraph.scala) |
+| P0-1 | 账本查重由「先 `SELECT` 再 `INSERT`」改为「先 `INSERT`；撞重复键才回滚到 savepoint 并回读一次，用回读结果判定重放/冲突」 | [`GroupLedgerStore.claimNewGroups`](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/sink/mysql/GroupLedgerStore.scala) |
+| P0-2 | `evidence` 由完整 canonical JSON（实测均值 **1,254 B**）改为定长 **SHA-256（64 字符）**；旧行仍以「原文或原文摘要」双向匹配，避免升级期误报 `ProtocolConflict` | [`MySQLCdcApplyEngine.groupEvidenceCanonical`](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/sink/mysql/MySQLCdcApplyEngine.scala) + `GroupLedgerStore.evidenceMatches` |
+| 结构 | `BootstrapTarget.verifyGroup` 复用同一摘要函数，保证 bootstrap 重放与流式写入对同一组得到同一证据 | [`BootstrapTarget`](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/bootstrap/BootstrapTarget.scala) |
+| 观测 | 新增 `srcGap` 段（流头相邻两批到达间隔），用于区分「读端供不上」与「写端来不及」 | [`TableCdcGraph`](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/stream/TableCdcGraph.scala) |
 
 ### 4d.2 逐项 A/B：谁是主因
 
@@ -661,7 +661,7 @@ cdc_ledger_trim_failed_total 0
 | `t2b_rolling_takeover.sh` | `SIGTERM`（正常滚动） | 捕获端日志宣告拿到源锁 | **`1,857 ms` 中位**（n=5：`1,612 / 1,784 / 1,857 / 2,777 / 27,770`；修复前 `3,570 ms`） |
 | `t2_sigkill.sh` | `SIGKILL`（`--grace-period=0 --force`） | 目标表行数追平 | **`33.9 s`** |
 
-**为什么原口径也是 `3.5 s` 而非 `542 ms`**：交接不是事件驱动，而是轮询。`CaptureDomainSharding` 用 `HeartbeatTick` 每 `1 s` 检查一次（`:68`），租约仍被占用时走 `ActivationCompleted(false)` 分支起一个**单次 `2 s`** 的 `RetryAcquire`（`:122`），`ActivationFailure` 则 `3 s`（`:130`）。备用副本几乎总会先撞上「租约还忙」，白等 2 秒——这就是每个样本里那 ~2 s 的来源。`542 ms` 只有 1 秒心跳恰好落在锁释放之后才可能，是**单次乐观采样**。
+**为什么原口径也是 `3.5 s` 而非 `542 ms`**：交接不是事件驱动，而是轮询。以下解释针对 `3a6d599` 的 sharded 设计（`CaptureDomainSharding` 已在 `0a73d65` 被 `LocalCaptureDomains` 取代，本节的三个定时器随之下线；新设计的接管数字见 `support/benchmark/live/chaos/results/2026-12-09-local-election.log`）。`CaptureDomainSharding` 当时用 `HeartbeatTick` 每 `1 s` 检查一次（`:68`），租约仍被占用时走 `ActivationCompleted(false)` 分支起一个**单次 `2 s`** 的 `RetryAcquire`（`:122`），`ActivationFailure` 则 `3 s`（`:130`）。备用副本几乎总会先撞上「租约还忙」，白等 2 秒——这就是每个样本里那 ~2 s 的来源。`542 ms` 只有 1 秒心跳恰好落在锁释放之后才可能，是**单次乐观采样**。
 
 **两个口径之间约 `10x` 的差额**是消费者重新准入 + 停机期间写入经 `L` 重放，不是切换成本。
 

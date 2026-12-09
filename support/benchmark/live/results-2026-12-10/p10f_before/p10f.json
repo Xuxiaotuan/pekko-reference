@@ -1,0 +1,19 @@
+{
+  "table": "bench_adopt",
+  "rows": 20000,
+  "started": "2026-12-10T01:04:34",
+  "first_ok": true,
+  "first_phase": "STREAMING",
+  "first_task": "3316a9c6eaea3651e7731fee536f6dbe844c260de74c696175e82bc9e5300940",
+  "owners_after_cancel": [
+    "3316a9c6eaea3651e7731fee536f6dbe844c260de74c696175e82bc9e5300940"
+  ],
+  "second_ok": false,
+  "second_phase": "PAUSED",
+  "second_task": "01f49b48082b7ba9e4775d114a317898583a78cdd3caa3c21e6413503c71ce3c",
+  "second_detail": "{\"cancelAllowed\": true, \"cancellationEvidence\": null, \"captureId\": \"primary\", \"captureReadiness\": \"CAPTURE_READY\", \"columnProjection\": null, \"controlRevision\": 1, \"definitionFingerprint\": \"55ef20ff83989303087bccc39672ea4d6a23f28fefa1322b1e1f320bb1a6aad0\", \"desiredState\": \"RUNNING\", \"executionId\": null, \"failureCode\": \"target_owner_conflict\", \"failureDetail\": \"IllegalStateException: bootstrap halte",
+  "owners_after_retry": [
+    "3316a9c6eaea3651e7731fee536f6dbe844c260de74c696175e82bc9e5300940"
+  ],
+  "verdict": "FAIL"
+}

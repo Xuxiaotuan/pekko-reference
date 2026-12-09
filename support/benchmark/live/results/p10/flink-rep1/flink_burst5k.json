@@ -1,0 +1,28 @@
+{
+  "arm": "flink",
+  "table": "bench_f_b5k",
+  "burst": {
+    "rows": 4995,
+    "txns": 37,
+    "write_seconds": 1.55,
+    "write_rows_per_sec": 3223,
+    "converge_seconds": 2.047,
+    "e2e_rows_per_sec": 2440,
+    "p50_ms": 709.5,
+    "p95_ms": 1398.6,
+    "p99_ms": 1480.4,
+    "max_ms": 1480.4,
+    "samples": 24
+  },
+  "memory": {
+    "samples": 1,
+    "max_mib": 1137,
+    "avg_mib": 1137,
+    "series": [
+      [
+        1796832352.51714,
+        1137
+      ]
+    ]
+  }
+}

@@ -1,0 +1,42 @@
+{
+  "table": "bench_full_b5k",
+  "generation": "full-b5k-1796832430",
+  "response": {
+    "created": 1,
+    "skippedNoPrimaryKey": [],
+    "submitted": 1,
+    "tasks": [
+      {
+        "created": true,
+        "task": {
+          "cancelAllowed": true,
+          "cancellationEvidence": null,
+          "captureId": "primary",
+          "captureReadiness": "UNKNOWN",
+          "columnProjection": null,
+          "controlRevision": 1,
+          "definitionFingerprint": "bb146d3ae633ff731862e0dbadd4b4acc39302fbc1b01aa33239562d4ac5ccb7",
+          "desiredState": "RUNNING",
+          "executionId": null,
+          "failureCode": null,
+          "failureDetail": null,
+          "generation": "full-b5k-1796832430",
+          "initializationEvidence": null,
+          "journalRevision": 0,
+          "lastVerifiedAt": null,
+          "observedAt": 1796832430828,
+          "phase": "QUEUED",
+          "releaseStatus": "RELEASED",
+          "requestId": "batch-bench_full_b5k-full-b5k-1796832430",
+          "retryCount": 0,
+          "runtimeHealth": "WAITING",
+          "table": "bench_full_b5k",
+          "targetId": null,
+          "targetTable": "bench_full_b5k_mirror",
+          "taskId": "56e09f8771a7ece28f51b79d719c54febeceb7f4291027c0da87935fe5791faf"
+        }
+      }
+    ]
+  },
+  "time_to_streaming_seconds": 4.028
+}

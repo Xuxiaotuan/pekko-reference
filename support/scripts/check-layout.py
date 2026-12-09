@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify 3-module package isolation (zero split packages), pure-English code/configs/docs, and valid links."""
+"""Verify 4-module package isolation (zero split packages), pure-English code/configs/docs, and valid links."""
 from pathlib import Path
 import re
 
@@ -10,6 +10,7 @@ required_dirs = [
     "common/src/main/scala/cn/xuyinyin/magic/cdc/spi",
     "capture/src/main/scala/cn/xuyinyin/magic/cdc/capture",
     "worker/src/main/scala/cn/xuyinyin/magic/cdc/worker",
+    "iceberg/src/main/scala/cn/xuyinyin/magic/cdc/sink/iceberg",
     "docs/articles",
     "docs/zh/articles",
     "docs/guide",
@@ -87,17 +88,38 @@ required_docs = [
 for rel in required_docs:
     assert (root / rel).is_file(), f"missing canonical document: {rel}"
 
+# Only fenced blocks are stripped. Inline code must be preserved: most links in this repo use a
+# backticked file name as their anchor text (`[`Foo.scala`](Foo.scala)`), and stripping inline code
+# first turned 52% of all links into `[](...)`, which the pattern below silently ignored.
 fenced_re = re.compile(r"```.*?```", re.S)
-inline_code_re = re.compile(r"`[^`]*`")
-link_re = re.compile(r"\[[^\]]+\]\(([^)#\s]+)(?:#[^)]+)?\)")
-for md in root.rglob("*.md"):
+# A Markdown link cannot start immediately after an identifier: that shape is Scala call syntax
+# (`EntityTypeKey[X]("name")`), which used to be reported as a broken link.
+link_re = re.compile(r"(?<![\w.\])>])\[[^\]]*\]\(\s*<?([^)>\s]+)>?(?:\s+\"[^\"]*\")?\s*\)")
+scheme_re = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
+
+checked = 0
+broken = []
+for md in sorted(root.rglob("*.md")):
     if ".git" in md.parts or "target" in md.parts:
         continue
-    prose = inline_code_re.sub("", fenced_re.sub("", md.read_text()))
-    for target in link_re.findall(prose):
-        if target.startswith(("http://", "https://", "mailto:")):
-            continue
-        resolved = (md.parent / target).resolve()
-        assert resolved.exists(), f"broken relative link '{target}' in {md.relative_to(root)}"
+    # Blank out fenced blocks but keep their newlines, so reported line numbers match the file.
+    text = fenced_re.sub(lambda m: "\n" * m.group(0).count("\n"), md.read_text())
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        for target in link_re.findall(line):
+            if scheme_re.match(target) or target.startswith("#"):
+                continue
+            checked += 1
+            path_only = target.split("#", 1)[0]
+            if not path_only:
+                continue
+            if not (md.parent / path_only).resolve().exists():
+                broken.append(f"  {md.relative_to(root)}:{lineno} -> {target}")
 
-print("3-module isolation (0 split packages), SPI structure, Apache-2.0 license, English purity, and docs: PASS")
+assert not broken, (
+    f"{len(broken)} broken relative link(s):\n" + "\n".join(broken)
+)
+
+print(
+    f"4-module isolation (0 split packages), SPI structure, Apache-2.0 license, English purity, "
+    f"and {checked} relative doc links: PASS"
+)

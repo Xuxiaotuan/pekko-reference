@@ -1,0 +1,66 @@
+=== 0. cancel any leftover p9 jobs ===
+=== 1. schema ===
+mysql: [Warning] Using a password on the command line interface can be insecure.
+mysql: [Warning] Using a password on the command line interface can be insecure.
+mysql: [Warning] Using a password on the command line interface can be insecure.
+mysql: [Warning] Using a password on the command line interface can be insecure.
+mysql: [Warning] Using a password on the command line interface can be insecure.
+mysql: [Warning] Using a password on the command line interface can be insecure.
+mysql: [Warning] Using a password on the command line interface can be insecure.
+mysql: [Warning] Using a password on the command line interface can be insecure.
+mysql: [Warning] Using a password on the command line interface can be insecure.
+mysql: [Warning] Using a password on the command line interface can be insecure.
+mysql: [Warning] Using a password on the command line interface can be insecure.
+mysql: [Warning] Using a password on the command line interface can be insecure.
+created p9_p1 p9_p2 p9_p3 p9_p4 p9_p5 p9_p6
+=== 2. seed 200 rows/table ===
+mysql: [Warning] Using a password on the command line interface can be insecure.
+mysql: [Warning] Using a password on the command line interface can be insecure.
+mysql: [Warning] Using a password on the command line interface can be insecure.
+mysql: [Warning] Using a password on the command line interface can be insecure.
+mysql: [Warning] Using a password on the command line interface can be insecure.
+mysql: [Warning] Using a password on the command line interface can be insecure.
+seeded
+=== 3. submit one job with six pipelines ===
+submit pid 22721
+=== 4. wait for all six mirrors to receive 200 rows ===
+  t=8s mirrors_ready=0/6
+  t=18s mirrors_ready=0/6
+  t=28s mirrors_ready=0/6
+  t=39s mirrors_ready=0/6
+  t=49s mirrors_ready=6/6
+job=aa5cf9334ea2c46ad2737409cde28561
+=== 5. steady write to the five healthy tables, then poison p9_p1 ===
+mysql: [Warning] Using a password on the command line interface can be insecure.
+poisoning at t=0 (payload column present=1)
+mysql: [Warning] Using a password on the command line interface can be insecure.
+DDL applied
+=== 6. observe 90s ===
+t=+10s job=RESTARTING None vertices[FAILED=1,RUNNING=5] p1=204 healthy: p9_p2=212 p9_p3=212 p9_p4=212 p9_p5=212 p9_p6=211
+t=+20s job=RESTARTING None vertices[FAILED=1,RUNNING=5] p1=204 healthy: p9_p2=220 p9_p3=220 p9_p4=220 p9_p5=220 p9_p6=220
+t=+30s job=RUNNING None vertices[RUNNING=6] p1=204 healthy: p9_p2=228 p9_p3=228 p9_p4=228 p9_p5=228 p9_p6=228
+t=+40s job=RUNNING None vertices[RUNNING=6] p1=204 healthy: p9_p2=236 p9_p3=236 p9_p4=236 p9_p5=236 p9_p6=236
+t=+50s job=RUNNING None vertices[RUNNING=6] p1=204 healthy: p9_p2=244 p9_p3=244 p9_p4=244 p9_p5=244 p9_p6=244
+t=+60s job=RESTARTING None vertices[FAILED=1,RUNNING=5] p1=204 healthy: p9_p2=252 p9_p3=252 p9_p4=252 p9_p5=252 p9_p6=252
+t=+70s job=RESTARTING None vertices[FAILED=1,RUNNING=5] p1=204 healthy: p9_p2=260 p9_p3=260 p9_p4=260 p9_p5=260 p9_p6=260
+t=+80s job=RESTARTING None vertices[FAILED=1,RUNNING=5] p1=204 healthy: p9_p2=268 p9_p3=268 p9_p4=268 p9_p5=268 p9_p6=268
+t=+90s job=RESTARTING None vertices[FAILED=1,RUNNING=5] p1=204 healthy: p9_p2=276 p9_p3=276 p9_p4=276 p9_p5=276 p9_p6=276
+=== 7. exceptions ===
+history entries: 9
+- java.lang.Exception :: Caused by: [CIRCULAR REFERENCE: java.io.IOException: java.sql.BatchUpdateException: Column 'payload' cannot be null]
+- java.lang.RuntimeException :: Caused by: java.sql.SQLIntegrityConstraintViolationException: Column 'payload' cannot be null
+- java.lang.Exception :: Caused by: [CIRCULAR REFERENCE: java.io.IOException: java.sql.BatchUpdateException: Column 'payload' cannot be null]
+current root: java.lang.Exception: Could not perform checkpoint 19 for operator Source: src_p9_p1[1] -> DropUpdateBefore[2] -> ConstraintEnforcer[3] -> Sink: sink_p9_p1[3] (1/1)#8.
+=== 8. restart count ===
+job 7db23e51ed46e91de00a5d41cb28e198 restarts None state CANCELED
+job e7efbd1b03e70d6859a9da3f6bba94b8 restarts None state CANCELED
+job 3e737a5a65be074fdf6d5ddf8e5af4a1 restarts None state CANCELED
+job aa5cf9334ea2c46ad2737409cde28561 restarts None state CANCELED
+job 7b045123de82a94ddb3bf3a3c239a75c restarts None state CANCELED
+job 71b26a406ae467e3bf86e80b012e39de restarts None state CANCELED
+job 30154caf76fd79d4c2ccbde9bd671f0d restarts None state CANCELED
+job efd9241110da46777e3bb99b4f0b1e68 restarts None state CANCELED
+job a8893d5f242dad804c69c5bb6aa29262 restarts None state CANCELED
+job 1e4056b76d8598cea740d51edb57afd9 restarts None state CANCELED
+job 04e1c6790bd3360ecbab6772b9d6febe restarts None state CANCELED
+POISON_DONE poison_at_ms=1796830636327

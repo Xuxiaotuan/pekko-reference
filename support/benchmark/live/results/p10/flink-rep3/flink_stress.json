@@ -1,0 +1,36 @@
+{
+  "arm": "flink",
+  "table": "bench_f_st",
+  "burst": {
+    "rows": 19980,
+    "txns": 148,
+    "write_seconds": 7.946,
+    "write_rows_per_sec": 2514,
+    "converge_seconds": 8.172,
+    "e2e_rows_per_sec": 2445,
+    "p50_ms": 2672.2,
+    "p95_ms": 7312.7,
+    "p99_ms": 7785.8,
+    "max_ms": 7876.8,
+    "samples": 10
+  },
+  "memory": {
+    "samples": 3,
+    "max_mib": 1024,
+    "avg_mib": 1024,
+    "series": [
+      [
+        1796833019.4511397,
+        1024
+      ],
+      [
+        1796833022.4928389,
+        1024
+      ],
+      [
+        1796833025.524794,
+        1024
+      ]
+    ]
+  }
+}

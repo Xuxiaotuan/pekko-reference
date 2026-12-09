@@ -1,0 +1,21 @@
+=== step 0: drain every live benchmark task ===
+  drained=True
+=== step 1: fresh source + target, seeded ===
+  source rows=20000
+=== step 2: first bootstrap must reach STREAMING ===
+  submitted generation=p10f-first-1796836504 resp={"created":1,"skippedNoPrimaryKey":[],"submitted":1,"tasks":[{"created":true,"task":{"cancelAllowed":true,"cancellationEvidence":null,"captureId":"primary","cap
+  phase=QUEUED
+  phase=STREAMING
+  first ok=True phase=STREAMING task=5243e7ad1e9ab4e7e2fb17ba628b1187fcf89af602138568777082c0d5b919a0
+=== step 3: cancel it and wait until nothing is live ===
+  ownership rows for bench_adopt_mirror: ['5243e7ad1e9ab4e7e2fb17ba628b1187fcf89af602138568777082c0d5b919a0']
+=== step 4: wipe the target, keep the table name ===
+  target rows=0
+=== step 5: second bootstrap on the same name must reach STREAMING ===
+  submitted generation=p10f-second-1796836518 resp={"created":1,"skippedNoPrimaryKey":[],"submitted":1,"tasks":[{"created":true,"task":{"cancelAllowed":true,"cancellationEvidence":null,"captureId":"primary","cap
+  phase=QUEUED
+  phase=STREAMING
+  second ok=True phase=STREAMING task=dd17e71bbbcf37950f48fb223d44927027917b208ff3ad4cc4d2e1abd2423431
+  owners now: ['dd17e71bbbcf37950f48fb223d44927027917b208ff3ad4cc4d2e1abd2423431']
+
+=== PASS: table 'bench_adopt' could be re-initialised after a cancel ===

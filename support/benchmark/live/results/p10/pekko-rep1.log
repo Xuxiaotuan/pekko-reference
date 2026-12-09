@@ -1,0 +1,30 @@
+=== truncate ledger to a known state ===
+ledger truncated
+=== [P1] 128k snapshot ===
+        1796832425.1564991,
+        1628
+      ]
+    ]
+  }
+}
+=== [P2] 5k burst (37 tx x 135, gap 5ms) ===
+    "series": [
+      [
+        1796832441.0487862,
+        1646
+      ]
+    ]
+  }
+}
+=== [P3] 20k stress (148 tx x 135, gap 0) ===
+      ],
+      [
+        1796832468.8703454,
+        1655
+      ]
+    ]
+  }
+}
+=== ledger size at end ===
+rows=29025
+FULL_PEKKO_DONE

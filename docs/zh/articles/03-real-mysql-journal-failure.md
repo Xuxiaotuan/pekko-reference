@@ -107,7 +107,7 @@ require(event.state == receipt.state && !r.next(), "bootstrap Journal progress c
 
 2. **持久化事件日志 `event_journal` 的跨模块重构兼容性（`LegacyBootstrapJournalMigration`）**  
    在将工程重构拆分为 `common / capture / worker` 三模块时，`BootstrapJournal` 的全限定类名从旧包迁入了 `cn.xuyinyin.magic.cdc.journal.BootstrapJournal`。代码编译打包一切顺利，但一部署到已有存量任务的 K8s 状态库上，存量 `TableActor` 恢复回放 `event_journal` 时立即抛出 `NotSerializableException`——因为数周前写入数据库的 `event_ser_manifest` 与内嵌 JSON 类型标记依然写着旧类名！  
-   这提醒我们：**任何写入 `EventSourcedBehavior` 持久表的事件类都是跨版本公开存储协议**。我们在 [`LegacyBootstrapJournalMigration.scala`](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/journal/LegacyBootstrapJournalMigration.scala)（配合 `common/src/main/resources/reference.conf` 的 `pekko.serialization.jackson.migrations` 映射）与 `CdcTaskStoreSchema` 启动期元数据归一化中补齐了双向兼容层，使历史任务无需清库重刷即可平滑跨代升级。
+   这提醒我们：**任何写入 `EventSourcedBehavior` 持久表的事件类都是跨版本公开存储协议**。我们把写入方清单记进了每一行进度：[`BootstrapProtocol.scala`](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/journal/BootstrapProtocol.scala) 保存 `manifest`，[`BootstrapJournalProgressVerifier.scala`](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/journal/BootstrapJournalProgressVerifier.scala) 回读 `event_ser_manifest`，解不出的行会被明确拒绝而不是静默误读。需要说清边界：早年用于翻译拆分前清单的 `JacksonMigration` 桥已在 `0d73b61` 一并退役，因此**由 `common/capture/worker` 拆分之前的版本写入的 journal 必须在升级前排空**。这是一条已知约束，不是自动迁移——守住它比调试一份半解码的 journal 便宜得多。
 
 ---
 

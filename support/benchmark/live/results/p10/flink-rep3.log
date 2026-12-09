@@ -1,0 +1,17 @@
+=== [F1] 128k snapshot (parallelism 1) ===
+snapshot p1: complete=25.652s first=9.679s rows/s=4990
+=== [F2] 5k burst (37 tx x 135, gap 5ms) ===
+        1796832971.8069544,
+        963
+      ]
+    ]
+  }
+}
+=== [F3] 20k stress (148 tx x 135, gap 0) ===
+        1796833025.524794,
+        1024
+      ]
+    ]
+  }
+}
+FULL_FLINK_DONE

@@ -1,0 +1,42 @@
+{
+  "table": "bench_full_st",
+  "generation": "full-st-1796832844",
+  "response": {
+    "created": 1,
+    "skippedNoPrimaryKey": [],
+    "submitted": 1,
+    "tasks": [
+      {
+        "created": true,
+        "task": {
+          "cancelAllowed": true,
+          "cancellationEvidence": null,
+          "captureId": "primary",
+          "captureReadiness": "UNKNOWN",
+          "columnProjection": null,
+          "controlRevision": 1,
+          "definitionFingerprint": "f20a22f3f1725db2358c71f14892b9c2e6bcdb4d611ee06ccc2a52883ec5d8d0",
+          "desiredState": "RUNNING",
+          "executionId": null,
+          "failureCode": null,
+          "failureDetail": null,
+          "generation": "full-st-1796832844",
+          "initializationEvidence": null,
+          "journalRevision": 0,
+          "lastVerifiedAt": null,
+          "observedAt": 1796832844489,
+          "phase": "QUEUED",
+          "releaseStatus": "RELEASED",
+          "requestId": "batch-bench_full_st-full-st-1796832844",
+          "retryCount": 0,
+          "runtimeHealth": "WAITING",
+          "table": "bench_full_st",
+          "targetId": null,
+          "targetTable": "bench_full_st_mirror",
+          "taskId": "63d1e8f3dfeff78b3c1d9fe5bf4243260ad99acff93f593806b4898e26d9d175"
+        }
+      }
+    ]
+  },
+  "time_to_streaming_seconds": 7.031
+}

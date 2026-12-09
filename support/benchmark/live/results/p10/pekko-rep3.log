@@ -1,0 +1,30 @@
+=== truncate ledger to a known state ===
+ledger truncated
+=== [P1] 128k snapshot ===
+  File "/tmp/flink-bench/bench.py", line 311, in cmd_pekko
+    out["phase"] = wait_phase(args.table)[0]["phase"]
+                   ^^^^^^^^^^^^^^^^^^^^^^
+  File "/tmp/flink-bench/bench.py", line 120, in wait_phase
+    raise TimeoutError(f"{table} did not reach {expected} in {timeout}s")
+TimeoutError: bench_full_snap did not reach ('STREAMING',) in 180s
+=== [P2] 5k burst (37 tx x 135, gap 5ms) ===
+    "series": [
+      [
+        1796833246.372527,
+        1687
+      ]
+    ]
+  }
+}
+=== [P3] 20k stress (148 tx x 135, gap 0) ===
+      ],
+      [
+        1796833268.2905273,
+        1687
+      ]
+    ]
+  }
+}
+=== ledger size at end ===
+rows=27000
+FULL_PEKKO_DONE

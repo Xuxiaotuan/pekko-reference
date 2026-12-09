@@ -22,6 +22,25 @@ import scala.concurrent.{Await, ExecutionContext, Future}
 
 object BootstrapRunner {
 
+  /**
+   * Minimum gap between two re-sends of the same `F` fence control frame (`2 s`).
+   *
+   * Long enough that a genuinely un-coverable fence costs four small upserts per second rather than a
+   * busy loop, short enough that a frame lost to a capture restart is retried within one lease window.
+   */
+  val FenceResendIntervalMillis: Long     = 2000L
+  val FenceResendIntervalNanos: Long      = FenceResendIntervalMillis * 1000000L
+
+  /**
+   * Whether an uncovered `F` fence is due for another control-frame delivery.
+   *
+   * Extracted so the cadence can be asserted without a cluster: the property that matters is that a
+   * resend happens *after* the interval and never before it, which is what keeps a fence that capture
+   * cannot cover from turning into a hot loop.
+   */
+  private[bootstrap] def fenceResendDue(lastNanos: Long, nowNanos: Long): Boolean =
+    nowNanos - lastNanos >= FenceResendIntervalNanos
+
   /** Immutable subscription identity and canonical task contract for one table's bootstrap lifecycle. */
   final case class SubscriptionSpec(
       id: String,
@@ -318,6 +337,23 @@ final class BootstrapRunner(
     emit("BASELINE_RESET_AFTER_RESTART", "epoch" -> JsNumber(epoch))
   }
 
+  /**
+   * Hands the target back to the store when this attempt is cancelled for good.
+   *
+   * There are two cancel paths — `cancelStep` (the `Stop` path, which is what a cancelled task actually
+   * takes) and the terminal branch of `scheduledCancel` — and ownership must be released on both, or a
+   * cancelled table stays claimed forever and every later subscription fails with
+   * "target already belongs to another initialization".
+   */
+  private def releaseTargetOwnership(finalSub: Option[CaptureSubscription]): Boolean = {
+    val released = target.releaseOwnership()
+    emit(
+      BootstrapPhase.Canceled,
+      "K" -> finalSub.flatMap(_.k).map(_.json.parseJson).getOrElse(JsNull),
+      "ownershipReleased" -> JsBoolean(released))
+    released
+  }
+
   private[bootstrap] def cancelStep(): Unit = {
     logStore.subscription(id).foreach { sub =>
       if (sub.status == BootstrapPhase.BPending) {
@@ -332,7 +368,7 @@ final class BootstrapRunner(
       while (replay(tail = true)) {}
     }
     update(_.copy(phase = BootstrapPhase.Canceled))
-    emit(BootstrapPhase.Canceled, "K" -> finalSub.flatMap(_.k).map(_.json.parseJson).getOrElse(JsNull))
+    releaseTargetOwnership(finalSub)
   }
 
   @volatile private[bootstrap] var stepPrepared                                  = false
@@ -342,6 +378,23 @@ final class BootstrapRunner(
   @volatile private[bootstrap] var stepRestoring                                 = false
   @volatile private[bootstrap] var stepAudit: Option[auditor.BootstrapStepAudit] = None
   @volatile private[bootstrap] var stepCancelIssued                              = false
+
+  /**
+   * When the last `F` fence control frame was re-sent, in `System.nanoTime` terms.
+   *
+   * `requestFence` writes the control frame exactly once. If that write races a capture restart (or the
+   * frame is collected before capture reads it), nothing ever re-sends it, and `scheduledScan` used to
+   * answer `false` forever: the table sat in `Scanning` with **zero log output**, after its snapshot
+   * windows had all completed and the target already held every row.
+   *
+   * Re-sending is safe because both halves are idempotent: `registerFence` returns the existing row, and
+   * `writeControl` inserts on a stable `fenceOperation(id)` key. It is rate-limited so a fence that is
+   * genuinely un-coverable cannot turn this into a hot loop of writes.
+   */
+  @volatile private[bootstrap] var fenceResendAtNanos: Long = 0L
+
+  /** How many times this run has re-sent the fence frame; surfaced in the warning so a log tells a story. */
+  @volatile private[bootstrap] var fenceResendCount: Int = 0
 
   private def scheduledCancel(): Boolean = {
     val earlyReturn: Option[Boolean] = logStore.subscription(id) match {
@@ -368,10 +421,29 @@ final class BootstrapRunner(
       if (sub.exists(_.status == BootstrapPhase.CaptureReady)) false
       else if (target.activation.nonEmpty && sub.exists(_.k.nonEmpty) && replay(tail = true)) true
       else {
+        // Terminal cancel: this attempt will never write this table again, so hand the target back.
+        // Without this the ownership row survives the task and every later subscription hits
+        // "target already belongs to another initialization" until someone edits the state database.
         update(_.copy(phase = BootstrapPhase.Canceled))
-        emit(BootstrapPhase.Canceled, "K" -> sub.flatMap(_.k).map(_.json.parseJson).getOrElse(JsNull))
+        releaseTargetOwnership(sub)
         true
       }
+    }
+  }
+
+  /**
+   * Re-sends the `F` fence control frame at most once every [[BootstrapRunner.FenceResendIntervalMillis]].
+   *
+   * Called from `scheduledScan` when the fence row exists but capture has not covered it. Without this,
+   * a single lost control frame parks the table in `Scanning` permanently and silently.
+   */
+  private def resendFence(name: String): Unit = {
+    val now = System.nanoTime()
+    if (BootstrapRunner.fenceResendDue(fenceResendAtNanos, now)) {
+      fenceResendAtNanos = now
+      fenceResendCount += 1
+      emit("FENCE_RESEND", "fence" -> JsString(name), "attempt" -> JsNumber(fenceResendCount))
+      capture.requestFence(name, id, "F", windowContext("F"))
     }
   }
 
@@ -392,7 +464,12 @@ final class BootstrapRunner(
               fence = Some(f.id),
               deltaAfter = logStore.subscription(id).get.bSequence.get))
           true
-        case _ => false
+        case Some(_) =>
+          // The fence row exists but capture has not covered it. Re-send the frame (rate limited) instead
+          // of answering `false` forever; see `resendFence`. Returning `false` keeps the kernel's 250 ms
+          // backoff, so an un-coverable fence costs four small writes per second, not a hot loop.
+          resendFence(name)
+          false
       }
     } else {
       scanStep()

@@ -1,0 +1,15 @@
+date: 2026-12-09T16:04:30Z
+node: xjw cores=16
+load_before:  00:04:30 up 74 days,  8:13,  2 users,  load average: 2.05, 2.90, 3.02
+load_before flink rep 1:  00:04:30 up 74 days,  8:13,  2 users,  load average: 2.05, 2.90, 3.02
+load_after flink rep 1:  00:06:51 up 74 days,  8:15,  2 users,  load average: 1.80, 2.48, 2.84
+load_before pekko rep 1:  00:06:51 up 74 days,  8:15,  2 users,  load average: 1.80, 2.48, 2.84
+load_after pekko rep 1:  00:07:51 up 74 days,  8:16,  2 users,  load average: 2.49, 2.57, 2.85
+load_before flink rep 2:  00:07:51 up 74 days,  8:16,  2 users,  load average: 2.49, 2.57, 2.85
+load_after flink rep 2:  00:10:15 up 74 days,  8:18,  2 users,  load average: 2.53, 2.31, 2.70
+load_before pekko rep 2:  00:10:15 up 74 days,  8:18,  2 users,  load average: 2.53, 2.31, 2.70
+load_after pekko rep 2:  00:14:35 up 74 days,  8:23,  2 users,  load average: 3.49, 3.83, 3.32
+load_before flink rep 3:  00:14:36 up 74 days,  8:23,  2 users,  load average: 3.49, 3.83, 3.32
+load_after flink rep 3:  00:17:18 up 74 days,  8:25,  2 users,  load average: 1.21, 2.79, 3.01
+load_before pekko rep 3:  00:17:18 up 74 days,  8:25,  2 users,  load average: 1.21, 2.79, 3.01
+load_after pekko rep 3:  00:21:11 up 74 days,  8:29,  2 users,  load average: 2.42, 2.25, 2.72

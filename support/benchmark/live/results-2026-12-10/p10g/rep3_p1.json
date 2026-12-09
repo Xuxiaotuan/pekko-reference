@@ -1,0 +1,8 @@
+{
+  "table": "bench_p1_r3_mirror",
+  "target_rows": 128000,
+  "first_row_seconds": 9.086,
+  "complete_seconds": 25.001,
+  "rows_per_sec_from_first": 8042,
+  "rows_per_sec_total": 5120
+}

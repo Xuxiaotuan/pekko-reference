@@ -1,0 +1,4 @@
+reps: 3
+rows: 128000
+table: bench_clean_snap
+started: 2026-12-10T01:13:04

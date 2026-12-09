@@ -233,6 +233,33 @@ final class CdcBootstrapKernel(
               new IllegalStateException(s"bootstrap halted in phase=${current.phase} code=$richCode: $detail"))
           }
 
+        // A `didWork = false` tick is normal for a few hundred milliseconds (waiting on a snapshot
+        // window, a fence, an audit). It is pathological when it persists, and it used to be *silent*:
+        // one table sat in `Scanning` for 180 s with zero output while its target already held every row,
+        // which is indistinguishable from a hang. Log a warning on a bounded cadence so a stall becomes
+        // visible within seconds, without flooding the log.
+        val idleWarnEveryTicks = 40 // 40 x 250 ms = 10 s
+        var idleTicks          = 0
+        var idleWarned         = 0
+
+        def noteIdle(current: BootstrapProgress): Unit = {
+          idleTicks += 1
+          if (idleTicks >= idleWarnEveryTicks) {
+            idleWarned += 1
+            idleTicks = 0
+            logger.warn(
+              "Bootstrap idle taskId={} table={} phase={} window={} planned={} lower==upper={} idleFor~{}s occurrences={}",
+              taskId.take(12),
+              task.table,
+              current.phase,
+              current.window.getOrElse("none"),
+              Boolean.box(current.planned),
+              Boolean.box(current.nextLower == current.upper),
+              Long.box((idleWarnEveryTicks * 250L) / 1000L),
+              idleWarned.toString)
+          }
+        }
+
         def driveStepsAsync(continuation: Option[BootstrapProgress], lastPhase: String): Future[Done] =
           runtime
             .stepAsync(() => stopping.get(), continuation)(graphBlockingEc)
@@ -257,6 +284,7 @@ final class CdcBootstrapKernel(
                   .get() || current.phase == "STREAMING" || current.phase == "PAUSED" || current.phase == "CANCELED") {
                 finishWithProgress(current)
               } else if (!result.didWork) {
+                noteIdle(current)
                 val delayMs = math.max(50L, math.min(result.nextDelayMillis, 250L)).millis
                 after(delayMs, system.classicSystem.scheduler)(driveStepsAsync(nextCont, nextLast))(
                   system.executionContext)

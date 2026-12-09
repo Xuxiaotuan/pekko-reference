@@ -1,0 +1,32 @@
+{
+  "arm": "pekko",
+  "table": "bench_full_b5k",
+  "burst": {
+    "rows": 4995,
+    "txns": 37,
+    "write_seconds": 5.322,
+    "write_rows_per_sec": 939,
+    "converge_seconds": 5.581,
+    "e2e_rows_per_sec": 895,
+    "p50_ms": 3492.2,
+    "p95_ms": 5071.9,
+    "p99_ms": 5233.1,
+    "max_ms": 5233.1,
+    "samples": 13
+  },
+  "memory": {
+    "samples": 2,
+    "max_mib": 1668,
+    "avg_mib": 1668,
+    "series": [
+      [
+        1796832837.803149,
+        1668
+      ],
+      [
+        1796832840.8583558,
+        1668
+      ]
+    ]
+  }
+}

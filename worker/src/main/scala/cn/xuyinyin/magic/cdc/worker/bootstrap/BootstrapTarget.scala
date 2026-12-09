@@ -7,6 +7,8 @@ import cn.xuyinyin.magic.cdc.worker.bootstrap.mysql.BootstrapRowCodec
 import cn.xuyinyin.magic.cdc.worker.sink.mysql.{GroupLedgerStore, MySQLCdcApplyEngine}
 import cn.xuyinyin.magic.cdc.worker.sink.postgres.PostgresSinkApplyEngine
 
+import org.slf4j.LoggerFactory
+
 import java.sql.Connection
 import java.util.Locale
 import spray.json._
@@ -22,7 +24,8 @@ final class BootstrapTarget(
     val replacesBootstrapIdOpt: Option[String] = None) {
   require(table.matches("[A-Za-z_][A-Za-z0-9_]*"))
   require(Set("mysql", "postgres").contains(dialect), s"unsupported bootstrap target dialect: $dialect")
-  private val jdbc = new BootstrapJdbc(open)
+  private val jdbc  = new BootstrapJdbc(open)
+  private val log   = LoggerFactory.getLogger(classOf[BootstrapTarget])
   import jdbc._
 
   private val isPostgres: Boolean = dialect == "postgres"
@@ -80,6 +83,74 @@ final class BootstrapTarget(
 
   private def hash(s: String) = MySQLCdcGroup.hash(s)
   private val targetKey       = hash(table)
+
+  /**
+   * Releases this attempt's ownership of the target table, if it still holds it.
+   *
+   * Ownership was previously **only ever claimed**: cancelling a task left its `pekko_bootstrap_targets`
+   * row behind, so the table could not be subscribed again until someone deleted the row by hand. That is
+   * exactly what "target already belongs to another initialization" meant when a benchmark re-used a table
+   * name after a cancel.
+   *
+   * The delete matches on `bootstrap_id` as well as `target_key`, so it can never remove a row that a
+   * different initialization now owns — the failure mode that would be far worse than the leftover.
+   */
+  def releaseOwnership(): Boolean =
+    try
+      transaction { c =>
+        // A claim is only worth something while the target holds rows: an emptied target can be
+        // initialized again by whoever comes first, and keeping the row would force an operator to edit
+        // the state database. A populated target keeps its owner, because taking that over must stay an
+        // explicit `replacesTaskId` decision.
+        targetRowCount(c).forall(_ == "0") && update(
+          c,
+          "DELETE FROM pekko_bootstrap_targets WHERE target_key=? AND bootstrap_id=?",
+          targetKey,
+          id) == 1
+      }
+    catch {
+      // The ownership table only exists once something has claimed this target, and a release is best
+      // effort: a cancel must not fail because its cleanup could not run. Both "no table" and "no row"
+      // mean the same thing here — this attempt holds nothing.
+      case scala.util.control.NonFatal(_) => false
+    }
+
+  /** Rows currently in the target table, or `None` when the table does not exist (yet). */
+  private def targetRowCount(c: Connection): Option[String] =
+    try {
+      val quoted = if (isPostgres) s"""SELECT COUNT(*) AS n FROM "$table"""" else s"SELECT COUNT(*) AS n FROM `$table`"
+      Some(query(c, quoted).head("n"))
+    } catch { case scala.util.control.NonFatal(_) => None }
+
+  /**
+   * Takes over a claim left behind by a different initialization, when the target still holds nothing.
+   *
+   * `pekko_bootstrap_targets` is written before the first snapshot page lands, so every bootstrap that is
+   * cancelled, killed or loses its worker leaves an owner row behind while the target is still empty. That
+   * row is not property: it used to make the next initialization of the same table fail with "target
+   * already belongs to another initialization" until someone deleted it by hand.
+   *
+   * An empty target cannot be corrupted, the claim row is already locked `FOR UPDATE`, and a populated
+   * target keeps its owner, so this cannot silently overwrite an initialization that produced data.
+   */
+  private def adoptClaim(c: Connection, owner: String): Boolean = {
+    val empty = targetRowCount(c).forall(_ == "0")
+    if (empty && owner != id) {
+      update(
+        c,
+        "UPDATE pekko_bootstrap_targets SET bootstrap_id=?, table_name=?, schema_id=? WHERE target_key=?",
+        id,
+        table,
+        codec.schemaId,
+        targetKey)
+      log.warn(
+        "bootstrap claim taken over table={} previousBootstrap={} newBootstrap={} reason=empty-target",
+        table,
+        owner,
+        id)
+    }
+    empty
+  }
 
   def claim(): Unit =
     if (isPostgres) claimPostgres()
@@ -155,9 +226,12 @@ final class BootstrapTarget(
             codec.schemaId,
             targetKey)
         case Some(r) =>
-          require(
-            r("bootstrap_id") == id && r("table_name") == table && matchesAcceptedSchema(r("schema_id")),
-            "target already belongs to another initialization")
+          val adopted = adoptClaim(c, r("bootstrap_id"))
+          if (!adopted || r("bootstrap_id") == id) {
+            require(
+              r("bootstrap_id") == id && r("table_name") == table && matchesAcceptedSchema(r("schema_id")),
+              "target already belongs to another initialization")
+          }
       }
     }
   }
@@ -251,13 +325,14 @@ final class BootstrapTarget(
           codec.schemaId,
           targetKey)
       } else {
-        require(
-          r("bootstrap_id") == id && r("table_name") == table && matchesAcceptedSchema(r("schema_id")),
-          "target already belongs to another initialization")
-        if (inserted)
+        val adopted = adoptClaim(c, r("bootstrap_id"))
+        if (!adopted || r("bootstrap_id") == id) {
           require(
-            query(c, s"SELECT COUNT(*) AS n FROM `$table`").head("n") == "0",
-            "bootstrap requires an initially empty target")
+            r("bootstrap_id") == id && r("table_name") == table && matchesAcceptedSchema(r("schema_id")),
+            "target already belongs to another initialization")
+          if (inserted)
+            require(adopted, "bootstrap requires an initially empty target")
+        }
       }
     }
   }

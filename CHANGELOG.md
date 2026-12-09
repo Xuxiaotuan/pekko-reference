@@ -2,6 +2,48 @@
 
 All notable architectural milestones and releases of **Pekko CDC** are documented in this file.
 
+## [Unreleased] — 2026-12-10
+
+Two liveness defects found by running the same benchmark repeatedly, plus the measurement that proves the second
+one is gone. Both were reproduced on the cluster before and after the change.
+
+### Fixed
+- **A snapshot that finished could sit in `SCANNING` forever, silently.** `BootstrapRunner` wrote the `F` fence
+  control frame exactly once. If that write raced a capture restart (or the frame was collected before capture read
+  it), `scheduledScan` answered `false` on every tick while the fence row existed but was not `covered`, and the
+  kernel retried with a 50–250 ms backoff and **no log line at all** — all 13 windows completed, the target held
+  every row, the phase never advanced. Badly: 2 of 3 runs failed. The fence is now re-sent at most once every 2 s
+  (`FenceResendIntervalMillis`, idempotent on both halves: `registerFence` returns the existing row and
+  `writeControl` inserts on a stable key), each resend emits `FENCE_RESEND`, and `CdcBootstrapKernel` warns roughly
+  every 10 s when a step reports `didWork = false` (`phase`, `window`, `lower == upper`). After the fix: `5/5` runs
+  reached `STREAMING` (`8.4 ~ 10.8 s`).
+- **A cancelled initialisation no longer wedges its target table.** The claim in `pekko_bootstrap_targets` is written
+  *before* the first snapshot page lands and the cluster cancel path (`BootstrapRunLoop.stepAsync`, driven by
+  `TableActor`) never reaches `BootstrapRunner.cancelStep`, so the row outlived every cancelled task. Re-creating the
+  target table and re-submitting the same table name then failed with `target_owner_conflict` ("target already
+  belongs to another initialization") even though there was nothing left to protect — the P10 campaign only kept
+  running because each repetition used a unique `_rN` table name. A claim is now only binding while its target holds
+  rows: `BootstrapTarget.adoptClaim` takes the row over when the target is empty (updating `bootstrap_id` and
+  logging `reason=empty-target`), and a populated target still requires an explicit `replacesTaskId`.
+  `releaseOwnership()` is scoped the same way, so releasing a populated target cannot leave it ownerless.
+  A/B on one script and one table name (`support/benchmark/live/p10f_claim_adopt.py`): `bench-95` ends in `PAUSED`
+  with `target_owner_conflict`; `bench-96` reaches `STREAMING` with the row now owned by the new task.
+
+### Measured
+- **`p10f_claim_adopt.py`** is the regression script for the second defect: create and seed a table, bootstrap it,
+  cancel it, drop and re-create *only the target*, then submit the same name again. It fails closed with an explicit
+  `FAIL` line instead of hanging, which is what makes the before/after comparison legible. Result on one script and
+  one table name: `bench-95` `FAIL` (`target_owner_conflict`), `bench-96` / `bench-97` `PASS` (the claim is adopted).
+- **Flink's snapshot parallelism is now measured, not assumed.** `p10g` runs `parallelism = 1 / 2 / 4` three times
+  each (128,000 rows, fresh table and `server-id` range per run): `24.788 s` `[24.672 .. 25.001]`,
+  `16.667 s` `[16.623 .. 21.778]`, `12.835 s` `[12.403 .. 14.572]`. Pekko's own snapshot over six runs
+  (`bench-96` / `bench-97`) is `8.706 s` `[7.493 .. 11.746]`. At `parallelism=4` that is **`1.47x` on the median**,
+  not the `1.16x` the paper used to quote — and because the slowest Pekko sample (`11.746 s`) against the fastest
+  Flink `p4` sample (`12.403 s`) is only `1.06x`, the paper now states the interval instead of a point.
+- **The Pekko snapshot ratio is `2.85x ~ 3.17x` depending on the round, and that spread is Pekko's.** Flink's
+  `parallelism=1` number moved `25.23` -> `24.788 s` (`1.3%`) between rounds while Pekko's six samples span
+  `7.493 ~ 11.746 s` (`57%`), so the ratio should be read as "about 3x", never to two decimals.
+
 ## [1.0.0-rc2] — 2026-12-09
 
 Kernel fixes found by running the system under load, plus a same-footprint re-measurement that corrected
@@ -132,6 +174,115 @@ physical binlog connection on the source. `1 connection per source instance` is 
 the source (load, grants, and `server_id` hygiene), so it is not traded away for a few seconds of failure window.
 `2.5 s` to a usable domain and `5.3 s` to a row is therefore the end of this direction, not a backlog item;
 going lower would mean changing the trade-off, not optimising the implementation.
+
+### Docs — every measured number now states whether it can be reproduced
+
+A full audit of the paper against this codebase found that six quantitative claims were being read as
+constants when they are single samples, and that five links pointed at files which no longer exist.
+
+- **A reproducibility ledger (paper §8.5) separates structure from sampling.** State-DB write counts
+  (`10` vs `64`), the `84.4%` reduction, and the snapshot heap envelope (`+118 ~ 119 MiB`, independent of
+  row count) reproduce exactly. Single-table throughput (`19,745 rows/s`), the `SubSpan` speed-up
+  (`3.12x`) and `planChunks` (`34.95 ms`) do not: the same spec on the same 16-core box, run while
+  another build held the CPU, produced `7,751 rows/s`, `1.31x` and `90.74 ms`. Those rows are now labelled
+  *sampled* and carry a range instead of one number.
+- **`Full System` is not the throughput-optimal variant, and the paper now says so.** It trails
+  `- Artery` and `- Coalesce` by `1.78x` / `2.00x` in the contended run, because the objective is tail
+  latency and write reduction, not peak rate. Closing that gap costs about `6.4x` state-DB writes.
+- **`check-layout.py` had been validating 48% of the Markdown links.** It stripped inline code before
+  matching, and most links use a backticked filename as their anchor text, so the anchor itself was erased
+  and the link was silently skipped. It now checks all `556` relative links, skips URL schemes, and reports
+  `file:line`. That immediately surfaced nine real breaks, now fixed.
+- **`LegacyBootstrapJournalMigration` never existed in this tree.** It was removed in `0d73b61`; article 03
+  now states the actual constraint: journals written before the `common/capture/worker` split must be
+  drained, because the manifest bridge is gone.
+- **Two benchmark assertions no longer fail on a busy machine.** An absolute floor
+  (`> 1000 groups/s`) became a structural ratio, and the `Full System > - SubSpan` comparison retries once
+  before asserting, since that ratio ranges from `1.31x` to `3.12x` with load.
+- **The Flink comparison now states its own coverage (paper §8.6).** Ten claims are listed with the evidence
+  on each side. Only four are same-footprint head-to-head (snapshot, burst, sustained stress, resident
+  memory); five have no controlled Flink counterpart (multi-table scale, poison-DDL isolation, capture
+  takeover, dynamic add, `10k` cold-table heap), and one is an architectural fact rather than a measurement.
+  What each gap would take to close is written down: `200` tables needs `13` TaskManagers to match slots,
+  poison-DDL needs an equivalent `DROP COLUMN` injection plus watermarks for the healthy tables, and takeover
+  needs a savepoint restore on the Flink side. Until then the paper does not claim those five advantages.
+- **The mirror between the vault and `docs/zh/research/` is now scripted.** Two hand copies in a row had
+  produced `file:///Users/...` links, which pass a link checker that skips URL schemes but are useless to
+  anyone else. `support/scripts/sync-research-mirrors.py --vault <dir>` rewrites both the absolute and the
+  vault-relative forms into `../../../`, and `--check` fails when a mirror has drifted.
+- **Section numbering has no gap any more.** `8.2.6` was missing; the isolation/takeover subsections are now
+  contiguous (`8.2.7` isolation, `8.2.8` user-visible takeover, `8.2.9` local election), and every `§8.2.x`
+  cross-reference in the paper was renumbered with the sections rather than left pointing one section off.
+
+### Fixed — a benchmark helper that never cancelled anything
+
+`full_pekko.sh`'s `cancel_bench()` wrote its JSON keys as bare identifiers (`json.load(...).get(items,[])`,
+`t[table]`, `t[phase]`). Python raised `NameError` on every call, the `| while read` pipeline swallowed the
+traceback, and no task was ever cancelled. On a footprint where `snapshot-steps = 2` allows four
+concurrent tables, the leftovers then starve the next repetition of table slots — which is exactly how one
+P10 repetition was lost before the bug was found. The helper now quotes its keys, filters on
+`CANCELED`/`COMPLETED`/`FAILED`, and waits until the live count actually reaches zero instead of sleeping
+a guessed four seconds.
+
+### Measured — the head-to-head is now 3 repetitions per arm, and two claims moved
+
+The paper's §8.2.2 table used to rest on one run per arm. Repeating both arms three times changed three
+conclusions, and the corrected numbers are now generated from JSON rather than transcribed.
+
+- **Snapshot: `3.17x`, and Pekko is now ahead on first row too.** Pekko `7.97 s` [`7.16 .. 8.25`] vs
+  Flink `25.23 s` [`24.96 .. 25.65`]; first row `7.05 s` vs `9.18 s`. The previous text said Flink's
+  first row was *faster*; it no longer is, because the Pekko side moved from `bench-77` to `bench-92`
+  (local election). The spread is `13%` and `2.7%`, so this row can carry a quantitative claim.
+- **Burst and sustained stress cannot be attributed to the engine.** The generator itself varied
+  `1,674 -> 3,349 rows/s` (burst, `2.00x`) and `2,514 -> 5,244 rows/s` (stress, `2.09x`) between
+  repetitions, and throughput and P50 moved with it. Flink's stress P50 jumping from `1,545` to
+  `5,368 ms` is a repetition where the source only fed half the rows, not a regression.
+- **`1.16x` (matched `parallelism=4`) is withdrawn, not reproduced.** The campaign script only runs
+  `parallelism=1`; the follow-up script exists but has no data yet, so the paper now marks that row as not yet measured.
+
+Supporting numbers, all from three runs: `Full System` `20,671 [18,799 .. 22,273] rows/s`,
+`SubSpan` `2.84 [2.67 .. 3.27]x`, batch-vs-row `9.42 [8.88 .. 10.21]x`, state-DB writes `10 / 64`
+identical every run, heap delta `119 [118 .. 119] MiB`. `planChunks` is the one metric that disagrees
+with the paper (`63.77 [39.20 .. 77.64] ms` vs `34.95`), so only its structural claim survives.
+
+### Fixed — two benchmark harness bugs that invalidated measurements
+
+- **`bench_full_snap` "timeouts" were two different problems.** One repetition genuinely stalled (all 13
+  windows completed, data complete, phase never advanced, zero log output — recorded separately as a
+  defect). Another spent 178 s of its 180 s budget in `QUEUED`: `snapshot-steps = 2` gates each new
+  table and **the admission wait is not logged at all**, so queue wait and deadlock are
+  indistinguishable. `p10b_measure.py` drains to zero live tasks before registering, uses a unique table
+  per repetition, and times first-row / rows-complete / to-STREAMING separately: `3/3` succeeded,
+  `7.97 s` median. (The unique-name workaround was only needed because a cancelled task used to keep its
+  target claim forever; `Unreleased` removes that constraint.)
+- **A poller that read only page 1 of the task list never saw its own task.** The list holds 250+ rows
+  and has no get-by-id endpoint, so the phase query must page through everything. The first version of
+  the corrected script polled page 1 forever while the task sat `STREAMING` on page 3.
+
+### Measured — three Flink comparisons that the paper had listed as missing
+
+§8.6 of the paper grades ten claims by evidence. Three of the five with no Flink counterpart were
+measured on 2026-12-09 against the same footprint (`cpu 1 / 1 GiB` per pod, same node, same MySQL
+pair). Two of the results contradict earlier claims, and both are recorded as such.
+
+- **Four-table parallel snapshot, first head-to-head.** 4 tables x 20,000 rows = 80,000 rows:
+  Pekko `10,546 ms` median (`8,577 / 10,546 / 11,001`) vs Flink `16,256 ms` median
+  (`14,721 / 16,256 / 17,019`). Pekko leads `1.54x`. Same direction as the single-table result
+  (`1.16x ~ 2.62x`), not a multiple. `N` is capped at 4 by the deployed `snapshot-steps = 2`; `200`
+  tables would need 13 TaskManagers, which does not fit on two 16-core nodes.
+- **Poison-DDL isolation does not reproduce the way the paper said.** With one job holding six
+  pipelines and `failover-strategy: region`, an equivalent `DROP COLUMN` on one source table left the
+  other five writing continuously (`211 -> 276` rows over 90 s, no plateau). What Flink does instead is
+  flap the whole job between `RUNNING` and `RESTARTING` while the poisoned pipeline retries forever
+  (9 exceptions in 90 s). So the blast radius is zero for data flow and non-zero for job health; the
+  old "20 healthy tables all restart" observation predates region failover.
+- **Flink failover is not slow.** Force-deleting the TaskManager that actually hosts the pipeline
+  gives `3,997 ms` median to a post-kill row (`3,951 / 3,997 / 10,255`), zero loss. That is the same
+  order as Pekko's `5,308 ms` and much faster than the `8 ~ 35 s` savepoint range the paper used to
+  quote. The paper now withdraws the implication that Flink takes tens of seconds to recover.
+
+Method, raw logs and the four measurement traps hit along the way:
+`docs/zh/research/2026-12-09-p9-coverage-measurements.md`, scripts under `support/benchmark/live/p9/`.
 
 ### Fixed — a failover used to be able to leave a table `PAUSED` for good
 

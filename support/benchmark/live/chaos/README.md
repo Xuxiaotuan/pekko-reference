@@ -1,5 +1,14 @@
 # Chaos experiments (2026-12-09)
 
+> [!NOTE]
+> **Time anchor.** Everything below was measured against the capture layer as of `3a6d599`, where
+> `CaptureDomainSharding` was a Cluster Sharding entity with one active incarnation. `0a73d65` replaced it with
+> `LocalCaptureDomains` (a local domain actor on every capture pod, probing the lease row and the source
+> `GET_LOCK` every 200 ms). The *measurements* in this file are still valid for the commit they name; the
+> *architectural explanations* are not, and the numbers they describe have been superseded:
+> delete -> lease `514 ms`, -> usable domain `2,523 ms`, -> post-kill row `5,308 ms` (see
+> `results/2026-12-09-local-election.log`).
+
 Four scripts that measure the properties Pekko CDC's architecture is *claimed* to provide — per-table fault
 isolation, fast capture failover, cold-table passivation, and cheap dynamic table add — against the same
 deployed footprint used for the throughput comparison.
@@ -38,9 +47,9 @@ Two consequences:
 2. **The number that matters is the last row.** A table stays down for roughly ten seconds, and the lease
    protocol accounts for a quarter of that.
 
-### Why there is no "warm standby" to hand to
+### Why the sharded design had no "warm standby" to hand to
 
-`CaptureDomainSharding` is a Cluster Sharding entity with a single active incarnation. Verified directly:
+As of `3a6d599`, `CaptureDomainSharding` **was** a Cluster Sharding entity with a single active incarnation. Verified directly:
 after a takeover, `grep -c "activated captureId=primary"` returns `1` on one capture pod and `0` on the other.
 The standby pod hosts **no entity at all** - it is a pod that *can* host the shard, not one that is running
 it. So:
@@ -77,8 +86,8 @@ The gap between them is *not* the graceful shutdown. It is:
 
 ### Why the pre-fix number was `3.5 s` and not `542 ms`
 
-The handoff is not event-driven. `CaptureDomainSharding` drives it with three timers, and the first two
-below were both 2 s:
+The handoff was not event-driven. Under the sharded design `CaptureDomainSharding` drove it with three timers, and
+the first two below were both 2 s:
 
 - `HeartbeatTick` every **1 s** (`CaptureDomainSharding.scala`)
 - on `ActivationCompleted(false)` — the lease is still busy — a **single** `RetryAcquire` timer at **2 s**,

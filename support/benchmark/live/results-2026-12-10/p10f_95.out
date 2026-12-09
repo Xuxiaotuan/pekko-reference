@@ -1,0 +1,22 @@
+=== step 0: drain every live benchmark task ===
+  drained=True
+=== step 1: fresh source + target, seeded ===
+  source rows=20000
+=== step 2: first bootstrap must reach STREAMING ===
+  submitted generation=p10f-first-1796835875 resp={"created":1,"skippedNoPrimaryKey":[],"submitted":1,"tasks":[{"created":true,"task":{"cancelAllowed":true,"cancellationEvidence":null,"captureId":"primary","cap
+  phase=QUEUED
+  phase=STREAMING
+  first ok=True phase=STREAMING task=3316a9c6eaea3651e7731fee536f6dbe844c260de74c696175e82bc9e5300940
+=== step 3: cancel it and wait until nothing is live ===
+  ownership rows for bench_adopt_mirror: ['3316a9c6eaea3651e7731fee536f6dbe844c260de74c696175e82bc9e5300940']
+=== step 4: wipe the target, keep the table name ===
+  target rows=0
+=== step 5: second bootstrap on the same name must reach STREAMING ===
+  submitted generation=p10f-second-1796835887 resp={"created":1,"skippedNoPrimaryKey":[],"submitted":1,"tasks":[{"created":true,"task":{"cancelAllowed":true,"cancellationEvidence":null,"captureId":"primary","cap
+  phase=QUEUED
+  phase=PAUSED
+  second ok=False phase=PAUSED task=01f49b48082b7ba9e4775d114a317898583a78cdd3caa3c21e6413503c71ce3c
+  detail={"cancelAllowed": true, "cancellationEvidence": null, "captureId": "primary", "captureReadiness": "CAPTURE_READY", "columnProjection": null, "controlRevision": 1, "definitionFingerprint": "55ef20ff83989303087bccc39672ea4d6a23f28fefa1322b1e1f320bb1a6aad0", "desiredState": "RUNNING", "executionId": null, "failureCode": "target_owner_conflict", "failureDetail": "IllegalStateException: bootstrap halte
+  owners now: ['3316a9c6eaea3651e7731fee536f6dbe844c260de74c696175e82bc9e5300940']
+
+=== FAIL: table 'bench_adopt' could NOT be re-initialised after a cancel ===

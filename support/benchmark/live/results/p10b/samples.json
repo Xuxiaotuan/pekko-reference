@@ -1,0 +1,29 @@
+[
+  {
+    "rep": 1,
+    "table": "bench_clean_snap_r1",
+    "rows": 128000,
+    "created": 1,
+    "first_row_s": 6.233,
+    "rows_complete_s": 6.676,
+    "to_streaming_s": 7.158
+  },
+  {
+    "rep": 2,
+    "table": "bench_clean_snap_r2",
+    "rows": 128000,
+    "created": 1,
+    "first_row_s": 7.047,
+    "rows_complete_s": 7.481,
+    "to_streaming_s": 7.967
+  },
+  {
+    "rep": 3,
+    "table": "bench_clean_snap_r3",
+    "rows": 128000,
+    "created": 1,
+    "first_row_s": 7.46,
+    "rows_complete_s": 7.76,
+    "to_streaming_s": 8.251
+  }
+]

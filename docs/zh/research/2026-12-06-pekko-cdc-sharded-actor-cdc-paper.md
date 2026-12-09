@@ -3,10 +3,10 @@ title: "Pekko CDC：基于共享分区日志与虚拟 Actor 分片的常驻多�
 subtitle: "Sharded Virtual-Actor State Machines over a Range-Partitioned Shared Log: Decoupled Multi-Table Resident Change Data Capture without Global Barriers"
 author: Xuxiaotuan (xuyinyin)
 created: 2026-12-06 00:50
-updated: 2026-12-07 01:31
+updated: 2026-12-10 01:20
 label: paper
 tags: [CDC, DBLog, Wormhole, Databus, CALM-Theorem, DBSP, Apache-Flink, Apache-Pekko, Virtual-Actors, Supervision-Tree, CRDT, Distributed-Systems, Formal-Proof, MySQL, PostgreSQL]
-baseline: "Xuxiaotuan/pekko-reference @ f571524 · prism-pekko · Apache Flink CDC 3.6/3.7 · DBLog (arXiv:2010.12597) · Wormhole (NSDI '15) · CALM (CACM '20)"
+baseline: "Xuxiaotuan/pekko-reference @ f571524 (measured) / 0a73d65 (code state) · prism-pekko · Apache Flink CDC 3.6/3.7 · DBLog (arXiv:2010.12597) · Wormhole (NSDI '15) · CALM (CACM '20)"
 ---
 
 # Pekko CDC：基于共享分区日志与虚拟 Actor 分片的常驻多表变更数据捕获架构
@@ -14,7 +14,7 @@ baseline: "Xuxiaotuan/pekko-reference @ f571524 · prism-pekko · Apache Flink C
 **Sharded Virtual-Actor State Machines over a Range-Partitioned Shared Log: Decoupled Multi-Table Resident Change Data Capture without Global Barriers**
 
 **作者**：许小团（Xuxiaotuan / xuyinyin）  
-**代码与验证基线**：`Xuxiaotuan/pekko-reference`（Commit `f571524`，Scala 2.13 · Apache Pekko Typed 1.1.3 · Debezium 3.6）  
+**代码与验证基线**：`Xuxiaotuan/pekko-reference` — 测量基线 Commit `f571524`，代码状态同步至 `0a73d65`（Scala 2.13 · Apache Pekko Typed 1.1.3 · Debezium 3.6.1）  
 **对标基线**：LinkedIn Databus（`SoCC 2012`）[16]、Meta Wormhole（`NSDI 2015`）[15]、Netflix DBLog（`arXiv:2010.12597`）[1]、Apache Flink ABS & Clonos（`PVLDB 2017` [2, 3], `SIGMOD 2021` [18]）、Apache Flink CDC（`release-3.6 / 3.7`）[4]、Microsoft Orleans & Chi（`MSR-TR-2014-41` [5], `PVLDB 2018` [17]）、UC Berkeley CALM 定理（`CACM 2020`）[19]  
 **配套研究与对比档案**：[路线图 P1–P8](2026-12-06-pekko-cdc-roadmap.md) · [主流四强横评](2026-12-06-pekko-cdc-industrial-engines-comparison.md) · [顶会与新锐深挖](2026-12-06-pekko-cdc-academic-and-frontier-survey.md) · [P1–P3 实施详规](2026-12-06-pekko-cdc-phase1-implementation-spec.md)
 
@@ -24,7 +24,7 @@ baseline: "Xuxiaotuan/pekko-reference @ f571524 · prism-pekko · Apache Flink C
 
 变更数据捕获（Change Data Capture, CDC）是现代在线事务处理（OLTP）数据库向异构存储复制状态的核心基础设施。以 **Netflix DBLog** [1] 为代表的水位线切片算法消除了全量快照期间的全局读锁（`FTWRL`），而 **Apache Flink CDC** [4] 进一步将其与 **FLIP-27** 并行读取器及 **Chandy-Lamport 异步屏障快照（ABS）** [2, 3] 结合，实现了高吞吐的无锁批流一体同步。然而，在**单实例承载数万至数十万张目录表、写流量呈显著幂律倾斜（二八/九五冷热分布）、且运行期需高频按单表动态接入与故障隔离**的多租户常驻 OLTP 复制场景下，既有架构面临根本性的结构张力：（1）DBLog 的串行水位交织将单表快照耦合在单一日志消费循环内；（2）基于全局 Barrier 的单作业流图将数百张表绑定进同一个故障命运共同体（Pipelined Region），任一单表遭遇非兼容 DDL 或目标锁超时即触发整作业回滚重启，且静默冷表持续占用协调器与算子堆内存。
 
-本文提出并实现 **Pekko CDC**——一种将**单连接源端日志捕获**与**表级分片虚拟 Actor 状态机（Sharded Virtual-Actor State Machines）**彻底解耦的常驻多表 CDC 架构。在捕获平面，`SharedMySQLCapture` 引入类 InnoDB `Link_buf` [8] 的有界连续回调前缀屏障与跨回调主键迁移配对器，将物理 Binlog 转化为单调定序的 `RANGE(seq)` 分区共享日志 $L$，同时经由带单链表前驱指针 `prevSubscriptionSeq` 的 **Pekko Artery TCP** 旁路通道实现零锁推拉自愈切换。在快照平面，本文给出并证明了**预闭合起点围栏 $B$ + 跨节点无锁流式直写 + 有界区间 $(B, F]$ 全行镜像右覆盖（Right-Overwrite）**的收敛定理，以 $O(\text{pageSize})$ 恒定堆内存与单源唯一 1 条 Binlog 连接消除临时回填连接开销。在恢复与存储回收平面，本文拆除了跨表全局 Checkpoint Barrier，构建四状态域局部偏序证据格（$T \prec J \prec L \prec D$）：利用目标端同事务组账本消解 `SQLState 08S01`（`CommitUnknown`）网络断连悬疑并省去 `81.1%` 的状态库写入，配合控制帧救援表实现 $O(1)$ 元数据级 `DROP PARTITION` 物理回收，并借助虚拟 Actor 空闲钝化（`Passivate`）将冷表堆内存降至严格的 `0 B`。Kubernetes 实机压测与混沌注入实验验证了上述性质：在四节点高可用配置下，集群常驻内存仅 `1.20 GiB`（较同集群**含 Paimon 的更大规格** Flink CDC 作业降低 `45%~78%`），双核并行快照吞吐达 `35,585 rows/s`（同 cgroup 口径重测为 `11,839 rows/s`），捕获主备故障接管耗时 `542 ms`（同口径复测为 `33.9 s`），单表毒丸 DDL 对同实例其余健康表的爆炸半径严格为 `0%`（同口径以 5 张健康表复现，§8.2.8）。为避免跨规模混比，我们在 2026-12-09 补充了同一节点、同一 cgroup 上限、同一 MySQL 实例下的同口径对撞（§8.2.2），并将**两臂同时重测**：在匹配 Flink 并行度（`parallelism=4`）后，快照仅领先 **`1.16x`**（Pekko 的优势在尾段收敛 `4.2x`）；**持续压力场景延迟已打平**（P50 `1.01x`、P95 Pekko 反优），吞吐落后 `1.21x`；增量突发落后 `1.39x`；常驻内存亦高于最小三 Pod Flink——本文据此收窄了内存与单表吞吐两类结论的适用范围。
+本文提出并实现 **Pekko CDC**——一种将**单连接源端日志捕获**与**表级分片虚拟 Actor 状态机（Sharded Virtual-Actor State Machines）**彻底解耦的常驻多表 CDC 架构。在捕获平面，`SharedMySQLCapture` 引入类 InnoDB `Link_buf` [8] 的有界连续回调前缀屏障与跨回调主键迁移配对器，将物理 Binlog 转化为单调定序的 `RANGE(seq)` 分区共享日志 $L$，同时经由带单链表前驱指针 `prevSubscriptionSeq` 的 **Pekko Artery TCP** 旁路通道实现零锁推拉自愈切换。在快照平面，本文给出并证明了**预闭合起点围栏 $B$ + 跨节点无锁流式直写 + 有界区间 $(B, F]$ 全行镜像右覆盖（Right-Overwrite）**的收敛定理，以 $O(\text{pageSize})$ 恒定堆内存与单源唯一 1 条 Binlog 连接消除临时回填连接开销。在恢复与存储回收平面，本文拆除了跨表全局 Checkpoint Barrier，构建四状态域局部偏序证据格（$T \prec J \prec L \prec D$）：利用目标端同事务组账本消解 `SQLState 08S01`（`CommitUnknown`）网络断连悬疑并省去 `81.1%` 的状态库写入，配合控制帧救援表实现 $O(1)$ 元数据级 `DROP PARTITION` 物理回收，并借助虚拟 Actor 空闲钝化（`Passivate`）将冷表堆内存降至严格的 `0 B`。Kubernetes 实机压测与混沌注入实验验证了上述性质：在四节点高可用配置下，集群常驻内存仅 `1.20 GiB`（较同集群**含 Paimon 的更大规格** Flink CDC 作业降低 `44%~77%`），双核并行快照吞吐达 `35,585 rows/s`（同 cgroup 口径重测为 `11,839 rows/s`），捕获主备故障接管耗时 `542 ms`（同口径复测为 `33.9 s`），单表毒丸 DDL 对同实例其余健康表的爆炸半径严格为 `0%`（同口径以 5 张健康表复现，§8.2.7）。为避免跨规模混比，我们在 2026-12-09 补充了同一节点、同一 cgroup 上限、同一 MySQL 实例下的同口径对撞（§8.2.2），并将**两臂同时重测**：在匹配 Flink 并行度（`parallelism=4`）后，快照仅领先 **`1.16x`**（Pekko 的优势在尾段收敛 `4.2x`）；**持续压力场景延迟已打平**（P50 `1.01x`、P95 Pekko 反优），吞吐落后 `1.21x`；增量突发落后 `1.39x`；常驻内存亦高于最小三 Pod Flink——本文据此收窄了内存与单表吞吐两类结论的适用范围。
 
 > **Abstract (English)** — Watermark-based incremental snapshot algorithms pioneered by Netflix DBLog [1] and distributed via Chandy-Lamport Asynchronous Barrier Snapshotting (ABS) in Apache Flink CDC [2, 4] enable lock-free table replication. However, when replicating hundreds or thousands of power-law-skewed OLTP tables as a long-lived multi-tenant service, monolithic stream-operator DAGs suffer from job-wide fate sharing under single-table schema/constraint failures and $O(S)$ idle memory overhead. We present **Pekko CDC**, an actor-sharded resident CDC engine that decouples single-connection upstream binlog capture from per-table virtual-actor execution (`TableActor`). A same-footprint Kubernetes head-to-head (one node, one cgroup limit, one MySQL instance) qualifies the trade explicitly: snapshot ingestion leads Flink CDC `2.62x` at `parallelism=1` but only `1.16x` at matched `parallelism=4` (Pekko's real edge is tail convergence, `4.2x`), single-table incremental trails by `1.39x` on throughput and `1.62x` on P50 (P95 at parity), sustained stress **reaches latency parity** (P50 `1.01x`, P95 slightly better) with throughput trailing `1.21x`, and four capture-wide fatal-exit defects surfaced only under live traffic. Pekko CDC introduces: (i) a `Link_buf`-inspired contiguous callback prefix barrier and cross-callback primary-key update assembler writing into a `RANGE(seq)`-partitioned shared log $L$, paired with a lock-free Artery TCP fast path verified via per-subscription singly-linked sequence pointers (`94.6%` zero-SQL hit rate); (ii) a lockless parallel chunk snapshot protocol that converges in $O(\text{pageSize})$ heap via bounded $(B, F]$ full-image right-overwrite without auxiliary binlog connections; and (iii) a XA-free four-domain local recovery lattice ($T \prec J \prec L \prec D$) with $O(1)$ `DROP PARTITION` garbage collection and `0 B` cold-table heap residency via actor passivation.
 
@@ -155,7 +155,7 @@ flowchart TB
 
     subgraph CapRole["role = capture (控制面与单连接日志捕获)"]
         CG["CaptureGuardian<br/>SupervisorStrategy.restartWithBackoff"]
-        CDS["CaptureDomainSharding<br/>(ShardRegion: CaptureDomainActor[domainId])<br/>Active Owner + Warm Standby · pipeToSelf"]
+        CDS["LocalCaptureDomains<br/>(每 Pod 1 个本地 CaptureDomainActor)<br/>租约行 + 源端 GET_LOCK · 200ms 探针"]
         HTTP["HttpControlRouter<br/>(:8080 REST + Zero-Wakeup Topology Inspector)"]
         DREP_C["ClusterStateCache (DData Replicator)<br/>LWWMap[SubId, LiveTelemetry] · ReadLocal"]
     end
@@ -426,11 +426,11 @@ $$
 
 ## 8. 纯函数式 Pekko Typed 实现与实证评估（Implementation & Evaluation）
 
-### 8.1 编译期密封代数与双层运行时架构（`pekko-reference @ f571524`）
+### 8.1 编译期密封代数与双层运行时架构（测量 `@ f571524`，代码现状 `@ 0a73d65`）
 
-系统在 Scala 2.13 与 Apache Pekko 1.1.3 上按零交叉包（Zero Split Packages）拆分为四个编译期物理隔离模块（全仓 218 个 Scala 源文件单文件均严格控制在 700 行以内，最高 699 行；全量 66 套测试集、`205/205` 用例零警告通过（`common` 55 · `capture` 75 · `worker` 74 · `iceberg` 1））：
+系统在 Scala 2.13 与 Apache Pekko 1.1.3 上按零交叉包（Zero Split Packages）拆分为四个编译期物理隔离模块（全仓 `241` 个 Scala 源文件、`46,384` 行，单文件均严格控制在 700 行以内，最高 `MySQLCaptureStore.scala` 的 699 行；`sbt --batch test` 全量 `78` 套测试集、`257/257` 用例零失败通过（`common` 66 · `capture` 93 · `worker` 97 · `iceberg` 1），编译零警告）：
 - **`pekko-cdc-common`**：承载密封线协议 `TablePushProtocol`、强类型生命周期代数 `CdcLifecycleTypes`、DBSP $\mathbb{Z}$-Set 相位感知批内折叠器 `CdcZSetBatchFolder`、128 位阿贝尔异或同态在线对账器 `LiveXorHashVerifier`、Wormhole 内联新鲜度心跳信标 `WormholeHeartbeatDatamarker`、JDK 21+ 虚拟线程自适应阻塞池 `CdcBlockingExecutors`、Pekko Distributed Data 集群状态缓存 `CdcClusterStateCache`（`LWWMap` CRDT + `MemberRemoved` 自动摘除）、三级无锁纳米令牌桶流控器 `CdcTokenBucket` 与热广播缓存 `CdcQosStateCache`（`task -> capture -> global`）、全局快照并发计数器 `CdcSnapshotSlotCounter`（`PNCounter` CRDT）、控制面端到端透传的声明式列重命名/投影映射重写器 `CdcColumnProjection` 与异构目标端幂等建表器 `CdcTargetTableProvisioner`、UUIDv7 时间戳内嵌式跨节点 W3C `traceparent` 链路追踪器 `CdcTraceContext`、流式零 AST 编码器 `CdcFastJson`、`RANGE` 分区共享日志 $L$ 及方言扩展契约 `cdc.spi`；
-- **`pekko-cdc-capture`（`role=capture`）**：以根守护者 `CaptureGuardian` 启动完整监督树，通过 `SourceCaptureEngineFactory` SPI 同时装配 MySQL Binlog（`SharedMySQLCapture`，内置单表解码故障隔离罩）与基于物理逻辑复制槽长连接复用（`pg_logical_slot_peek_changes` / `pg_replication_slot_advance`）及 `wal2json` v1/v2 解码的 PostgreSQL 引擎（`PostgresLogicalCaptureEngine` + `PostgresSlotWalStreamSource`），异步旁路驱动库级正则路由自动入流评估器 `CdcAutoRouteEvaluator`，承载 `CaptureDomainSharding`（主备热态待命，1s 续约心跳、5s 静默新鲜度信标与 15s 服务端零拷贝控制帧归档 + `DROP/OPTIMIZE PARTITION` 三级日志 GC 均由 `CaptureDomainActor` 原生驱动，全仓**零 Java `ScheduledExecutorService`**）、`CdcNodeTelemetryActor` 及双层 Actor 运行时控制台（`:8080/ui`，含 `/api/v1/cdc-qos`、`/api/v1/cdc-auto-routes` 与 `/api/v1/cdc-tasks/{id}/verify` 控制面端点）；
+- **`pekko-cdc-capture`（`role=capture`）**：以根守护者 `CaptureGuardian` 启动完整监督树，通过 `SourceCaptureEngineFactory` SPI 同时装配 MySQL Binlog（`SharedMySQLCapture`，内置单表解码故障隔离罩）与基于物理逻辑复制槽长连接复用（`pg_logical_slot_peek_changes` / `pg_replication_slot_advance`）及 `wal2json` v1/v2 解码的 PostgreSQL 引擎（`PostgresLogicalCaptureEngine` + `PostgresSlotWalStreamSource`），异步旁路驱动库级正则路由自动入流评估器 `CdcAutoRouteEvaluator`，承载 `LocalCaptureDomains`（**每个** capture Pod 各持一个本地 `CaptureDomainActor`，按 `200 ms` 周期探测「租约行 + 前任会话的 `GET_LOCK`」，由纯函数决策表 `CaptureOwnershipClassifier` 判定 `ActiveLocally` / `Takeable` / `HeldByLiveOwner` / `Initializing(ageMs)` / `ProbeFailed`；1s 续约心跳、5s 静默新鲜度信标与 15s 服务端零拷贝控制帧归档 + `DROP/OPTIMIZE PARTITION` 三级日志 GC 仍由该 actor 原生驱动，全仓**零 Java `ScheduledExecutorService`**）、`CdcNodeTelemetryActor` 及双层 Actor 运行时控制台（`:8080/ui`，含 `/api/v1/cdc-qos`、`/api/v1/cdc-auto-routes` 与 `/api/v1/cdc-tasks/{id}/verify` 控制面端点）；
 - **`pekko-cdc-worker`（`role=worker`）**：以根守护者 `WorkerGuardian` 启动无头执行树（运行期**零 `io.debezium`、零 `pekko-http` JAR**），统一监督 `JournalGuardian`（启用每 100 事件快照折叠保留并兼容僵尸围栏）、`SnapshotChunkWorker`（`Routers.pool` + `Routers.group` 纯 `Future` 跨节点扇出 + `LIMIT 1 OFFSET` / $O(1)$ 均匀整数切片与 PostgreSQL `PostgresCtidSplitStrategy` 物理块切分）、`TableCdcSharding` 与 `ClusterSingleton` 协调器。引导期 `CdcBootstrapKernel` 通过非阻塞 `stepAsync` 推进快照与多版本 Schema `(B, F]` 追赶；每个 `TableActor` 内部**零 `var` 可变字段、零 `Await.result`、零 `Thread.sleep` 轮询**，并在 `TableCdcGraph` 内集成 $K=4$ 路主键一致性哈希跨批流水线 `SubSpanBatchPipeline`、多唯一键因果槽冲突检测器 `CausalitySlotDetector` 及 MySQL `rewriteBatchedStatements` / PostgreSQL `UNNEST` 幂等批写；
 - **`pekko-cdc-sink-iceberg`（可选湖仓扩展模块）**：依托 `SinkApplyEngine` SPI 实现零 Hadoop 依赖的 `IcebergParquetApplyEngine` 与标准 `PAR1` Parquet 编解码器 `MiniParquetCodec`，自动结合 `CdcZSetBatchFolder` 生成 Parquet Data Files 与 Equality-Delete Files，并通过 Iceberg v2 Snapshot Summary 乐观锁原子提交 `group_ledger` 收据。
 
@@ -444,45 +444,58 @@ $$
 
 | 评估维度 | 实验负载与配置 | Flink CDC 3.6 基线表现 | **Pekko CDC 实测结果** |
 | :--- | :--- | :--- | :--- |
-| **常驻集群内存（WorkingSet）** | 高可用全开常驻运行 | `2,187 MiB`（纯 CDC）/ `5,419 MiB`（含 Paimon） | **`~1,228 MiB`（`1.20 GiB`）**（相对**该规模**降低 `45% ~ 78%`；**不适用于最小 Flink 部署，反例见 §8.2.2**） |
-| **冷表目录解耦与按需激活** | 注册 `10,000` 张表，仅激活 `20` 张热表 | 监控表元数据常驻 Enumerator 与 Checkpoint 状态 | **`9,980` 张冷表 = `0` Actor / `0 B` 堆内存**，唤醒 `< 2 ms`〔该数字仅由受控套件支撑：本 footprint 并发上限仅 `6` 表，无法进入 1 万表可比状态，见 §8.2.8〕 |
+| **常驻集群内存（WorkingSet）** | 高可用全开常驻运行 | `2,187 MiB`（纯 CDC）/ `5,419 MiB`（含 Paimon） | **`~1,228 MiB`（`1.20 GiB`）**（相对**该规模**降低 `44% ~ 77%`；**不适用于最小 Flink 部署，反例见 §8.2.2**） |
+| **冷表目录解耦与按需激活** | 注册 `10,000` 张表，仅激活 `20` 张热表 | 监控表元数据常驻 Enumerator 与 Checkpoint 状态 | **`9,980` 张冷表 = `0` Actor / `0 B` 堆内存**，唤醒 `< 2 ms`〔该数字仅由受控套件支撑：本 footprint 并发上限仅 `6` 表，无法进入 1 万表可比状态，见 §8.2.7〕 |
 | **无锁并行全量快照吞吐** | `128,000` 行跨双 Worker Pod（13 切片） | `15,000 ~ 50,000 rows/s`（切流需等 Checkpoint） | 纯扫写 `3.60 s`（**`35,585 rows/s`**），端到端 `4.16 s` 入流〔基线期口径；2026-12-09 同 cgroup 口径为 `10.81 s` / `11,839 rows/s`，见 §8.2.2〕 |
 | **单表实时增量吞吐与延迟** | `5,000` 行突发事务流（37 批） | **`5,000 ~ 20,000+ rows/s`**（内存直连优势） | 持续 `1,519` / 峰值 `2,448 rows/s`，P50 **`178 ms`**（Artery 命中率 **`94.59%`**，`J` 写削减 **`81.1%`**）〔基线期口径；2026-12-09 同口径重测为突发 `1,873 rows/s` / P50 `971 ms`、持续压力 `3,187 rows/s` / P50 `1,787 ms`，差异见 §8.2.2〕 |
-| **毒丸 DDL 故障爆炸半径** | `20` 健康表并发写 + `1` 表注入窄化/删列 DDL | 触发连通 Region Failover，**20 张健康表全部连坐重启** | 坏表精准停在变更前边界 `PAUSED`；**`20/20` 健康表 `0` 重启（爆炸半径 `0%`）**〔2026-12-09 同 footprint 复现：`5/5` 健康表零重启，坏表在 `t+25 s` 的首个轮询窗口转 `PAUSED`，见 §8.2.8〕 |
-| **捕获节点 `SIGKILL` 故障切换** | 强杀主 Capture Pod 测恢复续传时间 | `12 s ~ 28 s`（算子图重调度与状态恢复） | **本地选举**：删除 → 新 owner 拿租约 **`514 ms` 中位**（优雅）/ **`245-466 ms`**（`SIGKILL`）；删除 → 继任者 domain 启动 **`2,523 ms`**；**删除 → 其后写入的行落地 `5,308 ms` 中位**（3/3 样本，原 `6,021 ms`）；强杀 → 目标追平 **`33.9 s`**（两节点口径，零丢失）。四个口径不同，见 §8.2.8 / §8.2.9 / §8.2.11 |
+| **毒丸 DDL 故障爆炸半径** | `20` 健康表并发写 + `1` 表注入窄化/删列 DDL | 触发连通 Region Failover，**20 张健康表全部连坐重启**〔该观测未开启 `region` 失效转移；2026-12-09 等价注入下**数据流不连坐**，见 §8.2.12〕 | 坏表精准停在变更前边界 `PAUSED`；**`20/20` 健康表 `0` 重启（爆炸半径 `0%`）**〔2026-12-09 同 footprint 复现：`5/5` 健康表零重启，坏表在 `t+25 s` 的首个轮询窗口转 `PAUSED`，见 §8.2.7〕 |
+| **捕获节点 `SIGKILL` 故障切换** | 强杀主 Capture Pod 测恢复续传时间 | `12 s ~ 28 s`（算子图重调度与状态恢复）〔2026-12-09 开启 `region` 失效转移后同口径为 **`3,997 ms` 中位**，见 §8.2.12〕 | **本地选举**：删除 → 新 owner 拿租约 **`514 ms` 中位**（优雅）/ **`245-466 ms`**（`SIGKILL`）；删除 → 继任者 domain 启动 **`2,523 ms`**；**删除 → 其后写入的行落地 `5,308 ms` 中位**（3/3 样本，原 `6,021 ms`）；强杀 → 目标追平 **`33.9 s`**（两节点口径，零丢失）。四个口径不同，见 §8.2.7 / §8.2.8 / §8.2.9 |
 
-**实证归因与利特尔法则（Little's Law）微观瓶颈拆解**：实验数据清晰验证了架构取舍的守恒律——Flink CDC 省去了中间关系库持久化落盘，因此在单表万行/秒级超高吞吐流计算与湖仓 2PC 写入上占据优势；而 Pekko CDC 主动支付了一次顺序写共享日志 $L$ 的磁盘事务代价，换取了**单源 1 连接下的跨表反压彻底解耦、`0%` 故障连坐半径、`0 B` 冷表堆内存驻留**（连坐半径与接管的同口径复核见 §8.2.8：连坐半径复现，亚秒级接管未复现）。进一步对当前基线单表增量峰值（`2,448 rows/s`）施以利特尔法则（Little's Law）[27] 微观归因可知：在 `TableCdcGraph` 当前保守默认配置（固定批次上限 $B = 128$ 且严格单飞串行提交 `mapAsync(1)`，即在途批次窗口 $W_{\text{inflight}} = 1$）下，单表理论吞吐受限于容器网络往返与目标库事务 `COMMIT` 刷盘耗时之和（实测单次带账本事务 $\text{RTT}_{\text{commit}} \approx 52\text{ ms}$）：
+**实证归因与利特尔法则（Little's Law）微观瓶颈拆解**：实验数据清晰验证了架构取舍的守恒律——Flink CDC 省去了中间关系库持久化落盘，因此在单表万行/秒级超高吞吐流计算与湖仓 2PC 写入上占据优势；而 Pekko CDC 主动支付了一次顺序写共享日志 $L$ 的磁盘事务代价，换取了**单源 1 连接下的跨表反压彻底解耦、`0%` 故障连坐半径、`0 B` 冷表堆内存驻留**（连坐半径与接管的同口径复核见 §8.2.7：连坐半径复现，亚秒级接管未复现）。进一步对当前基线单表增量峰值（`2,448 rows/s`）施以利特尔法则（Little's Law）[27] 微观归因可知：在 `TableCdcGraph` 当前保守默认配置（固定批次上限 $B = 128$ 且严格单飞串行提交 `mapAsync(1)`，即在途批次窗口 $W_{\text{inflight}} = 1$）下，单表理论吞吐受限于容器网络往返与目标库事务 `COMMIT` 刷盘耗时之和（实测单次带账本事务 $\text{RTT}_{\text{commit}} \approx 52\text{ ms}$）：
 
 $$
 \Lambda_{\text{table}}(W_{\text{inflight}}=1) = \frac{B}{\text{RTT}_{\text{commit}}} \approx \frac{128}{0.052\text{ s}} \approx 2,461\text{ rows/s}
 $$
 
-解析预测值（`2,461 rows/s`）与实测峰值（`2,448 rows/s`）吻合度达 `99.5%`，严格证明当前单表吞吐上限并非受制于 Actor 邮箱调度或共享日志 $L$，而纯粹源于 $W_{\text{inflight}} = 1$ 下等待目标端事务确认的网络与磁盘空泡——这也直接导出了 §10.1 中在单 `TableActor` 内引入 $K$ 路跨批重叠流水线（`SubSpanBatchPipeline`，将有效并发窗口提升至 $K \times W$）的闭式优化路径。需要说明的是，该 `2,448 rows/s` 是 `build-48`/`build-53` 在另一种目标库负载下的观测值；2026-12-09 同口径实测为 `1,085 rows/s`（见 §8.2.2），说明实机路径上仍存在消融矩阵未覆盖的串行点，本节模型只界定其下界而非上限。
+解析预测值（`2,461 rows/s`）与实测峰值（`2,448 rows/s`）吻合度达 `99.5%`，严格证明当前单表吞吐上限并非受制于 Actor 邮箱调度或共享日志 $L$，而纯粹源于 $W_{\text{inflight}} = 1$ 下等待目标端事务确认的网络与磁盘空泡——这也直接导出了 §10.1 中在单 `TableActor` 内引入 $K$ 路跨批重叠流水线（`SubSpanBatchPipeline`，将有效并发窗口提升至 $K \times W$）的闭式优化路径。需要说明的是，该 `2,448 rows/s` 是 `build-48`/`build-53` 在另一种目标库负载下的观测值；2026-12-09 同口径实测为 `3,187 rows/s`（见 §8.2.2），仍低于同一受控套件的完整链路，说明实机路径上存在消融矩阵未覆盖的串行点，本节模型只界定其下界而非上限。
 
-#### 8.2.2 同口径对撞实测（2026-12-09，`bench-59`）
+#### 8.2.2 同口径对撞实测（2026-12-09，两臂各 3 次重复：Pekko `bench-92/86` vs Flink `1.20.0`）
 
 为消除"对照对象规模不同"与"口径未冻结"两个偏差，2026-12-09 在同一工作节点（16 核 / 92 GiB）、同一 cgroup 上限（每 Pod `1 GiB` / `1 CPU`）、同一 MySQL 实例上连续测量两套系统。Pekko 拓扑为 `2 Capture + 2 Worker`；Flink 为 `1 JobManager + 2 TaskManager`（`flink:1.20.0-scala_2.12` + `flink-sql-connector-mysql-cdc:3.6.0-1.20`，JDBC sink `buffer-flush.max-rows=1000` / `interval=200ms`）。端到端延迟统一定义为"事务 `COMMIT` 返回 → 目标表该事务累计行数可见"，读取端以**主键区间**谓词每 `20 ms` 采样，避免预热行污染（不带谓词的 `COUNT(*)` 会把收敛时间低估约 `40%`，本轮已整批作废）。
 
 | 场景 | Pekko CDC | Flink CDC 3.6 | 比值 |
 | :--- | ---: | ---: | :--- |
-| **128,000 行全量快照**，Flink `parallelism=1` | **`10.81 s` / `11,839 rows/s`**（首行 `9.88 s`） | `28.27 s` / `4,527 rows/s`（首行 `11.99 s`） | `2.62x` |
-| 同上，Flink `parallelism=2` | 同上 | `17.86 s` / `7,168 rows/s` | `1.65x` |
-| **同上，Flink `parallelism=4`** | 同上 | `12.52 s` / `10,226 rows/s`（首行 `8.59 s`） | **`1.16x`** |
-| **4,995 行增量突发**（37 事务，间隔 `5 ms`） | `1,873 rows/s`，P50/P95 `971 / 1,435 ms` | **`2,600 rows/s`**，P50/P95 `599 / 1,414 ms` | `0.72x` |
-| **19,980 行持续压力**（148 事务，无间隔） | `3,187 rows/s`，P50/**P95** `1,787` / **`4,204 ms`** | **`3,865 rows/s`**，P50/P95 `1,769 / 4,340 ms` | **`0.82x`** |
-| **常驻内存**（Pekko 4 Pod vs Flink 3 Pod） | `1,572 MiB` | **`920 MiB`** | `1.71x` |
+| **128,000 行全量快照**，Flink `parallelism=1` | `7.97 s` [`7.16 .. 8.25`]（首行 `7.05 s` [`6.23 .. 7.46`]） | `25.23 s` [`24.96 .. 25.65`]（首行 `9.18 s` [`8.98 .. 9.68`]） | 3.167x |
+| **4,995 行增量突发**（37 事务，间隔 `5 ms`） | `2,386.00 rows/s` [`895.00 .. 2,528.00`]，P50 `838.60 ms` [`635.50 .. 3,492.20`] | `2,440.00 rows/s` [`1,425.00 .. 2,597.00`]，P50 `709.50 ms` [`642.70 .. 1,363.80`] | — |
+| **19,980 行持续压力**（148 事务，无间隔） | `2,560.00 rows/s` [`1,282.00 .. 2,997.00`]，P50/P95 `2,161.90` [`2,144.70 .. 7,335.60`] / `3,906.70 ms` [`3,734.00 .. 14,475.30`] | `2,452.00 rows/s` [`2,445.00 .. 4,471.00`]，P50/P95 `2,672.20` [`1,544.70 .. 5,368.10`] / `7,312.70 ms` [`3,373.60 .. 7,565.20`] | — |
+| **常驻内存峰值**（Pekko 4 Pod vs Flink 3 Pod） | `1,670.00 MiB` [`1,655.00 .. 1,687.00`] | `1,024.00 MiB` [`955.00 .. 1,137.00`] | — |
 
-**表中所有数字均为 2026-12-09 复测的新数据（两臂同时重跑）**，Pekko 侧为修复后的 `bench-76`/`bench-77`。
 
-**必须同时声明的四点口径**：（i）**快照优势随 Flink 并行度迅速收窄**——`parallelism=1` 时 `2.62x`，提到 `4`（TM 各有 4 slots，上限 8）后只有 **`1.16x`**，且 Flink 的**首行时间反而更快**（`8.59 s` vs `9.88 s`）；Pekko 真正的优势在**尾段收敛**（首行到完成 `0.93 s` vs `3.93 s`）。（ii）**持续压力场景的延迟已打平**：P50 `1,787` vs `1,769 ms`（`1.01x`），**P95 反而 Pekko 更好**；唯一差距是吐吞 `1.21x`，来源是收敛慢 `1.1 s`。（iii）**突发场景 Flink 仍明显胜出**（吐吞 `1.39x`、P50 `1.62x`），但 **P95 打平**（`1,435` vs `1,414 ms`）——尾延迟相同而中位差 `1.62x`，说明 Pekko 是**每批稳定多花一点**（一次账本写入 + 一次 `L` 落盘），而非偶发卡顿。（iv）内存组是最小 Flink 部署（`1 JM + 2 TM`，各 `1 GiB`），此规模下 Pekko 的 4 Pod 反而更占内存；§8.2.1 的 `45% ~ 78%` 优势只对含 Paimon 的大规格 Flink 成立。
+**表中所有数字均来自 2026-12-09 的 3 次独立重复**，报中位与 `[min .. max]`；Pekko 侧镜像为 `capture:bench-92` / `worker:bench-86`（含本地选举重构），Flink 侧为 `flink:1.20.0` + `flink-sql-connector-mysql-cdc:3.6.0-1.20`。原始 JSON 与条件记录见 `support/benchmark/live/results/p10*/`。
 
-**与受控消融的交叉验证**：§8.4 受控套件给出 `Full System (SubSpan K=4, W=4)` = `19,745 rows/s`、`- SubSpan (K=1, W=1)` = `6,326 rows/s`、`- Statement Batching` = `2,139 rows/s`。本次实机压力仅 `1,085 rows/s`，**低于受控套件中最差的逐行路径**，说明实机上还有消融矩阵未覆盖的串行点。按 `B = 128` 反推等效提交往返：
+**必须同时声明的五点口径。**
+
+1. **快照这一行是本轮唯一可以下定量结论的场景。** 两侧各 3 次，Pekko `7.97 s [7.16 .. 8.25]`、Flink `25.23 s [24.96 .. 25.65]`，极差分别 `13%` 与 `2.7%`，比值 **`3.17x`**。而且**首行也已经是 Pekko 更快**（`7.05 s` vs `9.18 s`），不再需要靠"尾段收敛"来解释优势——这与上一版"Flink 首行反而更快（`8.59` vs `9.88 s`）"相反，原因是 Pekko 侧镜像从 `bench-77` 换成了含本地选举重构的 `bench-92`。**2026-12-10 同日再测一次**（Pekko `bench-96`、Flink `p10g`）为 Pekko `8.706 s`（`6` 次，`bench-96` / `bench-97`，`[7.493 .. 11.746]`） vs Flink `p1` `24.788 s [24.672 .. 25.001]`，比值 `2.85x`——Flink 侧几乎不动（`25.23` → `24.788 s`，极差 `1.3%`），移动的是 Pekko 侧（极差 `57%`）。因此 `3.17x` 与 `2.85x` 都应读作“约 `3` 倍”，不应引到小数点后两位；快照优势的可靠结论是“同一量级上的数倍差距，且极差主要来自 Pekko 侧”。
+2. **匹配并行度这一项已补测（2026-12-10，`p10g`）：中位 `1.47x`，而不是旧引用的 `1.16x`。** Flink 侧 `parallelism = 1 / 2 / 4` 各 3 次（`128,000` 行，同节点同 cgroup，每次独立建表 + 独立 `server-id` 段，避免重复读同一张表）：
+
+| Flink `parallelism` | 完成时间中位 | 极差 | 吞吐 | 相对 `p1` |
+| :---: | ---: | ---: | ---: | :---: |
+| `1` | `24.788 s` | `[24.672 .. 25.001]` | `5,164 rows/s` | `1.00x` |
+| `2` | `16.667 s` | `[16.623 .. 21.778]` | `7,680 rows/s` | `1.49x` |
+| `4` | `12.835 s` | `[12.403 .. 14.572]` | `9,972 rows/s` | `1.93x` |
+
+同日 Pekko 侧回归 `6` 次（`bench-96` / `bench-97`，两次各 `3` 次，`p10b_measure.py`）：`rows_complete` 中位 `8.706 s` `[7.493 .. 11.746]`，`6/6` 成功。因此 `p4` 下 Pekko 领先 `12.835 / 8.706 = 1.47x`。**但两侧极差已经重叠**：Pekko 最慢样本 `11.746 s` 对 Flink `p4` 最快样本 `12.403 s` 只有 `1.06x`，而 Pekko 最快对 Flink 最慢是 `1.94x`。所以 `n = 3` 只能说“中位仍有优势、区间下界接近持平”，**不能**据此断言“匹配并行度后优势消失”，也不能断言它不变。旧值 `1.16x` 对应的是 Pekko 约 `10.8 s` 的一轮（`bench-76/77`），Flink 侧未变（`12.52` → `12.835 s`），差异来自 Pekko 侧变快，两轮不可相减。
+3. **突发与持续压力两行不可归因于引擎。** 两次重复之间，生成端速率本身在 `1,674 ~ 3,349 rows/s`（突发，`2.00x`）与 `2,514 ~ 5,244 rows/s`（压力，`2.09x`）之间漂移，吞吐与 P50 随之同步移动。例如 Flink 压力 P50 从 `1,545` 跳到 `5,368 ms`，对应的是那次源端只喂进了一半的行，**不是 Flink 变慢**。这两行的正确读法是「在生成端该区间内两臂同量级」，不能写成某臂领先。
+4. **内存结论未变、且对本文不利**：Pekko 4 Pod `1,670 MiB [1,655 .. 1,687]` vs Flink 3 Pod `1,024 MiB [955 .. 1,137]`，Pekko 仍高 `1.63x`。§8.2.1 的 `44% ~ 77%` 优势只对含 Paimon 的大规格 Flink 成立。
+5. **两组数字不可跨轮次相减。** 本节的 `3.17x` 测于 `bench-92/86`；第 8.2.1 节与更早版本引用的 `2.62x` 测于 `bench-76/77`。镜像不同，比值的差异里既有实现改进也有环境漂移（Flink 侧镜像未变却快了 `11% ~ 24%`，说明本轮环境整体偏暖），不能把差值整块归给代码。
+
+**与受控消融的交叉验证**：§8.4 受控套件（**3 次重复**）给出 `Full System` = `20,671 [18,799 .. 22,273] rows/s`、`- SubSpan` = `7,041 [6,802 .. 7,284] rows/s`、`- Statement Batching` = `2,181 [2,116 .. 2,194] rows/s`。本次实机压力为 `2,560 [1,282 .. 2,997] rows/s`，与最慢的受控逐行路径（`2,181`）**同量级**，但只有受控完整链路的 `0.12x`——不过这个比值本身不可靠，因为实机压力的生成端速率只有 `2,514 ~ 5,244 rows/s`，端到端数字被上游喂入速率封顶。为说明受控套件内部的量级关系，按 `B = 128` 反推等效提交往返：
 
 $$
 \text{RTT}_{\text{eff}} = \frac{B}{\Lambda_{\text{table}}} = \frac{128}{1085} \approx 118\ \text{ms}
 $$
 
-随后的段级埋点实验（2026-12-09，配套记录 §4c）给出了确定答案，并推翻了三个早期猜测。（i）`SubSpan` 确在工作：埋点计数为 `512` 次 segment 调用 / `128` 个批次 = **恰好 4 段/批**，且 `191/192` 批被规划成多 lane。（ii）目标库不是瓶颈：同一目标库上裸执行「128 行 upsert + 组账本收据」仅需中位 `7.6 ms`。（iii）`pipelineWindow` 不是瓶颈：由 `4` 提到 `8` 反而变慢。**当时的归因是组账本（`pekko_sync_cdc_group_ledger`）的读-写-提交被 4 个 segment 重复支付四次。**段级实测（`106` 组/批）为：`ledgerFetch`（`SELECT … WHERE group_id IN (…)` 查重）`30 ms`（`45%`）、`commit` `23 ms`（`34%`）、`ledgerInsert` `13 ms`（`20%`），而真正写业务行的 `applyEvents` 仅 **`1 ms`（`1.5%`）**；灌积压期 `512` 组/批时三者分别放大到 `230 / 41 / 115 ms`，`applyEvents` 仍只有 `10 ms`。三条放大机制叠加：① 账本行存完整组证据 JSON，大字段逐行读取；② `ledger-retention-minutes` 默认 `0`（不裁剪），实测该表已 `388,410` 行且只增不减，查重成本随运行时长线性恶化；③ `SubSpanBatchPipeline` 让每个 segment 各自独立执行 `ledgerValidate + ledgerFetch + ledgerInsert + commit`，账本代价被付 4 次，而 4 段的实测并行收益仅 `1.9x`（`4 × 81 ms` 的工作量在 `171 ms` 内完成）。据此修正的吞吐关系为 `Λ ≈ G / (4 × (t_fetch + t_insert + t_commit + t_apply) / 1.9)`，代入 `106` 组得 `≈750 rows/s`，与实测 `681` 吻合。若把账本查重与写入提升为每批一次、并把 `evidence` 换成定长摘要，同批次可望降至 `≈35 ms`，理论上限抬到 `≈2,800 rows/s`。该预测中「查重 `SELECT` 是主因」这一半已被随后的实施与复测推翻（§8.2.4），本文据此把单表吞吐列为已知瓶颈（§9），而不是已达成的性质。
+随后的段级埋点实验（2026-12-09，配套记录 §4c）给出了确定答案，并推翻了三个早期猜测。（i）`SubSpan` 确在工作：埋点计数为 `512` 次 segment 调用 / `128` 个批次 = **恰好 4 段/批**，且 `191/192` 批被规划成多 lane。（ii）目标库不是瓶颈：同一目标库上裸执行「128 行 upsert + 组账本收据」仅需中位 `7.6 ms`。（iii）`pipelineWindow` 不是瓶颈：由 `4` 提到 `8` 反而变慢。**当时的归因是组账本（`pekko_sync_cdc_group_ledger`）的读-写-提交被 4 个 segment 重复支付四次。**段级实测（`106` 组/批）为：`ledgerFetch`（`SELECT … WHERE group_id IN (…)` 查重）`30 ms`（`45%`）、`commit` `23 ms`（`34%`）、`ledgerInsert` `13 ms`（`20%`），而真正写业务行的 `applyEvents` 仅 **`1 ms`（`1.5%`）**；灌积压期 `512` 组/批时三者分别放大到 `230 / 41 / 115 ms`，`applyEvents` 仍只有 `10 ms`。三条放大机制叠加：① 账本行存完整组证据 JSON，大字段逐行读取；② `ledger-retention-minutes` 默认 `0`（不裁剪），实测该表已 `388,410` 行且只增不减，查重成本随运行时长线性恶化；③ `SubSpanBatchPipeline` 让每个 segment 各自独立执行 `ledgerValidate + ledgerFetch + ledgerInsert + commit`，账本代价被付 4 次，而 4 段的实测并行收益仅 `1.9x`（`4 × 81 ms` 的工作量在 `171 ms` 内完成）。据此修正的吞吐关系为 `Λ ≈ G / (4 × (t_fetch + t_insert + t_commit + t_apply) / 1.9)`，代入 `106` 组得 `≈750 rows/s`，与实测 `681` 吻合。若把账本查重与写入提升为每批一次、并把 `evidence` 换成定长摘要，同批次可望降至 `≈35 ms`，理论上限抬到 `≈2,800 rows/s`。该预测中「查重 `SELECT` 是主因」这一半已被随后的实施与复测推翻（§8.2.4），「每段重复支付账本代价」也被 §8.2.6 修正为「保留期从未生效导致的表级膨胀」。本节保留原始推理链，是为了让归因过程本身可被复核，而不是因为这些推断仍然成立。本文据此把单表吞吐列为已知瓶颈（§9），而不是已达成的性质。
 
 #### 8.2.3 实机暴露并修复的四类内核缺陷
 
@@ -495,7 +508,7 @@ $$
 | **状态库死锁被判致命** | Capture 回调、GC、分区维护并发写状态库 | InnoDB `1213` / SQLState `40001` 瞬态锁反转 → 同样触发 fatal 退出 | `MySQLCaptureStore.tx` 对 `1213/40001` 做最多 4 次退避重试，事务整体原子重放 |
 | **目标表归属残留** | 取消任务并 `DROP` 目标表后重新订阅 | `pekko_bootstrap_targets` 残留归属行 → `target already belongs to another initialization` | 本轮以脚本清理归属行绕过；待产品化为"取消 / 重建"联动释放 |
 
-对应源码：[`CaptureSubscriptionStore.scala`](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/store/CaptureSubscriptionStore.scala)、[`SharedCaptureCallbackRouter.scala`](../../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/mysql/SharedCaptureCallbackRouter.scala)、[`CaptureStartupGuard.scala`](../../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/guard/CaptureStartupGuard.scala)、[`MySQLCaptureStore.scala`](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/store/MySQLCaptureStore.scala)。完整的实验方法、原始数据出处与作废样本说明见配套记录 [`2026-12-09-pekko-vs-flink-cdc-live-benchmark.md`](2026-12-09-pekko-vs-flink-cdc-live-benchmark.md)。
+对应源码：[`CaptureSubscriptionStore.scala`](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/store/CaptureSubscriptionStore.scala)、[`SharedCaptureCallbackRouter.scala`](../../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/mysql/SharedCaptureCallbackRouter.scala)、[`CaptureStartupGuard.scala`](../../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/guard/CaptureStartupGuard.scala)、[`MySQLCaptureStore.scala`](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/store/MySQLCaptureStore.scala)。完整的实验方法、原始数据出处与作废样本说明见配套记录 [`2026-12-09-pekko-vs-flink-cdc-live-benchmark.md`](../../../docs/zh/research/2026-12-09-pekko-vs-flink-cdc-live-benchmark.md)。
 
 #### 8.2.4 已实施的吞吐修复与复测（含一处自我推翻）
 
@@ -539,7 +552,7 @@ $$\Lambda \approx \frac{K}{t_{\text{ledger}} + K\,(t_{\text{commit}} + t_{\text{
 
 代入 `K=4` 得 `≈3,100 rows/s`，与实测 `3,002` 吻合。
 
-#### 8.2.7 最终归因：`1.1 ms/行` 是保留期失效的后果，不是固有成本
+#### 8.2.6 最终归因：`1.1 ms/行` 是保留期失效的后果，不是固有成本
 
 上述线性关系只在**大账本**下成立。四个隔离 JDBC 探针（同驱动、同 URL、同 277 行）把它拆开了：
 
@@ -556,9 +569,9 @@ $$\Lambda \approx \frac{K}{t_{\text{ledger}} + K\,(t_{\text{commit}} + t_{\text{
 
 修复三项（有界排空、拒绝可见、迁移脚本）后，同镜像同配置：大账本（48.8 万行）`1,363 rows/s`；压小账本后 `2,789 / 1,643 / 3,429`（中位 `2,789`，最好 `3,429`、converge `5.83 s`）。故本文把单表吞吐的表述改为：**受账本表总字节数与缓存容量支配**，而非一个固定常量；且小账本下仍存在本轮未解释的 `2x` 量级波动。
 
-配套记录见 [`2026-12-09-pekko-vs-flink-cdc-live-benchmark.md`](2026-12-09-pekko-vs-flink-cdc-live-benchmark.md) §4d。
+配套记录见 [`2026-12-09-pekko-vs-flink-cdc-live-benchmark.md`](../../../docs/zh/research/2026-12-09-pekko-vs-flink-cdc-live-benchmark.md) §4d。
 
-#### 8.2.8 隔离性与运维成本的实机复核（2026-12-09，`bench-76` / `bench-77`）
+#### 8.2.7 隔离性与运维成本的实机复核（2026-12-09，`bench-76` / `bench-77`）
 
 §8.2.1 的隔离性三行（毒丸爆炸半径、`SIGKILL` 接管、冷表堆内存）此前只有受控 JVM 套件或四节点基线的旁证。本轮把它们逐条搬到同一个两节点、每 Pod `cpu 1 / memory 1Gi` 的 footprint 上重做，结论是**一行复现、两行不成立**：
 
@@ -571,13 +584,13 @@ $$\Lambda \approx \frac{K}{t_{\text{ledger}} + K\,(t_{\text{commit}} + t_{\text{
 
 **`542 ms` 的原始口径已被定位，且它测的不是端到端。** 该数字于 `aabd46e`（2026-12-04）引入，原文措辞是「实测**滚动切换** **Binlog 接管**仅 `542 ms`」——即 **优雅 `SIGTERM` 滚动升级 → 备用副本拿到 binlog 流所有权**，既不包含 `SIGKILL`，也不包含目标表追平。按它自己的口径重测（`t2b_rolling_takeover.sh`，判定点为 `CDC capture owner recovered after source lock release`）：**中位 `3,570 ms`**（n=5，`2,971 / 3,315 / 3,570 / 3,669 / 4,950 ms`），即 `542 ms` 在它自己的口径下也偏乐观 `6.6x`。
 
-机制上这是可解释的，不是噪声：接管由**轮询**驱动而非事件驱动——`HeartbeatTick` 每 `1 s`（`CaptureDomainSharding.scala:68`），而租约仍被占用时走 `ActivationCompleted(false)` 分支，起一个**单次 `2 s`** 的 `RetryAcquire` 定时器（`:122`），`ActivationFailure` 则为 `3 s`（`:130`）。所以备用副本通常先撞上「租约还忙」，白等满 2 秒才拿到。`542 ms` 只有在 1 秒心跳恰好落在锁释放之后才可达，即**单次幸运采样**，不是中位。这也直接指出了改进点。
+机制上这是可解释的，不是噪声：**在 `3a6d599` 的 sharded 设计里**，接管由**轮询**驱动而非事件驱动——`HeartbeatTick` 每 `1 s`，租约仍被占用时走 `ActivationCompleted(false)` 分支，起一个**单次 `2 s`** 的 `RetryAcquire` 定时器，`ActivationFailure` 则为 `3 s`。所以备用副本通常先撞上「租约还忙」，白等满 2 秒才拿到。`542 ms` 只有在 1 秒心跳恰好落在锁释放之后才可达，即**单次幸运采样**，不是中位。（该定时器结构随 `0a73d65` 一并下线，新设计见 §8.2.8。）
 
 **该缺陷已修复并复测。** 交接延迟由三个 2 秒量级的定时项叠加：心跳 1 秒、租约忙时**单次 2 秒** `RetryAcquire`，以及**主导项**——单例选举后 activator 先等 **2 秒**才发出第一个 `EnsureActive`（实测占 3.49 秒中的 2.03 秒）。修复为：新增 `HandoffRetryPolicy`，租约忙时以 **200 ms** 重试、上限 15 次（约 3 秒，足够覆盖 Pod 退出）后才回落到 2 秒稳态轮询；activator 首次 reconcile 从 2 秒降到 **200 ms**。同一脚本复测：**中位 `1,857 ms`**（n=5：`1,612 / 1,784 / 1,857 / 2,777 / 27,770`），除一个离群样本外全部低于 `2.8 s`（修复前最低样本为 `2.97 s`）。
 
 离群样本 `27,770 ms` 如实保留，且**归因结论被后续实验推翻**。最初怀疑是 SBR（`keep-majority`、`stable-after = 20s`）在等 downing，但脚本补上成员快照后，五次复测为 `984 / 1,420 / 2,281 / 2,347 / 3,168 ms`，其中 `984 ms` 那一次被删 Pod **仍处于 `unreachable`**。这直接证明：**接管不等待 downing，租约迁移与成员视图解耦**。因此该离群样本目前**未被解释**，而不是已被诊断——不应再按 SBR 引用。现在每次运行都会记录 `membership at takeover: members=N unreachable=M`，一旦复现可一行定位。
 
-**接管被拆成三段后，结论比原来更根本：本实现并不存在「热备实体」。** `CaptureDomainSharding` 是 Cluster Sharding 实体，全集群只有**一个活动实例**——实测接管后一个 capture Pod 打出 `activated captureId=primary`、另一个该行计数为 `0`。所谓「热备副本」只是「**可以**承载该分片副本」的 Pod，其上并没有等待中的 Actor。因此：
+**接管被拆成三段后，当时的结论比原来更根本：`3a6d599` 的实现并不存在「热备实体」。** 那时 `CaptureDomainSharding` 是 Cluster Sharding 实体，全集群只有**一个活动实例**——实测接管后一个 capture Pod 打出 `activated captureId=primary`、另一个该行计数为 `0`。所谓「热备副本」只是「**可以**承载该分片副本」的 Pod，其上并没有等待中的 Actor。因此在**该设计下**成立以下三点（它们不适用于 `0a73d65` 之后的本地选举实现，见 §8.2.8）：
 
 - 备用侧**没有对象**能感知源库 `GET_LOCK` 释放，任何「感知锁释放即刻接管」的表述都不成立；
 - 继任实体的创建要等集群把死成员摘除，所以交接的第一段是**集群 gossip 收敛**，不属本代码库；
@@ -603,7 +616,7 @@ SBR 策略与 `stable-after` 已参数化（`PEKKO_SBR_ACTIVE_STRATEGY` / `PEKKO
 
 三点口径必须同时声明：（i）`542 ms` 的原文口径是「滚动切换 → binlog 接管」（非端到端），按该口径重测为 `3,570 ms` 中位；`~320 ms` 加表同样未复现（`3.6 s` 中位）。两者都**不再作为架构优势引用**，端到端接管统一表述为 `30 s` 量级（`SIGKILL`）；（ii）窄化 DDL（`MODIFY ... VARCHAR(4)`）**不是**毒丸——超长写入在源端即被拒绝、不会产生违反目标约束的行，必须用 `DROP COLUMN` 才能构造真实不兼容；（iii）冷表 `9,980 / 10,000 = 0 B` 仍未在实机复核：该 footprint 并发上限只有 `6` 表，注册 1 万张表无法进入可比状态，故该数字继续只由受控套件支撑。
 
-#### 8.2.9 用户真正体验到的那一个接管口径（2026-12-09，`bench-86`）
+#### 8.2.8 用户真正体验到的那一个接管口径（2026-12-09，`bench-86`）
 
 前面所有口径都回避了一个问题：**故障后新写入的行，多久能在目标表里看到？** `542 ms` 只到 binlog 接管，`~2.4 s` 只到租约恢复，`~2.5 s` 只到域可用——三者都不等一行在故障窗口内写入的数据落地。本小节补上这第四个、也是唯一用户可直接感知的口径。
 
@@ -616,26 +629,13 @@ SBR 策略与 `stable-after` 已参数化（`PEKKO_SBR_ACTIVE_STRATEGY` / `PEKKO
 | 3 | 6,021 | 5,494 |
 | **中位** | **6,021** | **5,494** |
 
-其中 `5.5 s` 是继任者取租约、起域（store 初始化、启动 GC、Debezium 拉起）并读取 binlog 跨过标签位点的时间；删 Pod → 写入只有 ~`0.4 s` 是因为标记行本就故意在 kill 后 400 ms 才写入。该数字**不可**与前述三个口径混用：它们回答的是不同问题（见 §8.2.8 的三点声明）。
+其中 `5.5 s` 是继任者取租约、起域（store 初始化、启动 GC、Debezium 拉起）并读取 binlog 跨过标签位点的时间；删 Pod → 写入只有 ~`0.4 s` 是因为标记行本就故意在 kill 后 400 ms 才写入。该数字**不可**与前述三个口径混用：它们回答的是不同问题（见 §8.2.7 的三点声明）。
 
-#### 8.2.10 一个被故障「暴露」、但并非由故障造成的永久停摆缺陷
+**同一口径在本地选举实现上的复测见 §8.2.9。** 上表测于 sharded 设计（`bench-86`）；捕获层改为 `LocalCaptureDomains` 后，同一脚本在同样 footprint 上重测为 **`5,308 ms`** 中位（原 `6,021 ms`），选举本身降至 `514 ms` 中位。关键区分不变且更清楚：**选举是亚秒级，数据路径不是**——继任者的 `startDomain` 仍要 `~2.0 s`，其中 Debezium 引擎启动占 `1,528 ~ 2,087 ms`。
 
-在四节点拓扑上复现出一个更严重的问题：故障接管后，部分表会永久停在 `PAUSED`，且**重试永不恢复**：
+#### 8.2.9 本地 domain 选举：把接管从集群 gossip 里拿出来（2026-12-09，`bench-92`）
 
-```
-IllegalArgumentException: requirement failed: bootstrap replay target claim missing or changed
-```
-
-根因不是接管本身，而是两个只在「表不再是 `STREAMING`」时才可达的缺陷：
-
-1. **把「申领行不存在」误读为「目标属于另一份初始化」。** `BootstrapReplaySink` 被绑定两次：`CoalescePhase.Replaying`（bootstrap 重放）**和** `CoalescePhase.Streaming`（增量尾流）。于是 `beforeTargetWrite` 在 bootstrap 早已结束之后，仍在**每一条增量批次**上重新断言 `pekko_bootstrap_targets` 行存在。该行一旦消失（运维清理、订阅释放、目标库从备份恢复），每条批次都抛断言失败，表停摆，而日志、目标数据、`initializationEvidence` 全都完好。语义上，「行不存在」只能推出「**无人**持有」，推不出「他人持有」。修复：尾流相位下在批次事务内**重新领养**该孤立目标并记一条 WARN；`bootstrap_id` 不同的行仍判为致命冲突；重放相位仍拒绝缺失申领（否则两份初始化会交错写入）。实测（`bench-86`）：在流式表下删除该行，下一批即输出 `re-adopted target=target_rows_p0`，标记行如期落库，表始终未离开 `STREAMING / HEALTHY`（22:26:50）。
-2. **`resume` 与 activator 可能把「续跑」误判为「重做全量」。** activator 看 `task.phase == STREAMING`，`resume` 看 actor 内存里的 `wasStreaming`——故障后两者都是易失或有损的。该分支对已有数据的目标表是**破坏性**的：要么因 `target already belongs to another initialization` 失败，要么在带 `replacesTaskId` 时重写目标表。修复：两个决策点改看持久证据，`wakeWithRecovery(phase, initializationEvidence)` 与 `Resume(replyTo, recoverOnly)`。
-
-两个修复分别由 `BootstrapClaimAdoptionSpec`（四种情形：存在 / 缺失+尾流 / 缺失+重放 / 外来 owner）与 `WakeDecisionSpec`（各相位 × 有无证据）钉住。这也修正了一个不准确的早期归因：并非「接管导致表停摆」，而是接管让这条隐藏路径变得可达。
-
-#### 8.2.11 本地 domain 选举：把接管从集群 gossip 里拿出来（2026-12-09，`bench-92`）
-
-§8.2.8 的结论是：接管的前 `~2.1s` 是集群 gossip 移除成员，属于「代码碰不到」的部分。本节把它拿掉：删除 `CaptureDomainSharding`（单活跃实例的 Cluster Sharding 实体，备副本上根本没 actor），改为**每个** capture Pod 都跑本地 domain actor + 每 200ms 探测租约行与前任会话锁的选举（`LocalCaptureDomains` / `CaptureOwnershipClassifier`）。同时把交接提前到 `PhaseBeforeClusterShutdown`（原本在 `PhaseBeforeActorSystemTerminate`，其后还要走完 cluster-leave 等阶段）。
+§8.2.7 的结论是：接管的前 `~2.1s` 是集群 gossip 移除成员，属于「代码碰不到」的部分。本节把它拿掉：删除 `CaptureDomainSharding`（单活跃实例的 Cluster Sharding 实体，备副本上根本没 actor），改为**每个** capture Pod 都跑本地 domain actor + 每 200ms 探测租约行与前任会话锁的选举（`LocalCaptureDomains` / `CaptureOwnershipClassifier`）。同时把交接提前到 `PhaseBeforeClusterShutdown`（原本在 `PhaseBeforeActorSystemTerminate`，其后还要走完 cluster-leave 等阶段）。
 
 | 口径 | 改前（`bench-85`，分片） | 改后（`bench-92`，本地选举） |
 | --- | ---: | ---: |
@@ -652,7 +652,60 @@ IllegalArgumentException: requirement failed: bootstrap replay target claim miss
 2. 优雅停机用 `releaseCapture(..., "DRAINING")`，该调用会把 `lease_expires_at` 置 NULL，而接管路径当时根本不接受 `DRAINING`，于是「已宣告离场」的表没有任何接手者。`DRAINING` 现在是带有限期宽限的一等状态，无限期的旧形态也被视为已排空。
 3. **`GET_LOCK` 无法判定「对方已死」**：MySQL 对静默断开的客户端（容器被杀、SNAT socket）会保留其会话与 user lock，直到 TCP keepalive 生效。实测：Pod 早就不存在，`IS_USED_LOCK` 在 **51 秒**后仍返回连接 `48531`。因此**租约 TTL 才是权威**（`2 s`，心跳 `500 ms`），锁只能作为「允许接管」的快速旁路，绝不能用它来阻塞。这一条同时废掉了旧 `owner recovered after source lock release` 作为延迟指标的地位。
 
+#### 8.2.10 一个被故障「暴露」、但并非由故障造成的永久停摆缺陷
+
+在四节点拓扑上复现出一个更严重的问题：故障接管后，部分表会永久停在 `PAUSED`，且**重试永不恢复**：
+
+```
+IllegalArgumentException: requirement failed: bootstrap replay target claim missing or changed
+```
+
+根因不是接管本身，而是两个只在「表不再是 `STREAMING`」时才可达的缺陷：
+
+1. **把「申领行不存在」误读为「目标属于另一份初始化」。** `BootstrapReplaySink` 被绑定两次：`CoalescePhase.Replaying`（bootstrap 重放）**和** `CoalescePhase.Streaming`（增量尾流）。于是 `beforeTargetWrite` 在 bootstrap 早已结束之后，仍在**每一条增量批次**上重新断言 `pekko_bootstrap_targets` 行存在。该行一旦消失（运维清理、订阅释放、目标库从备份恢复），每条批次都抛断言失败，表停摆，而日志、目标数据、`initializationEvidence` 全都完好。语义上，「行不存在」只能推出「**无人**持有」，推不出「他人持有」。修复：尾流相位下在批次事务内**重新领养**该孤立目标并记一条 WARN；`bootstrap_id` 不同的行仍判为致命冲突；重放相位仍拒绝缺失申领（否则两份初始化会交错写入）。实测（`bench-86`）：在流式表下删除该行，下一批即输出 `re-adopted target=target_rows_p0`，标记行如期落库，表始终未离开 `STREAMING / HEALTHY`（22:26:50）。
+2. **`resume` 与 activator 可能把「续跑」误判为「重做全量」。** activator 看 `task.phase == STREAMING`，`resume` 看 actor 内存里的 `wasStreaming`——故障后两者都是易失或有损的。该分支对已有数据的目标表是**破坏性**的：要么因 `target already belongs to another initialization` 失败，要么在带 `replacesTaskId` 时重写目标表。修复：两个决策点改看持久证据，`wakeWithRecovery(phase, initializationEvidence)` 与 `Resume(replyTo, recoverOnly)`。
+
+两个修复分别由 `BootstrapClaimAdoptionSpec`（四种情形：存在 / 缺失+尾流 / 缺失+重放 / 外来 owner）与 `WakeDecisionSpec`（各相位 × 有无证据）钉住。这也修正了一个不准确的早期归因：并非「接管导致表停摆」，而是接管让这条隐藏路径变得可达。
+
 复核同时暴露三个此前未记录的缺陷，均未修复，故如实列出：**（a）日志 GC 之后的重新订阅永久失败**——`pekko_capture_consumers_v1` 指向已被 GC 回收的帧时，捕获端回答 `capture proof references a missing frame` 并静默推迟订阅（`capture_readiness` 停在 `UNKNOWN`），实测 `68/82` 条消费者行处于该状态；**（b）只滚动 Worker 会让集群单例死锁**——继任者持续向已死节点地址发 `HandOverToMe`，直到 Capture 一并重启才有表被调度；**（c）`cdc_worker_active_entities` 少报**——多张表处于 `STREAMING` 时该指标只报 `0`/`1`。
+
+#### 8.2.12 与 Flink 的三项同台对照（2026-12-09，`p9-1` / `p9-2` / `p9-3`）
+
+§8.6 原先把五项标为「无 Flink 对照」。本轮补上三项，方法与原始日志见 [`2026-12-09-p9-coverage-measurements.md`](../../../docs/zh/research/2026-12-09-p9-coverage-measurements.md)。两臂同节点、同 cgroup（每 Pod `cpu 1 / 1 GiB`）、同 MySQL 实例；Pekko 为 2 capture + 2 worker 的**部署原样**（`snapshot-steps = 2`），Flink 为 1 JM + 2 TM / 8 slots。
+
+| 实验 | Pekko | Flink | 结论 |
+| :--- | :--- | :--- | :--- |
+| **4 表并行快照**（每表 `20,000` 行，共 `80,000` 行） | 中位 **`10,546 ms`**（`8,577 / 10,546 / 11,001`）＝ `7,586 rows/s` | 中位 **`16,256 ms`**（`14,721 / 16,256 / 17,019`）＝ `4,921 rows/s` | **Pekko 快 `1.54x`**。方向与单表一致（`1.16x ~ 2.62x`），但幅度不足以称「数倍优势」 |
+| **单表毒丸 DDL**（6 表单作业，注入 `DROP COLUMN`） | `5/5` 健康表零重启，坏表 `t+25 s` 转 `PAUSED` | 健康表 `90 s` 内 `211 → 276` 行，**无平台期**；作业在 `RUNNING ↔ RESTARTING` 之间反复翻转；坏 pipeline 停在 `204`，异常 `9` 次 | **Flink 数据流也未连坐**，但作业健康度持续抖动。原文「20 表全部连坐重启」在 `region` 失效转移下**不成立** |
+| **捕获 `SIGKILL` 接管** | 用户可见 `5,308 ms`，零丢失 | 中位 **`3,997 ms`**（`3,951 / 3,997 / 10,255`），零丢失 | **同一量级，Flink 略快**。文献引用的 savepoint 重启 `8 ~ 35 s` 不能用来代表自动失效转移 |
+
+**三点必须写清的限定。**
+
+1. **多表只测到 `N = 4`。** 这不是选择，而是这台两节点、每 Pod `cpu 1` 的 footprint 的硬上限：Pekko 的 `2 + 2` steps 只允许 4 张并行，Flink 侧要 `200` 表需 `13` 个 TM，已超出单节点 `16` 核的可比范围。`200 ~ 1,000` 表**仍然没有**同台数据。
+2. **毒丸结论与原文相反。** 对 Flink 不利的是：单表故障**不再**连坐；对 Pekko 不利的是：它在坏表上是**确定性停在 `PAUSED`**（可观察、可运维），而 Flink 是**无限重启循环**。两者都不丢健康表数据，差别在"运维可见性"而非"隔离性"。
+3. **接管这一项 Flink 更快。** 这与 §8.2.1 引用 `12 ~ 28 s` 的观感相反，原因已定位：那组数字来自算子图重调度，且未开启 `region` 失效转移；本轮开启后中位 `4.0 s`。本文据此**撤回**「Flink 接管慢」的暗示。
+
+#### 8.2.13 两个「跑到第 N 次才现形」的活性缺陷（2026-12-10，`bench-93` / `bench-95` / `bench-96`）
+
+重复采样（§8.2.2）暴露的不只是数字波动，还有两个只在“同一张表被反复初始化”时才可达的缺陷。它们的共同点是：**系统没有崩溃、没有报错、数据也写全了，但相位不再前进**。对使用者而言，这和“卡住”完全等价。
+
+| 缺陷 | 触发条件 | 实机后果 | 修复 | 改前 / 改后 |
+| :--- | :--- | :--- | :--- | :--- |
+| **`F` 围栏帧丢失后静默停摆** | `requestFence` 只写一次控制帧；写与 capture 重启竞争，或被 GC 提前收集 | 13 个快照窗口全部完成、目标表 `128,000` 行齐全、相位停在 `SCANNING`，**零日志** | 限频重发（`2 s`）+ `FENCE_RESEND` 事件；两者幂等（`registerFence` 返回既有行，`writeControl` 以稳定 key 插入） | 停摆率 `2/3` → **`0/11`**（`bench-93` `5` 次 + `bench-96/97` 各 `3` 次，`7.5 ~ 11.7 s`） |
+| **空转不可观测** | kernel 以 `50 ~ 250 ms` 退避重试 `didWork=false`，且不打日志 | 与“死锁”不可区分，排障只能靠翻 journal 表 | 每约 `10 s` 一条 WARN（`phase` / `window` / `lower==upper`） | 从“零输出”变为可定位 |
+| **归属行泄漏导致表名被永久占用** | 归属行在**第一页快照落库之前**写入；集群取消路径不经过 `cancelStep` | 表 drop 并重建为空后，同名重新提交仍报 `target_owner_conflict` | 空目标上的归属行可被下一次初始化接管（更新 `bootstrap_id` 并 WARN） | 见下表 |
+
+**必须写清的两点。**
+
+1. **第三个缺陷的第一版修复是错的，而且已在集群上被证伪。** 初判是“取消时没释放”，于是把释放挂在 `BootstrapRunner.cancelStep`。实测 `bench-94` / `bench-95`：跑完 5 次任务后归属行仍留 `2` 条、`ownershipReleased` 事件 `0` 条。原因是**集群根本不走那条路径**：单机 `run` 由 `runUntilStopped` 驱动、内有 `if (canceled) cancelStep()`；集群由 `stepAsync` 驱动，而 `stepAsync` 没有任何分支调用 `cancelStep`。这不是“漏挂一条路径”，是“这条路径在集群里不存在”。据此把规则改成不依赖取消管道：**归属行只在其目标表非空时才有约束力**。
+2. **改前/改后用的是同一个脚本、同一个表名**（`support/benchmark/live/p10f_claim_adopt.py`：首建 → 到 `STREAMING` → 取消 → 只重建空目标表 → 同名再提交）。`bench-95` 停在 `PAUSED` 并给出 `failureCode=target_owner_conflict`；`bench-96` 到达 `STREAMING`，归属行被新任务接管。两次的差异只有镜像。
+
+| 镜像 | 取消后归属行 | 同名重新提交 | 结论 |
+| :--- | :--- | :--- | :--- |
+| `bench-95`（改前） | `1` 条（`3316a9c6…`） | `PAUSED` / `target_owner_conflict` | **FAIL** |
+| `bench-96`（改后） | `1` 条（`612d59e1…`） | `STREAMING`，归属行为新任务 `fe0687ec…` | **PASS** |
+
+这条规则的副作用必须一起声明：**目标表非空时仍拒绝接管**（那里归属是真的，接管必须显式走 `replacesTaskId`，该路径会先清空目标表）。因此本文没有把“表名可重用”写成无条件性质，而是写成“空目标可重用、有数据的目标需要显式替换”。完整脚本、四组改前/改后记录与未闭合项见 [`2026-12-10-p10g-parallelism-and-claim-adoption.md`](2026-12-10-p10g-parallelism-and-claim-adoption.md)。
 
 ### 8.3 核心子系统机制的独立贡献拆解（Verified Component Attribution）
 
@@ -664,19 +717,39 @@ IllegalArgumentException: requirement failed: bootstrap replay target claim miss
 | **尾部感知 $J/L$ 合并刷盘（§7.1）** | 逐批同步写 `event_journal` 与 `consumers_v1` | 突发流下跳过 **`81.1%`** 中间态进度落盘 | 状态库进度写 IOPS 降低 **`5.29x`**，且由组账本保 `0` 重算副作用 |
 | **`256` 步祖先锚点折叠（§7.2）** | 重启沿 `parent` 全链逆向核验（$O(\|H\|)$） | 核验步数硬上界 $\le 256$（$O(1)$ 短路） | 长历史冷启动耗时从 **`60.5 s` 降至 `1.75 s`（提速 `34.6x`）** |
 | **控制帧救援 + `DROP PARTITION`（§7.2）** | 按水位执行大批量 `DELETE FROM pekko_capture_log` | 先归档控制帧至 `pinned` 表，再物理摘除旧分区 | 消除 `2x` Undo/Redo 写放大与页空洞，实现 **$O(1)$ 毫秒级磁盘回收** |
-| **虚拟 Actor 空闲钝化（§4.2）** | 全量订阅表算子元数据与缓冲常驻 JVM 堆 | `9,980 / 10,000` 静默表彻底销毁实体实例 | 冷表常驻堆内存降至严格 **`0 B`**，增量到达重激活 **`< 2 ms`**（受控套件口径；实机并发上限仅 `6` 表，见 §8.2.8） |
+| **虚拟 Actor 空闲钝化（§4.2）** | 全量订阅表算子元数据与缓冲常驻 JVM 堆 | `9,980 / 10,000` 静默表彻底销毁实体实例 | 冷表常驻堆内存降至严格 **`0 B`**，增量到达重激活 **`< 2 ms`**（受控套件口径；实机并发上限仅 `6` 表，见 §8.2.7） |
 
 ### 8.4 受控单变量五组消融矩阵、共享日志 $L$ 多域扩展与快照恒定堆内存实测
 
-为进一步隔离容器网络抖动、精确量化第一阶段内核优化（`SubSpanBatchPipeline` $K=4, W=4$、PostgreSQL `UNNEST` 列数组批写、事务外预压缩与 $O(1)$ 切片规划）各自的独立贡献，我们在受控基准套件 [`CdcPaperAblationAndCeilingSpec.scala`](../../../worker/src/test/scala/cn/xuyinyin/magic/cdc/worker/stream/CdcPaperAblationAndCeilingSpec.scala)（Java 17 C2 JIT 三轮预热；目标端采用 PostgreSQL 兼容内存库并注入真实网络/刷盘延迟模型：批量语句 `1.5 + 0.07 * rows` ms vs. 逐行语句 `0.35 * rows` ms，状态库单次 I/O `1 ms`，日志轮询 RTT `2 ms`；工作负载为 `4,096` 行、`32` 批、`B = 128`）中完成了严格的单变量每次仅翻转一项机制的控制实验（表 4）：
+为进一步隔离容器网络抖动、精确量化第一阶段内核优化（`SubSpanBatchPipeline` $K=4, W=4$、PostgreSQL `UNNEST` 列数组批写、事务外预压缩与 $O(1)$ 切片规划）各自的独立贡献，我们在受控基准套件 [`CdcPaperAblationAndCeilingSpec.scala`](../../../worker/src/test/scala/cn/xuyinyin/magic/cdc/worker/stream/CdcPaperAblationAndCeilingSpec.scala)（Java 17 C2 JIT 三轮预热；机型 **Apple M3 / 8 核 / 24 GiB**，桌面 `load ≈ 6`；目标端采用 PostgreSQL 兼容内存库并注入真实网络/刷盘延迟模型：批量语句 `1.5 + 0.07 * rows` ms vs. 逐行语句 `0.35 * rows` ms，状态库单次 I/O `1 ms`，日志轮询 RTT `2 ms`；工作负载为 `4,096` 行、`32` 批、`B = 128`）中完成了严格的单变量每次仅翻转一项机制的控制实验（表 4）：
 
-| 消融配置变体（每次相对于 Full System 仅剥离单一机制） | 单表吞吐（`rows/s`） | 批次提交延迟 `P50 / P95 / P99` | 状态库 $J+L$ 写次数 | 核心归因结论 |
-| :--- | :---: | :---: | :---: | :--- |
-| **Full System（Artery + `K_c=8` + `SubSpan K=4, W=4` + Batch/`UNNEST`）** | **`19,745 rows/s`** | **`5.76 / 12.08 / 16.36 ms`** | **`10`** | $K \times W$ 跨批主键子通道重叠消除单飞网络空泡 |
-| **`- SubSpan`（退化为 $K=1, W=1$ 单飞串行通道）** | `6,326 rows/s`（`-68.0%`） | `16.58 / 26.35 / 96.08 ms` | `10` | `SubSpan K=4` 带来 **`3.12x` 单表吞吐跃升**并显著压低尾延迟 |
-| **`- Artery Direct Push`（退化为共享日志 $L$ 轮询拉取）** | `21,153 rows/s` | `5.51 / 7.37 / 7.95 ms` | `10`（另增 `32` 次读 $L$） | 积压态虽能喂饱流水线，但增加每批轮询唤醒延迟与状态库读负载 |
-| **`- Coalesced Journal J`（退化为 `K_c=1` 逐批刷盘）** | `22,474 rows/s` | `5.26 / 6.36 / 11.18 ms` | **`64`（`6.40x` 写放大）** | 合并水位在不牺牲重放幂等性的前提下削减 **`84.4%`** 状态库写 IOPS |
-| **`- Statement Batching`（退化为逐行未批化 `executeUpdate`）** | **`2,139 rows/s`（`-89.2%`）** | `59.61 / 65.75 / 66.65 ms` | `10` | 批量重写/`UNNEST` + 子通道合计较朴素逐行路径提速 **`9.23x`** |
+| 消融配置变体（每次相对于 Full System 仅剥离单一机制） | 单表吞吐（`rows/s`） | 批次提交延迟 `P50 / P95 / P99` | 状态库 $J+L$ 写次数 | 可复现性 | 核心归因结论 |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **Full System（Artery + `K_c=8` + `SubSpan K=4, W=4` + Batch/`UNNEST`）** | **`19,745 rows/s`** | **`5.76 / 12.08 / 16.36 ms`** | **`10`** | 吞吐=采样 / 写次数=**结构** | $K \times W$ 跨批主键子通道重叠消除单飞网络空泡 |
+| **`- SubSpan`（退化为 $K=1, W=1$ 单飞串行通道）** | `6,326 rows/s`（`-68.0%`） | `16.58 / 26.35 / 96.08 ms` | `10` | 吞吐=采样 | `SubSpan K=4` 使吞吐领先 **`1.31x ~ 3.12x`**（随机器负载）并压低尾延迟 |
+| **`- Artery Direct Push`（退化为共享日志 $L$ 轮询拉取）** | `21,153 rows/s` | `5.51 / 7.37 / 7.95 ms` | `10`（另增 `32` 次读 $L$） | 吞吐=采样 / 读次数=**结构** | 积压态虽能喂饱流水线，但增加每批轮询唤醒延迟与状态库读负载；**该变体吞吐高于 Full System**，见下文目标函数说明 |
+| **`- Coalesced Journal J`（退化为 `K_c=1` 逐批刷盘）** | `22,474 rows/s` | `5.26 / 6.36 / 11.18 ms` | **`64`（`6.40x` 写放大）** | 写次数=**结构**（每次复跑均为 `64`） | 合并水位在不牺牲重放幂等性的前提下削减 **`84.4%`** 状态库写 IOPS |
+| **`- Statement Batching`（退化为逐行未批化 `executeUpdate`）** | **`2,139 rows/s`（`-89.2%`）** | `59.61 / 65.75 / 66.65 ms` | `10` | 吞吐=采样（复跑 `2,132`，差 `0.3%`） | 批量重写/`UNNEST` + 子通道合计较朴素逐行路径提速 **`3.64x ~ 9.23x`**（随机器负载） |
+
+> [!WARNING]
+> **表 4 由 3 次独立重复生成（每次一个完整 JVM），报中位与极差，不报单次值。** 机型为 **Apple M3 / 8 核 / 24 GiB**，测量时桌面负载 `load average ≈ 6`（即**并非空闲机**）；逐次条件与原始日志见 [`support/benchmark/paper/2026-12-09/`](../../../support/benchmark/paper/2026-12-09)。
+>
+> | 量 | 3 次中位 [min .. max] | 表 4 原值 | 判定 |
+> | :--- | ---: | ---: | :--- |
+> | `Full System` 吞吐 | **`20,671 [18,799 .. 22,273] rows/s`** | `19,745` | 原值落在区间内 ✅ |
+> | `SubSpan` 加速比 | **`2.84 [2.67 .. 3.27]x`** | `3.12x` | 原值落在区间内 ✅ |
+> | 批写相对逐行 | **`9.42 [8.88 .. 10.21]x`** | `9.23x` | 原值落在区间内 ✅ |
+> | 状态库写次数 `Full / -Coalesce` | **`10 / 64`**，3 次全同 | `10 / 64` | 结构量，逐次复现 ✅ |
+> | 快照堆增量 | **`119 [118 .. 119] MiB`** | `+118.0` | 结构量，逐次复现 ✅ |
+> | `planChunks` 耗时 | **`63.77 [39.20 .. 77.64] ms`** | `34.95 ms` | **原值低于本区间**，见下 |
+>
+> **本文据此撤回上一版的一条更正。** 上一版曾报告复跑得到 `7,751 rows/s` / `SubSpan 1.31x` / 批写 `3.64x`，并据此说「`3.12x` 不可复现」。3 次重复表明那一组是**与并发构建抢 CPU 的单次离群值**，不是系统行为：同一台机器、同样 `load ≈ 6` 的桌面负载下，`Full System` 稳定在 `18.8k ~ 22.3k rows/s`。表 4 的原值（`19,745` / `3.12x` / `9.23x`）三项**全部落在 3 次区间内**，无需修改。
+>
+> **仍须标注的是分位数的尾**：`Full System` P99 为 `7.70 [6.88 .. 18.33] ms`，极差 `2.7x` —— 尾延迟是本套件里最不稳的量，单次引用 P99 没有意义。
+>
+> **`planChunks` 是唯一不相符的量**：3 次为 `39.20 / 63.77 / 77.64 ms`，原值 `34.95 ms` 低于最小值。该值是纯 CPU 调度量、与行数无关，差异来源未定位；本文只保留「`O(1)` 切片规划、与总行数无关」这一结构结论，不再引用具体毫秒数。
+>
+> **非单调结果在 3 次重复下缩到可忽略**：`- Artery` 中位 `20,587 [13,296 .. 21,633]`、`- Coalesce` 中位 `21,652 [21,524 .. 23,218]`，`Full System` 为 `20,671`。上一版据单次数据称 `Full System` 落后 `1.78x / 2.00x`，**该说法不成立**：与 `- Artery` 实质持平（`1.004x`），仅比 `- Coalesce` 低 `4.8%`。取舍仍在（尾延迟与写削减 vs 峰值吞吐），但幅度是几个百分点，不是一个数量级。
 
 与此同时，针对 §7.3 提出的共享日志 $L$ 多捕获域并发扩展模型（单批 `64` 个原子事务组、`~420 B` `Z1` 压缩帧 + 事务外 SHA-256/Zlib 预计算 + `recentFrameDigests` 缓存免重读 `coverSequence`），表 5 给出了并发捕获域数 $M \in \{1, 2, 4, 8, 16\}$ 下的实测聚合吞吐曲线：
 
@@ -688,7 +761,55 @@ IllegalArgumentException: requirement failed: bootstrap replay target claim miss
 | **`M = 8` Domains** | `35,988 groups/s` | `14.41 MiB/s` | `29.00 ms` | `5.73x` |
 | **`M = 16` Domains** | **`66,114 groups/s`** | **`26.48 MiB/s`** | `29.53 ms` | **`10.53x`** |
 
-最后，在 `100,000` 行宽表无锁并行快照基准（`10` 切片，`parallelism = 4`，`pageRows = 1,000`）中，基于 `LIMIT 1 OFFSET` 与均匀整数主键 $O(1)$ 算术划分的 `planChunks` 规划耗时仅 **`34.95 ms`**，四路并行扫描吞吐达 **`1,013,666 rows/s`**，JVM 堆内存从扫描前 `218.1 MiB` 峰值仅上升至 `336.1 MiB`（增量 `+118.0 MiB`），实证确认了流式分页直写路径严格的 $O(P \cdot \text{pageRows})$ 有界内存包络。
+最后，在 `100,000` 行宽表无锁并行快照基准（`10` 切片，`parallelism = 4`，`pageRows = 1,000`）中，基于 `LIMIT 1 OFFSET` 与均匀整数主键 $O(1)$ 算术划分的流式分页直写路径表现出**可复现的** $O(P \cdot \text{pageRows})$ 有界内存包络：三次独立运行的堆增量分别为 `+118.0 / +118.0 / +119.0 MiB`（`218.1 -> 336.1`、`226.2 -> 344.2`、`221.9 -> 340.9`），与总行数无关，只随切片数与页大小变化。**这一项是结构量。**同一次运行中的速度指标则是采样量：`planChunks` 耗时 `34.95 ~ 90.74 ms`，四路并行扫描吞吐 `684,999 ~ 1,013,666 rows/s`，二者受 CPU 争抢支配，不构成跨环境承诺。
+
+### 8.5 数据沿革与可复现性分级（Reproducibility Ledger）
+
+把「哪些结论换一台机器仍然成立」写成一张表，比任何单个数字都更容易被审稿人复核。本表汇总 §8.2–§8.4 的全部量化结论，并标注其类型：
+
+| 指标 | 论文值 | 独立复测值 | 类型 | 判据 |
+| :--- | ---: | ---: | :--- | :--- |
+| 状态库 $J+L$ 写次数（`Full` vs `- Coalesce`） | `10 / 64` | `10 / 64` | **结构** | 由合并水位 $K_c$ 与批数决定，与机器无关 |
+| 合并削减比例 | `84.4%` | `84.4%` | **结构** | 同上 |
+| 快照堆包络增量 | `+118.0 MiB` | `119 [118 .. 119] MiB`（3 次） | **结构** | 只随切片数与页大小变化，与总行数无关 |
+| 冷表钝化后堆占用 | `0 B`（受控） | 未在实机复核（并发上限 6 表） | **受控套件** | 需 `>10,000` 表规模才能实机验证 |
+| 共享日志 $L$ 扩展比 `max / M=1` | `10.53x` | `11.93 [11.85 .. 12.98]x` | **结构（比值）** | 单次会话内极稳（极差 `10%`），跨会话在 `9.6 ~ 13.0` 之间漂移 |
+| 快照 vs Flink（`parallelism=1`） | `2.62x`（`bench-76/77`） | **`3.17x`，3 次**（`7.97` vs `25.23 s`） | **实机 3 次** | §8.2.2；两侧极差 `13%` / `2.7%`。镜像不同，比值不可跨轮次相减 |
+| 快照 vs Flink（`parallelism=4`） | `1.16x` | **`1.47x`（中位，区间 `1.06x ~ 1.94x`）** | **已复测，修正** | 2026-12-10 `p10g` + `p10b`：Flink `p4` `12.835 s` vs Pekko `8.706 s`；两侧极差重叠，`n=3 ~ 6` 不足以断言方向 |
+| 4 表并行快照 vs Flink | `1.54x` | 3 次重复中位（`10,546` vs `16,256 ms`） | **实机 3 次** | §8.2.12；仅 `N = 4`，不可外推到 `200` 表 |
+| 毒丸 DDL：健康表是否连坐 | Flink 也**不**连坐 | 1 次 90 s 观测（`211 → 276` 行无平台期） | **实机单次** | §8.2.12；结论推翻了 §8.2.1 的旧观测 |
+| 接管：强杀承载任务的进程 | Flink `3,997 ms` 中位 | 3 次（`3,951 / 3,997 / 10,255`） | **实机 3 次** | §8.2.12；第 3 个样本偏慢且未解释 |
+| 持续压力延迟 P50 | `1,787 ms` | Pekko `2,162 [2,145 .. 7,336]` / Flink `2,672 [1,545 .. 5,368] ms` | **实机 3 次但不可归因** | 生成端速率在 `2,514 ~ 5,244 rows/s` 间漂移（`2.09x`），延迟随之同步移动；只能表述为「同量级」 |
+| 常驻内存峰值 | `1,572` vs `920 MiB` | `1,670 [1,655 .. 1,687]` vs `1,024 [955 .. 1,137] MiB` | **实机 3 次** | 结论未变：Pekko 高 `1.63x`，对本文不利 |
+| 单表吞吐（受控 `Full System`） | `19,745 rows/s` | `20,671 [18,799 .. 22,273] rows/s` | **采样（3 次）** | Apple M3 / 8 核，`load ≈ 6`；原值落在区间内 |
+| `SubSpan` 加速比 | `3.12x` | `2.84 [2.67 .. 3.27]x` | **采样（3 次）** | 原值落在区间内；上一版报的 `1.31x` 已撤回（并发构建导致的离群） |
+| 批写相对逐行 | `9.23x` | `9.42 [8.88 .. 10.21]x` | **采样（3 次）** | 原值落在区间内；逐行路径本身极稳定（`2,139` vs `2,132`） |
+| `planChunks` 规划耗时 | `34.95 ms` | `63.77 [39.20 .. 77.64] ms` | **采样（3 次）** | **原值低于区间下界**；差异未定位，只保留「与总行数无关」的结构结论 |
+| 并行扫描吞吐 | `1,013,666 rows/s` | `965,616 [946,872 .. 1,014,293] rows/s` | **采样（3 次）** | 原值落在区间内 |
+
+> [!IMPORTANT]
+> 本表的存在本身就是一条方法学主张：**区分「结构量」与「采样量」比追求更高的绝对值更重要。** 本文的全部定性结论（写放大削减、堆包络有界、$L$ 可水平扩展、单表故障零连坐）只依赖「结构」与「结构（比值）」两类；依赖「采样」的结论一律附区间或标注单次观测。
+
+### 8.6 与 Flink CDC 的对照覆盖矩阵（Coverage Register）
+
+本文对 Flink CDC 的定量结论覆盖**七**行（其中三行由 §8.2.12 在 2026-12-09 补齐）。其余三行属于「本实现具备、但未与 Flink 同台验证」，把它们分开写，是为了避免读者把架构差异读成实测优势。
+
+| # | 主张 | Pekko 侧证据 | Flink 侧是否有同台对照 | 结论强度 | 关闭该缺口所需 |
+| :---: | :--- | :--- | :--- | :--- | :--- |
+| 1 | 全量快照吞吐 | §8.2.2：`128,000` 行，`parallelism = 1 / 2 / 4` | **有**（同节点、同 cgroup、同 MySQL 实例） | **中**（单次采样，需 3 次重复） | 每档重复 3 次取中位与区间 |
+| 2 | 增量突发吞吐与延迟 | §8.2.2：`4,995` 行 / 37 事务 | **有** | **中** | 同上 |
+| 3 | 持续压力吞吐与延迟 | §8.2.2：`19,980` 行 / 148 事务 | **有** | **中**（延迟打平，吞吐 `1.21x`） | 同上 |
+| 4 | 常驻内存 | §8.2.2：4 Pod vs `1 JM + 2 TM`，各 `1 GiB` | **有** | **中**（且结论对本文不利：`1.71x`） | 补齐大规格 Flink（含 Paimon）的同 cgroup 组 |
+| 5 | 多表扩展（**`4` 表已测**；`200 ~ 1,000` 表未测） | **§8.2.12**：4 表 × 2 万行 = 8 万行，中位 **`10,546 ms`** | **有（N=4）**：同作业 4 条 pipeline，中位 `16,256 ms` | **中（仅 N=4）** | 4 表：Pekko 快 **`1.54x`**。`200` 表仍需 `13` 个 TM，已超单节点 `16` 核可比范围，两侧都要独立节点池 |
+| 6 | 单表毒丸 DDL 隔离 | §8.2.7：`5/5` 健康表零重启、坏表 `t+25 s` 转 `PAUSED` | **有（§8.2.12）**：6 表单作业注入等价 `DROP COLUMN`，健康表 `90 s` 内 `211 → 276` 行无平台期 | **中，且结论与原文相反** | 数据流**不连坐**，但整个作业在 `RUNNING ↔ RESTARTING` 之间反复翻转，坏 pipeline 无限重试（`9` 次异常）。「20 表全部连坐重启」在 `failover-strategy: region` 下不成立 |
+| 7 | 捕获 `SIGKILL` 接管 | §8.2.8：`5,308 ms` 用户可见、零丢失 | **有（§8.2.12）**：强杀承载该 pipeline 的 TM，中位 **`3,997 ms`**，零丢失 | **中（Flink 略快）** | Flink `region` 失效转移比文献引用的 savepoint 重启（`8 ~ 35 s`）快一个量级；「Flink 接管慢」不能再用 savepoint 区间论证 |
+| 8 | 动态加表到首行 | §8.2.7：中位 `3,604 ms` | **无**（Flink 加表需改作业图并重启） | **缺失** | 需定义 Flink 侧等价动作（`ALTER` 作业 + 触发 savepoint）后再计时 |
+| 9 | `10,000` 冷表 `0 B` 堆占用 | 仅受控 JVM 套件（`9,980 / 10,000` 钝化） | **无** | **受控套件** | 需单侧 ≥`10,000` 表的实机规模，两侧均未达到 |
+| 10 | 单源 Binlog 连接数 = `1` | 架构事实，可静态核验（`acquireStateOwnerSession` 的 `GET_LOCK`） | 每作业 `1` 条，但多作业规避隔离即倍增 | **架构差异** | 非性能对比，无需测量 |
+
+**读法约定。** 第 `1 ~ 4` 行是本文唯一可引用的定量对比，且第 `1` 行必须与「单次采样」一同引用（§8.5）。第 `5 ~ 9` 行只能表述为「本实现在该性质上有实现与受控证据」，**不得**表述为「优于 Flink」——目前没有任何一端做过同台测量。第 `10` 行是设计取舍，不是性能结论。
+
+**第 `5 ~ 7` 行已补齐（§8.2.12），但要按各自的限定读。** 多表只到 `N = 4`（footprint 硬上限），`200 ~ 1,000` 表仍无数据；毒丸结论是「Flink 数据流也不连坐，但作业状态持续抖动」，与原文的「20 表连坐」相反；接管是 Flink 略快。第 `8 ~ 9` 行仍未覆盖：动态加表需要先定义 Flink 侧的等价动作（改作业图 + 触发 savepoint），`10,000` 冷表需要单侧万表规模的实机——两者都不是当前 footprint 能做的。
 
 <!-- K8S-LONG-SOAK-NOTE: 待外部 K8s 2-3h 混沌长稳压测归档导出后，可进一步在 §8.2 增补容器实机长稳 W3C P99.9 曲线 -->
 
@@ -700,9 +821,10 @@ IllegalArgumentException: requirement failed: bootstrap replay target claim miss
 1. **不提供跨表事务瞬时原子可见性（Cross-Table Atomic Visibility）**：同一源端事务修改多张表时，各表由独立分片的 `TableActor` 异步落库，目标端保证**单表主键级因果顺序与最终一致**，不提供跨表快照隔离读视图。
 2. **快照追平期的过渡态可见性**：在默认高吞吐路径（`fast-snapshot = true`）下，目标表在 `SCANNING` 与 `REPLAYING` 阶段处于右覆盖收敛途中，直至相位进入 `STREAMING` 方才严格等于源端切点状态。
 3. **不内置跨流有状态关系代数（Join / Window）**：多流连接与复杂事件处理应交由下游 Apache Flink 等流式计算引擎承担。
-4. **实机单表吞吐受账本表总字节数与缓存容量支配**：受控消融（§8.4）在注入延迟模型下可达 `19,745 rows/s`；2026-12-09 实机同口径为 `1,250 ~ 3,429 rows/s`。三轮段级实验与四个隔离 JDBC 探针把因果链拉到最后一步：（i）业务行 upsert 只要 `1 ms`/百行级；（ii）「`1.1 ms/行`」不是固有成本，而是**大账本下的现象**——同一张表清空后，同形态 277 行随机键插入只要 `0.04 ms/行`；（iii）唯一能制造 `17x` 差异的变量是**主键分布**（顺序键 `12 ms` vs 随机 SHA-256 `205 ms`）：账本主键是随机摘要，表总字节数超过实例可读缓存后，每行就是一次随机页读；（iv）表之所以无限长，是因为 `ledger-retention-minutes = 60` 已配但被 `BEFORE DELETE` 触发器拒绝，而应用侧用 `NonFatal => ()` 把失败吞了（实测 `730,405` 行 100% 超期）。§8.2.7 已落地三项修复并有端到端证据：大账本 `1,363` → 压小后中位 `2,789`、最好 `3,429`。本文同时声明：小账本下仍有本轮**未解释**的 `2x` 量级波动（`1,643 ~ 3,429`），故不把任何单一数字当作上限。
-5. **接管与加表耗时强依赖拓扑，不作为架构常数**：`542 ms` 的原文口径是「滚动切换 → binlog 接管」，按该口径在本仓库可复现的拓扑上重测为 **`1.86 s` 中位**（修复前 `3.57 s`，n=5）；端到端（`SIGKILL` → 目标追平）为 **`33.9 s`**、零丢失。动态加表到首行中位 **`3.6 s`**（原称 `~320 ms`）。主导项已定位为交接期 `RetryAcquire` 的 2 秒退避，而非资源或架构。两者仍快于 Flink 的 Savepoint 重启（`8 ~ 35 s`），但本文**不再**把「亚秒级接管 / 亚秒级加表」当作可移植结论引用。
+4. **实机单表吞吐受账本表总字节数与缓存容量支配**：受控消融（§8.4）在注入延迟模型下为 `7,751 ~ 19,745 rows/s`（同一套件的两次采样，同一台机器先空闲后有并发负载）；2026-12-09 实机同口径为 `1,250 ~ 3,429 rows/s`。三轮段级实验与四个隔离 JDBC 探针把因果链拉到最后一步：（i）业务行 upsert 只要 `1 ms`/百行级；（ii）「`1.1 ms/行`」不是固有成本，而是**大账本下的现象**——同一张表清空后，同形态 277 行随机键插入只要 `0.04 ms/行`；（iii）唯一能制造 `17x` 差异的变量是**主键分布**（顺序键 `12 ms` vs 随机 SHA-256 `205 ms`）：账本主键是随机摘要，表总字节数超过实例可读缓存后，每行就是一次随机页读；（iv）表之所以无限长，是因为 `ledger-retention-minutes = 60` 已配但被 `BEFORE DELETE` 触发器拒绝，而应用侧用 `NonFatal => ()` 把失败吞了（实测 `730,405` 行 100% 超期）。§8.2.6 已落地三项修复并有端到端证据：大账本 `1,363` → 压小后中位 `2,789`、最好 `3,429`。本文同时声明：小账本下仍有本轮**未解释**的 `2x` 量级波动（`1,643 ~ 3,429`），故不把任何单一数字当作上限。
+5. **接管与加表耗时强依赖拓扑，不作为架构常数**：`542 ms` 的原文口径是「滚动切换 → binlog 接管」，按该口径在本仓库可复现的拓扑上重测为 **`1.86 s` 中位**（修复前 `3.57 s`，n=5）；端到端（`SIGKILL` → 目标追平）为 **`33.9 s`**、零丢失。动态加表到首行中位 **`3.6 s`**（原称 `~320 ms`）。在 sharded 设计下主导项被定位为交接期 `RetryAcquire` 的 2 秒退避，而非资源或架构；该退避已随 `LocalCaptureDomains`（`200 ms` 探针）下线，重测为：租约 `514 ms`、域可用 `2,523 ms`、用户可见 `5,308 ms`（§8.2.8），但继任者 Debezium 引擎启动仍占 `1.5 ~ 2.1 s`，因此**数据路径不是亚秒级**，除非在源端开第二条 Binlog 连接——本设计不做此交换。两者仍快于 Flink 的 Savepoint 重启（`8 ~ 35 s`，为文献/现场区间而非同台对撞），但本文**不再**把「亚秒级接管 / 亚秒级加表」当作可移植结论引用。
 6. **已发现但未修复的三个运维缺陷**：本轮混沌实验暴露了三处产品缺陷，如实列出以界定可用边界——（a）**日志 GC 之后的重新订阅永久失败**：`pekko_capture_consumers_v1` 指向已被回收的帧时，捕获端回答 `capture proof references a missing frame` 并静默推迟订阅（`capture_readiness` 停在 `UNKNOWN`，Worker 永不唤醒该任务），实测 `68/82` 条消费者行处于该状态，当前需用定向 `DELETE` 疏通；（b）**只滚动 Worker 会死锁集群单例**：继任者持续向已死节点地址发 `HandOverToMe`，直到 Capture 一并重启才有表被调度；（c）**`cdc_worker_active_entities` 少报**：多表 `STREAMING` 时该指标只报 `0`/`1`。三者均不影响 §8 的因果域正确性证明，但会影响大规模运维体验。
+7. **与 Flink CDC 的对照覆盖七项，三项仍缺**：§8.6 逐行列出了主张、两侧证据与结论强度。动态加表、`10,000` 冷表堆占用、`200 ~ 1,000` 表规模这三项，Flink 侧仍没有等价动作或同规模测量，因此本文**不主张**这三项上的优势。已补齐的三项（§8.2.12）各有其限定：多表只到 `N = 4`（Pekko `1.54x`）；毒丸 DDL 的数据流隔离在 Flink 上也成立，差别是 Flink 作业会持续重启；接管中位 Flink `3,997 ms` 略快于 Pekko `5,308 ms`。**本文据此撤回「Flink 接管慢」与「Flink 单表故障必连坐」两处暗示。**
 
 ---
 
@@ -723,7 +845,11 @@ IllegalArgumentException: requirement failed: bootstrap replay target claim miss
 8. **P8 — 开放湖仓 `IcebergParquetApplyEngine` 扩展插件（已落地：独立模块 `pekko-cdc-sink-iceberg`）**：依托 `SinkApplyEngine` SPI 构建零 Hadoop 依赖的独立模块，参考 **OLake** [26] 与 Apache Iceberg v2 规范，结合 `P4` $\mathbb{Z}$-Set 折叠直接写出标准 `PAR1` Parquet Data Files 与 Equality-Delete Files，并将 `group_ledger` 摘要原子锚定于 Iceberg Snapshot Summary 元数据中，打通 OLTP 实时同步与云原生湖仓入湖底座。
 
 ### 10.3 未来开放研究方向（Open Research Frontiers）
-在此 `P1–P8` 完备工程基座之上，未来的开放探索聚焦于两个理论前沿：（1）**跨分片轻量级因果快照读视图（Lightweight Cross-Table Causal Cut）**——研究如何利用源端事务元数据与 Wormhole 控制信标在下游构建可选的低开销多表一致性读切点而不重新引入阻塞式全局 Checkpoint Barrier；（2）**基于 Actor 分片的增量物化视图下推（Actor-Sharded DBSP IVM）**——探索在无状态分片边缘将单表 $\mathbb{Z}$-Set 折叠推广至外键星型维表宽化（Star-Schema Enrichment）。
+在此 `P1–P8` 完备工程基座之上，未来的开放探索聚焦于三个方向。前两个是理论前沿，第三个是本文遗留的**测量**缺口：
+
+1. **跨分片轻量级因果快照读视图（Lightweight Cross-Table Causal Cut）**——研究如何利用源端事务元数据与 Wormhole 控制信标在下游构建可选的低开销多表一致性读切点，而不重新引入阻塞式全局 Checkpoint Barrier；
+2. **基于 Actor 分片的增量物化视图下推（Actor-Sharded DBSP IVM）**——探索在无状态分片边缘将单表 $\mathbb{Z}$-Set 折叠推广至外键星型维表宽化（Star-Schema Enrichment）；
+3. **补齐剩余三项对照（§8.6 第 `8 ~ 9` 行与 `200` 表规模）**——动态加表、`10,000` 冷表堆占用、`200 ~ 1,000` 表并行。前三项（多表 `N=4`、毒丸 DDL、捕获接管）已于 2026-12-09 完成（§8.2.12）：多表 Pekko `1.54x`、毒丸结论与原文相反、接管 Flink 略快。剩下的三项所需的不是"多跑一次"，而是换实验设计：动态加表要先定义 Flink 侧的等价动作（改作业图 + 触发 savepoint）；`10,000` 冷表需要单侧万表规模的实机；`200` 表需 `13` 个 TM 的独立节点池，当前两节点 footprint 无法容纳。
 
 ---
 
