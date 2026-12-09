@@ -89,6 +89,12 @@ are kept below with an explicit status so they are not read as same-footprint re
 | Shared log reclamation | `O(1) DROP PARTITION` | observed (`deletedGroups`/`freedBytes` in GC logs) | ✅ architectural |
 
 > [!IMPORTANT]
+> **Capitalisation of CPU was tested and ruled out.** Re-running both experiments with every pod at
+> `cpu 4 / memory 4Gi` (4x the limits, on the same 4-pod topology) gave `SIGKILL` catch-up `33.0 s`
+> and dynamic-add median `3,405 ms` — statistically identical to the `cpu 1` numbers below. So the gap
+> to `542 ms` / `~320 ms` is **not** resource starvation; those figures must have been measured on a
+> different definition (lease handoff only) or a genuinely different topology.
+>
 > The `SIGKILL` and dynamic-add rows are the two places where this README previously overstated. Failover
 > recovers on its own, but in `33.9 s` rather than `542 ms` on this two-node footprint — the sub-second figure
 > needs to be re-derived on the four-node HA topology it was measured on. Dynamic add is `~11x` slower than the

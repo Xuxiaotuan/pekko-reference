@@ -2,6 +2,74 @@
 
 All notable architectural milestones and releases of **Pekko CDC** are documented in this file.
 
+## [1.0.0-rc2] — 2026-12-09
+
+Kernel fixes found by running the system under load, plus a same-footprint re-measurement that corrected
+three claims the previous release note had inherited from a larger deployment.
+
+### Fixed
+- **A single malformed binlog marker can no longer take the capture node down.** `require` on a twice-observed
+  END marker escalated to `FatalCaptureExitReason`, so one bad frame interrupted **every** table on that source
+  instance. Marker binding is now idempotent (the persisted fence wins) and a callback-routing fallback keeps one
+  bad marker local to its table.
+- **Group-ledger retention actually deletes, and says so when it cannot.** `ledger-retention-minutes = 60` was
+  configured but a `BEFORE DELETE` trigger raised `SQLSTATE 45000` and the apply engine swallowed it with
+  `NonFatal => ()`, so 730,405 rows (100% overdue, 1.35 GB) looked exactly like a healthy empty ledger. Because
+  the ledger's primary key is a random SHA-256 digest, an oversized table turns every insert into a random B+tree
+  page read: same table, same 277 rows, sequential keys `12 ms` vs random digest keys `205 ms` (`17x`). Retention
+  now drains in bounded batches, exports `cdc_ledger_rows` / `cdc_ledger_trim_failed_total`, and WARNs once on a
+  refused delete. Migration: `common/src/main/resources/db/mysql/pekko-sync-cdc-group-ledger-retention.sql`.
+- **Ledger retention also runs when nothing is being written.** It was only driven from the apply path, so an idle
+  deployment kept rows indefinitely (observed: 8 hours of rows against a 60-minute setting,
+  `cdc_ledger_trim_deleted_total = 0`). The worker's periodic reconciler now triggers a pass per configured
+  MySQL target; the one-pass-per-minute-per-database and single-flight guarantees are unchanged.
+- **Re-subscribing a previously-used table no longer defers forever.** Two independent causes:
+  (a) `verifyChain` read each `ACK` link *before* consulting the folded checkpoint anchor, so a link reclaimed by
+  partition GC threw `capture proof references a missing frame` — and because admission binds `D` through the same
+  verification, the subscription was retried and deferred on every reconcile with no error surfaced. A gap that is
+  strictly older than every surviving `ACK`, or older than the anchor, is now accepted as a truncated-but-sound
+  proof; a gap above the anchor still fails closed.
+  (b) a consumer row left behind by a cancelled subscription whose `journal_floor` frame had been reclaimed made
+  admission impossible; such rows are now released and re-admitted (a live subscription in the same state still
+  fails closed), and consumer rows of terminally cancelled subscriptions are dropped by GC so they stop
+  accumulating (29 of 74 rows were orphaned on one deployment).
+
+### Added
+- **Always-on sink phase telemetry.** The 13 commit phases are exported as Prometheus gauges with a fixed sample
+  ring (`cdc_sink_phase_ms{phase,quantile}`, `cdc_sink_phase_events_total`) instead of only existing in a debug log.
+  Extracted into `CdcSinkTelemetry.scala` to keep both modules under the 700-line invariant.
+- **Chaos harness for the isolation claims** (`support/benchmark/live/chaos/`): capacity, poison-DDL blast radius,
+  capture `SIGKILL` failover, and dynamic table add, plus the shared `bench_lib.sh` driver.
+- **Same-footprint campaign scripts and raw results** (`full_pekko.sh`, `full_flink.sh`, `snap_parallel.sh`,
+  `results-2026-12-09/full/*.json`) so every published number traces to a file.
+
+### Changed — claims re-measured on one node, one cgroup limit, one MySQL pair
+- Snapshot `35,585 rows/s` -> **`11,839 rows/s`** (`10.81 s` for 128k rows). Against Flink at matched parallelism
+  the lead is **`1.16x`**, not `3.06x`; Flink's first row is faster (`8.59 s` vs `9.88 s`) and Pekko's real edge is
+  tail convergence (`0.93 s` vs `3.93 s`).
+- Capture `SIGKILL` failover `542 ms` -> **`33.9 s`** (no data loss). Dynamic add `~320 ms` -> **`3,604 ms`** median.
+  Both are still faster than a Flink savepoint restart, but neither is sub-second and both must be re-derived on the
+  four-node HA topology they originally came from.
+- Sustained-stress latency is at parity (P50 `1,787` vs `1,769 ms`, P95 better on Pekko); burst throughput remains
+  `1.39x` behind. Resident memory at minimum-Flink scale is **`1.71x` larger** (`1,572 MiB` / 4 pods vs `920 MiB` /
+  3 pods), so the `45%~78% lower` claim only holds against a Paimon-scale Flink.
+- Poison-DDL blast radius **did** reproduce: 5 healthy tables kept writing with zero worker restarts while the
+  poisoned table reached `PAUSED`.
+
+### Confirmed by a 4x-resource control
+Re-running both retracted experiments with every pod at `cpu 4 / memory 4Gi` on the same 4-pod topology gave
+`SIGKILL` catch-up **`33.0 s`** and dynamic-add median **`3,405 ms`** — identical, within noise, to the `cpu 1`
+figures (`33.9 s` / `3,604 ms`). So the distance to `542 ms` / `~320 ms` is **not** CPU or memory starvation; those
+numbers must come from a different measurement definition (lease handoff only) or a different topology. Raising
+`requests` instead of only `limits` made the pods unschedulable (`Insufficient cpu`), which is worth knowing before
+anyone else tries this.
+
+### Known limitations
+- The two-node footprint carries **6 concurrent tables** (`snapshot-steps + tail-steps` = 4 per worker by default).
+- Cold-table `0 B` is still supported only by the controlled JVM suite; the live footprint cannot reach 10,000 tables.
+- Restarting only the worker deployment deadlocks the cluster singleton; restart capture together with it.
+- `cdc_worker_active_entities` under-reports (shows `0`/`1` while several tables stream).
+
 ## [1.0.0-rc1] — 2026-12-05
 
 ### Highlights
