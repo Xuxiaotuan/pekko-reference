@@ -184,6 +184,16 @@ pekko_sync_cdc_group_ledger (目标库 T)
  └── 账本行:                           ──[DELETE committed_at < NOW - 60min LIMIT 5000]──►
 ```
 
+> **2026-12-09 实测暴露的未修缺陷**：日志 GC 回收 `L` 之后重新订阅同一张表可能**永久失败**。当 `pekko_capture_consumers_v1` 里的消费者行仍指向已被分区 GC 摘除的帧时，捕获端回答 `capture proof references a missing frame` 并静默推迟订阅，于是 `capture_readiness` 停在 `UNKNOWN`，Worker 永不唤醒该任务。一轮实验后 `82` 条消费者行里有 `68` 条处于这个状态。当前只能靠定向 `DELETE` 疏通：
+>
+> ```sql
+> DELETE c FROM pekko_capture_consumers_v1 c
+> LEFT JOIN pekko_capture_log l ON l.capture_id = c.capture_id AND l.seq = c.journal_floor
+> WHERE l.seq IS NULL;
+> ```
+>
+> 另需注意运维顺序：**只滚动 Worker 会让集群单例死锁**（继任者持续向已死节点地址发 `HandOverToMe`），必须与 Capture 一起重启。两条都记在论文 §9 的限制声明与 `support/benchmark/live/chaos/README.md` 里。
+
 ### 3.1 第一层：按订阅独立水位回收 `GROUP` 帧（`reclaimConsumedGroups`）
 
 如果整个 `pekko_capture_log` 只取所有表的全局最小水位做删除，任何一张表稍微慢一点就会卡住所有表的垃圾回收。`CaptureAckChainStore.reclaimConsumedGroups`（[`CaptureAckChainStore.scala:254-308`](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/ack/CaptureAckChainStore.scala)）利用复合索引 `deliveries(capture_id, subscription_id, seq)` 按订阅各自清理：

@@ -52,7 +52,7 @@ val completedFuture = Source(ranges)
   .runWith(Sink.seq)
 ```
 
-1. **Cluster-wide concurrency cap (`effectiveParallelism <= 32`)**: Scaling Worker pods via HPA distributes chunk load across more JVMs and NICs without multiplying total concurrent queries against the upstream master.
+1. **Cluster-wide concurrency cap (`effectiveParallelism <= 32`)**: Scaling Worker pods via HPA distributes chunk load across more JVMs and NICs without multiplying total concurrent queries against the upstream master. On the 2026-12-09 two-node, `cpu 1`-per-pod footprint a 128,000-row snapshot completed in `10.81 s` (`11,839 rows/s`, first row `9.88 s`, then only `0.93 s` to finish) — an earlier multi-worker observation of `3.60 s` / `35,585 rows/s` is not reproducible at this footprint, see [Part 05](05-pekko-vs-flink-cdc.md) §3.1b.
 2. **Per-chunk failover without full-table restart**: If Pod-2 is evicted mid-chunk, `executeRangeWithFailover` refreshes `Receptionist` after 1 second and re-dispatches only that single `ChunkRange` to a healthy pod.
 3. **Why `(B, F]` replay converges without per-chunk `LOW / HIGH` watermarks**: Every chunk reads a state $S_i$ at some timestamp $t_i \in (t_B, t_F)$. Because `L(B, F]` contains **full row images (`FULL`)** in strict binlog commit order for every mutation between $t_B$ and $t_F$, replaying `L(B, F]` sequentially after all chunks finish (`INSERT ... ON DUPLICATE KEY UPDATE` / `DELETE`) deterministically overwrites stale chunk rows with the exact post-$F$ state—proven by induction per primary key!
 

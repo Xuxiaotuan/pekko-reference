@@ -45,7 +45,7 @@ The codebase enforces strict classpath isolation at compile time across four SBT
 
 1. **Control & Cold/Warm Lifecycle Path**: `POST /api/v1/cdc-tasks` persists task metadata in `pekko_cdc_tasks_v1`. Only active tasks wake sharded `TableActor` instances; tables with 30 minutes of inactivity passivate out of JVM heap automatically.
 2. **Distributed Lockless Snapshot Path**: On onboarding, `BootstrapRunner` seals lower binlog fence `B` in `pekko_capture_control`, fans out disjoint primary-key chunks across all live `SnapshotChunkWorker` pods, seals upper fence `F`, and replays `L(B, F]` row images to converge into `STREAMING` without table locks.
-3. **Dual-Path Incremental Replication (Hot Push + Durable Pull)**: After flushing a micro-batch to `pekko_capture_log`, `SharedMySQLCapture` sends a Deflate-packed `CompressedPushBatch` over Artery TCP directly to the target `TableActor` (`94.6%` live hit rate, `~178ms` first-packet latency). Any dropped packet, shard rebalance, or slow-table lag triggers an immediate lock-free fallback to `CapturedLogReader` over `L`.
+3. **Dual-Path Incremental Replication (Hot Push + Durable Pull)**: After flushing a micro-batch to `pekko_capture_log`, `SharedMySQLCapture` sends a Deflate-packed `CompressedPushBatch` over Artery TCP directly to the target `TableActor` (`94.6%` live hit rate; end-to-end P50 `971 ms` for a 4,995-row burst and `1,787 ms` under sustained stress on the 2026-12-09 `cpu 1`-per-pod footprint, where an older `~178 ms` figure came from a different load shape — see [Part 05](05-pekko-vs-flink-cdc.md) §3.1b). Any dropped packet, shard rebalance, or slow-table lag triggers an immediate lock-free fallback to `CapturedLogReader` over `L`.
 
 ### 2.3 Four Persistent State Domains (`D / L / J / T`)
 
@@ -64,7 +64,7 @@ Instead of a global distributed barrier, consistency is factored across four str
 
 ### 3.1 Sharded Warm-Standby Routing + Session-Scoped MySQL `GET_LOCK`
 
-At the cluster layer, [`CaptureDomainSharding.scala`](../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/runtime/CaptureDomainSharding.scala) routes each `captureId` to one active `pekko-cdc-capture` pod while sibling replicas remain warm in JVM memory (measured failover `~542ms`). Because cluster membership views can briefly overlap during network partitions, true write exclusion is enforced on the state database session inside [`SharedMySQLCapture.scala`](../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/mysql/SharedMySQLCapture.scala):
+At the cluster layer, [`CaptureDomainSharding.scala`](../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/runtime/CaptureDomainSharding.scala) routes each `captureId` to one active `pekko-cdc-capture` pod while sibling replicas remain warm in JVM memory. Warm-standby handoff is real — lease acquisition takes milliseconds — but end-to-end catch-up after a hard `SIGKILL` measured `33.9 s` on a two-node, `cpu 1`-per-pod footprint (a four-node HA run had reported `542 ms`; see [Part 05](05-pekko-vs-flink-cdc.md) §3.1b). Because cluster membership views can briefly overlap during network partitions, true write exclusion is enforced on the state database session inside [`SharedMySQLCapture.scala`](../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/mysql/SharedMySQLCapture.scala):
 
 ```scala
 // capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/mysql/SharedMySQLCapture.scala:281-292

@@ -62,6 +62,22 @@ Because `pekko_capture_log.seq` is strictly monotonic, [`CaptureLogPartitionMana
 ### 3.4 Online Dual-Fence Homomorphic Checksum Verification (`LiveXorHashVerifier`)
 To prove end-to-end row-by-row consistency without locking upstream tables or pausing writes (`POST /api/v1/cdc-tasks/{id}/verify`), [`LiveXorHashVerifier.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/verify/LiveXorHashVerifier.scala) and [`CdcXorHash128.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/verify/CdcXorHash128.scala) map every row to an Abelian 128-bit XOR digest $(\{0,1\}^{128}, \oplus)$, streaming source snapshot $R_i$ in $O(1)$ heap and compensating concurrent mutations across $(R_i, V_{\text{END}}]$ via $\mathcal{H}_{\text{src}}(R_i) \oplus \Delta\mathcal{H}_{(R_i, V_{\text{END}}]} \stackrel{?}{=} \mathcal{H}_{\text{tgt}}(V_{\text{END}})$.
 
+> **Known defect found while measuring (2026-12-09)**: reclaiming `L` and then re-subscribing the same table can
+> fail permanently. When a `pekko_capture_consumers_v1` row still points at frames that partition GC has already
+> dropped, the capture answers `capture proof references a missing frame` and silently defers the subscription, so
+> `capture_readiness` stays `UNKNOWN` and the worker never wakes the task. 68 of 82 consumer rows were in this state
+> after a run of experiments. The current workaround is a targeted delete:
+>
+> ```sql
+> DELETE c FROM pekko_capture_consumers_v1 c
+> LEFT JOIN pekko_capture_log l ON l.capture_id = c.capture_id AND l.seq = c.journal_floor
+> WHERE l.seq IS NULL;
+> ```
+>
+> Also worth knowing operationally: restarting only the worker deployment deadlocks the cluster singleton (the
+> successor keeps addressing the dead node), so capture must be restarted together with it. Both issues are listed
+> in the paper's limitations (§9) and in `support/benchmark/live/chaos/README.md`.
+
 ### 3.1 Tier 1: Per-Subscription `GROUP` Frame Reclamation
 If `pekko_capture_log` used a single global minimum watermark across all tables, one paused table would block GC for 999 healthy tables. Instead, [`CaptureAckChainStore.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/ack/CaptureAckChainStore.scala) (`reclaimConsumedGroups`) deletes `GROUP` frames **independently per `subscription_id`** up to `MIN(c.observed_floor) - 1`, and immediately purges orphaned `GROUP` frames of `CANCELED` or `CAPTURE_STOPPED` (quota-evicted) subscriptions in bounded 500-row chunks.
 

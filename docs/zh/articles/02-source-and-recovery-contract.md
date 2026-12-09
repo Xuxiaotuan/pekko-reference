@@ -182,6 +182,10 @@ if (first != null) {
 
 ---
 
+> **2026-12-09 实测口径**：从 `D` 恢复在**元数据层面**是 $O(1)$（锚点折叠后不再回溯祖先链），但这不等于端到端恢复耗时。强杀持有租约的 Capture Pod（`--grace-period=0 --force`）到目标表追平，在两节点、每 Pod `cpu 1` 的 footprint 上是 **`33.9s`**（`5 -> 40` 行，零丢失）。早先四节点 HA 基线报过 `542ms`，需回到该拓扑重测才能引用。见[第五篇](05-pekko-vs-flink-cdc.md) §3.1b。
+
+---
+
 ## 3 目标端落库：同事务账本、分桶并发与状态库写合并
 
 批次拿到手之后，进入整条链路最关键的一步：`MySQLCdcApplyEngine.commitBatchConfigured`（[`MySQLCdcApplyEngine.scala:96-286`](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/sink/mysql/MySQLCdcApplyEngine.scala)）。

@@ -87,7 +87,7 @@ JVM 上的高并发框架（无论是 Pekko Actor 还是 Netty EventLoop）都�
 
 1. **控制与生命周期通路（冷热解耦）**：调用 `POST /api/v1/cdc-tasks` 后，`CdcTaskStore` 在状态库登记任务定义；Worker 控制面仅将处于可调度状态的活跃任务送入 `TableCdcSharding` 唤醒对应 `TableActor`。运行期支持按单表粒度执行暂停、指数退避重连、手动 `/resume` 恢复及取消释放；长期无流量的表在 30 分钟空闲后自动触发 `Passivate` 从 JVM 堆卸载。
 2. **跨节点无锁全量转流通路**：新表初始化时，`TableActor` 驱动 `BootstrapRunner` 先向源端 `pekko_capture_control` 写入订阅标记并等待捕获端闭合起点 `B`；随后由 `SnapshotChunkWorker` 跨集群多个 Worker Pod 按有界并发预算流式分页读取源表并直写目标表；切片全部落库后打下终点 `F`，顺序回放 `L(B, F]` 内的 `FULL` 行镜像抹平快照时间差，无缝切入 `STREAMING`（第四篇详述）。
-3. **双路增量数据通路（热推 + 冷拉）**：进入实时流后，`SharedMySQLCapture` 每刷入一批 `pekko_capture_log`（冷路径持久兜底），立即将该批事件打包为 `CompressedPushBatch` 经 Artery TCP 直推给目标 `TableActor` 内存缓冲队列（热路径，线上命中率约 `94.6%`，端到端首包延迟约 `178ms`）。一旦某个 `TableActor` 因目标锁等待、分片重平衡或刚从暂停恢复而错过内存推送，`CaptureTableGraphAccess` 自动切回 `CapturedLogReader` 查表补齐缺口，追平后再次切回内存直推（第二篇详述）。
+3. **双路增量数据通路（热推 + 冷拉）**：进入实时流后，`SharedMySQLCapture` 每刷入一批 `pekko_capture_log`（冷路径持久兜底），立即将该批事件打包为 `CompressedPushBatch` 经 Artery TCP 直推给目标 `TableActor` 内存缓冲队列（热路径，线上命中率约 `94.6%`；端到端延迟在同口径实测下为偶发流 P50 `971 ms`、持续压力 P50 `1,787 ms`，早先的 `~178ms` 出自另一种负载形态，见[第五篇](05-pekko-vs-flink-cdc.md) §3.1b）。一旦某个 `TableActor` 因目标锁等待、分片重平衡或刚从暂停恢复而错过内存推送，`CaptureTableGraphAccess` 自动切回 `CapturedLogReader` 查表补齐缺口，追平后再次切回内存直推（第二篇详述）。
 
 ### 2.3 四个持久状态域与四模块代码分层
 
@@ -110,7 +110,7 @@ JVM 上的高并发框架（无论是 Pekko Actor 还是 Netty EventLoop）都�
 
 ### 3.1 Cluster Sharding 热备路由与 MySQL `GET_LOCK` 互斥
 
-集群层由 `CaptureDomainSharding`（[`CaptureDomainSharding.scala:23-86`](../../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/runtime/CaptureDomainSharding.scala)）管理：`pekko-cdc-capture` 启动双副本或更多副本，每个 `captureId` 作为一个分片实体路由到其中一个节点激活，其余副本保持热备（Warm Standby）。主副本宕机或滚动发版时，分片自动漂移到存活副本拉起，省去了冷启动容器和 JVM 预热的几十秒开销（实测切换约 `542ms`）。
+集群层由 `CaptureDomainSharding`（[`CaptureDomainSharding.scala:23-86`](../../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/runtime/CaptureDomainSharding.scala)）管理：`pekko-cdc-capture` 启动双副本或更多副本，每个 `captureId` 作为一个分片实体路由到其中一个节点激活，其余副本保持热备（Warm Standby）。主副本宕机或滚动发版时，分片自动漂移到存活副本拉起，省去了冷启动容器和 JVM 预热的几十秒开销。但要区分两件事：**抢锁接管是毫秒级**，而**端到端追平**在实测两节点、每 Pod `cpu 1` 的 footprint 上需要 `33.9s`（四节点 HA 基线早期报过 `542ms`，需在该拓扑重测才能引用，见[第五篇](05-pekko-vs-flink-cdc.md) §3.1b）。
 
 但集群分片在网络抖动窗口内不能绝对排除短暂的双实例重叠，因此真正的写互斥落在 `SharedMySQLCapture.start()` 的状态库连接上：
 
@@ -265,7 +265,7 @@ private val graphBlockingEc: ExecutionContext =
 1. **`TableActor` 数量 $\neq$ 工作线程数**  
    `TableActor` 只是一个几百字节的内存状态对象，成百上千个处于等待推送或退避定时的 `TableActor` 并不占用任何 OS 线程；真正消耗线程和数据库连接的是正在执行某一个 `CdcCapturedBatch` 落库的 `cdc-graph-blocking` 任务，其并发上限由 `snapshotSteps + tailSteps` 硬封顶。
 2. **目录表规模 $N$ $\neq$ 活跃分片规模**  
-   在本地基准测试中，向 `CdcTaskStore` 灌入 700,000 条任务目录并做 7,000 页索引遍历，不启动任何一个 `TableActor`；在 10,000 张注册表只激活 20 张热表的分片测试中，9,980 张冷表在 JVM 内对应 0 个 Actor 实例。但必须实事求是地说明：这证明的是“冷目录与执行资源解耦”，不代表单实例 70 万张物理表同时高频写入时的吞吐容量。
+   在本地基准测试中，向 `CdcTaskStore` 灌入 700,000 条任务目录并做 7,000 页索引遍历，不启动任何一个 `TableActor`；在 10,000 张注册表只激活 20 张热表的分片测试中，9,980 张冷表在 JVM 内对应 0 个 Actor 实例。但必须实事求是地说明：这证明的是“冷目录与执行资源解耦”，不代表单实例 70 万张物理表同时高频写入时的吞吐容量。而且这个 `9,980 / 10,000` 仅在受控 JVM 套件里验证过；实机 footprint 的并发上限只有 `6` 张表，无法进入一万张表的可比状态（见[第五篇](05-pekko-vs-flink-cdc.md) §3.1b）。
 3. **本地 `Connection.close()` 返回 $\neq$ 源端事务已结束**  
    在连接池或网络异常切点下，客户端调用 `close()` 返回只能说明本地 Socket 或池句柄已归还；在我们的真实故障注入记录中，曾观察到客户端连接列表已清空后的 5 秒窗口内，MySQL 服务端 `innodb_trx` 里仍残留一条正在异步回滚的未归属事务。这也是 `SharedMySQLCapture` 在受管关闭时坚持通过 `CaptureReleaseGuard` 独立观察服务端会话排空、无法确认时宁可标为 `ReleaseUnknown` 也不盲目放行新实例接管的原因。
 

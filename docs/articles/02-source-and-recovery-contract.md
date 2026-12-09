@@ -112,6 +112,14 @@ In the Runtime Console (`Table Pipeline & Actor`), this dual-path transport and 
 
 ---
 
+> **Measured status (2026-12-09)**: resuming from `D` is `O(1)` in *metadata* terms — the folded `ACK` anchor means no
+> ancestry walk — but that is not the same as end-to-end recovery time. Hard-killing the capture pod that holds the
+> lease (`--grace-period=0 --force`) and measuring until the target table caught up took **`33.9 s`** on a two-node,
+> `cpu 1`-per-pod footprint (`5 -> 40` rows, nothing lost). An earlier four-node HA run reported `542 ms`; that figure
+> needs re-derivation on the topology it came from. See [Part 05](05-pekko-vs-flink-cdc.md) §3.1b.
+
+---
+
 ## 3. Target Apply (`T`): Atomic Group Ledger, PK-Hash Bucketing & 80%+ Journal Write Coalescing
 
 ### 3.1 Why Upsert Alone Cannot Replace `pekko_sync_cdc_group_ledger`
