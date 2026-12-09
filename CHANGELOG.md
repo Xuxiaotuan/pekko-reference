@@ -126,6 +126,13 @@ The probe interval and the acquire grace are operator knobs: `pekko.cdc.capture.
 `200`) and `pekko.cdc.capture.handoff.acquire-grace-ms` (default `8000`, how long an `ACQUIRING` peer is believed
 to be alive before its bootstrap may be stolen).
 
+**This is where the architecture stops, by decision.** The remaining `~2.0 s` of a takeover is the successor
+starting a Debezium engine, and the only way to remove it is a pre-warmed standby reader - which needs a second
+physical binlog connection on the source. `1 connection per source instance` is the promise this system makes to
+the source (load, grants, and `server_id` hygiene), so it is not traded away for a few seconds of failure window.
+`2.5 s` to a usable domain and `5.3 s` to a row is therefore the end of this direction, not a backlog item;
+going lower would mean changing the trade-off, not optimising the implementation.
+
 ### Fixed — a failover used to be able to leave a table `PAUSED` for good
 
 The symptom was always the same line, repeated on every retry until an operator intervened:

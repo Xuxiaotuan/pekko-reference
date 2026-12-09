@@ -105,8 +105,10 @@ are kept below with an explicit status so they are not read as same-footprint re
 > **The election is sub-second; the data path is not, and the difference is not ownership.** The successor's own
 > timing line splits its `~2.0 s` into acquire `29-72 ms`, store init `50-80 ms`, startup GC `200-311 ms` and
 > **Debezium engine start `1,528-2,087 ms`**. Below that would require a second binlog connection, which this
-> design refuses to create. The old `542 ms` never included any of it - it stopped at "binlog takeover", sampled
-> once inside a 1 s heartbeat window.
+> design refuses to create - by decision, not for lack of a mechanism: one physical binlog connection per source
+> instance is the promise made to the source, and it is not traded for a few seconds of failure window.
+> `2.5 s` to a usable domain and `5.3 s` to a row is therefore the end of this direction. The old `542 ms` never
+> included any of it - it stopped at "binlog takeover", sampled once inside a 1 s heartbeat window.
 >
 > **CPU was tested and ruled out.** Re-running every experiment with each pod at `cpu 4 / memory 4Gi`
 > (4x the limits, same 4-pod topology) gave `SIGKILL` catch-up `33.0 s` and dynamic-add median

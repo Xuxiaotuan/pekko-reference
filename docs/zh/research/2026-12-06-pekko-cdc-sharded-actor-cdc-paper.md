@@ -645,6 +645,8 @@ IllegalArgumentException: requirement failed: bootstrap replay target claim miss
 
 **为什么不是亚秒。** 继任者自己的 `startDomain` 耗时被拆为一行日志：`acquire 29-72 ms` + `store init 50-80 ms` + `startup GC 200-311 ms` + **Debezium 引擎启动 `1,528-2,087 ms`** ≈ `2.0 s`。所以**选举是亚秒级，数据路径不是**：要再压下去必须预先拉起第二个 binlog reader，这与「源端严格 1 条连接」的约束直接冲突，本设计选择不破。
 
+> **决策记录（2026-12-09，产品方向确认）：不为端到端亚秒而预热第二个 Binlog 连接。** `~2.0 s` 的继任者启动开销**不**通过"常驻备 reader 空转"消除。理由是架构级的：备用 reader 必须在源端持有第二条 Binlog 连接才能预热，而「单源唯一 1 条物理 Binlog 连接」正是本系统对源端负载与权限模型的核心承诺（§2、§8.2.3）；为几秒的故障窗口把它变成常驻 2 条，等于用稳态成本换瞬时指标。因此本节以后不再把"亚秒端到端"列为待办：`2.5 s`（域就绪）/ `5.3 s`（用户可见）就是本架构在该方向的终点，再往下属于更换取舍而非优化实现。
+
 **三个被测量揭出来的缺陷（均已在代码里修正）：**
 1. 探针第一次查错了服务器：MySQL 的 owner 锁是在**状态库**连接上取的（`acquireStateOwnerSession`），而探针去**源库**查 `IS_USED_LOCK`，结果永远返回「空闲」—— 每个空闲 Pod 每心跳抢一次租约，`owner_epoch` 不到一分钟涨到 1393。现在锁名与目标服务器由 `SourceCaptureEngineFactory` 统一生成，与引擎共享。
 2. 优雅停机用 `releaseCapture(..., "DRAINING")`，该调用会把 `lease_expires_at` 置 NULL，而接管路径当时根本不接受 `DRAINING`，于是「已宣告离场」的表没有任何接手者。`DRAINING` 现在是带有限期宽限的一等状态，无限期的旧形态也被视为已排空。
