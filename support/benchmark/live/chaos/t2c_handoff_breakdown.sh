@@ -77,17 +77,20 @@ takeover_line() {
 }
 
 owner_pod() {
-  # The owner is the pod whose log carries the most recent `activated captureId=` line. Matching on
-  # source-MySQL sessions does not work: the capture's connections are SNATed to the node IP
-  # (observed as `192.168.31.251:<port>`), so a pod cannot be identified by its own address. Choosing the
-  # oldest pod also fails, because ownership drifts - one run "measured" 382 ms simply because the
-  # deleted pod had never held the lease.
-  kubectl -n bigdata-lab get pods -l app=pekko-cdc-capture -o name | sed 's|pod/||' | while read -r p; do
-    ts=$(kubectl -n bigdata-lab logs "$p" --since=30m 2>/dev/null |
-      grep -E "activated captureId=primary|owner recovered after source lock release" |
-      tail -1 | awk '{print $1}')
-    [ -n "$ts" ] && echo "$ts $p"
-  done | sort | tail -1 | awk '{print $2}'
+  # Pick the pod that is actually consuming: the owner emits capture/reconciliation activity, the standby is
+  # silent (it hosts no entity at all). `kubectl logs --tail` keeps this fast - reading `--since=45m` from a
+  # pod that has replicated 128k rows takes minutes and appeared as a hang.
+  #
+  # Two other approaches were tried and dropped: matching source-MySQL sessions fails because capture
+  # connections are SNATed to the node IP, and "oldest pod" is wrong because ownership drifts (one run
+  # "measured" 382 ms by deleting a pod that held no lease).
+  local best="" bestn=0 p n
+  for p in $(kubectl -n bigdata-lab get pods -l app=pekko-cdc-capture -o name | sed 's|pod/||'); do
+    n=$(kubectl -n bigdata-lab logs "$p" --tail=120 2>/dev/null |
+      grep -cE "capture=primary|CDC tail batch applied|owner recovered after source lock release")
+    if [ "${n:-0}" -gt "$bestn" ]; then bestn=$n; best=$p; fi
+  done
+  [ "$bestn" -gt 0 ] && echo "$best"
 }
 OWNER=$(owner_pod) || exit 4
 # Pre-flight gate. Every contaminated sample in this campaign had one of these smells, and a slow reading

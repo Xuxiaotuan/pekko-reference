@@ -271,7 +271,7 @@ private[stream] object TableActorSupport {
     case TablePushProtocol.Pause(_, replyTo) =>
       replyTo ! TablePushProtocol.Failed(s"table graph is $busyLabel")
       false
-    case TablePushProtocol.Resume(replyTo) =>
+    case TablePushProtocol.Resume(replyTo, _) =>
       replyTo ! TablePushProtocol.Failed(s"table graph is $busyLabel")
       false
     case TablePushProtocol.Status(replyTo) =>

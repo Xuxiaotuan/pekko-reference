@@ -1,0 +1,51 @@
+# The only takeover number a user experiences: delete the capture owner, then time a row written
+# AFTER the kill until it is visible in the target table.
+#
+#   bash support/benchmark/live/chaos/t2e_takeover_dataflow.sh "" 3
+#
+# Topology: 4 cluster members (2 capture + 2 worker), one node (`xjw`), each pod at cpu 1 / 1Gi,
+# capture `bench-83`, worker `bench-86`, control API reached through port-forward 31380.
+# Preflight (2 ready captures, 0 unreachable members) passed before every sample; a warm-up row was
+# proven replicated *before* each kill, so a slow marker cannot be a stream that was already broken.
+#
+# Source table `source_rows_bench_128k` (128,000 rows, in sync with `target_rows_bench_128k`).
+# The victim pod is resolved from capture activity, not from pod age (ownership drifts).
+
+=== sample 1/3 ===
+table=source_rows_bench_128k target=target_rows_bench_128k
+warm-up replicated; owner=pekko-cdc-capture-597b867f98-rxn4k
+t0 delete pekko-cdc-capture-597b867f98-rxn4k at 22:27:36.870
+marker 90047556 written at 22:27:37.413
+marker visible at 22:27:42.887
+RESULT_SAMPLE delete_to_row_ms=6017 write_to_row_ms=5473 table=source_rows_bench_128k
+
+=== sample 2/3 ===
+table=source_rows_bench_128k target=target_rows_bench_128k
+warm-up replicated; owner=pekko-cdc-capture-597b867f98-cltcg
+t0 delete pekko-cdc-capture-597b867f98-cltcg at 22:28:12.239
+marker 90007740 written at 22:28:12.789
+marker visible at 22:28:18.735
+RESULT_SAMPLE delete_to_row_ms=6496 write_to_row_ms=5946 table=source_rows_bench_128k
+
+=== sample 3/3 ===
+table=source_rows_bench_128k target=target_rows_bench_128k
+warm-up replicated; owner=pekko-cdc-capture-597b867f98-rjfnf
+t0 delete pekko-cdc-capture-597b867f98-rjfnf at 22:28:47.971
+marker 90056523 written at 22:28:48.498
+marker visible at 22:28:53.992
+RESULT_SAMPLE delete_to_row_ms=6021 write_to_row_ms=5494 table=source_rows_bench_128k
+
+SAMPLES_REQUESTED=3 MISSES=0
+TAKEOVER_DATAFLOW_DONE
+
+# delete -> row in target:  6017 / 6496 / 6021 ms, median 6021 ms
+# write  -> row in target:  5473 / 5946 / 5494 ms, median 5494 ms
+# 3/3 samples, 0 misses, no operator action between samples.
+#
+# The split matters: the write->row half (~5.5 s) is the successor acquiring the lease, starting its
+# domain (store init, startup GC, Debezium), and reading the binlog past the marker. The delete->write
+# half is only ~0.4 s because the harness writes the marker 400 ms after the kill on purpose.
+#
+# This is NOT comparable with the `542 ms` claim (rolling switchover -> binlog takeover, no data path)
+# nor with the `~2.4 s` lease-recovery figure from t2c (lease -> domain usable, still before any row
+# written during the gap can appear). Different questions, different numbers.

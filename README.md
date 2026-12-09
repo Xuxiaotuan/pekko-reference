@@ -84,7 +84,7 @@ are kept below with an explicit status so they are not read as same-footprint re
 | Cold table heap footprint | `9,980 / 10,000` tables at `0 B` | not reproduced | ⚠️ footprint caps at ~6 concurrent tables, see below |
 | Resident cluster memory | `~1.20 GiB` | `1,572 MiB` (4 pods) vs Flink `920 MiB` (3 pods) | ⚠️ `1.20 GiB` is 4-node HA; **at minimum-Flink scale Pekko is `1.71x` larger** |
 | Snapshot throughput | `35,585 rows/s` | `11,839 rows/s` single node; `1.16x` vs Flink at matched parallelism | ⚠️ scale-dependent |
-| **Capture failover** | **`542 ms`** | Split into intervals on a settled cluster: delete -> member removed **~2.1 s**, member removed -> lease recovered **~0.25 s**, lease -> domain usable **~2.5 s**. Graceful `SIGTERM`: **~2.4 s** to lease recovery. `SIGKILL` -> target catch-up: **`33.9 s`** (no data lost). | ❌ `542 ms` not reproducible under any of these definitions |
+| **Capture failover** | **`542 ms`** | Split into intervals on a settled cluster: delete -> member removed **~2.1 s**, member removed -> lease recovered **~0.25 s**, lease -> domain usable **~2.5 s**. Graceful `SIGTERM`: **~2.4 s** to lease recovery. `SIGKILL` -> target catch-up: **`33.9 s`** (no data lost). **End to end — delete the owner, then time a row written after the kill: `6,021 ms` median** (3/3 samples, `6,017 / 6,496 / 6,021 ms`). | ❌ `542 ms` not reproducible under any of these definitions |
 | Dynamic add table to first row | `~320 ms` | **3,604 ms median** (5 samples, `3.3 - 4.5 s`) | ❌ not reproduced as stated |
 | Shared log reclamation | `O(1) DROP PARTITION` | observed (`deletedGroups`/`freedBytes` in GC logs) | ✅ architectural |
 
@@ -109,6 +109,23 @@ are kept below with an explicit status so they are not read as same-footprint re
 > The failover and dynamic-add rows are the two places where this README previously overstated. Recovery is
 > automatic and lossless, but it is seconds, not milliseconds — and dynamic add is `~11x` slower end to end
 > than the quoted `320 ms`.
+>
+> **The definition a user actually experiences is the last one, and it is now measured.**
+> [`chaos/t2e_takeover_dataflow.sh`](support/benchmark/live/chaos/t2e_takeover_dataflow.sh) deletes the pod that
+> holds the lease, then times a row written 400 ms **after** the kill until it appears in the target:
+> **`6,021 ms` median** (`6,017 / 6,496 / 6,021`), 3/3 samples, 0 misses, raw log in
+> [`results/2026-12-09-takeover-dataflow.log`](support/benchmark/live/chaos/results/2026-12-09-takeover-dataflow.log).
+> `5.5 s` of that is the successor acquiring the lease, starting its domain and reading the binlog past the marker;
+> none of the interval numbers above wait for a row written during the gap, so the four figures answer four
+> different questions and must not be averaged or substituted for one another.
+>
+> **A failover also used to be able to leave a table `PAUSED` for good** — not because of the failover, but because
+> a missing `pekko_bootstrap_targets` row was read as "another task owns this target" on every incremental batch.
+> The row is gone after an operator cleanup or a released subscription, and nothing re-established it, so the
+> table paused with its journal, data and `initializationEvidence` intact. The tail sink now re-adopts an orphaned
+> target inside the batch transaction (`BootstrapClaimAdoptionSpec`); a row owned by a *different* `bootstrap_id`
+> is still fatal. Two `resume`/activator decision points were also switched from volatile phase to durable
+> `initializationEvidence` (`WakeDecisionSpec`) so a failover cannot choose a destructive full bootstrap.
 
 ### Footprint limits observed while measuring
 

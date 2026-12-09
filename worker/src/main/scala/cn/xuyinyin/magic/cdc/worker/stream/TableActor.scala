@@ -199,8 +199,9 @@ object TableActor extends TableActorProtocolAliases {
             case StartRecovered(replyTo) =>
               cancelIdlePassivation()
               startRecovery(replyTo, nextTel, fallbackToIdleOnFail = maxTransientRetries <= 0)
-            case Resume(replyTo) =>
-              entitySelf ! Start(replyTo)
+            case Resume(replyTo, recoverOnly) =>
+              // Same durable distinction as the suspended state: an initialised table resumes from the journal.
+              if (recoverOnly) entitySelf ! StartRecovered(replyTo) else entitySelf ! Start(replyTo)
               idle(nextTel)
             case Pause(reason, replyTo) =>
               cancelIdlePassivation()
@@ -482,7 +483,7 @@ object TableActor extends TableActorProtocolAliases {
               context.pipeToSelf(materialized.stop())(_ => StopCompleted(Some(replyTo), terminate = false))
               stopping(tel.onMessage())
 
-            case Resume(replyTo) =>
+            case Resume(replyTo, _) =>
               replyTo ! Started
               streaming(materialized, tel.onMessage())
 
@@ -578,10 +579,13 @@ object TableActor extends TableActorProtocolAliases {
         case External(cmd) =>
           val nextTel = tel.onMessage()
           cmd match {
-            case Resume(replyTo) =>
+            case Resume(replyTo, recoverOnly) =>
               timers.cancel(AutoRetryTimerKey)
               val resetTel = nextTel.clearFailure
-              if (wasStreaming) startRecovery(replyTo, resetTel, fallbackToIdleOnFail = isPaused)
+              // `wasStreaming` is actor-local: it is gone after passivation or a worker restart. A table that
+              // had already completed its bootstrap must therefore resume from the journal, not re-run the
+              // snapshot - the caller supplies that durable fact as `recoverOnly`.
+              if (wasStreaming || recoverOnly) startRecovery(replyTo, resetTel, fallbackToIdleOnFail = isPaused)
               else
                 runSnapshot.fold(materializeDirect(replyTo, resetTel))(fn => startSnapshot(fn, Some(replyTo), resetTel))
 

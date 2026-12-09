@@ -83,6 +83,57 @@ Two measurement-protocol defects were found and are now blocked in the harness: 
 i.e. SBR `stable-after`), and picking the victim as "the oldest pod" when ownership had drifted (one run
 "measured" 382 ms by deleting a pod that held no lease).
 
+### Fixed — a failover used to be able to leave a table `PAUSED` for good
+
+The symptom was always the same line, repeated on every retry until an operator intervened:
+
+```
+IllegalArgumentException: requirement failed: bootstrap replay target claim missing or changed
+```
+
+Two separate defects sat behind it. Both are only reachable once a table stops being `STREAMING`, which is why a
+failover is where they surfaced — but the failover was not the cause.
+
+1. **A missing claim row was read as "another task owns this target".** `BootstrapReplaySink` is bound twice:
+   `CoalescePhase.Replaying` for bootstrap replay **and** `CoalescePhase.Streaming` for the tail. So
+   `beforeTargetWrite` re-asserted the `pekko_bootstrap_targets` row on **every incremental batch**, long after
+   bootstrap had finished. If that row was gone — operator cleanup, a released subscription, a target restored
+   from backup — every batch threw and the actor paused with the journal, the target data and
+   `initializationEvidence` all intact. An absent row cannot mean "someone else owns it": it means **nobody**
+   does. The sink now re-adopts an orphaned target inside the batch transaction (one WARN, then normal service);
+   a row owned by a *different* `bootstrap_id` is still fatal, and bootstrap replay still refuses an absent
+   claim, because adopting there would let two initializations interleave writes.
+   `BootstrapClaimAdoptionSpec` pins all four cases (present / absent+streaming / absent+replaying /
+   foreign owner). Live check on `bench-86`: the row was deleted under a streaming table, the next batch logged
+   `re-adopted target=target_rows_p0`, the marker row reached the target, and the table never left
+   `STREAMING / HEALTHY` (22:26:50).
+2. **`resume` and the activator could choose "full bootstrap" where "resume" was meant.** The activator asked
+   `task.phase == STREAMING` and `resume` used the actor's in-memory `wasStreaming`; after a failover both are
+   volatile or lossy. The `Start` path is destructive against an already-populated target — it either fails on
+   `target already belongs to another initialization`, or rewrites the target when the task carries
+   `replacesTaskId`. Both decision points now key off durable evidence instead:
+   `wakeWithRecovery(phase, initializationEvidence)` and `Resume(replyTo, recoverOnly)`. `WakeDecisionSpec`
+   covers every phase with and without evidence.
+
+### Measured — what a takeover costs end to end
+
+`chaos/t2e_takeover_dataflow.sh`: delete the pod that actually holds the capture lease, then time a row written
+400 ms **after** the kill until it is visible in the target.
+
+| sample | delete -> row | write -> row |
+| --- | ---: | ---: |
+| 1 | 6,017 ms | 5,473 ms |
+| 2 | 6,496 ms | 5,946 ms |
+| 3 | 6,021 ms | 5,494 ms |
+| **median** | **6,021 ms** | **5,494 ms** |
+
+3/3 samples, 0 misses, raw log committed at
+`support/benchmark/live/chaos/results/2026-12-09-takeover-dataflow.log`. Preflight required 2 ready captures and
+0 unreachable members, a warm-up row was proven replicated *before* each kill, and the victim was resolved from
+capture activity rather than pod age. This is a **third** definition and is not comparable with `542 ms`
+(switchover -> binlog takeover), `~2.4 s` (lease recovered) or `~2.5 s` (domain usable): none of those wait for
+a row written during the gap.
+
 ### Fixed — failover latency was driven by two timers, not by the architecture
 Measured handoff spent **2.03 s of its 3.49 s** waiting for the activator to send its first `EnsureActive`
 after election, and the remaining time waiting out a fixed 2 s lease-busy backoff. Neither is inherent.

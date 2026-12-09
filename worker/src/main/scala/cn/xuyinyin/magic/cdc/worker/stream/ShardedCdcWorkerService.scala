@@ -209,8 +209,17 @@ final class ShardedCdcWorkerService(
               skippedCold += 1
             } else {
               val ref = TableCdcSharding.entityRef(system, task.taskId)
+              // Bootstrap runs once per table. Keying this off the *current phase* meant a capture failover
+              // re-entered the bootstrap path for tables that were no longer STREAMING. That path is only
+              // defined for an empty, unclaimed target: `BootstrapTarget.claim()` requires this task to own the
+              // `pekko_bootstrap_targets` row **and** the target table to be empty. `CdcBootstrapKernel` still
+              // short-circuits to "Bootstrap already STREAMING" when it can see durable evidence, which is why
+              // this did not fail on every run - but when it cannot, the table stops with
+              // "target already belongs to another initialization" and stays there. `StartRecovered` resumes
+              // from the journal, which is what a restarted capture actually needs.
+              val initialized = ShardedCdcWorkerService.wakeWithRecovery(task.phase, task.initializationEvidence)
               val cmd: ActorRef[TableActor.Reply] => TableActor.Command =
-                if (isStreaming) replyTo => TableActor.StartRecovered(replyTo)
+                if (initialized) replyTo => TableActor.StartRecovered(replyTo)
                 else replyTo => TableActor.Start(replyTo)
               ref.ask[TableActor.Reply](cmd).onComplete { res =>
                 logger.info(
@@ -351,9 +360,14 @@ final class ShardedCdcWorkerService(
   override def resume(taskId: String): Future[CdcTaskView] = Future {
     val view = store.resume(taskId, System.currentTimeMillis())
     val ref  = TableCdcSharding.entityRef(system, taskId)
-    ref.ask[TableActor.Reply](replyTo => TableActor.Resume(replyTo)).foreach { reply =>
-      logger.info("Resume routed to sharded TableActor taskId={} reply={}", taskId, reply)
-    }
+    // An already-initialised table must resume from its journal. The actor cannot decide that on its own:
+    // `wasStreaming` lives only in memory and is lost on passivation or a worker restart, so resuming used to
+    // re-run the snapshot against a populated target and fail closed with
+    // "bootstrap replay target claim missing or changed". The task row knows the answer durably.
+    val recoverOnly = view.initializationEvidence.nonEmpty
+    ref
+      .ask[TableActor.Reply](replyTo => TableActor.Resume(replyTo, recoverOnly))
+      .foreach(reply => logger.info("Resume routed to sharded TableActor taskId={} reply={}", taskId, reply))
     view
   }
 
@@ -381,4 +395,25 @@ final class ShardedCdcWorkerService(
     kernel.closeAndVerify()
     Done
   }
+}
+
+private[worker] object ShardedCdcWorkerService {
+
+  /**
+   * Should waking this task resume from the journal, or run a full bootstrap?
+   *
+   * The answer is "resume" whenever the table has ever been initialised. Keying it off the current phase
+   * instead is a latent hazard: after a capture failover a table is not `STREAMING`, so the activator sent
+   * `Start`, which re-enters a path that is only defined for an empty, unclaimed target
+   * (`BootstrapTarget.claim()`). In the common case `CdcBootstrapKernel` still short-circuits to
+   * "Bootstrap already STREAMING" from durable state - which is why this did not fail on every run - but when
+   * that checkpoint is not visible the table stops with `target already belongs to another initialization`
+   * (observed on a re-registered task) and stays there.
+   *
+   * `initializationEvidence` is the durable marker that the first bootstrap completed, so it is the correct
+   * predicate. `STREAMING` is kept in the disjunction as a defensive fallback for rows written before that
+   * evidence column was populated.
+   */
+  def wakeWithRecovery(phase: String, initializationEvidence: Option[String]): Boolean =
+    initializationEvidence.nonEmpty || TaskPhase.fromWire(phase).contains(TaskPhase.Streaming)
 }

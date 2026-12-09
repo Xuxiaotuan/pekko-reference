@@ -116,6 +116,46 @@ Every non-outlier sample is now under 2.8 s, against a floor of 2.97 s before.
 >    owner - it measured nothing. Both scripts now pick the pod that actually holds a source MySQL session, and
 >    refuse to run when no pod has one. Under that rule the same measurement gives `10.3 s`.
 
+## The end-to-end number, and the third definition it is not
+
+`t2e_takeover_dataflow.sh` answers the only question a user asks: **delete the capture owner, then how long
+until a row written after the kill is visible in the target?** On a settled four-member cluster with a proven
+live warm-up row before each kill: **`6,017 / 6,496 / 6,021 ms`, median `6,021 ms`** (`write -> row` median
+`5,494 ms`), 3/3 samples, 0 misses. Raw log:
+[`results/2026-12-09-takeover-dataflow.log`](results/2026-12-09-takeover-dataflow.log).
+
+Do not convert between these figures. They time different events:
+
+| script | clock stops at | median |
+| --- | --- | ---: |
+| `t2b_rolling_takeover.sh` | the capture's own `owner recovered after source lock release` line | `1,857 ms` (was `3,570 ms` before the retry-policy fix) |
+| `t2c_handoff_breakdown.sh` | lease recovered / domain usable (`delete -> member removed -> lease -> domain`) | `~2.1 s` / `~0.25 s` / `~2.5 s` |
+| `t2e_takeover_dataflow.sh` | a **row written during the gap** appears in the target | `6,021 ms` |
+
+The old `542 ms` claim was the first definition, measured once, by luck of a 1 s heartbeat landing after the
+lock was already free.
+
+## A paused table after a failover is usually a missing claim row, not a broken failover
+
+Verified the hard way: a table can sit in `PAUSED` forever with
+
+```
+IllegalArgumentException: requirement failed: bootstrap replay target claim missing or changed
+```
+
+even though the journal, the target data and `initializationEvidence` are intact. `BootstrapReplaySink` is bound
+as the *tail* sink too, so `beforeTargetWrite` re-asserts the `pekko_bootstrap_targets` row on every incremental
+batch, and nothing used to re-create it. Since `bench-86` an absent row is re-adopted inside the batch
+transaction (`WARN ... re-adopted target=...`); a row owned by a different `bootstrap_id` still fails closed.
+If you see the old message on an older image, this clears it:
+
+```sql
+-- ONLY when you are certain no other task owns this target table.
+DELETE FROM pekko_bootstrap_targets WHERE table_name='<target_table>';
+```
+
+(After `bench-86` you no longer have to: resume the task and the sink adopts the orphan itself.)
+
 ## Things that will bite you
 
 - **`make_table` must create both the source table and its `_mirror`.** Creating only the source leaves the task

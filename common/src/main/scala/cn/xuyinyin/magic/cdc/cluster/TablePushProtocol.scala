@@ -22,7 +22,16 @@ object TablePushProtocol {
   final case class Status(replyTo: ActorRef[Reply])                                               extends Command
   final case class GetPhase(replyTo: ActorRef[PhaseReply])                                        extends Command
   final case class Pause(reason: String, replyTo: ActorRef[Reply])                                extends Command
-  final case class Resume(replyTo: ActorRef[Reply])                                               extends Command
+  /**
+   * Resume a suspended table.
+   *
+   * `recoverOnly` is the durable answer to "has this table ever been initialised?", supplied by the caller
+   * because the actor cannot know it: `wasStreaming` is actor-local and is lost on passivation and on every
+   * restart. Without it, resuming a table whose actor had been re-created ran a full bootstrap against a
+   * target that already held data, which `BootstrapReplaySink` refuses ("target claim missing or changed")
+   * and which left the table `PAUSED` permanently. Recovery from the journal is the correct action there.
+   */
+  final case class Resume(replyTo: ActorRef[Reply], recoverOnly: Boolean = false)                  extends Command
   final case class PushCapturedGroups(subscriptionId: String, groups: Vector[PushedCaptureGroup]) extends Command
   case object Passivate                                                                           extends Command
 
