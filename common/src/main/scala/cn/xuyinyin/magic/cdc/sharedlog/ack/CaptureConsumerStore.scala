@@ -28,6 +28,8 @@ final private[cdc] class CaptureConsumerStore(
     findSubscription: (Connection, String) => Option[CaptureSubscription],
     frame: (Connection, Long) => Map[String, String]) {
 
+  private val logger = org.slf4j.LoggerFactory.getLogger(getClass)
+
   private def tx[A](f: Connection => A): A = jdbc.transactionWithGuard(lockReaderLineage)(f)
 
   /**
@@ -81,28 +83,48 @@ final private[cdc] class CaptureConsumerStore(
           captureId,
           consumer)
         .headOption
+      def admit(): Unit = {
+        if (jdbc
+            .query(c, "SELECT 1 AS n FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name='pekko_capture_gc_retention_v1'")
+            .nonEmpty) {
+          val reclaimed = jdbc
+            .query(c, "SELECT reclaimed_before FROM pekko_capture_gc_retention_v1 WHERE capture_id=?", captureId)
+            .head("reclaimed_before")
+            .toLong
+          require(
+            findSubscription(c, subscription).flatMap(_.bSequence).forall(_ >= reclaimed) || resume >= reclaimed,
+            "new consumer precedes protected recovery floor")
+        }
+        jdbc.update(
+          c,
+          "INSERT INTO pekko_capture_consumers_v1 VALUES(?,?,?,?,?,0,0,0,0,'')",
+          captureId,
+          consumer,
+          kind,
+          subscription,
+          node)
+        protectGcAdmission(c, "consumer:" + consumer, "CONSUMER")
+      }
+
       existing match {
-        case None =>
-          if (jdbc
-              .query(c, "SELECT 1 AS n FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name='pekko_capture_gc_retention_v1'")
-              .nonEmpty) {
-            val reclaimed = jdbc
-              .query(c, "SELECT reclaimed_before FROM pekko_capture_gc_retention_v1 WHERE capture_id=?", captureId)
-              .head("reclaimed_before")
-              .toLong
-            require(
-              findSubscription(c, subscription).flatMap(_.bSequence).forall(_ >= reclaimed) || resume >= reclaimed,
-              "new consumer precedes protected recovery floor")
-          }
+        case None => admit()
+        case Some(row) if isOrphanedLeftover(c, row) =>
+          // A row left behind by a cancelled subscription whose floor frame has since been reclaimed
+          // can never be resumed or verified. Refusing admission here is what made re-subscribing a
+          // previously-used table defer forever with silence, and the only recovery was a hand-written
+          // DELETE. The row carries no information we could still act on, so drop and re-admit.
+          logger.warn(
+            "CDC capture consumer leftover released capture={} consumer={} sub={} floor={}",
+            captureId,
+            consumer.take(12),
+            subscription.take(12),
+            row("journal_floor"))
           jdbc.update(
             c,
-            "INSERT INTO pekko_capture_consumers_v1 VALUES(?,?,?,?,?,0,0,0,0,'')",
+            "DELETE FROM pekko_capture_consumers_v1 WHERE capture_id=? AND consumer_id=?",
             captureId,
-            consumer,
-            kind,
-            subscription,
-            node)
-          protectGcAdmission(c, "consumer:" + consumer, "CONSUMER")
+            consumer)
+          admit()
         case Some(r) =>
           require(
             r("consumer_kind") == kind && r("subscription_id") == subscription && r("source_node") == node &&
@@ -110,6 +132,20 @@ final private[cdc] class CaptureConsumerStore(
             "consumer identity or persisted Journal cursor changed")
       }
     }
+
+  /**
+   * True when a persisted consumer row can no longer be honoured: its `journal_floor` points at a
+   * frame that retention has removed, and the subscription it belongs to is no longer streaming.
+   *
+   * Both halves are required. A reclaimed floor alone is not enough — a live subscription in that
+   * state is a real anomaly and must keep failing closed.
+   */
+  private def isOrphanedLeftover(c: Connection, row: Map[String, String]): Boolean = {
+    val floor = row("journal_floor").toLong
+    floor > 0L &&
+    CaptureLogPartitionManager.lookupFrameRow(jdbc, c, captureId, floor).isEmpty &&
+    findSubscription(c, row("subscription_id")).forall(_.status != "CAPTURE_READY")
+  }
 
   /**
    * Projects monotonic `observed_floor` and `journal_revision` after an Actor `EventSourcedBehavior`
@@ -168,7 +204,7 @@ final private[cdc] class CaptureConsumerStore(
                 captureId,
                 floor)
               .headOption)
-          .getOrElse(throw new IllegalArgumentException("capture proof references a missing frame"))
+          .getOrElse(throw new IllegalArgumentException(CaptureAckChainStore.MissingFrameMessage))
         require(
           metaRow("kind") == "GROUP" && metaRow("subscription_id") == subscription,
           "consumer checkpoint frame conflict")

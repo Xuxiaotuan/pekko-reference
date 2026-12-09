@@ -167,7 +167,7 @@ final class MySQLCaptureStore(
   private def frame(c: Connection, sequence: Long): Map[String, String] = {
     val raw = CaptureLogPartitionManager
       .lookupFrameRow(jdbc, c, captureId, sequence)
-      .getOrElse(throw new IllegalArgumentException("capture proof references a missing frame"))
+      .getOrElse(throw new IllegalArgumentException(CaptureAckChainStore.MissingFrameMessage))
     val decoded = raw.updated("payload", CapturePayloadCodec.decodeStoredPayload(raw("payload")))
     val actual = frameDigest(
       decoded("kind"),

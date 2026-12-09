@@ -221,36 +221,105 @@ final private[cdc] class CaptureAckChainStore(
 
   def verifyChain(conn: Connection, head: Long): Unit = {
     var ckptOpt = readCheckpointAnchor(conn)
+    val floor   = oldestRetainedAckSeq(conn)
+
+    /**
+     * Is `seq` old enough that its absence is explained by retention rather than by corruption?
+     *
+     * Two independent reasons, both of which the reclaim paths guarantee:
+     *   - `seq < floor`: the frame is older than everything still retained, and every reclaim path
+     *     deletes from the bottom of the log, so the surviving prefix is contiguous;
+     *   - `seq < ckptSeq` with a readable, digest-matching anchor: checkpoint folding only seals an
+     *     anchor after the whole prefix below it verified, so the anchor itself attests that region.
+     */
+    def toleratedGap(seq: Long): Boolean = seq < floor || anchorAttests(seq)
+
+    def anchorAttests(seq: Long): Boolean =
+      ckptOpt.exists { case (ckptSeq, ckptDigest) =>
+        seq < ckptSeq && frameOrMiss(conn, ckptSeq).exists { anchorFrame =>
+          anchorFrame("kind") == "ACK" && anchorFrame("digest") == ckptDigest
+        }
+      }
+
     def anchorCovers(seq: Long): Boolean = {
       if (ckptOpt.forall(_._1 < seq)) ckptOpt = readCheckpointAnchor(conn)
       ckptOpt.exists { case (ckptSeq, ckptDigest) =>
         seq <= ckptSeq && {
-          val anchorFrame = readFrame(conn, ckptSeq)
-          anchorFrame("kind") == "ACK" && anchorFrame("digest") == ckptDigest
+          frameOrMiss(conn, ckptSeq).exists { anchorFrame =>
+            anchorFrame("kind") == "ACK" && anchorFrame("digest") == ckptDigest
+          }
         }
       }
     }
 
     var next = Option(head)
     while (next.nonEmpty) {
-      val seq     = next.get
-      val current = readFrame(conn, seq)
-      require(current("kind") == "ACK", "invalid capture proof chain")
-      if (anchorCovers(seq)) {
-        next = None
-      } else {
-        val p = current("payload").parseJson.asJsObject.fields
-        p.arr("references").foreach(v => verifyReferencedFrame(conn, seq, v))
-        next = p("parent") match {
-          case JsNull => None
-          case parent =>
-            val parentSeq = parent.asJsObject.fields.long("sequence")
-            require(parentSeq < seq, "capture proof cycle")
-            if (anchorCovers(parentSeq)) None
-            else Some(verifyParentFrame(conn, seq, parent))
-        }
+      val seq = next.get
+      frameOrMiss(conn, seq) match {
+        case None =>
+          require(toleratedGap(seq), "capture proof references a missing frame")
+          next = None
+        case Some(current) =>
+          require(current("kind") == "ACK", "invalid capture proof chain")
+          if (anchorCovers(seq)) {
+            next = None
+          } else {
+            val p = current("payload").parseJson.asJsObject.fields
+            p.arr("references").foreach(v => verifyReferencedFrame(conn, seq, v))
+            next = p("parent") match {
+              case JsNull => None
+              case parent =>
+                val parentSeq = parent.asJsObject.fields.long("sequence")
+                require(parentSeq < seq, "capture proof cycle")
+                if (anchorCovers(parentSeq)) None
+                else
+                  frameOrMiss(conn, parentSeq) match {
+                    case None =>
+                      require(toleratedGap(parentSeq), "capture proof references a missing frame")
+                      None
+                    case Some(parentFrame) =>
+                      require(parentFrame("digest") == parent.asJsObject.fields.str("digest"), "capture proof digest conflict")
+                      Some(parentSeq)
+                  }
+            }
+          }
       }
     }
+  }
+
+  /**
+   * Reads a chain link, distinguishing "this frame was reclaimed" from "the database is broken".
+   * Only the retention message is turned into `None`; any other failure still propagates.
+   */
+  private def frameOrMiss(conn: Connection, seq: Long): Option[Map[String, String]] =
+    try Some(readFrame(conn, seq))
+    catch {
+      case e: IllegalArgumentException
+          if Option(e.getMessage).contains(CaptureAckChainStore.MissingFrameMessage) =>
+        None
+    }
+
+  /**
+   * Oldest `ACK` still present in `L` (live or pinned); `Long.MaxValue` when no ACK survives.
+   *
+   * Scoped to `ACK` on purpose: the proof chain is made of `ACK` links only, so a surviving `GROUP`
+   * or `PROFILE` frame at a lower sequence says nothing about where the chain was truncated.
+   */
+  private def oldestRetainedAckSeq(conn: Connection): Long = {
+    val live = jdbc
+      .query(conn, "SELECT MIN(seq) AS m FROM pekko_capture_log WHERE capture_id = ? AND kind = 'ACK'", captureId)
+      .headOption
+      .flatMap(r => Option(r("m")))
+      .map(_.toLong)
+    val pinned = jdbc
+      .query(
+        conn,
+        "SELECT MIN(seq) AS m FROM pekko_capture_log_pinned WHERE capture_id = ? AND kind = 'ACK'",
+        captureId)
+      .headOption
+      .flatMap(r => Option(r("m")))
+      .map(_.toLong)
+    Vector(live, pinned).flatten.foldLeft(Long.MaxValue)(math.min)
   }
 
   private def verifyReferencedFrame(conn: Connection, ackSeq: Long, refJson: JsValue): Unit = {
@@ -266,33 +335,32 @@ final private[cdc] class CaptureAckChainStore(
     }
   }
 
-  private def verifyParentFrame(conn: Connection, ackSeq: Long, parentJson: JsValue): Long = {
-    val f = parentJson.asJsObject.fields
-    val n = f.long("sequence")
-    require(n < ackSeq, "capture proof cycle")
-    require(readFrame(conn, n)("digest") == f.str("digest"), "capture proof digest conflict")
-    n
-  }
-
   def ackAncestor(conn: Connection, latest: Long, ancestor: Long): Boolean = {
     val ckptOpt = readCheckpointAnchor(conn)
     var next    = Option(latest)
     var found   = false
     while (!found && next.nonEmpty && next.get >= ancestor) {
       val cur = next.get
-      if (cur == ancestor) {
-        found = true
-      } else if (ckptOpt.exists { case (ckptSeq, ckptDigest) =>
-          cur == ckptSeq && readFrame(conn, cur)("digest") == ckptDigest && ancestor < ckptSeq
-        }) {
-        found = readFrame(conn, ancestor)("kind") == "ACK"
-        next = None
-      } else {
-        val fields = readFrame(conn, cur)("payload").parseJson.asJsObject.fields
-        next = fields("parent") match {
-          case JsNull => None
-          case value  => Some(value.asJsObject.long("sequence"))
-        }
+      frameOrMiss(conn, cur) match {
+        case None =>
+          // The link was reclaimed, so ancestry cannot be proven from frames alone. Stop rather than
+          // throw: an unprovable intent must be refused, not turned into a capture-wide failure.
+          next = None
+        case Some(current) if cur == ancestor =>
+          found = true
+        case Some(current) =>
+          if (ckptOpt.exists { case (ckptSeq, ckptDigest) =>
+              cur == ckptSeq && current("digest") == ckptDigest && ancestor < ckptSeq
+            }) {
+            found = frameOrMiss(conn, ancestor).exists(_("kind") == "ACK")
+            next = None
+          } else {
+            val fields = current("payload").parseJson.asJsObject.fields
+            next = fields("parent") match {
+              case JsNull => None
+              case value  => Some(value.asJsObject.long("sequence"))
+            }
+          }
       }
     }
     found
@@ -365,7 +433,30 @@ final private[cdc] class CaptureAckChainStore(
       }
     }
 
-    deleteFramesAndAdjustBytes(conn, "GROUP", allSeqs.result(), totalFreedBytes, batchChunk = 500)
+    val deleted = deleteFramesAndAdjustBytes(conn, "GROUP", allSeqs.result(), totalFreedBytes, batchChunk = 500)
+    releaseTerminalConsumers(conn)
+    deleted
+  }
+
+  /**
+   * Drops consumer rows belonging to terminally cancelled subscriptions.
+   *
+   * Why this is not just housekeeping: a consumer row pins `journal_floor`, and once the log GC has
+   * reclaimed the frames below that floor the row can neither resume nor be verified — every
+   * re-subscription of that table then deferred forever with `capture proof references a missing
+   * frame`. 29 of 74 rows were in that state on a long-running deployment, and the only recovery was
+   * a hand-written DELETE. Released at the terminal transition instead, the rows never accumulate.
+   *
+   * `CAPTURE_STOPPED` is deliberately excluded: a stopped subscription may still have a worker
+   * draining its last batch, and deleting the row mid-flight would fail that ack.
+   */
+  private def releaseTerminalConsumers(conn: Connection): Int = {
+    val sql =
+      """DELETE c FROM pekko_capture_consumers_v1 c
+        |JOIN pekko_capture_subscriptions s
+        |  ON s.capture_id = c.capture_id AND s.request_id = c.subscription_id
+        |WHERE c.capture_id = ? AND s.status = 'CANCELED'""".stripMargin
+    Try(jdbc.update(conn, sql, captureId)).getOrElse(0)
   }
 
   /**
@@ -505,4 +596,14 @@ final private[cdc] class CaptureAckChainStore(
       .headOption
       .map(_("used_bytes").toLong)
       .getOrElse(0L)
+}
+
+/**
+ * Names the one retention-shaped failure that recovery has to recognise, so that a reclaimed chain
+ * link can be told apart from a corrupt or unreachable one.
+ */
+private[cdc] object CaptureAckChainStore {
+
+  /** Raised by the frame reader when a sequence is in neither `L` nor the pinned rescue table. */
+  val MissingFrameMessage = "capture proof references a missing frame"
 }
