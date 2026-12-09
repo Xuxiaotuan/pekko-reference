@@ -113,6 +113,21 @@ the cluster before and after.
 - Records: `docs/zh/research/2026-12-10-p9-poison-3reps.md`, raw logs under
   `support/benchmark/live/p9/results/poison-3reps/`.
 
+### Known, not fixed — new-table cold start can land in `PAUSED / checkpoint_rejected`
+- Observed while preparing the dynamic-addition comparison: registering five hot tables at once gave
+  `1/5` healthy (`dyn_h2` `STREAMING`, the other four `PAUSED / checkpoint_rejected`), and registering them
+  **one at a time** still failed, so this is not a concurrency-of-cold-starts problem.
+- Located to `BootstrapJournal.update`: a write is submitted against the revision it read, retried 9 times
+  (`loop(8)`), and a permanent rejection raises `checkpoint_rejected`, which `handleRunFailure` turns into
+  `PAUSED`. In other words the table's journal is continuously out-competed during the cold-start window by
+  another **legitimate** writer — candidates are the bootstrap phase advance and the streaming tail graph's
+  progress write. Not confirmed, so recorded as a candidate, not a root cause.
+- Must be stated because this round changed wake-up eligibility: waking `QUEUED` tasks earlier can only
+  *widen* the overlap between those two writers. No evidence either way yet; it is not being assumed innocent.
+- Consequence: the **dynamic-addition** and **10k cold-table** comparisons produced **no numbers** this round
+  rather than numbers polluted by this defect. Records:
+  `docs/zh/research/2026-12-10-defect-cold-start-paused.md`.
+
 ### Known, not fixed — subscription visibility is a race
 - `CaptureControlClient.subscribe` only *looks up* the subscription row, and the server-side path that creates it,
   `CdcCaptureRuntime.ensureSubscription`, has **no call site anywhere in the repository**. Whether a newly

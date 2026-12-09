@@ -776,7 +776,16 @@ IllegalArgumentException: requirement failed: bootstrap replay target claim miss
 **把 `6 ~ 11 s` 的静默停摆换成 `~5 s` 的可见等待**，净收益 `-3.7 s`，且不再产生永久悬置的任务。
 `CHUNKS_DONE` 的最小值 `87 ms` 是异常样本（分片极小或复用已完成分片），三轮都出现过，不应当作正常分片耗时。
 
-**这一轮还暴露了一个阻塞缺陷，本文如实记录而不掩盖**：capture 滚动重启后，所有新提交的表都被拒——
+**紧接着补测「动态加表」时，又暴露了一个更严重的阻塞缺陷，本文如实记录而不掩盖**：新表的冷启动会失稳。
+一次性注册五张热表时 `1/5` 健康（其余 `PAUSED / checkpoint_rejected`）；改成逐张注册后仍然失稳，
+说明与"并发冷启动"无关。定位到 `BootstrapJournal.update` 的写入拒绝路径：以读到的 `revision` 提交，
+被拒后重读重试共 `9` 次，全部被拒即抛 `checkpoint_rejected` 并把表置 `PAUSED`——即该表的 journal
+在冷启动窗口内被另一个**合法**写入者持续抢占（候选：bootstrap 相位推进与流式尾图进度写入，未确证）。
+这一点也必须写进来：本轮为修「排队不唤醒」而放宽了唤醒条件，可能延长了两者的重叠窗口，尚未排除。
+因此**动态加表与万级冷表两项对照本轮没有产出数字**，而不是产出被缺陷污染的数字。
+完整记录：[`2026-12-10-defect-cold-start-paused.md`](2026-12-10-defect-cold-start-paused.md)。
+
+**本轮更早还暴露了另一个阻塞缺陷，本文如实记录而不掩盖**：capture 滚动重启后，所有新提交的表都被拒——
 `SharedMySQLCapture.subscribe` 在 shared-log-only 分支下**只查订阅行、不建行**，而该行由 capture 侧
 reconciler 异步创建。重启后 reconciler 未为新任务建行，于是每次订阅抛 `CAPTURE_SUBSCRIPTION_NOT_READY`，
 重试预算耗尽后表转为 `PAUSED / checkpoint_rejected`。这与本节修掉的两个缺陷同源——**瞬态条件被放大成永久失败**，
