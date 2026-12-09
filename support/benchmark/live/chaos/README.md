@@ -16,7 +16,7 @@ ssh xjw 'chmod +x /tmp/flink-bench/t*.sh && /tmp/flink-bench/t0_capacity.sh 6'
 | `t0_capacity.sh <n>` | How many tables this footprint can actually carry to `STREAMING` | **6** (`6/6` in `21 s`); 21 tables left 9 `CAPTURE_READY` and none dispatched |
 | `t1_poison_ddl.sh <n>` | Poison-DDL blast radius: `n` healthy tables + 1 poisoned | **0% blast radius** — poison table `STREAMING -> PAUSED` by `t+25 s` (first `PAUSED` poll), healthy tables kept writing (`50 -> 175` rows), `0` worker restarts |
 | `t2_sigkill.sh` | Capture leader `SIGKILL` -> **end-to-end catch-up at the target** | **`33.9 s`** to catch up (`5 -> 40` rows, no data lost) |
-| `t2b_rolling_takeover.sh` | Graceful `SIGTERM` rollout -> **binlog takeover** (the standby owning the source) | **`3,570 ms` median** (n=5: `2,971 / 3,315 / 3,570 / 3,669 / 4,950`) |
+| `t2b_rolling_takeover.sh` | Graceful `SIGTERM` rollout -> **binlog takeover** (the standby owning the source) | **`1,857 ms` median** (n=5: `1,612 / 1,784 / 1,857 / 2,777 / 27,770`) after the handoff fix; `3,570 ms` before it |
 | `t4_dynamic_add.sh` | POST subscribe -> first row visible in target | **`3,604 ms` median** (5 samples, `3.3 - 4.5 s`) |
 
 ## Two failover numbers, two different questions
@@ -35,22 +35,41 @@ The gap between them is *not* the graceful shutdown. It is:
   can read, and
 - **replay** — everything written during the outage has to flow through `L` to the target.
 
-### Why even the narrow number is `3.5 s` and not `542 ms`
+### Why the pre-fix number was `3.5 s` and not `542 ms`
 
-The handoff is not event-driven. `CaptureDomainSharding` drives it with two timers:
+The handoff is not event-driven. `CaptureDomainSharding` drives it with three timers, and the first two
+below were both 2 s:
 
-- `HeartbeatTick` every **1 s** (`CaptureDomainSharding.scala:68`)
-- on `ActivationCompleted(false)` — the lease is still busy — a **single** `RetryAcquire` timer at **2 s**
-  (`:122`), and **3 s** on `ActivationFailure` (`:130`)
+- `HeartbeatTick` every **1 s** (`CaptureDomainSharding.scala`)
+- on `ActivationCompleted(false)` — the lease is still busy — a **single** `RetryAcquire` timer at **2 s**,
+  and **3 s** on `ActivationFailure`
+- the activator's first reconcile after election waited **2 s** before sending the first `EnsureActive`
 
-So the standby usually arrives while the old owner still holds `GET_LOCK`, backs off for two full seconds,
-and only then acquires. That is the ~2 s component in every sample above. `542 ms` is reachable **only** if
-the 1 s heartbeat happens to land after the lock is already free, i.e. it was a single optimistic sample
-inside one tick window rather than the median.
+A measured handoff spent **2.03 s of its 3.49 s** inside that last one: singleton identified at `t+1.51 s`,
+first activation attempt at `t+3.49 s`. So the standby was not even trying; it was waiting for a tick.
+`542 ms` is reachable **only** if the 1 s heartbeat happens to land after the lock is already free, i.e. it
+was a single optimistic sample inside one tick window rather than the median.
 
-Which also names the fix: retrying at heartbeat granularity during handoff (or making lock release the
-event rather than a poll) should cut this by roughly the 2 s backoff. Not done here — this commit only
-records the measurement.
+### After the fix
+
+`HandoffRetryPolicy` retries a busy lease every **200 ms** for a bounded window (15 attempts ≈ 3 s, enough
+for a pod to exit) and only then falls back to 2 s, so a capture legitimately owned by another live pod is
+still not polled forever. The activator's first reconcile dropped from 2 s to 200 ms.
+
+| | median | samples |
+| :--- | ---: | :--- |
+| before (`bench-78`) | `3,570 ms` | `2,971 / 3,315 / 3,570 / 3,669 / 4,950` |
+| after (`bench-79`) | **`1,857 ms`** | `1,612 / 1,784 / 1,857 / 2,777 / 27,770` |
+
+Every non-outlier sample is now under 2.8 s, against a floor of 2.97 s before.
+
+> [!WARNING]
+> The `27,770 ms` sample is real and is **not** the lease retry. It was taken 7 s after the pod had itself
+> become owner, i.e. while the rollout's membership was still settling. There the dead member is not removed
+> by a clean leave, so the cluster waits for SBR (`keep-majority`, `stable-after = 20s`), which matches the
+> ~27 s. That is a separate defect: with an even number of nodes `keep-majority` cannot down a single
+> failure, so it can only wait. `keep-oldest` is the documented strategy for a two-node cluster. Not changed
+> here, because it alters cluster downing semantics for every deployment size.
 
 ## Things that will bite you
 

@@ -58,6 +58,29 @@ three claims the previous release note had inherited from a larger deployment.
 - Poison-DDL blast radius **did** reproduce: 5 healthy tables kept writing with zero worker restarts while the
   poisoned table reached `PAUSED`.
 
+### Fixed — failover latency was driven by two timers, not by the architecture
+Measured handoff spent **2.03 s of its 3.49 s** waiting for the activator to send its first `EnsureActive`
+after election, and the remaining time waiting out a fixed 2 s lease-busy backoff. Neither is inherent.
+
+- `HandoffRetryPolicy` retries a busy lease every **200 ms** for a bounded window (15 attempts ~ 3 s, enough
+  for a pod to exit), then falls back to the 2 s steady cadence so a capture legitimately owned by another
+  live pod is not polled forever. Activation *failures* keep the conservative 3 s delay and do not consume
+  the handoff budget.
+- The activator's first reconcile after election is now **200 ms** instead of 2 s.
+
+Same script, same topology: **3,570 ms -> 1,857 ms median** (n=5), with every non-outlier sample under
+2.8 s against a floor of 2.97 s before.
+
+### Fixed — `cdc_worker_active_entities` could report 0 while tables were streaming
+Two owners report the same table's materialization and their windows overlap: `runTableBootstrap` releases the
+table when the bootstrap future completes, `buildTableGraph` takes its own reference at almost the same
+moment. With a plain set, whichever callback ran last won, so an actively streaming table could be erased.
+`EntityHotness` reference-counts per owner, and a release can never drive the count negative. Live check:
+four tables under write across two workers now report `2 + 2 = 4` entities.
+
+Note this does **not** make an idle passivated table count — a streaming table with zero lag has no
+materialized actor by design, and reporting `0` for it is correct.
+
 ### Failover: the old figure measured a different event
 `542 ms` was introduced in `aabd46e` as "rolling switchover -> **binlog takeover**" — a graceful `SIGTERM`
 rollout, stopping the clock when the standby owns the source stream. It was never `SIGKILL` -> target catch-up.
@@ -70,8 +93,10 @@ so the standby almost always waits out the full backoff. `542 ms` is only reacha
 happens to land after the lock is already free — a lucky sample, not the median. The ~10x between the two
 definitions is consumer re-admission plus replay, not switchover cost.
 
-Named improvement, not implemented here: retry at heartbeat granularity during handoff (or make lock release
-an event rather than a poll) to remove the 2 s backoff.
+The remaining tail is cluster downing, not the lease: one sample measured `27.8 s` because the dead member
+was still in the membership and `keep-majority` with an even node count cannot down a single failure, so the
+standby waited out SBR's `stable-after = 20 s`. `keep-oldest` is the documented strategy for a two-node
+cluster; not changed here because it alters downing semantics for every deployment size.
 
 ### Confirmed by a 4x-resource control
 Re-running both retracted experiments with every pod at `cpu 4 / memory 4Gi` on the same 4-pod topology gave

@@ -84,17 +84,19 @@ are kept below with an explicit status so they are not read as same-footprint re
 | Cold table heap footprint | `9,980 / 10,000` tables at `0 B` | not reproduced | ⚠️ footprint caps at ~6 concurrent tables, see below |
 | Resident cluster memory | `~1.20 GiB` | `1,572 MiB` (4 pods) vs Flink `920 MiB` (3 pods) | ⚠️ `1.20 GiB` is 4-node HA; **at minimum-Flink scale Pekko is `1.71x` larger** |
 | Snapshot throughput | `35,585 rows/s` | `11,839 rows/s` single node; `1.16x` vs Flink at matched parallelism | ⚠️ scale-dependent |
-| **Capture failover** | **`542 ms`** | Two definitions, both measured. **Binlog takeover** after a graceful `SIGTERM` rollout: **`3,570 ms` median** (n=5, `2,971 - 4,950`). **Target catch-up** after `SIGKILL`: **`33.9 s`** (`5 -> 40` rows, no data lost). | ❌ neither reproduces `542 ms` — see below |
+| **Capture failover** | **`542 ms`** | Two definitions, both measured. **Binlog takeover** after a graceful `SIGTERM` rollout: **`1,857 ms` median** (n=5; `3,570 ms` before the handoff fix). **Target catch-up** after `SIGKILL`: **`33.9 s`** (`5 -> 40` rows, no data lost). | ❌ neither reproduces `542 ms` — see below |
 | Dynamic add table to first row | `~320 ms` | **3,604 ms median** (5 samples, `3.3 - 4.5 s`) | ❌ not reproduced as stated |
 | Shared log reclamation | `O(1) DROP PARTITION` | observed (`deletedGroups`/`freedBytes` in GC logs) | ✅ architectural |
 
 > [!IMPORTANT]
 > **`542 ms` measured a different, narrower event, and even then only the best case.** The claim's original
 > wording (commit `aabd46e`) was "rolling switchover -> binlog takeover", not `SIGKILL -> target catch-up`.
-> Re-measured under its own definition it is `3,570 ms` median, because the handoff is poll-driven:
-> `HeartbeatTick` every 1 s, plus a single `RetryAcquire` backoff of 2 s (lease busy) or 3 s (activation
-> failed) in `CaptureDomainSharding`. `542 ms` fits inside one heartbeat tick window, so it was a lucky
-> sample, not the median. The 10x between the two definitions is consumer re-admission plus replay.
+> Under its own definition it measured `3,570 ms` median, because the handoff was poll-driven: a 1 s heartbeat,
+> a 2 s lease-busy backoff, and — dominant at 2.03 s of 3.49 s — the activator waiting 2 s after election
+> before sending the first `EnsureActive`. `542 ms` fits inside one heartbeat window, so it was a lucky sample.
+> Retrying a busy lease every 200 ms inside a bounded handoff window, and reconciling 200 ms after election,
+> brings the same measurement to **`1,857 ms` median**. The 10x between the two definitions is consumer
+> re-admission plus replay, not switchover cost.
 >
 > **CPU was tested and ruled out.** Re-running every experiment with each pod at `cpu 4 / memory 4Gi`
 > (4x the limits, same 4-pod topology) gave `SIGKILL` catch-up `33.0 s` and dynamic-add median
@@ -113,10 +115,11 @@ These are deployment facts, not architecture claims, and they bound what a singl
   gave a measured ceiling of **6 concurrent tables** on 2 workers at `cpu 1`.
 - **Rolling restart hazard:** restarting only the worker deployment left the cluster singleton retrying
   `HandOverToMe` against the dead node's address, so no table was scheduled until capture was restarted too.
-- **Re-subscription after log GC:** a table that was subscribed and cancelled cannot be subscribed again once
-  log GC has reclaimed the frames its consumer row points at — the capture answers
-  `capture proof references a missing frame` and silently defers it. 68 of 82 consumer rows were in this state.
-  A per-run table-name suffix was used to keep experiments isolated; the defect itself is unfixed.
+- **Cluster downing is the remaining failover tail:** when a pod leaves cleanly the takeover is now ~1.9 s, but
+  if the dead member is still in the membership the standby waits for SBR (`keep-majority`, `stable-after = 20s`)
+  and a handoff can take ~27 s. With an even node count `keep-majority` cannot down a single failure at all;
+  `keep-oldest` is the documented strategy for a two-node cluster. Left unchanged here because it alters downing
+  semantics for every deployment size.
 
 For stateful stream joins, windowed aggregations, or analytical lakehouse writers (Apache Paimon / Iceberg /
 Hudi / Doris), use **Apache Flink CDC**. For long-running, multi-tenant OLTP table replication with hundreds of
