@@ -239,9 +239,35 @@ if (toApply.isEmpty) {
 
 ### 3.2 单表 $K$ 路跨批子通道流水线（`SubSpanBatchPipeline`）与 DBSP $\mathbb{Z}$-Set 相位感知折叠
 
-为打破单飞批次（$W = 1$）等待网络 RTT 的吞吐瓶颈，[`SubSpanBatchPipeline.scala`](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/stream/SubSpanBatchPipeline.scala) 在单 `TableActor` 边界内构建了 `K = 4, W = 4` 的跨批主键一致性哈希流水线（实测较 $K=1$ 提速 **`3.12x`**）：
+为打破单飞批次（$W = 1$）等待网络 RTT 的吞吐瓶颈，[`SubSpanBatchPipeline.scala`](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/stream/SubSpanBatchPipeline.scala) 在单 `TableActor` 边界内构建了 `K = 4, W = 4` 的跨批主键一致性哈希流水线（**受控套件**实测较 $K=1$ 提速 **`3.12x`**）：
 - **跨批同键 FIFO 串联与双槽局部对齐栅栏**：单键组按 `MurmurHash3(canonicalPk) mod K` 路由至专属异步通道；遇到跨键主键迁移组（`pk.d + pk.c`）时，借鉴 TiCDC `slots.go` 仅按升序同步涉及的 $\min(a,b)$ 与 $\max(a,b)$ 两条子通道（其余 $K-2$ 条子通道零停顿继续并发），并由双向链表 `ContiguousFrontierTracker` 严格按无空洞连续前缀推进 `J` 与 `L`。
 - **DBSP $\mathbb{Z}$-Set 相位感知批内归约折叠（`P4`，[`CdcZSetBatchFolder.scala`](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/algebra/CdcZSetBatchFolder.scala)）**：在生成批量 SQL（MySQL `rewriteBatchedStatements=true` / PG `UNNEST`）前，对同主键变更链做望远镜化简（如热点键连续 50 次 `Update` 折叠为 1 次 `Update`，且所有 `Delete` 排在 `Upsert` 之前使单事务最多仅发 2 条批量语句）。特别地，针对同批闭合的 `Create(k) -> ... -> Delete(k)`（净权重 $0_{\mathbb{Z}}$）：**仅在 `STREAMING` 相位抵消为 0 次业务表 DML**（仍完整写 `group_ledger` 收据）；而在 `(B, F]` **`REPLAYING` 相位强制保留 1 次幂等 `Delete(k)`**，确保清除异时快照切片 $R_j \in (t_{\text{Create}}, t_{\text{Delete}})$ 可能写入的中间态残影！
+
+#### 3.2b 这个 `3.12x` 在实机上没复现出来（2026-12-10）
+
+受控套件的 `3.12x` 是在注入 `1.5 + 0.07·rows` ms 批量延迟、`1 ms` 状态库 I/O 的内存模型下测的。
+同一套代码在物理集群上、只改 `sub-span-parallelism`，得到的是：
+
+| `K` | n | e2e 中位 | 极差 | 实例写入 / 业务行 | 组账本行 / 业务行 |
+| :---: | :---: | ---: | --- | --- | :---: |
+| `1` | `3` | **`1,264 rows/s`** | `[633 .. 1,354]` | `3.039 / 3.048 / 3.057` | `1.000` |
+| `4` | `3` | **`1,423 rows/s`** | `[1,262 .. 1,424]` | `3.053 / 3.049 / 3.055` | `1.000` |
+| `8` | — | 没有产出数字 | — | — | — |
+
+**比值 `1.13x`，而两侧极差重叠**（`K=1` 的最大 `1,354` 高于 `K=4` 的最小 `1,262`）。
+按本文的判据，这个差异**不能**写成加速比，所以实机上「子通道提升单表吞吐」**不成立**。
+
+`K=8` 三次全部失败于「从未到达 `STREAMING`」，同一轮 `K=1` 三次全部成功，
+所以不能归给负载；**原因未诊断完**（诊断窗口被扫描脚本结束时恢复 ConfigMap 触发的 pod 滚动销毁了）。
+
+**最可能的解释（未验证）**：§8.2.1 的利特尔法则给 `Λ ≈ B / RTT_commit`，`K` 只提高 `W_inflight`；
+当目标端 `RTT_commit`（实测 `~52 ms`，组账本与 `COMMIT` 占主要部分）本身成为饱和点，
+`K` 就不再是限制项。要测出 `K` 的收益，得先把目标端移出瓶颈（NVMe、按主键分库）
+或人为注入目标端延迟——**两条都未做**。
+
+**一个与吞吐无关但成立的正面结果**：写放大几乎不随 `K` 变化。
+两组实例写入都在 `3.04 ~ 3.06`，组账本**恰好每业务行 `1` 条**（`6,000/6,000`，六次相同）。
+这排除了「并发靠重复写实现」——**子通道没有用多写换吞吐**，即使它没能提高吞吐。
 
 ### 3.3 顺水推舟的优化：砍掉 80%+ 的状态库 `event_journal` 写入
 

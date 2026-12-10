@@ -136,6 +136,34 @@ Beyond single-batch PK-hash bucketing, [`SubSpanBatchPipeline.scala`](../../work
 - **Cross-Batch Same-PK Causal Chaining & Dual-Slot Partial Barrier**: Ordinary single-key mutations hash to `MurmurHash3(canonicalPk) mod K` so fast lanes overtake slow I/O on sibling lanes; when a cross-key primary-key migration (`pk.d + pk.c`) arrives, only the two involved lanes `min(a, b)` and `max(a, b)` synchronize while all remaining `K - 2` lanes keep running uninterrupted, and an $O(1)$ doubly-linked [`ContiguousFrontierTracker`](../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/stream/SubSpanBatchPipeline.scala) advances `J` and `L` strictly along the hole-free completed prefix.
 - **DBSP $\mathbb{Z}$-Set Phase-Aware Batch Folding ([`CdcZSetBatchFolder.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/algebra/CdcZSetBatchFolder.scala))**: Prior to issuing JDBC batches (`rewriteBatchedStatements=true` / PG `UNNEST`), same-PK chains telescope algebraically (`Update^50 -> 1 Update`, `Create -> Update -> Create`). Critically, a transient `Create(k) -> ... -> Delete(k)` cycle annihilates to $0_{\mathbb{Z}}$ (`0` business-table DML statements while still recording all `group_ledger` receipts) **only in `STREAMING` phase**; during `(B, F]` `REPLAYING`, it folds to **1 idempotent `Delete(k)`** so any row written by a skewed snapshot read view $R_j \in (t_{\text{Create}}, t_{\text{Delete}})$ is deterministically scrubbed.
 
+### 3.2b The `3.12x` did not reproduce on the cluster (2026-12-10)
+
+The controlled suite's `3.12x` was measured against an in-memory target that models batch latency as
+`1.5 + 0.07 x rows` ms and state-DB I/O as `1 ms`. The same code on the physical cluster, varying only
+`sub-span-parallelism`:
+
+| `K` | n | e2e median | range | instance writes / row | ledger rows / row |
+| :---: | :---: | ---: | --- | --- | :---: |
+| `1` | `3` | **`1,264 rows/s`** | `[633 .. 1,354]` | `3.039 / 3.048 / 3.057` | `1.000` |
+| `4` | `3` | **`1,423 rows/s`** | `[1,262 .. 1,424]` | `3.053 / 3.049 / 3.055` | `1.000` |
+| `8` | - | no numbers produced | - | - | - |
+
+**The ratio is `1.13x` and the ranges overlap** (`K=1`'s maximum of `1,354` exceeds `K=4`'s minimum of `1,262`),
+so by this project's own rule no speedup may be claimed: on the cluster, "lanes raise single-table throughput"
+**does not hold**. `K=8` failed all three runs at "never reached STREAMING" while `K=1` succeeded all three in the
+same round, so load does not explain it; **the cause is not fully diagnosed** - the window closed when the sweep
+restored the ConfigMap, which rolled the pods and destroyed their logs.
+
+**Most likely explanation, unverified:** Little's Law gives `Lambda = B / RTT_commit`, and K only raises
+`W_inflight`; at `RTT_commit ~ 52 ms` with the ledger and COMMIT dominating, the target is already the saturation
+point. Measuring K's benefit requires moving the target out of the way (NVMe, sharding by primary key) or
+deliberately inflating its latency. **Neither was done.**
+
+**What does hold regardless of throughput:** write amplification is flat in K. Instance writes per row are
+`3.04 - 3.06` in both arms, and the group ledger is **exactly one row per business row** (`6,000/6,000`, six
+runs). That rules out the implementation error of buying concurrency with duplicate writes - the lanes did not
+trade writes for throughput even though they did not deliver throughput either.
+
 ### 3.3 Coalescing 80%+ of State-DB `event_journal` Writes
 Because `T` (`target table + pekko_sync_cdc_group_ledger`) is already idempotently committed, replaying batches `101..103` after a crash when `J` still points to `100` is a side-effect-free `AlreadyCommitted` lookup! [`TableCdcGraph.scala`](../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/stream/TableCdcGraph.scala) exploits this invariant to coalesce `J` (`event_journal`) and `L` (`consumers_v1`) flushes across `coalesceAckBatches` (or `500ms`), with two safety valves:
 - **`isTailBatch`**: any partial batch (`< batchSize / 4`) at the end of a burst flushes immediately so consumer GC watermarks never lag;
