@@ -914,7 +914,63 @@ Flink 的加表**必然打断**它们 `12 ~ 14 s`。后者是架构属性，不�
 | `1` | `3.039 / 3.048 / 3.057` | `1.000` |
 | `4` | `3.053 / 3.049 / 3.055` | `1.000` |
 
-两组都落在 `3.04 ~ 3.06`，而组账本**恰好每业务行 `1` 条**（`6,000 / 6,000`，六次全部相同）。
+两组都落在 `3.04 ~ 3.06`。
+
+**关于组账本行数必须撑回一句。**此处曾写「恰好每业务行 `1` 条（`6,000 / 6,000`，六次全部相同）」并当作**结构量**引用。
+后来 `8` 次运行中有 `2` 次读到 `0.9167` / `0.5667`，归因探针甚至读到 `0`。原因**已定位，是探针缺陷**：
+
+- 探针取的是 `SELECT COUNT(*)` 的**全局净增量**，而账本表只有 `group_id / evidence / committed_at` 三列，
+  **无 `table_name`**；净增量 = 插入 − 删除。
+- 表未分区（`information_schema.PARTITIONS` → `NULL`），没有 `DROP PARTITION` 旁路。
+- **决定性证据：**`MIN(committed_at)` 距 `NOW()` **恰好 `60` 分钟**，而 `ledger-retention-minutes = 60`——
+  保留机制在持续成批删除旧行（保留 tick 每 `30 s`）。一次 trim 落在 burst 窗口内，就会把净增量拉低。
+- `cdc_ledger_trim_deleted_total = 0` 不能作反证：该计数器随 Pod 重启归零，而扫描脚本每臂都重启 worker。
+
+有一次**天然对照**把这件事钉死：同一探针在同一配置下，`rep 1` 读到 `group_ledger=0`、`rep 2` 读到 `6,000`，
+而两次的 `business_mirror` 都是精确 `6,000`；账本与业务 DML **同事务提交**，不可能一次写一次不写。
+
+结论：**「业务行生效但无存证」这一严重懷疑不成立；但「账本行数可作结构量」也不成立。**
+因此本中不再引用账本行数作为结构量；「`K` 通道不是靠重复写换吞吐」改由实例级
+`Innodb_rows_inserted + updated`（单调递增计数器）支撑。
+完整记录：[`2026-12-10-defect-ledger-count-method.md`](2026-12-10-defect-ledger-count-method.md)。
+
+### `sub-span-parallelism` 与 `apply-parallelism` 的三臂对照（2026-12-10，`n=3`）
+
+上面那张表只扫了 `K`。它有一个被忽略的前提：`CdcTableSessionFactory` 把两个机制做成了**互斥**：
+
+```scala
+if (subSpanK > 1 || hasSecUk) baseCfg.copy(applyParallelism = 1)
+```
+
+也就是说在出厂 `K = 4` 下，**目标端按主键分桶的并发从未被真正执行过**。两者作用在利特尔法则的不同项上：
+`K` 提高的是同一表 actor 内部的并行**批次**数（`W_inflight`），而 `applyParallelism` 提高的是
+在途 **COMMIT** 数——后者才是 `Λ ≈ B / RTT_commit` 里被 `RTT` 卡住的那一项。
+
+同一张表、同 `60` 事务 × `100` 行突发，**每臂 `3` 次，`9` 次全部成功**：
+
+| 臂 | `K` | `apply` | n | 样本（rows/s） | 中位 | 极差 | 写放大 |
+| :--- | :---: | :---: | :---: | :--- | ---: | :--- | :---: |
+| `k1a1` | `1` | `1` | `3` | `1362 / 598 / 1442` | `1,362` | `[598 .. 1,442]` | `3.051` |
+| `k4a1` | `4` | `1` | `3` | `1523 / 1494 / 1300` | `1,494` | `[1,300 .. 1,523]` | `3.053` |
+| `k1a4` | `1` | `4` | `3` | `1302 / 1322 / 1495` | `1,322` | `[1,302 .. 1,495]` | `3.054` |
+
+**结论仍然是否定式的：三臂两两极差重叠，不能声明任何加速比。**但这次有一个必须写清的细节：
+`k1a1` 的 `598 rows/s` 是一个低端离群，而它**不是机制差异**——同一次运行的 `to_streaming = 42.99 s`、
+`p50 = 6,536 ms`、写放大 `3.088`（九次里最高）三项同时劣化，说明那是**到达耗**拖慢的，
+与 `K` 或 `apply` 无关。其余八次的中位极差仅 `1,300 ~ 1,523`（`1.17x`）。
+
+两点可引用的事实：
+
+1. **`applyParallelism = 4` 没有测出收益。**这与利特尔法则一致：目标实例与组账本、状态库共用同一台与
+   同一个 buffer pool（`CDC_STATE_HOST` 与 `TGT_HOST` 同一主机），`RTT_commit ≈ 52 ms` 已饱和；
+   把在途 COMMIT 从 `1` 提到 `4` 不会提高吞吐，只会提高在途事务数。
+   **这不是否定该机制，而是否定「在本部署上能测出它」。**
+2. **写放大与两个旋钮都无关：`3.051 / 3.053 / 3.054`，极差 `0.1%`。**这一项由
+   `Innodb_rows_inserted + updated` 单调计数器给出，不受删除干扰。
+
+**与上一版的差别：**上一版三臂各只有 `n=2`（第三个 rep 均因 `capture_not_ready` 耗尽预算而失败），
+那批数据已**作废**，不得与本文引用。本版的 `9/9` 成功依赖于 capture 侧的 keyset 游标分页 +
+批量状态读（§8.2.18），它把 `to_streaming` 从 `20 ~ 36 s` 降到 `6 ~ 12 s`（同一镜像的独立 `3` 次观测）。
 这排除了「并发靠重复写实现」这一实现错误：**子通道没有用多写换吞吐。**
 `3.05` 的构成是业务表 upsert `1` + 组账本 insert `1` + 状态库/偏移约 `1`。
 
@@ -974,6 +1030,85 @@ Flink 源表 DDL 缺 `'server-time-zone'`（被报成 `Global failure triggered 
 [`2026-12-10-defect-measurement-harness.md`](2026-12-10-defect-measurement-harness.md)。
 其中时区一条还纠正了旧记录：`p9_1b` 的「`OperatorCoordinator` 全局失败、原因未定位、已放弃」
 真因就是缺这一个选项，当时放弃的是一条**本来能跑**的路径。
+
+#### 8.2.17 两个「看起来已经修好」的缺陷：集群发现不对称，与诊断被自己的重试擦掉
+
+本节记录的两个缺陷都**穿过了我自己的验证**，而那正是「实打实的产品」最容易被高估的地方。
+
+**(a) 发现是单向的，于是 capture 会被永久孤立。**
+capture 对 `TablePushProtocol` 只托管分片**代理**（`withRole("worker")`），协调者必须由 `worker` 角色托管；
+而两个角色的 Cluster Bootstrap 都只指向 `pekko-cdc-worker-headless`。依赖因此是单向的：
+capture 能找到 worker，worker 永远找不到 capture。**而 Cluster Bootstrap 只在未加入时跑一次。**
+worker 被整体替换后，capture 就留在没有 `worker` 成员的群里——永久地。
+实测：两个角色各取一次 `/cluster/members`，两个**不同的 leader**、两个**不相交**的成员集；
+capture 侧 `No coordinator found` 刷了 **`3,980` 次**，`Total [9] buffered messages` 正好等于待跑表数；
+而控制面同时报 `CAPTURE_READY` / `desiredState=RUNNING` / `failureCode` 为空。
+
+这与本文已修的四条是同一种病、**相反的极性**：那四条把**瞬态升格成永久失败**，
+这一条把**永久失败降级成无限瞬态**。判据仍是同一句：
+*一个可以永远持续、又永远不升级的状态，等于没有状态。*
+
+修复：一个 headless Service 同时选中两个角色，两边都指向它；并用 `ClusterDiscoverySymmetrySpec`
+固定该不变量（含 `clusterIP: None`、`publishNotReadyAddresses`、`2551` 端口、以及标签必须在
+**pod 模板**而不是 Deployment 对象上）。复验方式是**重做当初破坏它的动作**：只重启 worker，
+现在得到 `cluster OK: 4 members, roles=capture+worker`，且新 worker 与**未被重启的** capture 在同一群里。
+完整记录：[`2026-12-10-defect-cluster-split-island.md`](2026-12-10-defect-cluster-split-island.md)。
+**未修：**capture 仍不会在「自己群里缺 `worker` 角色」时升级告警或自杀重启。
+
+**(b) 一份正确的诊断存活了 `1.07` 秒，然后被自己的重试覆盖。**
+`PAUSED` 的 `failureDetail` 曾被持久化为
+`code=automatic_recovery_exhausted: automatic_recovery_exhausted`（`code` 与 `detail` 同一个词），
+而 `failureCode` 还是 `unclassified_failure`（终态）。**系统对一个自己做出的、有明确原因的决定，
+报告了「原因不明」。**
+
+四步因果：①预算耗尽被正确记录（`detail=capture_not_ready`）；②`classifyMessage` 不认识预算码，
+却认得消息里的 `capture_not_ready`，于是把「已停止的决定」当成「可自愈的条件」而允许重试；
+③ 新内核实例没有记忆，把自己已变成预算码的 `failure` 写成 `lastReason`，**自指**；
+④ 覆盖是最后写入胜，正确的原因从此只剩一行日志。
+
+修复三处：分类器先看「决定」再看「条件」（预算码不可重试）；`exhaustionReason` 宁可返回
+`Unclassified` 也不把预算码当原因；内核不再重启已刻意暂停的 bootstrap。
+**已在集群复验：**Persistence 现为 `failureCode=automatic_recovery_exhausted` /
+`failureDetail=...: capture_not_ready`，且日志中不再出现第二次 `Bootstrap starting`。
+**反面样本：**我当天早些时候写的一个测试恰好把该 bug 锁成了期望行为，该断言已反转。
+完整记录：[`2026-12-10-defect-recovery-cause-overwritten.md`](2026-12-10-defect-recovery-cause-overwritten.md)。
+
+#### 8.2.18 capture 建订阅的耗时：轮转只保证「总会轮到」，不保证「多久轮到」
+
+诊断修好之后，失败第一次变得可读，可读之后才看到真正因果：
+
+```text
+10:42:15.500  Bootstrap starting ... initialPhase=QUEUED
+10:42:57.833  RECOVERY_EXHAUSTED attempts=8 budget=8 reason=capture_not_ready
+10:43:24.782  （订阅行才变成 CAPTURE_READY）
+```
+
+Worker 的额度（`8` 次退避 ≈ `42.3 s`）与 capture 的实际耗时（约 `69 s`）**各自都是对的**，只是互相不知情。
+根因是一个已经很小心地修过两次的查询，第三次以相反方向出错：`LIMIT 256` 解决了成本无界，
+固定 `OFFSET` 轮转解决了 HEAD 阻塞，但轮转只给出**公平性**保证（每行在 `64` tick 内被访问一次），
+没给出**及时性**保证；而 `ORDER BY updated_at ASC` 把刚提交的行（时间戳最新）排到了最后。
+
+**第一个修法是错的，已撤回：**把需要动作的行用 `CASE` 排到最前，与 `OFFSET` 直接冲突——
+`OFFSET` 跳过的正是排序后的前 N 行。部署后无改善，已回退并加反向断言。
+真正的成本在 tick 内部：一个 tick 返回约 `199` 行，每行被 `store.subscription()` 读了**两次**，
+而 `publishSubscription` **每调用一次就开一条新控制连接**——其中绠大多数是已落定的终态行，
+`UPDATE` 的 `WHERE` 本就要求至少一列不同，所以那些连接与写全是空转。而控制池是 `maxPoolSize = 3`。
+
+最终修复（当前镜像）把两件事一起做掉：**keyset 游标分页**（`task_id > after` + 回绕）替掉 `OFFSET`，
+以及**整页一次批量读状态**（`subscriptionStatuses(page.map(_.requestId))`）替掉逐行 PK 读。
+
+| 口径 | 修复前 | 修复后 |
+| :--- | ---: | ---: |
+| tick 耗时（空闲） | `6,976 ms` | `427 ms` |
+| 丢弃的 tick | `51` | `1` |
+| `to_streaming`（同镜像独立 `3` 次） | `20 ~ 36 s` | **`6.05 / 10.07 / 12.09 s`** |
+| 三臂扫描成功 rep | `6 / 9` | **`9 / 9`** |
+
+这是方法学上最值得记的一条：**一个正确的机制在一个错误的维度上被当成了充分条件。**
+轮转解决的是「会不会轮到」，我误以为它也解决了「多久轮到」；在 `LIMIT` 存在时这是两个独立问题。
+完整记录：[`2026-12-10-defect-reconcile-ordering-starvation.md`](2026-12-10-defect-reconcile-ordering-starvation.md)。
+**未修：**突发负载下 tick 仍可到 `14 s`（`publishSubscription` 仍每次开连接）；
+终态行是否应被扫描是未解设计问题。
 
 ### 8.3 核心子系统机制的独立贡献拆解（Verified Component Attribution）
 
@@ -1073,7 +1208,7 @@ Flink 源表 DDL 缺 `'server-time-zone'`（被报成 `Global failure triggered 
 | 7 | 捕获 `SIGKILL` 接管 | §8.2.8：`5,308 ms` 用户可见、零丢失 | **有（§8.2.12）**：强杀承载该 pipeline 的 TM，中位 **`3,997 ms`**，零丢失 | **中（Flink 略快）** | Flink `region` 失效转移比文献引用的 savepoint 重启（`8 ~ 35 s`）快一个量级；「Flink 接管慢」不能再用 savepoint 区间论证 |
 | 8 | 动态加表到首行 | §8.2.7：中位 `3,604 ms`；**§8.2.15**：首行中位 `4.98 s`，且**已运行 5 张表停写 `0.0 s`**（`n=3`，另有 `n=3` 一致） | **有（§8.2.15）**：取消 + 重提 6 条 pipeline，首行中位 `16.85 s`，同一动作下**已运行 5 张表停写 `14.2 s`** `[12.1 .. 14.2]`（`n=3`） | **中（定性成立）** | 结论是「Pekko 加表不打断已有的表，Flink 必然打断 `12 ~ 14 s`」，属架构属性；倍数（`3.4x`）含 Flink 作业重启成本，不得当作调度性能对比 |
 | 9 | `10,000` 冷表 `0 B` 堆占用 | 受控 JVM 套件（`9,980 / 10,000` 钝化、冷→热 `P99 = 264.61 ms`）；**§8.2.16 实机控制面**：`10,000` 张源表 + `10,000` 张镜像真的建出来了，一次批量注册 `10,000/10,000` 受理、`250.9 s`，目录 `4,000` 行时列表 API 中位 `8 ms`、`10,000` 行时 `4.2 ms` | **无**（Flink 侧未做万表注册） | **受控套件 + 实机控制面（堆占用仍只有受控证据）** | 堆占用必须在拥有 `ActorSystem` 的受控套件里计数：本部署 `passivate-idle-entity-after = 30m` 且每 Pod 只允许 `4` 个并发 bootstrap，实机不可达「万表已激活」；实机能测的是控制面规模，已测。**批量注册在 `20 s` HTTP 超时处断开**（§8.2.16），需异步作业句柄 |
-| 11 | 单表多流水线并发（`sub-span-parallelism`） | **§8.2.15b**：`K=1` 中位 `1,264 rows/s`、`K=4` `1,423 rows/s`，**极差重叠 → 不能声明加速比**；`K=8` 无数字；写放大 `3.04 ~ 3.06` 不随 `K` 变化，账本恰 `1.000` 行/行 | **无**（未做 Flink 侧对照） | **阴性结果，仅限结构量** | 要测出收益须先把目标端移出瓶颈（NVMe / 分库 / 注入 RTT）；本 deployment 上 `RTT_commit ≈ 52 ms` 已是饱和点 |
+| 11 | 单表多流水线并发（`sub-span-parallelism` 与 `apply-parallelism`） | **§8.2.15b**：三臂 `k1a1` / `k4a1` / `k1a4` 各 `n=3`、`9` 次全部成功；中位 `1,362` / `1,494` / `1,322 rows/s`，写放大 `3.051` / `3.053` / `3.054`；**两两极差重叠 → 不能声明加速比**，且 `k1a1` 含一个与到达耗强相关的低端离群（`598 rows/s`，`to_stream=42.99 s`）；账本行数**不再作为结构量引用** | **无**（未做 Flink 侧对照） | **阴性结果，但已具备 `n=3`** | 两个旋钮由代码强制互斥；要测出收益须先把目标端移出瓶颈（NVMe / 分库 / 注入 RTT）；本 deployment 上 `RTT_commit ≈ 52 ms` 已是饱和点 |
 | 10 | 单源 Binlog 连接数 = `1` | 架构事实，可静态核验（`acquireStateOwnerSession` 的 `GET_LOCK`） | 每作业 `1` 条，但多作业规避隔离即倍增 | **架构差异** | 非性能对比，无需测量 |
 
 **读法约定。** 第 `1 ~ 4` 行是本文唯一可引用的定量对比，且第 `1` 行必须与「单次采样」一同引用（§8.5）。第 `5 ~ 9` 行只能表述为「本实现在该性质上有实现与受控证据」，**不得**表述为「优于 Flink」——目前没有任何一端做过同台测量。第 `10` 行是设计取舍，不是性能结论。
