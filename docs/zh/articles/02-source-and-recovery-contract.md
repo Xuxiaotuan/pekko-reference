@@ -247,6 +247,25 @@ if (toApply.isEmpty) {
 }
 ```
 
+### 3.1b 两条落库路径，事务边界必须在同一条连接上
+
+上面这段骨架是**单连接路径**（`apply-parallelism = 1`），账本与业务 DML 共用一条连接，所以 ⑥ 一次
+`COMMIT` 就能让收据和数据一起生效。
+
+`apply-parallelism > 1` 是另一条路径：批次先按目标表主键哈希分桶，每个桶开自己的连接、各自提交。
+这条路径此前有一个真实缺陷——**主连接先把整批的账本行提交了，各桶才开始写业务表**。一旦在两者之间失败，
+账本已经领先于数据，而账本正是唯一的去重判据，于是重试会把每一组都判成「已应用」并跳过写入：
+实测送出 `32` 行、注入分桶建连失败后重试，账本是 `32`、目标表是 `0`、引擎返回 `AlreadyCommitted`。
+
+修复后每个桶在自己的一个事务里完成**认领 + 折叠 + DML + 提交**，因此恢复时成功的桶可以跳过、失败的桶必须补写。
+同一批里还修掉了第二个缺陷：插入/更新按主键值逐列哈希、删除却对整个 `Vector[BoundValue]` 取哈希，
+同一主键的插入与删除会进不同的桶，`32` 个主键各自「先插入再删除」在并行度 `4` 下残留 `15` 行。
+现在两侧都按目标表主键定义取同一组值、走同一个分桶函数。
+
+两个缺陷都需要 `apply-parallelism > 1` 才会触发，而出厂 `K = 4` 会把 `apply-parallelism` 压成 `1`，
+所以**既有实验数据不受影响**；详细证据见
+[`2026-12-10-defect-parallel-apply-correctness.md`](../research/2026-12-10-defect-parallel-apply-correctness.md)。
+
 ### 3.2 单表 $K$ 路跨批子通道流水线（`SubSpanBatchPipeline`）与 DBSP $\mathbb{Z}$-Set 相位感知折叠
 
 为打破单飞批次（$W = 1$）等待网络 RTT 的吞吐瓶颈，[`SubSpanBatchPipeline.scala`](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/stream/SubSpanBatchPipeline.scala) 在单 `TableActor` 边界内构建了 `K = 4, W = 4` 的跨批主键一致性哈希流水线（**受控套件**实测较 $K=1$ 提速 **`3.12x`**）：

@@ -88,7 +88,7 @@ flowchart TB
 3. **跨节点流式直写与 `(B, F]` 右覆盖转流（`BootstrapRunner` + `SnapshotChunkWorker`）**  
    新表启动时不在内存里攒整块切片，也不开任何临时 Binlog 连接：先在源端闭合捕获起点 `B`，接着通过 Pekko `Receptionist` 发现集群所有存活 Worker 节点上的 `SnapshotChunkWorker`，按集群总预算 `effectiveParallelism` 流式分页（每页 `1,000` 行）直接批量 `Upsert` 目标表；全部切片写完后打下终点 `F`，按严格因果顺序回放 `L(B, F]` 内的 `FULL` 行镜像抹平所有切片读视图时间差，无缝切入 `STREAMING`。
 4. **双路队列增量消费、流内 DDL 与 `T / J / D` 显式账本恢复**  
-   进入实时流后，正常态下捕获端直接经 Artery TCP 将 `CompressedPushBatch` 推送至 `TableActor` 内存队列（省去读库 SQL），异常或落伍时凭 `prevSubscriptionSeq` 单向链表校验零丢包切回读 `L`；读取端在 `schemaId` 切换边界自动切批交由 `OnlineDdlTableGraphEvolver` 执行幂等在线加列/拓宽；目标端通过业务表与 `pekko_sync_cdc_group_ledger` 同事务提交（`T`，同时支持 MySQL 分桶批写与 PostgreSQL `UNNEST`）配合 `event_journal` 尾感知合并刷盘（`J`）与 `RANGE (seq)` $O(1)$ 分区淘汰闭环恢复。
+   进入实时流后，正常态下捕获端直接经 Artery TCP 将 `CompressedPushBatch` 推送至 `TableActor` 内存队列（省去读库 SQL），异常或落伍时凭 `prevSubscriptionSeq` 单向链表校验零丢包切回读 `L`；读取端在 `schemaId` 切换边界自动切批交由 `OnlineDdlTableGraphEvolver` 执行幂等在线加列/拓宽；目标端通过业务表与 `pekko_sync_cdc_group_ledger` 在同一事务提交（`T`；MySQL 分桶批写是**每桶一个事务**，PostgreSQL 走 `UNNEST`）配合 `event_journal` 尾感知合并刷盘（`J`）与 `RANGE (seq)` $O(1)$ 分区淘汰闭环恢复。
 
 ### 1.3 运行时可观测性与拓扑范式对照：从算子 Vertex DAG 到双层 Actor 拓扑
 
