@@ -259,17 +259,17 @@ object PostgresSlotWalStreamSource {
             out += PostgresWalEvent.TransactionCommit(lsn, xid, txCounts(xid))
             txCounts.remove(xid)
           case Some(act @ ("I" | "U" | "D")) =>
-            val tbl = obj("table").asInstanceOf[JsString].value
+            val (tbl, inScope) = scopedTable(obj)
             txCounts(xid) = txCounts(xid) + 1L
-            out += parseWal2JsonV2Mutation(lsn, xid, ordinal, act, tbl, obj, primaryKeysByTable(tbl))
+            if (inScope) out += parseWal2JsonV2Mutation(lsn, xid, ordinal, act, tbl, obj, primaryKeysByTable(tbl))
             ordinal += 1
           case None if obj.contains("change") =>
             val arr = obj("change").asInstanceOf[JsArray].elements
             arr.foreach { elem =>
-              val ch  = elem.asJsObject.fields
-              val knd = ch("kind").asInstanceOf[JsString].value
-              val tbl = ch("table").asInstanceOf[JsString].value
-              out += parseWal2JsonV1Mutation(lsn, xid, ordinal, knd, tbl, ch, primaryKeysByTable(tbl))
+              val ch          = elem.asJsObject.fields
+              val knd         = ch("kind").asInstanceOf[JsString].value
+              val (tbl, inScope) = scopedTable(ch)
+              if (inScope) out += parseWal2JsonV1Mutation(lsn, xid, ordinal, knd, tbl, ch, primaryKeysByTable(tbl))
               ordinal += 1
             }
             out += PostgresWalEvent.TransactionCommit(lsn, xid, arr.size.toLong)
@@ -304,6 +304,28 @@ object PostgresSlotWalStreamSource {
    *   - `table public.orders: UPDATE: old-key: id[bigint]:1 new-tuple: id[bigint]:2 note[text]:'v'`
    *   - `table public.orders: DELETE: id[bigint]:101`
    */
+  /**
+   * Resolves a `wal2json` mutation to the table name this capture subscribes to, and reports whether the change is
+   * in scope at all.
+   *
+   * Catalogue discovery only registers tables under `public`, but plain `wal2json` routes by the short table name
+   * alone: a change to `reporting.orders` arrives as `{"schema":"reporting","table":"orders"}`, so without this
+   * check a subscriber of `public.orders` would absorb a different schema's rows. Every decode mode now applies the
+   * same `public` scope as discovery, which is the invariant the reviewer asked for.
+   */
+  private def scopedTable(fields: Map[String, JsValue]): (String, Boolean) = {
+    val tbl    = fields.get("table").collect { case JsString(v) => v }.getOrElse("")
+    val schema = fields.get("schema").collect { case JsString(v) => v }
+    schema match {
+      // A payload that names no schema keeps the previous behaviour: trust the short name. Strict CTID decoding
+      // rejects those earlier, and for the plain modes refusing them would silently drop every change if a server
+      // omits the field.
+      case None                 => (tbl, true)
+      case Some(s) if s == "public" => (tbl, true)
+      case Some(other)          => (tbl, false)
+    }
+  }
+
   private def parseTestDecodingLine(
       lsn: Long,
       xid: Long,
@@ -316,6 +338,13 @@ object PostgresSlotWalStreamSource {
     else {
       val rawQualTable = line.substring(6, firstColon).trim
       val strictTable = publicTableName(rawQualTable)
+      // Only tables under `public` are in scope, matching catalogue discovery.
+      //
+      // This used to fall back to the bare table name, so `reporting.orders` decoded as `orders` and a subscriber of
+      // `public.orders` would absorb another schema's rows. TRUNCATE is the one event whose table list is resolved
+      // separately below, so it is evaluated before this gate.
+      val isTruncateByShape = rawQualTable.nonEmpty && line.contains(": TRUNCATE: ")
+      if (strictTable.isEmpty && !isTruncateByShape) return None
       val table = strictTable.getOrElse {
         val dot = rawQualTable.lastIndexOf('.')
         val t   = if (dot >= 0) rawQualTable.substring(dot + 1) else rawQualTable
@@ -374,8 +403,13 @@ object PostgresSlotWalStreamSource {
             val pks     = primaryKeysByTable(table)
             val key     = if (pks.nonEmpty) extractKeyFromRow(oldCols, pks) else oldCols
             Some(PostgresWalEvent.RowChange(lsn, xid, ordinal, table, CdcOperation.Delete, key, Some(oldCols), None))
-          case "TRUNCATE" if strictFullImages =>
-            Some(PostgresWalEvent.Truncate(lsn, xid, ordinal, truncateTables(rawQualTable)))
+          case "TRUNCATE" =>
+            // TRUNCATE is a real data-changing event and must be propagated in every mode, not only under strict CTID
+            // decoding. A plain `test_decoding` batch used to decode it to nothing but `TransactionCommit`, so the
+            // truncation was lost while the slot advanced - the subscription reported progress across an event it had
+            // silently dropped.
+            val tables = truncateTables(rawQualTable)
+            if (tables.nonEmpty) Some(PostgresWalEvent.Truncate(lsn, xid, ordinal, tables)) else None
           case _ =>
             None
         }
