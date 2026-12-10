@@ -241,12 +241,16 @@ class MySQLCdcApplyEngine {
           (group, groupEvidenceCanonical(group.canonicalJson, canonicalIdentity, quotedTargetTable), events)
       }
 
-      // Optimistic claim: insert first, read only on duplicate-key. In steady state this removes the
-      // per-batch de-duplication read entirely (the ledger table grows without bound, so that read was
-      // becoming the single most expensive step of a batch).
-      val claimStart = System.nanoTime()
-      val toApply    = GroupLedgerStore.claimNewGroups(connRef, expectedByGroup)
-      BatchShapeDiagnostics.onSegment("ledgerClaim", (System.nanoTime() - claimStart) / 1000000L)
+      // Whether this batch may be sharded is decided **before** claiming, because in the sharded route the
+      // claim has to happen inside each bucket's own transaction: de-duplication and business DML must commit
+      // atomically together, or the ledger can end up ahead of the data.
+      val shardable =
+        config.applyParallelism > 1 && expectedByGroup.size >= 16 && expectedByGroup.forall(_._3.size == 1)
+
+      /** Report what the batch actually covered. `appliedGroups` counts newly claimed groups only, so a replay
+        * reports `AlreadyCommitted` even though the batch was re-delivered - which is the distinction the caller
+        * needs to tell "nothing to do" from "wrote nothing because it was already there".
+        */
       def completeApplied(appliedGroups: Int): BatchCommitResult = {
         safeLog(
           onLog,
@@ -256,18 +260,13 @@ class MySQLCdcApplyEngine {
         if (appliedGroups > 0) Committed(checkpoint) else AlreadyCommitted(checkpoint)
       }
 
-      if (toApply.isEmpty) {
-        commitOrUnknown(connRef, batch.batchId, "target-commit")
-        closeTracked(connRef, closeTracker)
-        connRef = null
-        Future.successful(completeApplied(0))
-      } else if (config.applyParallelism > 1 && toApply.size >= 16 && toApply.forall(_._3.size == 1)) {
+      if (shardable) {
         // Release the primary JDBC connection BEFORE spawning PK-bucket futures onto `blockingEc`
         // so parent threads never block on `Await.result` or starve the pool.
         connRef.commit()
         closeTracked(connRef, closeTracker)
         connRef = null
-        val buckets = partitionByPrimaryKeyHash(toApply, target, config.applyParallelism)
+        val buckets = partitionByPrimaryKeyHash(expectedByGroup, target, config.applyParallelism)
         val bucketFutures = buckets.map { bucket =>
           Future(scala.concurrent.blocking {
             var bucketConn: Connection = null
@@ -275,16 +274,31 @@ class MySQLCdcApplyEngine {
               bucketConn = openTracked(config, closeTracker)
               bucketConn.setAutoCommit(false)
               beforeTargetWrite(bucketConn, config, workflowId, batch)
+              // Claim, fold, apply and COMMIT in one transaction on this bucket's own connection.
+              //
+              // These used to be split across two transactions: `claimNewGroups` ran on the primary
+              // connection and `connRef.commit()` published the whole batch's ledger rows *before* any bucket
+              // opened its connection. A failure in that gap left the ledger ahead of the data, and because
+              // `claimNewGroups` is the only de-duplication decision, the retry saw every group as already
+              // applied and skipped the business write entirely.
+              //
+              // Reproduced with 32 inserts and a failure injected when the buckets open their connections:
+              // after the failure the ledger held 32 rows and the target table 0, and the clean retry returned
+              // `AlreadyCommitted` with the table still at 0. Per-bucket atomicity is what makes the retry
+              // rewrite exactly the buckets that did not commit.
+              val toApply = GroupLedgerStore.claimNewGroups(bucketConn, bucket)
               using(new JdbcStatementScope(bucketConn)) { statements =>
                 val (foldedEnvs, stats) = CdcZSetBatchFolder.foldWithStats(
-                  bucket.flatMap(_._1.members.map(_._2)),
+                  toApply.flatMap(_._1.members.map(_._2)),
                   config.coalescePhase,
                   config.preserveCrossKeyOrder)
                 CdcMetrics.recordZSetCoalesced(stats.coalescedSaved, stats.zeroAnnihilatedKeys)
                 if (foldedEnvs.nonEmpty) applyEventsBatched(statements, target, foldedEnvs.map(e => plan(e, identity, target)))
               }
-              bucketConn.commit()
-              bucket.size
+              commitOrUnknown(bucketConn, batch.batchId, "target-parallel-bucket-commit")
+              // Report what this bucket actually claimed, not its size; a replay claims nothing and must not
+              // be counted as progress.
+              toApply.size
             } catch {
               case NonFatal(err) =>
                 rollback(bucketConn)
@@ -305,32 +319,42 @@ class MySQLCdcApplyEngine {
                   error)))
           }(blockingEc)
       } else {
-        // The ledger rows were already inserted by `claimNewGroups`, so this branch only folds and applies.
-        using(new JdbcStatementScope(connRef)) { statements =>
-          val foldStart = System.nanoTime()
-          val (foldedEnvs, stats) = CdcZSetBatchFolder.foldWithStats(
-            toApply.flatMap(_._1.members.map(_._2)),
-            config.coalescePhase,
-            config.preserveCrossKeyOrder)
-          BatchShapeDiagnostics.onSegment("fold", (System.nanoTime() - foldStart) / 1000000L)
-          CdcMetrics.recordZSetCoalesced(stats.coalescedSaved, stats.zeroAnnihilatedKeys)
-          if (foldedEnvs.nonEmpty) {
-            val applyStart = System.nanoTime()
-            val replanStart = System.nanoTime()
-            val replanned   = foldedEnvs.map(e => plan(e, identity, target))
-            BatchShapeDiagnostics.onSegment("plan2", (System.nanoTime() - replanStart) / 1000000L)
-            applyEventsBatched(statements, target, replanned)
-            BatchShapeDiagnostics.onSegment("applyEvents", (System.nanoTime() - applyStart) / 1000000L)
+        val claimStart = System.nanoTime()
+        val toApply    = GroupLedgerStore.claimNewGroups(connRef, expectedByGroup)
+        BatchShapeDiagnostics.onSegment("ledgerClaim", (System.nanoTime() - claimStart) / 1000000L)
+        if (toApply.isEmpty) {
+          commitOrUnknown(connRef, batch.batchId, "target-commit")
+          closeTracked(connRef, closeTracker)
+          connRef = null
+          Future.successful(completeApplied(0))
+        } else {
+          // The ledger rows were already inserted by `claimNewGroups`, so this branch only folds and applies.
+          using(new JdbcStatementScope(connRef)) { statements =>
+            val foldStart = System.nanoTime()
+            val (foldedEnvs, stats) = CdcZSetBatchFolder.foldWithStats(
+              toApply.flatMap(_._1.members.map(_._2)),
+              config.coalescePhase,
+              config.preserveCrossKeyOrder)
+            BatchShapeDiagnostics.onSegment("fold", (System.nanoTime() - foldStart) / 1000000L)
+            CdcMetrics.recordZSetCoalesced(stats.coalescedSaved, stats.zeroAnnihilatedKeys)
+            if (foldedEnvs.nonEmpty) {
+              val applyStart = System.nanoTime()
+              val replanStart = System.nanoTime()
+              val replanned   = foldedEnvs.map(e => plan(e, identity, target))
+              BatchShapeDiagnostics.onSegment("plan2", (System.nanoTime() - replanStart) / 1000000L)
+              applyEventsBatched(statements, target, replanned)
+              BatchShapeDiagnostics.onSegment("applyEvents", (System.nanoTime() - applyStart) / 1000000L)
+            }
           }
+          val commitStart = System.nanoTime()
+          commitOrUnknown(connRef, batch.batchId, "target-commit")
+          BatchShapeDiagnostics.onSegment("commit", (System.nanoTime() - commitStart) / 1000000L)
+          val closeStart = System.nanoTime()
+          closeTracked(connRef, closeTracker)
+          BatchShapeDiagnostics.onSegment("close", (System.nanoTime() - closeStart) / 1000000L)
+          connRef = null
+          Future.successful(completeApplied(toApply.size))
         }
-        val commitStart = System.nanoTime()
-        commitOrUnknown(connRef, batch.batchId, "target-commit")
-        BatchShapeDiagnostics.onSegment("commit", (System.nanoTime() - commitStart) / 1000000L)
-        val closeStart = System.nanoTime()
-        closeTracked(connRef, closeTracker)
-        BatchShapeDiagnostics.onSegment("close", (System.nanoTime() - closeStart) / 1000000L)
-        connRef = null
-        Future.successful(completeApplied(toApply.size))
       }
     } catch {
       case error: IllegalStateException =>
@@ -447,21 +471,80 @@ class MySQLCdcApplyEngine {
     }
   }
 
+  /**
+   * Primary-key values of an event, in target primary-key order, extracted **the same way for both
+   * operations**.
+   *
+   * Inserts used to fold over the bound PK values while deletes hashed the raw `Vector[BoundValue]`, so the
+   * two operations hashed different shapes of the same row and could route it to two different buckets. With
+   * `applyParallelism > 1` the bucket that finished last then decided the final state. Reproduced with 32 keys,
+   * each inserted and then deleted: parallelism `1` left `0` rows, parallelism `4` left `15`.
+   *
+   * Routing must depend on the key alone, never on which operation is being routed.
+   */
+  private def primaryKeyValues(event: PlannedEvent, target: TargetTable): Vector[BoundValue] =
+    event match {
+      case Upsert(values) =>
+        target.primaryKeys.map { pk =>
+          values
+            .collectFirst { case (column, value) if column.lowerName == pk.lowerName => value }
+            .getOrElse(
+              throw new IllegalStateException(
+                s"CDC upsert is missing primary key ${pk.name}; cannot route it to a bucket"))
+        }
+      case Delete(keys) =>
+        if (keys.size != target.primaryKeys.size) {
+          throw new IllegalStateException(
+            s"CDC delete carries ${keys.size} key value(s) for ${target.primaryKeys.size} primary key(s)")
+        }
+        keys
+    }
+
+  /**
+   * Structure-free rendering of one bound key value.
+   *
+   * `BoundValue` is a case-class hierarchy, but `BinaryValue` wraps `Array[Byte]`, whose `hashCode` is the
+   * *identity* hash: two arrays with equal contents hash differently, so a binary primary key would still be
+   * split across buckets - the same defect as the mixed insert/delete hashing, one layer down. Rendering to a
+   * string removes that dependence. Numeric widening is harmless here (`1` and `1L` render alike), which is
+   * what we want.
+   */
+  private def canonicalKeyPart(value: BoundValue): String = value match {
+    case NullValue(jdbcType)          => s"\u0000$jdbcType"
+    case InstantValue(instant)        => instant.toString
+    case IntegralValue(jdbcType, v)   => s"$jdbcType:$v"
+    case ObjectValue(jdbcType, v)     => s"$jdbcType:$v"
+    case BinaryValue(jdbcType, bytes) =>
+      val hex = new StringBuilder(bytes.length * 2)
+      bytes.foreach(b => hex.append(f"${b & 0xff}%02x"))
+      s"$jdbcType:$hex"
+  }
+
+  private def bucketOf(event: PlannedEvent, target: TargetTable, parallelism: Int): Int = {
+    val hash = primaryKeyValues(event, target).foldLeft(1) { (acc, value) =>
+      val part = canonicalKeyPart(value)
+      var h    = acc
+      var i    = 0
+      while (i < part.length) {
+        h = 31 * h + part.charAt(i)
+        i += 1
+      }
+      h
+    }
+    math.floorMod(hash, parallelism)
+  }
+
   private def partitionByPrimaryKeyHash(
       entries: Vector[(MySQLCdcGroup, String, Vector[PlannedEvent])],
       target: TargetTable,
       parallelism: Int): Vector[Vector[(MySQLCdcGroup, String, Vector[PlannedEvent])]] = {
     val buckets = Array.fill(parallelism)(Vector.newBuilder[(MySQLCdcGroup, String, Vector[PlannedEvent])])
     entries.foreach { case item @ (_, _, events) =>
-      val keyHash = events.headOption match {
-        case Some(Upsert(values)) =>
-          target.primaryKeys.foldLeft(1) { (acc, pkCol) =>
-            31 * acc + values.find(_._1.name.equalsIgnoreCase(pkCol.name)).map(_._2.hashCode()).getOrElse(0)
-          }
-        case Some(Delete(keys)) => keys.hashCode()
-        case None               => 0
-      }
-      buckets(Math.floorMod(keyHash, parallelism)) += item
+      // One event per group is enforced by the caller's guard, so an empty group here would mean the guard and
+      // this function disagree. Throw instead of silently routing it to bucket 0, which would look like order.
+      val event = events.headOption.getOrElse(
+        throw new IllegalStateException("CDC parallel apply requires exactly one event per group"))
+      buckets(bucketOf(event, target, parallelism)) += item
     }
     buckets.iterator.map(_.result()).filter(_.nonEmpty).toVector
   }
