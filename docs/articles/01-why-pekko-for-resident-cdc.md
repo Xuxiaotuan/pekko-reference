@@ -14,6 +14,28 @@ A MySQL master executes `COM_BINLOG_DUMP_GTID` on a dedicated dump thread per re
 ### 1.2 Power-Law Table Activity vs. Resident JVM Memory
 In real multi-tenant or microservice MySQL instances, table write rates follow a steep power law: 5% of hot tables generate 95% of binlog volume, while 95% of catalog tables receive sporadic updates hours apart. Allocating permanent operator slots, off-heap network buffers, and global checkpoint state entries for thousands of cold tables wastes gigabytes of resident memory on idle metadata.
 
+**Measured at 10,000 tables on the physical cluster (2026-12-10).** 10,000 source tables and 10,000 target
+mirrors really were created, and one batch registration accepted **10,000/10,000 in `250.9 s`** (28-35 tables/s
+steady). What matters for this section is that the **control-plane read path does not grow with the catalog**:
+the task-list API answered `4 ms` on an empty catalog, `8 ms` median at ~4,000 rows and **`4.2 ms` at 10,000
+rows** - direct evidence for `O(A(t))` rather than `O(N)`. Worker resident set went `762 -> 1,306 MiB` for two
+pods, i.e. it did **not** scale with 10,000.
+
+**Two things the same run exposed, both stated here rather than buried.** First, the batch endpoint cannot
+answer at this size: `submitBatch` discovers the catalog, matches the regex and calls `store.submit` per table
+inside one Future, which cannot finish inside Pekko HTTP's 20 s request timeout. The client gets no body while
+the server keeps submitting, so the operation has neither success nor failure semantics, and a retry duplicates
+it. The right shape is an async batch handle with a queryable accepted/total; **not implemented**. Second, 8 of
+the 10,000 (`0.08%`) parked in `PAUSED` because failure classification matched strings **case-sensitively** -
+the fragment is spelled `CAPTURE_SUBSCRIPTION_NOT_READY` while the message said `capture_not_ready`, so a
+self-healing condition was treated as permanent. Fixed (fold to lower case, treat `SCHEMA_NOT_READY` as
+transient, 10 tests).
+
+**And one thing not measured:** how long 10,000 tables take to *drain*. The observation window was five
+minutes and the estimate is hour-scale, because each pod admits only `snapshotSteps + tailSteps = 4` concurrent
+bootstraps. Likewise the `0 B` cold-table figure stays with the controlled suite: this deployment passivates
+after 30 minutes and cannot reach a "10,000 tables activated" state at all.
+
 ### 1.3 Non-Blocking Event Loops vs. Blocking JDBC Calls
 Actor systems and reactive runtimes multiplex tens of thousands of state machines over a small fork-join dispatcher. Relational CDC, however, relies heavily on blocking JDBC (`ResultSet.next()`, `PreparedStatement.executeBatch()`, `Connection.commit()`). Executing JDBC directly inside an actor message handler lets a few slow `socketTimeout = 30s` queries starve the cluster dispatcher—delaying gossip heartbeats and triggering false split-brain downing.
 
