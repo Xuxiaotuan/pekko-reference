@@ -214,6 +214,11 @@ def main() -> int:
     ap.add_argument("--txns", type=int, default=100)
     ap.add_argument("--rows-per-tx", type=int, default=100)
     ap.add_argument("--out", required=True)
+    ap.add_argument(
+        "--require-reps",
+        type=int,
+        default=-1,
+        help="valid samples required for a successful exit (default: equal to --reps; 0 disables)")
     args = ap.parse_args()
 
     os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
@@ -281,6 +286,21 @@ def main() -> int:
             continue
 
         res["state_write_rows_per_row"] = round(res["state_write_rows"] / max(1, res["rows"]), 4)
+
+        # The user-facing acceptance criterion: the target must hold exactly what was written. A throughput number
+        # from a rep whose content is wrong is worse than no number - it looks like evidence. Seed rows plus this
+        # burst is the whole expectation, because the mirror was created empty for this rep.
+        mirror_total = int(mysql("tgt", f"SELECT COUNT(*) FROM `{table}_mirror`") or 0)
+        expected_total = SEED_ROWS + res["rows"]
+        if mirror_total != expected_total:
+            res["error"] = "content_mismatch"
+            res["mirror_rows"], res["expected_rows"] = mirror_total, expected_total
+            report["samples"].append(res)
+            print(f"  REJECTED rep {rep}: target holds {mirror_total} rows, expected {expected_total}", flush=True)
+            cancel_tables([table])
+            time.sleep(2)
+            continue
+
         report["samples"].append(res)
         print(f"  e2e {res['e2e_rows_per_sec']} rows/s, p99 {res['p99_ms']} ms, "
               f"ledger +{res['ledger_rows_added']} rows / {res['ledger_bytes_added']} B, "
@@ -320,6 +340,18 @@ def main() -> int:
     else:
         print(f"=== K={args.lane} e2e median {report.get('e2e_median')} rows/s "
               f"[{report.get('e2e_min')} .. {report.get('e2e_max')}], wrote {args.out}", flush=True)
+
+    # "Fewer samples than expected" must not look like success.
+    #
+    # This script used to return 0 whatever happened, and the outer sweep only printed the exit code, so a run that
+    # produced two usable samples out of three was indistinguishable from a complete one - which is how a two-sample
+    # median reached a results table. The caller needs a non-zero status to refuse the numbers, and the numbers
+    # themselves are not deleted: they stay in the JSON with `failed_reps` naming the gaps.
+    required = args.reps if args.require_reps < 0 else args.require_reps
+    if required > 0 and len(ok) < required:
+        print(f"INCOMPLETE: {len(ok)} valid sample(s), {required} required "
+              f"(failed reps: {report.get('failed_reps')})", flush=True)
+        return 1
     return 0
 
 

@@ -138,6 +138,17 @@ roll() {
 # soon as the new pods became ready, so the archive only contained the five seconds of start-up output and none
 # of the arm's actual work. It is therefore called twice - once before the arm's rollout (to capture whatever the
 # previous pods had) and once after the arm's measurements (to capture the arm itself).
+# The sweep patches the worker's rolling strategy so a 2-replica rollout fits the 2-node footprint. That patch
+# must be undone: on 2026-12-10 the cluster was left on `maxSurge=0 / maxUnavailable=2` (the manifest says `1/0`)
+# while the script reported success. Snapshot before the first patch, restore at the end, then verify.
+SURGE_BEFORE=$(kubectl -n bigdata-lab get deploy pekko-cdc-worker \
+  -o jsonpath='{.spec.strategy.rollingUpdate.maxSurge}' 2>/dev/null)
+UNAVAIL_BEFORE=$(kubectl -n bigdata-lab get deploy pekko-cdc-worker \
+  -o jsonpath='{.spec.strategy.rollingUpdate.maxUnavailable}' 2>/dev/null)
+SURGE_BEFORE=${SURGE_BEFORE:-1}
+UNAVAIL_BEFORE=${UNAVAIL_BEFORE:-0}
+echo "  rolling strategy before: maxSurge=$SURGE_BEFORE maxUnavailable=$UNAVAIL_BEFORE"
+
 archive_logs() {
   local tag=$1
   local suffix=${2:-}
@@ -180,4 +191,19 @@ if kubectl -n bigdata-lab get cm pekko-cdc-worker-config \
   echo "ABORT: restore left a sub-span-parallelism line behind" >&2
   exit 2
 fi
+
+echo "=== restoring the rolling strategy ==="
+kubectl -n bigdata-lab patch deploy/pekko-cdc-worker --type=merge \
+  -p "{\"spec\":{\"strategy\":{\"type\":\"RollingUpdate\",\"rollingUpdate\":{\"maxSurge\":$SURGE_BEFORE,\"maxUnavailable\":$UNAVAIL_BEFORE}}}}" \
+  >/dev/null || { echo "ABORT: rolling strategy restore failed" >&2; exit 2; }
+SURGE_NOW=$(kubectl -n bigdata-lab get deploy pekko-cdc-worker \
+  -o jsonpath='{.spec.strategy.rollingUpdate.maxSurge}' 2>/dev/null)
+UNAVAIL_NOW=$(kubectl -n bigdata-lab get deploy pekko-cdc-worker \
+  -o jsonpath='{.spec.strategy.rollingUpdate.maxUnavailable}' 2>/dev/null)
+echo "  rolling strategy now: maxSurge=$SURGE_NOW maxUnavailable=$UNAVAIL_NOW"
+if [ "$SURGE_NOW" != "$SURGE_BEFORE" ] || [ "$UNAVAIL_NOW" != "$UNAVAIL_BEFORE" ]; then
+  echo "ABORT: rolling strategy was not restored (expected $SURGE_BEFORE/$UNAVAIL_BEFORE)" >&2
+  exit 2
+fi
+
 echo "APPLYSWEEP_DONE"
