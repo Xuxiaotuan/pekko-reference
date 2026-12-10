@@ -65,6 +65,16 @@ class ReconcileBatchBoundSpec extends AnyWordSpec with Matchers {
       sourceText should include("ORDER BY updated_at ASC, task_id ASC")
       (sourceText should not).include("WHEN state='CANCELING' THEN 1 ELSE 2 END")
     }
+
+    "not put actionable rows at the front of a rotating window" in {
+      // I tried this on 2026-12-10 and reverted it. The motivation was real: a brand-new subscription has the
+      // newest `updated_at`, so `ORDER BY updated_at ASC` puts it last, and a new table measured ~69 s against a
+      // worker budget of 42.3 s. But `OFFSET` skips the first N rows of the ordered result, so hoisting the
+      // actionable rows to the front means every tick with `offset > 0` skips precisely the rows that must not be
+      // skipped - the rotation and the ranking fight each other. The slow tick had a different cause (two store
+      // reads per row plus a control connection per published row), and that is what was fixed.
+      (sourceText should not).include("ORDER BY CASE WHEN state IN")
+    }
   }
 
   "the rotating offset" should {

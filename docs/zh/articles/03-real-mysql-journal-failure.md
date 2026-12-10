@@ -321,6 +321,63 @@ decision should not be Admit   // 第二个 tick 才是把池子打满的原因
 `ready=2` 但 `api=000`，即**就绪探针看不见 API 不可用**，K8s 不会摘流量。三条原因（读路径无期限、
 API 与 reconcile 共用小池、`/ready` 不覆盖真实路由）都已登记、都未修。
 
+### 3.6 第四个方向：轮转保证了「总会轮到」，没保证「多久轮到」（2026-12-10）
+
+同一个查词，当天第三次出错，而且前两次的修法都是对的：
+
+| 版本 | 缺陷 | 实测指纹 |
+| :--- | :--- | :--- |
+| 无 `LIMIT` | 单 tick 成本 `O(backlog)` | `runningForMs=127993` |
+| 固定窗口 | HEAD 阻塞，前 256 行永久占位 | `backlogPasses=6651` |
+| 轮转 + `updated_at ASC` | **新行时间戳最新，排在队尾** | 新表等 `69 s`，worker 只等 `42.3 s` |
+
+第三条的完整时间线（这就是诊断修好之后才看得见的那一层）：
+
+```text
+10:42:15.500  Bootstrap starting ... initialPhase=QUEUED
+10:42:57.833  RECOVERY_EXHAUSTED attempts=8 budget=8 reason=capture_not_ready
+10:43:24.782  （订阅行才变成 CAPTURE_READY）
+```
+
+Worker 的额度（`8` 次退避 ≈ `42.3 s`）与 capture 的实际耗时（≈ `69 s`）**各自都是对的**，
+只是互相不知情。而当队列里有 `449` 条 `CAPTURE_STOPPED` 时，新行约在第 `480` 位，
+批 `256` × `64` 个偏移槽 → 它只在 `OFFSET = 0` 的槽里可见：
+
+```text
+最坏等待 = 63 × 1.5 s ≈ 94 s    实测 69 s ∈ [0, 94]
+```
+
+修法：**先试的方案是错的，已撤回。** 把需要动作的行用 `CASE` 排到最前，看似直接，但与 `OFFSET` 互相矛盾——
+`OFFSET` 跳过的是排序后结果集的前 N 行，把重要行排到最前等于让每个 `OFFSET > 0` 的 tick 正好跳过它们。
+
+真正的成本在 tick 内部，且可被直接量到：
+
+```text
+CDC capture reconcile coalesced capture=primary runningForMs=6976 droppedSoFar=51
+```
+
+一个 tick 约返回 `199` 行，而每行被 `store.subscription()` 读了**两次**，再加上
+`publishSubscription` **每调用一次就开一条新控制连接**。其中绝大多数是已落定的终态行——
+`UPDATE` 的 `WHERE` 本就要求至少一列不同，所以那些连接与写全是空转。而控制池是 `maxPoolSize = 3`。
+
+修复后：
+
+| 指标 | 修复前 | 修复后 |
+| :--- | ---: | ---: |
+| tick 耗时 | `6,976 ms` | **`439 ms`** |
+| 丢弃的 tick | `51` | `1` |
+
+**`15.9x`。** 只声称 tick 变快，不声称 `capture_not_ready` 已消除——端到端指标要单独测，而我在测它时
+同时跑着三臂扫描，两者互相干扰。
+
+**不要靠调大 Worker 的等待预算。** 积压由用户行为决定，预算跟着积压走就永远不够；
+而「capture 为新表建订阅有耗时上界」必须由 capture 自己保证。
+
+这是本篇文章里最值得单独记的方法学点：**一个正确的机制在一个错误的维度上被当成了充分条件。**
+轮转解决的是公平性（会不会轮到），我误以为它也解决了及时性（多久轮到）；在 `LIMIT` 存在时，
+这是两个独立问题。而我的第一个修法又让两者打了一架。完整记录：
+[`2026-12-10-defect-reconcile-ordering-starvation.md`](../research/2026-12-10-defect-reconcile-ordering-starvation.md)。
+
 ---
 
 ## 小结

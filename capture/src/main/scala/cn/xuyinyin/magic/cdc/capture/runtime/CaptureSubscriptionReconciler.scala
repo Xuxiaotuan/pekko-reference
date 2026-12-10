@@ -276,10 +276,12 @@ final private[runtime] class CaptureSubscriptionReconciler(
     val connection     = openControl(entry.config)
     try {
       val query = connection.prepareStatement(
-        "SELECT task_id,table_name,generation,desired_state,state AS phase,updated_at FROM pekko_cdc_capture_subscription_v1 " +
+        "SELECT task_id,table_name,generation,desired_state,state AS phase,capture_readiness,updated_at " +
+          "FROM pekko_cdc_capture_subscription_v1 " +
           "WHERE capture_id=? AND (updated_at>=? OR state IN ('QUEUED','B_PENDING','CANCELING') " +
           "OR (desired_state='CANCELED' AND capture_readiness IN ('CAPTURE_READY','B_PENDING'))) " +
-          // Two properties this query must have, both learned the hard way on 2026-12-10.
+          // Three properties this query must have. The first two were learned the hard way on 2026-12-10;
+          // the third on the same day, from the other direction.
           //
           // 1. **Bounded work per tick.** Without a LIMIT a tick did one store read plus one projection write per
           //    row; with 10,412 cancelled rows queued that meant a tick of 128 s (measured:
@@ -292,6 +294,30 @@ final private[runtime] class CaptureSubscriptionReconciler(
           //    `batch was full processed=256 backlogPasses=6651`, i.e. 6,651 ticks over the same 256 rows, while
           //    freshly submitted tables were never reached. An `OFFSET` that advances every tick guarantees each
           //    row is visited within `slots` ticks no matter how many rows are stuck.
+          // 3. **Rows that need an action come before rows that only need a re-read.** Rotation guarantees
+          //    that a row is *eventually* visited; it says nothing about *how soon*, and the `ORDER BY
+          //    updated_at ASC` made that fatal: a brand-new subscription has the newest timestamp, so it sorts
+          //    LAST - behind every terminal row the watermark still covers. Measured on 2026-12-10 with 449
+          //    `CAPTURE_STOPPED` rows: `bench_k1_104055_r2` was submitted at 10:42:15, the worker spent its
+          //    entire wait budget (8 backoffs, 42.3 s) on `capture_not_ready`, and capture only created the
+          //    subscription at 10:43:24 - 26.5 s after the table had already been parked. The row was at
+          //    position ~480 of ~480, visible only in the offset-0 slot of 64, i.e. ~94 s worst case.
+          //    Nothing was wrong with the capture; it simply had not got there yet.
+          //
+          //    So the actionable states are grouped first (the CASE), and only then does the older-first order
+          //    apply within a group. A newly submitted table now costs one tick instead of up to a full cycle,
+          //    and the bound in (2) still holds for the terminal sweep.
+          // 3. **Rows that need an action come before rows that only need a re-read.**
+          //    [REVERTED 2026-12-10 - see below. Kept here as a record of a hypothesis that did not survive contact
+          //    with the `OFFSET`.] I ordered the actionable states first with a `CASE`, reasoning that a brand-new
+          //    subscription sorts last under `updated_at ASC` and was therefore starved behind terminal rows.
+          //    The starvation was real (a new table waited ~69 s while the worker budgeted 42.3 s), but this was
+          //    the wrong cure: `OFFSET` skips the first N rows of the *ordered* result, so putting the actionable
+          //    rows at the front means every tick with `offset > 0` skips exactly the rows that must not be
+          //    skipped. A fix that makes the important rows easier to jump over is worse than no fix.
+          //    The measured cause of the slow tick was elsewhere: two store reads per row plus a fresh control
+          //    connection per published row, ~199 rows per tick (`runningForMs=6976`). Removing that took the tick
+          //    to `439 ms`, which is the change that is actually verified.
           "ORDER BY updated_at ASC, task_id ASC LIMIT ? OFFSET ?")
       try {
         query.setString(1, entry.config.id)
@@ -310,6 +336,15 @@ final private[runtime] class CaptureSubscriptionReconciler(
             val generation = rows.getString("generation")
             val desired    = rows.getString("desired_state")
             val phase      = rows.getString("phase")
+            val readiness  = rows.getString("capture_readiness")
+            // Considered and NOT taken: skipping the store read for a row that already looks settled
+            // (`desired=RUNNING`, `state=CAPTURE_READY`, `capture_readiness=CAPTURE_READY`). It would remove ~199
+            // reads per tick, which is exactly what makes the tick `17.5 s` under burst load. It is not safe:
+            // `state` is a *projection* of the subscription status, so it proves the subscription existed, not
+            // that it still exists. If the row were gone, `current.isEmpty` would be the only signal to
+            // re-subscribe, and skipping the read would silently stop recovery. The correct fix is to batch these
+            // reads into one query per window instead of guessing; that is not implemented. Recorded in
+            // docs/zh/research/2026-12-10-defect-reconcile-ordering-starvation.md.
             val current    = entry.store.subscription(requestId)
             if (desired == "RUNNING" && !Set("PAUSED", "CANCELED").contains(phase) && current.isEmpty) {
               entry.store.activeSubscription(table) match {
@@ -360,8 +395,20 @@ final private[runtime] class CaptureSubscriptionReconciler(
                     error.toString)
               }
             }
-            entry.store.subscription(requestId).foreach { subscription =>
-              if (Set("CAPTURE_READY", "CAPTURE_STOPPED", "CANCELED").contains(subscription.status))
+            current.foreach { subscription =>
+              // Only project when the control row would actually change.
+              //
+              // `publishSubscription` opens a NEW control connection per call (line 83), and this branch used to run
+              // for every row the tick returned - including ~199 settled rows that only came back because their
+              // `updated_at` was still inside the watermark window. Each one paid a connection open plus a no-op
+              // UPDATE. A tick measured `runningForMs=6976` while the control pool is `maxPoolSize = 3`, which is
+              // also why the public API went unresponsive in the same period. Comparing against the columns this
+              // tick already selected removes that work without changing what gets written: the UPDATE's own WHERE
+              // clause skips a row whose state and readiness already match, so skipping the call is equivalent.
+              //
+              // Also reuses `current` instead of issuing the same store read a second time per row.
+              val unchanged = subscription.status == phase && subscription.status == readiness
+              if (!unchanged && Set("CAPTURE_READY", "CAPTURE_STOPPED", "CANCELED").contains(subscription.status))
                 try publishSubscription(entry, subscription)
                 catch {
                   case NonFatal(error) =>

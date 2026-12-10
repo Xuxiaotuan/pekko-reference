@@ -15,7 +15,11 @@ The formal system paper, cross-engine source-code comparisons, two-phase `P1-P8`
 - [集群被劈成两座岛：capture 的推送永远没有协调者](2026-12-10-defect-cluster-split-island.md)
   —— 发现不对称导致 capture 被孤立在没有 `worker` 成员的集群上，3,980 次 `No coordinator found`；已修（共享 headless Service + 测试），未修（角色缺失的升级告警）
 - [修复把病因写成了自己：自动恢复耗尽后，诊断被自己的重试擦掉](2026-12-10-defect-recovery-cause-overwritten.md)
-  —— 一份正确的 `capture_not_ready` 诊断存活 1.07 秒后被重试覆盖；已修三处，集群复验待做
+  —— 一份正确的 `capture_not_ready` 诊断存活 1.07 秒后被重试覆盖；已修三处，**已在集群复验**（`detail` 未于保留 `capture_not_ready`）
+- [账本行数不是「行数」：一次 0.917 的结构量异常，原因未定](2026-12-10-defect-ledger-count-method.md)
+  —— `COUNT(*)` 净增量被错当成插入量；`6` 次 `1.000`、第 `7` 次 `0.9167`，**未定，已撤回结构量表述**
+- [轮转保证了「总会轮到」，却没保证「多久轮到」](2026-12-10-defect-reconcile-ordering-starvation.md)
+  —— 新表在终态行后面排队；**第一个修法错了已撤回**（`CASE` 排序与 `OFFSET` 相争），真正的成本是每行两次读 + 每次发布开一条连接，tick `6,976 → 439 ms`（已实测）
 - [状态库不可用时，公开 API 挂住而就绪探针仍报健康](2026-12-10-defect-api-unresponsive.md) —— 未修
 - [reconcile 订阅扫描无界 + `CANCELED` 优先排序](2026-12-10-defect-reconcile-unbounded.md) —— 已修
 - [reconcile 窗口轮转：第一次修复本身是个回归](2026-12-10-defect-reconcile-rotation.md) —— 已修，含自我更正

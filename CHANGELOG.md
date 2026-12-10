@@ -239,6 +239,58 @@ the cluster before and after.
   because it counts up to the end of the window and therefore includes the catch-up writes after a stall.
 - Records: `docs/zh/research/2026-12-10-p9-dynamic-add.md`, raw JSON under `support/benchmark/live/results/p9_4b/`.
 
+### Fixed — the cluster was split into two islands by a routine rollout
+- **`pekko-cdc-table` had no coordinator, permanently.** Capture hosts only a Sharding *proxy* for role `worker`,
+  so its cluster needs a worker-role member before a coordinator can exist; and both roles' Cluster Bootstrap
+  pointed at `pekko-cdc-worker-headless`, which only ever returns worker pods. Capture could find workers, workers
+  could never find capture — and bootstrap does not re-run once a node is a member. Replacing every worker
+  therefore stranded capture on a cluster whose `worker` role count was zero, forever: **3,980**
+  `No coordinator found` warnings, `Total [9] buffered messages` equal to the nine tables under test, while the
+  control plane still reported `CAPTURE_READY` / `desiredState=RUNNING` / `failureCode` empty. Nine of nine runs
+  reported `never reached STREAMING`, which is indistinguishable from "the feature does not help".
+- **Fix:** one headless Service (`pekko-cdc-cluster-headless`) selecting both roles, both roles pointed at it.
+  Verified by redoing the operation that broke it — a worker-only rollout now yields
+  `cluster OK: 4 members, roles=capture+worker`, with the surviving capture pods and the new workers in one
+  cluster. `ClusterDiscoverySymmetrySpec` pins the invariant (shared service-name, `clusterIP: None`,
+  `publishNotReadyAddresses`, port `2551`, and the label on the **pod template** rather than the Deployment
+  object, because a label on the Deployment is not inherited and would satisfy a naive grep while breaking
+  discovery). Mutation-checked: reverting one `service-name` fails it.
+- **`assert_cluster.py`** is now run after every rollout inside `p2_apply_sweep.sh`, and the arm aborts with
+  `exit 2` instead of producing a `None` that reads like a performance result.
+- **Not fixed:** capture does not escalate "my cluster has no `worker` role"; it only logs the sharding WARN
+  every 2 s.
+
+### Fixed — a correct diagnosis lived 1.07 s before its own retry overwrote it
+- `failureDetail` was persisted as `code=automatic_recovery_exhausted: automatic_recovery_exhausted` with
+  `failureCode` `unclassified_failure`: the system reporting "cause unknown" for a decision it made deliberately.
+  The budget halt was recorded correctly (`detail=capture_not_ready`); then `classifyMessage` — which did not know
+  the budget code but did recognise `capture_not_ready` inside the same message — returned the **retryable**
+  `CaptureNotReady`, so `TableActor` restarted the halted bootstrap 1.07 s later; that fresh run had no memory of
+  the cause and wrote its own already-replaced `failure` back as `lastReason`; last-write-wins erased the truth.
+- **Fix:** classify the decision before the condition it names (the budget code is not retryable);
+  `BootstrapRunner.exhaustionReason` never returns the budget code as a cause and prefers admitting
+  `Unclassified`; the kernel no longer re-drives a deliberately `PAUSED` bootstrap.
+- **Verified on the cluster:** the same failure now persists
+  `failureCode=automatic_recovery_exhausted` / `failureDetail=...: capture_not_ready`, with no second
+  `Bootstrap starting` line.
+- **Recorded as a negative sample:** a test added earlier the same day asserted the now-wrong classification and
+  so locked this bug in as expected behaviour. That assertion is reversed, with the reason in the comment.
+
+### Fixed — the reconcile tick spent its time opening connections for rows that needed nothing
+- `runningForMs=6976 droppedSoFar=51` against a `1.5 s` heartbeat: a tick returned ~199 rows, each row was read
+  from the store **twice**, and `publishSubscription` **opened a new control connection per call** — for rows whose
+  `state` and `capture_readiness` already matched the subscription status, so the `UPDATE`'s own `WHERE` skipped
+  them anyway. The control pool is `maxPoolSize = 3`, which is also why the public API went unresponsive in the
+  same window.
+- **Fix:** reuse the single store read; `SELECT` also fetches `capture_readiness` and the projection is skipped
+  when it already matches. Measured: tick `6,976 ms → 439 ms` (**`15.9x`**), dropped ticks `51 → 1`.
+- **Reverted, and kept on the record:** my first attempt ranked actionable states first with `ORDER BY CASE`.
+  `OFFSET` skips the first N rows of the ordered result, so hoisting the actionable rows to the front means every
+  tick with `offset > 0` skips exactly the rows that must not be skipped. A reverse assertion now prevents it
+  coming back.
+- **Not claimed:** that `capture_not_ready` is eliminated. The tick cost is measured; the end-to-end
+  subscription latency is load-dependent and I contaminated my own measurement by running the sweep concurrently.
+
 ### Fixed — three defects in the measurement harness itself, all of which looked like product failures
 - **A missing `server-time-zone` was reported as a Flink job failure.** Without it the `mysql-cdc` source fails
   inside `SourceCoordinator.start` with `ValidationException: The MySQL server has a timezone offset (28800

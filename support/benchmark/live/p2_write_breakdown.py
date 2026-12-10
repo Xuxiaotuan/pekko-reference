@@ -106,6 +106,18 @@ def wait_streaming(table: str, timeout_s: int = 240) -> float | None:
     return None
 
 
+def _cancel_table(table: str) -> int:
+    """Cancel every live task for `table` so the next rep starts from a released admission slot."""
+    settled = ("CANCELED", "COMPLETED", "FAILED", "CANCELING")
+    cancelled = 0
+    for t in all_tasks():
+        if (t.get("table") or "") == table and t.get("phase") not in settled:
+            tid = t.get("taskId")
+            if tid:
+                http(f"/api/v1/cdc-tasks/{tid}/cancel", "POST")
+                cancelled += 1
+    return cancelled
+
 def burst(table: str, txns: int, rows_per_tx: int, id_base: int, timeout_s: int = 300) -> tuple[int, float]:
     """Write `txns` transactions and wait until every row is visible. Returns (rows, seconds)."""
     total = 0
@@ -183,20 +195,31 @@ def main() -> int:
         print("  delta " + " ".join(f"{k}={v}" for k, v in delta.items()), flush=True)
         print("  per row " + " ".join(f"{k}={v}" for k, v in per_row.items()), flush=True)
         time.sleep(5)
+        # Release this rep's table before the next one starts. `p2_ktput.py` needed exactly this: leaving every
+        # rep's table `STREAMING` made the capture side accumulate subscription work, and a later rep could then
+        # wait past the worker's whole budget on `capture_not_ready`. Fixed once and not carried over here would
+        # be the same propagation mistake this repository has already paid for twice.
+        _cancel_table(table)
+        time.sleep(2)
 
     ok = [r for r in report["reps"] if "per_business_row" in r]
+    report["n"] = len(ok)
+    report["failed_reps"] = [r["rep"] for r in report["reps"] if "error" in r]
     if ok:
+        # A median needs an odd count to exist. Taking `vals[len // 2]` reports the larger of two samples as if it
+        # were a central tendency, which is how `n=2` produced "median 1355" from `[1264, 1355]`.
         median = {}
         for label, _ in COUNTERS:
             vals = sorted(r["per_business_row"][label] for r in ok)
-            median[label] = vals[len(vals) // 2]
+            median[label] = (vals[len(vals) // 2] if len(vals) >= 3 else None, vals[0], vals[-1])
         report["median_per_row"] = median
     with open(args.out, "w") as fh:
         json.dump(report, fh, indent=2)
-    print(f"=== wrote {args.out}", flush=True)
+    print(f"=== wrote {args.out} (n={report['n']}, failed={report['failed_reps']})", flush=True)
     if ok:
-        print("  median per business row: "
-              + " ".join(f"{k}={v}" for k, v in report["median_per_row"].items()), flush=True)
+        print("  per business row "
+              + " ".join(f"{k}={v[0]} [{v[1]} .. {v[2]}]" for k, v in report["median_per_row"].items()),
+              flush=True)
     return 0
 
 
