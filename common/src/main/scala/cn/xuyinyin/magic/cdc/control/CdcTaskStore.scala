@@ -38,6 +38,8 @@ final class CdcTaskStore(
   private val jdbc = new BootstrapJdbc(open, 2)
   import jdbc._
 
+  private[cdc] val batches = new CdcTaskBatchStore(new BootstrapJdbc(open, 2), submitInTransaction)
+
   def initialize(): Unit = CdcTaskStoreSchema.initialize(jdbc, syncCaptureSubscription)
 
   private def validateId(id: String): Unit =
@@ -148,51 +150,51 @@ final class CdcTaskStore(
 
   def submit(request: CdcTaskRequest, now: Long): CdcTaskAcceptance = {
     request.validate()
-    try
-      transaction { c =>
-        row(c, request.taskId, lock = true) match {
-          case Some(existing) =>
-            if (existing.view.definitionFingerprint != request.fingerprint) throw new CdcPlatformException("CONFLICT")
-            CdcTaskAcceptance(existing.view, false)
-          case None =>
-            if (query(
-                c,
-                "SELECT task_id FROM pekko_cdc_tasks_v1 WHERE capture_id=? AND table_name=? AND generation=?",
-                request.captureId,
-                request.table,
-                request.generation).nonEmpty)
-              throw new CdcPlatformException("CONFLICT")
-            val insertTaskSql =
-              """INSERT INTO pekko_cdc_tasks_v1(
-                |  task_id, capture_id, request_id, table_name, generation, target_table, target_id, projection_json, replaces_task_id, definition_hash,
-                |  desired_state, control_revision, phase, journal_revision, capture_readiness,
-                |  runtime_health, release_status, observed_at, due_at, work_pool, schedulable
-                |) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'RUNNING', 1, 'QUEUED', 0, 'UNKNOWN', 'WAITING', 'RELEASED', ?, ?, 'SNAPSHOT', TRUE)""".stripMargin
-            val projJson = request.columnProjection.filterNot(_.isIdentity).map(_.toJson.compactPrint).orNull
-            update(
-              c,
-              insertTaskSql,
-              request.taskId,
-              request.captureId,
-              request.requestId,
-              request.table,
-              request.generation,
-              request.targetTable,
-              request.targetId.orNull,
-              projJson,
-              request.replacesTaskId.orNull,
-              request.fingerprint,
-              now,
-              now)
-            syncCaptureSubscription(c, request.taskId, now)
-            CdcTaskAcceptance(row(c, request.taskId).get.view, true)
-        }
-      }
+    try transaction(c => submitInTransaction(c, request, now))
     catch {
       case e: SQLException if Option(e.getSQLState).exists(_.startsWith("23")) =>
         throw new CdcPlatformException("CONFLICT")
     }
   }
+
+  private def submitInTransaction(c: Connection, request: CdcTaskRequest, now: Long): CdcTaskAcceptance =
+    row(c, request.taskId, lock = true) match {
+      case Some(existing) =>
+        if (existing.view.definitionFingerprint != request.fingerprint) throw new CdcPlatformException("CONFLICT")
+        CdcTaskAcceptance(existing.view, false)
+      case None =>
+        if (query(
+            c,
+            "SELECT task_id FROM pekko_cdc_tasks_v1 WHERE capture_id=? AND table_name=? AND generation=?",
+            request.captureId,
+            request.table,
+            request.generation).nonEmpty)
+          throw new CdcPlatformException("CONFLICT")
+        val insertTaskSql =
+          """INSERT INTO pekko_cdc_tasks_v1(
+            |  task_id, capture_id, request_id, table_name, generation, target_table, target_id, projection_json, replaces_task_id, definition_hash,
+            |  desired_state, control_revision, phase, journal_revision, capture_readiness,
+            |  runtime_health, release_status, observed_at, due_at, work_pool, schedulable
+            |) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'RUNNING', 1, 'QUEUED', 0, 'UNKNOWN', 'WAITING', 'RELEASED', ?, ?, 'SNAPSHOT', TRUE)""".stripMargin
+        val projJson = request.columnProjection.filterNot(_.isIdentity).map(_.toJson.compactPrint).orNull
+        update(
+          c,
+          insertTaskSql,
+          request.taskId,
+          request.captureId,
+          request.requestId,
+          request.table,
+          request.generation,
+          request.targetTable,
+          request.targetId.orNull,
+          projJson,
+          request.replacesTaskId.orNull,
+          request.fingerprint,
+          now,
+          now)
+        syncCaptureSubscription(c, request.taskId, now)
+        CdcTaskAcceptance(row(c, request.taskId).get.view, true)
+    }
 
   def get(id: String): Option[CdcTaskView] = { validateId(id); connection(c => row(c, id).map(_.view)) }
 

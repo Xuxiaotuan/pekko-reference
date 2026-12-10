@@ -1,6 +1,6 @@
 package cn.xuyinyin.magic.cdc.capture
 
-import cn.xuyinyin.magic.cdc.capture.api.{CdcCaptureControlService, CdcTaskRoutes}
+import cn.xuyinyin.magic.cdc.capture.api.{CdcCaptureControlService, CdcControlHttp, CdcControlReadiness, CdcTaskRoutes}
 import cn.xuyinyin.magic.cdc.capture.cluster.CaptureGuardian
 import cn.xuyinyin.magic.cdc.capture.runtime.{CdcAutoRouteEvaluator, CdcCaptureRuntime}
 import cn.xuyinyin.magic.cdc.cluster.{CdcRuntimeLeaseStore, TablePushProtocol}
@@ -23,6 +23,8 @@ import com.typesafe.config.{Config, ConfigFactory}
 import org.apache.pekko.Done
 import org.apache.pekko.actor.{ActorSystem => ClassicActorSystem, CoordinatedShutdown}
 import org.apache.pekko.actor.typed.ActorSystem
+import org.apache.pekko.cluster.MemberStatus
+import org.apache.pekko.cluster.typed.Cluster
 import org.apache.pekko.cluster.sharding.typed.scaladsl.ClusterSharding
 import org.apache.pekko.http.scaladsl.Http
 import org.apache.pekko.http.scaladsl.server.Route
@@ -121,12 +123,16 @@ object CdcCaptureRuntimeMain {
       CdcPoolSettings(
         maxPoolSize = 4,
         minIdle = 0,
-        connectionTimeoutMs = 15000L,
+        connectionTimeoutMs = 1500L,
         idleTimeoutMs = 15000L,
         maxLifetimeMs = 120000L,
         poolNamePrefix = "cdc-master-control"))
     val openControl =
       masterPool.provider("control", CdcJdbc.withTimeouts(state.jdbcUrl), state.username, state.password)
+    val openRuntimeControl =
+      masterPool.provider("runtime-control", CdcJdbc.withTimeouts(state.jdbcUrl), state.username, state.password, maxPoolSize = 2)
+    val openReadiness =
+      masterPool.provider("api-readiness", CdcJdbc.withTimeouts(state.jdbcUrl), state.username, state.password, maxPoolSize = 1)
     val releaseExternalTargetClaim: cn.xuyinyin.magic.cdc.config.CdcTaskView => Unit = { view =>
       view.targetId.flatMap(tid => settings.targets.find(_.id == tid)).foreach { ep =>
         val targetConn =
@@ -140,7 +146,7 @@ object CdcCaptureRuntimeMain {
         } finally targetConn.close()
       }
     }
-    val leases = new CdcRuntimeLeaseStore(openControl)
+    val leases = new CdcRuntimeLeaseStore(openRuntimeControl)
     val store = new CdcTaskStore(
       openControl,
       settings.limits,
@@ -149,6 +155,7 @@ object CdcCaptureRuntimeMain {
     store.initialize()
     val telemetryStore = new CdcClusterTelemetryStore(openControl)
     telemetryStore.initialize()
+    val nodeTelemetryStore = new CdcClusterTelemetryStore(openRuntimeControl)
     val qosStore = new CdcQosStore(openControl)
     qosStore.initialize()
     qosStore.list().foreach(CdcQosStateCache.globalReadView.putLocal)
@@ -190,18 +197,21 @@ object CdcCaptureRuntimeMain {
       nodeAddress = nodeAddress,
       settings = settings,
       telemetryStore = telemetryStore,
+      nodeTelemetryStore = nodeTelemetryStore,
       buildRuntime = sys => {
         val autoEvaluator = new CdcAutoRouteEvaluator(
           autoRouteStore = autoRouteStore,
           taskStore = store,
-          openTargetForRule = openTargetForRule,
-          onTaskCreated = tid => {
-            if (clusterActive) {
-              try ClusterSharding(sys).entityRefFor(TablePushProtocol.TypeKey, tid) ! TablePushProtocol.WakeStart()
-              catch { case NonFatal(_) => () }
+          openTargetForRule = openTargetForRule
+        )
+        val onSubscriptionReady: String => Unit = taskId =>
+          if (clusterActive) {
+            try ClusterSharding(sys).entityRefFor(TablePushProtocol.TypeKey, taskId) ! TablePushProtocol.WakeStart()
+            catch {
+              case NonFatal(error) =>
+                logger.debug("CDC ready task wake deferred task={}: {}", taskId, error.getMessage)
             }
           }
-        )
         evaluatorRef = autoEvaluator
         val onGroupsAppended: Vector[PushedCaptureGroup] => Unit =
           if (!clusterPushEnabled) _ => ()
@@ -234,7 +244,8 @@ object CdcCaptureRuntimeMain {
           leases,
           onGroupsAppended = onGroupsAppended,
           onRemotePauseTask = onRemotePauseTask,
-          autoRouteEvaluatorOpt = Some(autoEvaluator))(sys.executionContext)
+          autoRouteEvaluatorOpt = Some(autoEvaluator),
+          onSubscriptionReady = onSubscriptionReady)(sys.executionContext)
       },
       readyPromise = readyPromise,
       qosCachePromiseOpt = Some(qosCachePromise)
@@ -248,15 +259,14 @@ object CdcCaptureRuntimeMain {
     val qosCacheOpt = scala.util.Try(Await.result(qosCachePromise.future, 5.seconds)).toOption.flatten
     qosCacheOpt.foreach(_ ! CdcQosStateCache.SeedPolicies(qosStore.list()))
 
-    val openSourceForCapture: CdcCaptureSettings => Connection = { cap =>
-      val sourceUrl =
-        if (cap.sourceDialect == "postgres")
-          s"jdbc:postgresql://${cap.source.host}:${cap.source.port}/${cap.source.database}?connectTimeout=5&socketTimeout=5"
-        else
-          s"jdbc:mysql://${cap.source.host}:${cap.source.port}/${cap.source.database}" +
-            "?useSSL=false&allowPublicKeyRetrieval=true&connectionTimeZone=UTC&connectTimeout=5000&socketTimeout=5000"
-      masterPool.open("source-catalog", sourceUrl, cap.source.username, cap.source.password, maxPoolSize = 2)
-    }
+    def sourceJdbcUrl(cap: CdcCaptureSettings): String =
+      if (cap.sourceDialect == "postgres")
+        s"jdbc:postgresql://${cap.source.host}:${cap.source.port}/${cap.source.database}?connectTimeout=5&socketTimeout=5"
+      else
+        s"jdbc:mysql://${cap.source.host}:${cap.source.port}/${cap.source.database}" +
+          "?useSSL=false&allowPublicKeyRetrieval=true&connectionTimeZone=UTC&connectTimeout=5000&socketTimeout=5000"
+    val openSourceForCapture: CdcCaptureSettings => Connection = cap =>
+      masterPool.open("source-catalog", sourceJdbcUrl(cap), cap.source.username, cap.source.password, maxPoolSize = 2)
 
     val controlService = new CdcCaptureControlService(
       settings = settings,
@@ -270,16 +280,22 @@ object CdcCaptureRuntimeMain {
       qosCacheRefOpt = qosCacheOpt,
       autoRouteStoreOpt = Some(autoRouteStore),
       autoRouteEvaluatorOpt = Option(evaluatorRef),
-      resolveCaptureStoreFn = cid => runtime.activeStore(cid)
+      resolveCaptureStoreFn = cid => runtime.activeStore(cid),
+      openVerificationSource = Some(cap => java.sql.DriverManager.getConnection(
+        sourceJdbcUrl(cap), cap.source.username, cap.source.password))
     )
 
     val grace =
       if (config.hasPath("http.shutdown-grace")) config.getDuration("http.shutdown-grace").toMillis.millis
       else 5.seconds
+    val readiness = new CdcControlReadiness(
+      openReadiness,
+      () => controlService.acceptsControlRequests && !runtime.isDraining &&
+        (!clusterActive || Cluster(system).selfMember.status == MemberStatus.Up))
     val httpBinding = Await.result(
       Http()
         .newServerAt(httpHost, httpPort)
-        .bind(routes(controlService))
+        .bind(CdcControlHttp(routes(controlService), readiness))
         .map(_.addToCoordinatedShutdown(grace)),
       30.seconds
     )
@@ -322,6 +338,7 @@ object CdcCaptureRuntimeMain {
     CoordinatedShutdown(system).addTask(
       CoordinatedShutdown.PhaseBeforeActorSystemTerminate,
       "stop-cdc-capture-master") { () =>
+      readiness.close()
       controlService.close()
       auxMetricsServerOpt.foreach(_.stop(0))
       runtime.stop().map(_ => Done).andThen { case _ => masterPool.close() }

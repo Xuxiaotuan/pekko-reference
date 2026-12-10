@@ -23,8 +23,12 @@ final case class CdcCaptureSettings(
     sourceControllerPassword: Option[String] = None,
     materialState: Option[MySQLCdcStateConfig] = None,
     perTableMaxLogBytes: Long = 128L * 1024 * 1024,
-    sourceDialect: String = "mysql") {
+    sourceDialect: String = "mysql",
+    postgresCtidSnapshot: Boolean = false) {
   require(Set("mysql", "postgres").contains(sourceDialect), s"unsupported source dialect: $sourceDialect")
+  require(
+    !postgresCtidSnapshot || (sourceDialect == "postgres" && bootstrapLimits.fastSnapshot),
+    "postgres-ctid-snapshot requires source-dialect=postgres and fast-snapshot=true")
   override def toString: String = s"CdcCaptureSettings($id,${source.database},<credentials-redacted>)"
   if (sourceObserverUsername.isDefined != sourceObserverPassword.isDefined || sourceObserverUsername.exists(
       _.isEmpty) || sourceObserverPassword
@@ -46,6 +50,10 @@ final case class CdcCaptureSettings(
   val targetPort: Int        = if (stateUri.getPort > 0) stateUri.getPort else 3306
   val targetDatabase: String = Option(stateUri.getPath).getOrElse("").stripPrefix("/")
   if (!targetDatabase.matches("[A-Za-z_][A-Za-z0-9_]*")) throw new CdcPlatformException("INVALID_STATE_JDBC")
+}
+
+object CdcCaptureSettings {
+  private[cdc] val PostgresCtidDecoder = "postgres-test-decoding/full-images-v1"
 }
 
 /**
@@ -187,7 +195,8 @@ object CdcPlatformSettings {
           if (c.hasPath("source-controller-password")) Some(c.getString("source-controller-password")) else None,
           material,
           long(c, "per-table-max-log-bytes", 128L * 1024 * 1024),
-          if (c.hasPath("source-dialect")) c.getString("source-dialect").trim.toLowerCase(Locale.ROOT) else "mysql")
+          if (c.hasPath("source-dialect")) c.getString("source-dialect").trim.toLowerCase(Locale.ROOT) else "mysql",
+          c.hasPath("postgres-ctid-snapshot") && c.getBoolean("postgres-ctid-snapshot"))
       }
       val targets: Vector[CdcTargetEndpointSettings] =
         if (!cfg.hasPath("targets")) Vector.empty

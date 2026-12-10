@@ -3,6 +3,7 @@ package cn.xuyinyin.magic.cdc.capture.postgres
 import cn.xuyinyin.magic.cdc.config.MySQLCdcSourceConfig
 import cn.xuyinyin.magic.cdc.jdbc.CdcBlockingExecutors
 import cn.xuyinyin.magic.cdc.model.{CdcOperation, MySQLCdcGroup}
+import cn.xuyinyin.magic.cdc.schema.BootstrapSchemaCompatibility
 import cn.xuyinyin.magic.cdc.sharedlog.store.MySQLCaptureStore
 
 import org.apache.pekko.Done
@@ -33,7 +34,8 @@ final class PostgresSlotWalStreamSource(
     source: MySQLCdcSourceConfig,
     slotName: Option[String] = None,
     outputPlugin: String = "wal2json",
-    openConnOverride: Option[() => Connection] = None)
+    openConnOverride: Option[() => Connection] = None,
+    strictFullImages: Boolean = false)
     extends PostgresWalStreamSource {
 
   private val logger        = LoggerFactory.getLogger(getClass)
@@ -81,10 +83,12 @@ final class PostgresSlotWalStreamSource(
     }
   }
 
+  override def prepare(): Unit =
+    PostgresSlotWalStreamSource.ensureLogicalSlot(ensurePollConnection(), effectiveSlot, outputPlugin, strictFullImages)
+
   override def start(onBatch: (Vector[PostgresWalEvent], () => Unit) => Unit): Future[Done] = {
     Future {
-      val conn = ensurePollConnection()
-      PostgresSlotWalStreamSource.ensureLogicalSlot(conn, effectiveSlot, outputPlugin)
+      prepare()
       scheduleNextPoll(onBatch, delayMs = 0L)
     }.failed.foreach { err =>
       closePollConnQuietly()
@@ -111,7 +115,8 @@ final class PostgresSlotWalStreamSource(
           scheduleNextPoll(onBatch, math.max(25L, source.pollIntervalMillis.toLong))
         } else {
           val maxLsnText = fetched.last._1
-          val decoded    = PostgresSlotWalStreamSource.decodeSlotChanges(fetched, tbl => resolvePrimaryKeys(conn, tbl))
+          val decoded = PostgresSlotWalStreamSource.decodeSlotChanges(
+            fetched, tbl => resolvePrimaryKeys(conn, tbl), strictFullImages)
           onBatch(
             decoded,
             () => {
@@ -157,15 +162,23 @@ object PostgresSlotWalStreamSource {
   def formatLsn(lsn: Long): String =
     f"${(lsn >>> 32).toInt}%X/${(lsn & 0xFFFFFFFFL)}%08X"
 
-  def ensureLogicalSlot(conn: Connection, slotName: String, plugin: String): Unit = {
+  def ensureLogicalSlot(conn: Connection, slotName: String, plugin: String, strictFullImages: Boolean = false): Unit = {
+    require(!strictFullImages || plugin == "test_decoding", "PostgreSQL CTID requires test_decoding")
     val dbProd = conn.getMetaData.getDatabaseProductName.toLowerCase(Locale.ROOT)
     if (dbProd.contains("postgresql")) {
-      val check = conn.prepareStatement("SELECT 1 FROM pg_replication_slots WHERE slot_name = ?")
+      val check = conn.prepareStatement("SELECT plugin, database FROM pg_replication_slots WHERE slot_name = ?")
       val exists =
         try {
           check.setString(1, slotName)
           val rs = check.executeQuery()
-          try rs.next()
+          try {
+            val found = rs.next()
+            if (found && strictFullImages) {
+              require(rs.getString(1) == plugin && rs.getString(2) == conn.getCatalog,
+                "PostgreSQL CTID requires an existing logical slot for this database using test_decoding")
+            }
+            found
+          }
           finally rs.close()
         } finally check.close()
       if (!exists) {
@@ -181,7 +194,7 @@ object PostgresSlotWalStreamSource {
         }
         try createWithPlugin(plugin)
         catch {
-          case e: java.sql.SQLException if plugin != "test_decoding" =>
+          case e: java.sql.SQLException if !strictFullImages && plugin != "test_decoding" =>
             LoggerFactory
               .getLogger(getClass)
               .info(
@@ -227,7 +240,8 @@ object PostgresSlotWalStreamSource {
    */
   def decodeSlotChanges(
       rawRows: Vector[(String, Long, String)],
-      primaryKeysByTable: String => Vector[String] = _ => Vector.empty): Vector[PostgresWalEvent] = {
+      primaryKeysByTable: String => Vector[String] = _ => Vector.empty,
+      strictFullImages: Boolean = false): Vector[PostgresWalEvent] = {
     val out      = Vector.newBuilder[PostgresWalEvent]
     val txCounts = scala.collection.mutable.Map.empty[Long, Long].withDefaultValue(0L)
     var ordinal  = 0
@@ -236,6 +250,7 @@ object PostgresSlotWalStreamSource {
       val lsn     = parseLsn(lsnStr)
       val trimmed = Option(data).map(_.trim).getOrElse("")
       if (trimmed.startsWith("{")) {
+        require(!strictFullImages, "PostgreSQL CTID expected test_decoding output")
         val obj = trimmed.parseJson.asJsObject.fields
         obj.get("action").collect { case JsString(act) => act } match {
           case Some("B") =>
@@ -266,7 +281,7 @@ object PostgresSlotWalStreamSource {
         out += PostgresWalEvent.TransactionCommit(lsn, xid, txCounts(xid))
         txCounts.remove(xid)
       } else if (trimmed.startsWith("table ")) {
-        parseTestDecodingLine(lsn, xid, ordinal, trimmed, primaryKeysByTable).foreach { ev =>
+        parseTestDecodingLine(lsn, xid, ordinal, trimmed, primaryKeysByTable, strictFullImages).foreach { ev =>
           txCounts(xid) = txCounts(xid) + 1L
           out += ev
           ordinal += 1
@@ -294,12 +309,14 @@ object PostgresSlotWalStreamSource {
       xid: Long,
       ordinal: Int,
       line: String,
-      primaryKeysByTable: String => Vector[String]): Option[PostgresWalEvent] = {
-    val firstColon = line.indexOf(": ")
+      primaryKeysByTable: String => Vector[String],
+      strictFullImages: Boolean): Option[PostgresWalEvent] = {
+    val firstColon = indexOfUnquoted(line, ": ", '"')
     if (firstColon < 6) None
     else {
       val rawQualTable = line.substring(6, firstColon).trim
-      val table = {
+      val strictTable = publicTableName(rawQualTable)
+      val table = strictTable.getOrElse {
         val dot = rawQualTable.lastIndexOf('.')
         val t   = if (dot >= 0) rawQualTable.substring(dot + 1) else rawQualTable
         t.stripPrefix("\"").stripSuffix("\"")
@@ -310,9 +327,10 @@ object PostgresSlotWalStreamSource {
       else {
         val opStr   = rest.substring(0, secondColon).trim
         val payload = rest.substring(secondColon + 2)
+        if (strictFullImages && opStr != "TRUNCATE" && strictTable.isEmpty) return None
         opStr match {
           case "INSERT" =>
-            val cols = parseTestDecodingTuple(payload)
+            val cols = parseTestDecodingTuple(payload, strictFullImages = strictFullImages)
             if (table == "pekko_capture_control") {
               Some(
                 PostgresWalEvent.ControlInsert(
@@ -329,20 +347,21 @@ object PostgresSlotWalStreamSource {
             }
           case "UPDATE" =>
             val newMarker = "new-tuple: "
-            val newIdx    = payload.indexOf(newMarker)
+            val newIdx    = indexOfUnquoted(payload, newMarker, '\'', wordStart = true)
             val (oldObjOpt, newObj) =
               if (newIdx >= 0) {
                 val oldPart = payload.substring(0, newIdx).trim.stripPrefix("old-key:").stripPrefix("old-tuple:").trim
                 val newPart = payload.substring(newIdx + newMarker.length)
-                (Some(parseTestDecodingTuple(oldPart)), parseTestDecodingTuple(newPart))
+                val oldRow = parseTestDecodingTuple(oldPart, strictFullImages = strictFullImages)
+                (Some(oldRow), parseTestDecodingTuple(newPart, strictFullImages, oldRow.fields))
               } else {
-                (None, parseTestDecodingTuple(payload))
+                (None, parseTestDecodingTuple(payload, strictFullImages))
               }
             val pks = primaryKeysByTable(table)
             val key =
               if (pks.nonEmpty) extractKeyFromRow(newObj, pks)
               else oldObjOpt.filter(_.fields.nonEmpty).map(old => extractKeyFromRow(newObj, old.fields.keys.toVector)).getOrElse(extractKeyFromRow(newObj, Vector.empty))
-            val beforeImg = oldObjOpt
+            val beforeImg = if (strictFullImages) oldObjOpt else oldObjOpt
               .map { old =>
                 JsObject(newObj.fields ++ old.fields)
               }
@@ -351,10 +370,12 @@ object PostgresSlotWalStreamSource {
               PostgresWalEvent.RowChange(lsn, xid, ordinal, table, CdcOperation.Update, key, beforeImg, Some(newObj)))
           case "DELETE" =>
             val cleaned = payload.stripPrefix("old-key:").stripPrefix("old-tuple:").trim
-            val oldCols = parseTestDecodingTuple(cleaned)
+            val oldCols = parseTestDecodingTuple(cleaned, strictFullImages = strictFullImages)
             val pks     = primaryKeysByTable(table)
             val key     = if (pks.nonEmpty) extractKeyFromRow(oldCols, pks) else oldCols
             Some(PostgresWalEvent.RowChange(lsn, xid, ordinal, table, CdcOperation.Delete, key, Some(oldCols), None))
+          case "TRUNCATE" if strictFullImages =>
+            Some(PostgresWalEvent.Truncate(lsn, xid, ordinal, truncateTables(rawQualTable)))
           case _ =>
             None
         }
@@ -362,7 +383,39 @@ object PostgresSlotWalStreamSource {
     }
   }
 
-  private def parseTestDecodingTuple(tupleStr: String): JsObject = {
+  private def publicTableName(qualified: String): Option[String] = Option.when(qualified.startsWith("public.")) {
+    qualified.stripPrefix("public.").stripPrefix("\"").stripSuffix("\"")
+  }.filter(_.matches("[A-Za-z_][A-Za-z0-9_]*"))
+
+  private def truncateTables(tableList: String): Vector[String] = {
+    val qualified = Vector.newBuilder[String]
+    var rest      = tableList
+    var comma     = indexOfUnquoted(rest, ", ", '"')
+    while (comma >= 0) {
+      qualified += rest.substring(0, comma)
+      rest = rest.substring(comma + 2)
+      comma = indexOfUnquoted(rest, ", ", '"')
+    }
+    qualified += rest
+    qualified.result().flatMap(publicTableName)
+  }
+
+  private def indexOfUnquoted(payload: String, marker: String, quote: Char, wordStart: Boolean = false): Int = {
+    var quoted = false
+    var i = 0
+    while (i < payload.length) {
+      if (payload.charAt(i) == quote) quoted = !quoted
+      else if (!quoted && (!wordStart || i == 0 || payload.charAt(i - 1).isWhitespace) && payload.startsWith(marker, i))
+        return i
+      i += 1
+    }
+    -1
+  }
+
+  private def parseTestDecodingTuple(
+      tupleStr: String,
+      strictFullImages: Boolean,
+      unchanged: Map[String, JsValue] = Map.empty): JsObject = {
     val fields = scala.collection.mutable.LinkedHashMap.empty[String, JsValue]
     val n      = tupleStr.length
     var i      = 0
@@ -399,6 +452,9 @@ object PostgresSlotWalStreamSource {
                 if (tupleStr.charAt(j) == '\'') {
                   if (j + 1 < n && tupleStr.charAt(j + 1) == '\'') { sb.append('\''); j += 2 }
                   else { done = true; j += 1 }
+                } else if (strictFullImages && tupleStr.charAt(j) == '\\' && j + 1 < n && tupleStr.charAt(j + 1) == '\\') {
+                  sb.append('\\')
+                  j += 2
                 } else {
                   sb.append(tupleStr.charAt(j))
                   j += 1
@@ -410,16 +466,16 @@ object PostgresSlotWalStreamSource {
               var j = vStart
               while (j < n && !tupleStr.charAt(j).isWhitespace) j += 1
               val rawVal = tupleStr.substring(vStart, j)
-              val jsVal: JsValue =
-                if (rawVal == "null") JsNull
-                else if (rawVal == "unchanged-toast-datum") JsNull
-                else if (typeName.contains("bool")) JsBoolean(rawVal == "true" || rawVal == "t")
+              val jsVal: Option[JsValue] =
+                if (rawVal == "unchanged-toast-datum" && strictFullImages) unchanged.get(colName)
+                else if (rawVal == "null" || rawVal == "unchanged-toast-datum") Some(JsNull)
+                else if (typeName.contains("bool")) Some(JsBoolean(rawVal == "true" || rawVal == "t"))
                 else if (typeName.contains("int") || typeName.contains("serial") || typeName.contains("numeric") ||
                   typeName.contains("decimal") || typeName.contains("float") || typeName.contains("double") ||
                   typeName.contains("real")) {
-                  scala.util.Try(JsNumber(BigDecimal(rawVal))).getOrElse(JsString(rawVal))
-                } else JsString(rawVal)
-              fields(colName) = jsVal
+                  Some(scala.util.Try(JsNumber(BigDecimal(rawVal))).getOrElse(JsString(rawVal)))
+                } else Some(JsString(rawVal))
+              jsVal.foreach(value => fields(colName) = value)
               i = j
             }
           }
@@ -545,7 +601,7 @@ object PostgresSlotWalStreamSource {
   }
 
   /** Discovers user base tables from PostgreSQL/JDBC metadata and registers canonical schemas into `store`. */
-  def discoverCatalogSchemas(conn: Connection, store: MySQLCaptureStore): Int = {
+  def discoverCatalogSchemas(conn: Connection, store: MySQLCaptureStore, includeNumericScale: Boolean = false): Int = {
     val meta       = conn.getMetaData
     val rsTables   = meta.getTables(conn.getCatalog, "public", "%", Array("TABLE"))
     val tableNames = Vector.newBuilder[String]
@@ -570,16 +626,21 @@ object PostgresSlotWalStreamSource {
             val colName  = rsCol.getString("COLUMN_NAME")
             val dataType = rsCol.getInt("DATA_TYPE")
             val typeName = Option(rsCol.getString("TYPE_NAME")).getOrElse("VARCHAR")
+            val jdbcType = BootstrapSchemaCompatibility.normalizePostgresJdbcType(dataType, typeName)
             val nullable = rsCol.getInt("NULLABLE") != java.sql.DatabaseMetaData.columnNoNulls
             val size     = rsCol.getInt("COLUMN_SIZE")
             val base = Map[String, JsValue](
               "name"     -> JsString(colName),
-              "jdbcType" -> JsNumber(normalizePgJdbcType(dataType, typeName)),
+              "jdbcType" -> JsNumber(jdbcType),
               "typeName" -> JsString(typeName.toUpperCase(Locale.ROOT)),
               "optional" -> JsBoolean(nullable)
             )
             val withLen = if (size > 0 && size < 10485760) base + ("length" -> JsNumber(size)) else base
-            cols += JsObject(withLen)
+            val shape = if (includeNumericScale && jdbcType == Types.DECIMAL && withLen.contains("length")) {
+              val scale = rsCol.getInt("DECIMAL_DIGITS")
+              if (rsCol.wasNull()) withLen else withLen + ("scale" -> JsNumber(scale))
+            } else withLen
+            cols += JsObject(shape)
           }
         } finally rsCol.close()
 
@@ -599,16 +660,4 @@ object PostgresSlotWalStreamSource {
     registered
   }
 
-  private def normalizePgJdbcType(jdbcType: Int, typeName: String): Int =
-    typeName.toLowerCase(Locale.ROOT) match {
-      case "int8" | "bigserial"  => Types.BIGINT
-      case "int4" | "serial"     => Types.INTEGER
-      case "int2" | "smallint"   => Types.SMALLINT
-      case "text" | "varchar"    => Types.VARCHAR
-      case "bool" | "boolean"    => Types.BOOLEAN
-      case "float8"              => Types.DOUBLE
-      case "float4"              => Types.FLOAT
-      case "numeric" | "decimal" => Types.DECIMAL
-      case _                     => jdbcType
-    }
 }

@@ -104,22 +104,27 @@ class BootstrapStepSpec extends AnyWordSpec with Matchers {
 
   "pre-F restart recovery" should {
     "reset even when earlier windows were already completed" in {
-      BootstrapStepContinuation.requiresBaselineReset(
-        clean.copy(phase = "SCANNING", planned = true, index = 2, window = None),
-        hasContinuation = false) shouldBe true
-      BootstrapStepContinuation.requiresBaselineReset(
-        clean.copy(phase = "SCANNING", planned = true, index = 2, window = None),
-        hasContinuation = true) shouldBe false
+      val scanning = clean.copy(phase = "SCANNING", deltaAfter = 0L, batchSequence = 0L)
+      BootstrapStepContinuation.requiresBaselineReset(scanning, hasContinuation = false) shouldBe true
+      BootstrapStepContinuation.requiresBaselineReset(scanning, hasContinuation = true) shouldBe false
     }
     "keep a durable streaming state on its existing L cursor" in {
       BootstrapStepContinuation.requiresBaselineReset(clean, hasContinuation = false) shouldBe false
       BootstrapStepContinuation.windowId("orders", 17, 2, 0) shouldBe "orders_17_2_0"
       BootstrapStepContinuation.windowId("orders", 18, 2, 0) should not be "orders_17_2_0"
     }
-    "allow the Journal to persist a conservative baseline reset" in {
+    "preserve the accepted F and replay cursor for a replacement runner after the baseline was sealed" in {
+      val replaying = clean.copy(phase = "REPLAYING", fence = Some("orders_F"), deltaAfter = 175L)
+      val activating = replaying.copy(phase = "ACTIVATING", deltaAfter = 240L)
+      val canceling = activating.copy(phase = "CANCELING", cancelRequested = true)
+      Vector(replaying, activating, canceling).foreach { progress =>
+        BootstrapStepContinuation.requiresBaselineReset(progress, hasContinuation = false) shouldBe false
+      }
+    }
+    "allow a baseline reset in SCANNING and reject it after the accepted F" in {
       BootstrapPhases.allowed("SCANNING", "SCANNING") shouldBe true
-      BootstrapPhases.allowed("REPLAYING", "SCANNING") shouldBe true
-      BootstrapPhases.allowed("ACTIVATING", "SCANNING") shouldBe true
+      BootstrapPhases.allowed("REPLAYING", "SCANNING") shouldBe false
+      BootstrapPhases.allowed("ACTIVATING", "SCANNING") shouldBe false
       BootstrapPhases.allowed("STREAMING", "SCANNING") shouldBe false
     }
   }

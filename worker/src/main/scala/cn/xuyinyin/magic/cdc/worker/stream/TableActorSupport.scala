@@ -164,24 +164,29 @@ private[stream] object TableActorSupport {
     val summary    = errorSummary(error)
     val reason     = structured.detail.getOrElse(summary)
     val code       = structured.code
-    if (retryAttempt < policy.maxTransientRetries && ExecutionFailure.Retryable.contains(code)) {
-      val nextAttempt = retryAttempt + 1
-      val backoffSec  = math.min(30L, 1L << math.min(nextAttempt - 1, 5))
-      context.log.warn(
-        "TableActor scheduling transient self-heal retry={}/{} in {}s code={} reason={}",
-        Int.box(nextAttempt),
-        Int.box(policy.maxTransientRetries),
-        Long.box(backoffSec),
-        code,
-        reason.take(240))
-      try policy.onTransientRetry(nextAttempt, code, reason)
-      catch { case NonFatal(_) => () }
+    val waitingForAdmission = code == ExecutionFailure.AdmissionBusy && structured.releaseConfirmed
+    val retryable = ExecutionFailure.Retryable(code) &&
+      (code != ExecutionFailure.AdmissionBusy || structured.releaseConfirmed)
+    if (waitingForAdmission || (retryable && retryAttempt < policy.maxTransientRetries)) {
+      val nextAttempt = if (waitingForAdmission) retryAttempt else retryAttempt + 1
+      val backoffSec  = if (waitingForAdmission) 1L else math.min(30L, 1L << math.min(nextAttempt - 1, 5))
+      if (waitingForAdmission) {
+        context.log.debug("TableActor waiting for admission: {}", reason.take(240))
+      } else {
+        context.log.warn(
+          "TableActor scheduling transient self-heal retry={}/{} in {}s code={} reason={}",
+          Int.box(nextAttempt),
+          Int.box(policy.maxTransientRetries),
+          Long.box(backoffSec),
+          code,
+          reason.take(240))
+        try policy.onTransientRetry(nextAttempt, code, reason)
+        catch { case NonFatal(_) => () }
+      }
       ScheduleRetry(nextAttempt, backoffSec, code, reason)
     } else {
-      val finalCode =
-        if (retryAttempt >= policy.maxTransientRetries && ExecutionFailure.Retryable.contains(code))
-          ExecutionFailure.BudgetExhausted
-        else code
+      val finalCode = if (retryable && retryAttempt >= policy.maxTransientRetries) ExecutionFailure.BudgetExhausted
+      else code
       try policy.onPermanentPause(finalCode, reason)
       catch { case NonFatal(_) => () }
       PermanentPause(finalCode, reason)

@@ -5,6 +5,8 @@ import cn.xuyinyin.magic.cdc.config.{
   CdcCaptureSettings,
   CdcPlatformLimits,
   CdcPlatformSettings,
+  CdcTargetEndpointSettings,
+  CdcTaskRequest,
   MySQLCdcSourceConfig,
   MySQLCdcStateConfig
 }
@@ -80,6 +82,90 @@ class CdcClusterTelemetrySpec extends AnyWordSpecLike with Matchers with Scalate
 
   "CdcClusterTelemetryStore and CdcCaptureControlService" should {
 
+    "show streaming tasks as waiting when their capture owner lease expires" in {
+      val (open, taskStore, telemetry) = newH2Env()
+      val request = CdcTaskRequest("lease-test", "primary", "orders", "g1", "orders_mirror")
+      val now = System.currentTimeMillis()
+      taskStore.submit(request, now)
+      taskStore.updatePhase(request.taskId, "STREAMING", "HEALTHY", None, now)
+      val conn = open()
+      try {
+        val statement = conn.createStatement()
+        try {
+          statement.executeUpdate(
+            "INSERT INTO pekko_cdc_capture_owner_v1(capture_id,source_lineage,owner_attempt,owner_epoch,incarnation,state,updated_at,lease_expires_at) " +
+              s"VALUES('primary','lineage','owner',1,'inc','ACTIVE',$now,${now + 60000L})")
+          val service = new CdcCaptureControlService(
+            settings = samplePlatformSettings(),
+            store = taskStore,
+            telemetryStore = telemetry,
+            openSourceForCapture = _ => open()
+          )(system.dispatcher)
+          val route = new CdcTaskRoutes(Some(service))(system.dispatcher).routes
+          val path = s"/api/v1/cdc-tasks/${request.taskId}"
+          try {
+            Get(path) ~> route ~> check {
+              responseAs[String].parseJson.asJsObject.fields("runtimeHealth") shouldBe JsString("HEALTHY")
+            }
+            statement.executeUpdate("UPDATE pekko_cdc_capture_owner_v1 SET lease_expires_at=1")
+            Get(path) ~> route ~> check {
+              val fields = responseAs[String].parseJson.asJsObject.fields
+              fields("runtimeHealth") shouldBe JsString("WAITING")
+              fields("phase") shouldBe JsString("STREAMING")
+            }
+            Get("/api/v1/cdc-tasks") ~> route ~> check {
+              val items = responseAs[String].parseJson.asJsObject.fields("items").asInstanceOf[JsArray].elements
+              items.head.asJsObject.fields("runtimeHealth") shouldBe JsString("WAITING")
+            }
+            Get("/api/v1/cdc-topology") ~> route ~> check {
+              val placements = responseAs[String].parseJson.asJsObject.fields("tablePlacements")
+              val placement = placements.asInstanceOf[JsArray].elements.head.asJsObject.fields
+              placement("runtimeHealth") shouldBe JsString("WAITING")
+              placement("captureNode") shouldBe JsNull
+            }
+          } finally service.close()
+        } finally statement.close()
+      } finally conn.close()
+    }
+
+    "return an incomplete checksum verdict over the HTTP route when independent scans match" in {
+      val (open, taskStore, telemetry) = newH2Env()
+      val conn = open()
+      val url = try {
+        val stmt = conn.createStatement()
+        try {
+          stmt.execute("CREATE TABLE orders(id BIGINT PRIMARY KEY)")
+          stmt.execute("CREATE TABLE orders_mirror(id BIGINT PRIMARY KEY)")
+          stmt.execute("INSERT INTO orders VALUES (1)")
+          stmt.execute("INSERT INTO orders_mirror VALUES (1)")
+        } finally stmt.close()
+        conn.getMetaData.getURL
+      } finally conn.close()
+
+      val target = CdcTargetEndpointSettings("diagnostic", "mysql", url, "sa", "")
+      val request = CdcTaskRequest("checksum-test", "primary", "orders", "g1", "orders_mirror", Some(target.id))
+      taskStore.submit(request, System.currentTimeMillis())
+      val service = new CdcCaptureControlService(
+        settings = samplePlatformSettings().copy(targets = Vector(target)),
+        store = taskStore,
+        telemetryStore = telemetry,
+        openSourceForCapture = _ => open()
+      )(system.dispatcher)
+      try {
+        Post("/api/v1/cdc-tasks/" + request.taskId + "/verify") ~>
+        new CdcTaskRoutes(Some(service))(system.dispatcher).routes ~> check {
+          status shouldBe StatusCodes.OK
+          val payload = responseAs[String].parseJson.asJsObject.fields
+          payload("taskId") shouldBe JsString(request.taskId)
+          payload("status") shouldBe JsString("evidence_incomplete")
+          payload("consistent") shouldBe JsNull
+          payload("sourceRowsScanned") shouldBe JsNumber(1)
+          payload("targetRowsScanned") shouldBe JsNumber(1)
+          payload("sourceDigestHex") shouldBe payload("targetDigestHex")
+        }
+      } finally service.close()
+    }
+
     "aggregate heartbeats across Capture Masters and Worker TaskManagers, expire stale pods, and surface L ledgers" in {
       val (open, taskStore, telemetry) = newH2Env()
 
@@ -99,8 +185,8 @@ class CdcClusterTelemetrySpec extends AnyWordSpecLike with Matchers with Scalate
             "INSERT INTO pekko_capture_readers(capture_id, lineage, next_seq, used_bytes, frontier) " +
               "VALUES('primary', 'lin-1', 4200, 16777216, NULL)")
           st.executeUpdate(
-            "INSERT INTO pekko_cdc_capture_owner_v1(capture_id, source_lineage, owner_attempt, owner_epoch, incarnation, state, updated_at) " +
-              "VALUES('primary', 'lin-1', 'capture-pod-0', 7, 'inc-7', 'ACTIVE', 10000)")
+            "INSERT INTO pekko_cdc_capture_owner_v1(capture_id, source_lineage, owner_attempt, owner_epoch, incarnation, state, updated_at, lease_expires_at) " +
+              s"VALUES('primary', 'lin-1', 'capture-pod-0', 7, 'inc-7', 'ACTIVE', 10000, ${System.currentTimeMillis() + 60000L})")
         } finally st.close()
       } finally conn.close()
 

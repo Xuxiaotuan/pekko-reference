@@ -157,6 +157,39 @@ final class CdcTaskRoutes(service: Option[CdcTaskService])(implicit ec: Executio
               )
             }
           },
+          pathPrefix("cdc-task-batches") {
+            withService { runtime =>
+              concat(
+                pathEndOrSingleSlash {
+                  post {
+                    optionalHeaderValueByName("Idempotency-Key") { key =>
+                      entity(as[JsValue]) { body =>
+                        completeResult {
+                          val idempotencyKey = key.filter(_.matches("[A-Za-z0-9_-]{1,128}"))
+                            .getOrElse(throw new CdcPlatformException("INVALID_DEFINITION"))
+                          runtime.enqueueBatch(batchDefinition(body), idempotencyKey)
+                            .map(job => StatusCodes.Accepted -> job.toJson)
+                        }
+                      }
+                    }
+                  }
+                },
+                path(Segment) { jobId =>
+                  get {
+                    parameters("after".as[Int].withDefault(0), "pageSize".as[Int].withDefault(50)) { (after, limit) =>
+                      completeResult {
+                        if (after < 0 || limit < 1 || limit > 100) throw new CdcPlatformException("INVALID_PAGE")
+                        runtime.getBatch(jobId, after, limit).map {
+                          case Some(page) => StatusCodes.OK -> batchPageJson(page)
+                          case None       => failure(new CdcPlatformException("NOT_FOUND"))
+                        }
+                      }
+                    }
+                  }
+                }
+              )
+            }
+          },
           pathPrefix("cdc-tasks") {
             withService { runtime =>
               concat(

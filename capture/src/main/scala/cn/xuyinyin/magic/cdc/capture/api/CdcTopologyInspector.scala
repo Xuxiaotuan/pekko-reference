@@ -96,6 +96,9 @@ final private[api] class CdcTopologyInspector(
     val captureNodes = summary.nodes.filter(_.role == "capture")
     val workerNodes  = summary.nodes.filter(_.role == "worker")
     val ledgerByCap  = summary.captureLedgers.map(l => l.captureId -> l).toMap
+    def activeCaptureNode(captureId: String) =
+      ledgerByCap.get(captureId).filter(_.ownerState.contains("ACTIVE"))
+        .flatMap(_.incarnation).flatMap(inc => captureNodes.find(_.incarnation == inc))
 
     val entityOwnerMap: Map[String, (String, String)] = (for {
       w   <- workerNodes
@@ -106,11 +109,7 @@ final private[api] class CdcTopologyInspector(
 
     val captureActors: Vector[ActorNodeDto] = settings.captures.flatMap { cap =>
       val ledgerOpt = ledgerByCap.get(cap.id)
-      val activeNodeOpt = ledgerOpt
-        .flatMap(_.incarnation)
-        .flatMap(inc => captureNodes.find(_.incarnation == inc))
-        .orElse(captureNodes.find(_.activeEntities > 0))
-        .orElse(captureNodes.headOption)
+      val activeNodeOpt = activeCaptureNode(cap.id)
       val standbyNodes = captureNodes.filterNot(n => activeNodeOpt.exists(_.nodeId == n.nodeId))
       val shardId      = math.abs(cap.id.hashCode % shards)
       val hostAddr     = activeNodeOpt.map(_.address).getOrElse("local")
@@ -323,13 +322,7 @@ final private[api] class CdcTopologyInspector(
 
     val capById = settings.captures.map(c => c.id -> c).toMap
     val activeCapNodeById: Map[String, (String, String)] = settings.captures.flatMap { cap =>
-      val ledgerOpt = ledgerByCap.get(cap.id)
-      val activeNodeOpt = ledgerOpt
-        .flatMap(_.incarnation)
-        .flatMap(inc => captureNodes.find(_.incarnation == inc))
-        .orElse(captureNodes.find(_.activeEntities > 0))
-        .orElse(captureNodes.headOption)
-      activeNodeOpt.map(n => cap.id -> (n.nodeId -> n.address))
+      activeCaptureNode(cap.id).map(n => cap.id -> (n.nodeId -> n.address))
     }.toMap
 
     val tablePlacements: Vector[TablePlacementDto] = tasks
@@ -369,7 +362,7 @@ final private[api] class CdcTopologyInspector(
           generation = t.generation,
           phase = t.phase,
           captureReadiness = t.captureReadiness,
-          runtimeHealth = t.runtimeHealth,
+          runtimeHealth = t.healthWithCaptureOwner(ledgerByCap.get(t.captureId).exists(_.ownerState.contains("ACTIVE"))),
           retryCount = t.retryCount,
           failureCode = t.failureCode,
           failureDetail = t.failureDetail,
@@ -445,13 +438,13 @@ final private[api] class CdcTopologyInspector(
               table = eid.take(12),
               targetTable = "unknown",
               generation = "g1",
-              phase = TaskPhase.Streaming.wire,
-              captureReadiness = "CAPTURE_READY",
-              runtimeHealth = "HEALTHY",
+              phase = "UNKNOWN",
+              captureReadiness = "UNKNOWN",
+              runtimeHealth = "UNKNOWN",
               retryCount = 0,
               failureCode = None,
               failureDetail = None,
-              hasInitEvidence = true,
+              hasInitEvidence = false,
               shardId = shardId,
               residency = "HOT_IN_HEAP",
               workerNode = Some(node.nodeId),

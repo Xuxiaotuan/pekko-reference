@@ -59,7 +59,8 @@ spec:
             periodSeconds: 10
             failureThreshold: 3
           readinessProbe:
-            httpGet: {path: /ready, port: management}
+            httpGet: {path: /ready, port: http}
+            timeoutSeconds: 3
             initialDelaySeconds: 10
             periodSeconds: 5
             failureThreshold: 6

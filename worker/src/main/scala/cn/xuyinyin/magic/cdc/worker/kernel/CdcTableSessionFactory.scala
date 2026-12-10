@@ -196,10 +196,13 @@ final private[cdc] class CdcTableSessionFactory(
         capture.settings.bootstrapLimits.windowBytes,
         onEvent,
         qosTaskId = id,
-        qosCaptureId = task.captureId)
+        qosCaptureId = task.captureId,
+        postgresCtid = capture.settings.postgresCtidSnapshot)
 
       val secondaryUks = target.discoverSecondaryUniqueKeys()
       val hasSecUk     = secondaryUks.nonEmpty
+      require(!capture.settings.postgresCtidSnapshot || !hasSecUk,
+        "PostgreSQL CTID cutover replay requires a target without secondary unique constraints")
       val configuredSubSpan = capture.settings.bootstrapLimits.subSpanParallelism
       val subSpanK          = CdcTableSessionFactory.effectiveSubSpan(configuredSubSpan)
       val (rawReplaySink, rawGraphSink): (CdcReplaySink, SinkApplyEngine) =
@@ -296,7 +299,7 @@ final private[cdc] class CdcTableSessionFactory(
           system.settings.config.getString("pekko.actor.provider") == "cluster"
       val distExecutor: Option[(Long, Vector[ChunkRange], () => Boolean) => scala.concurrent.Future[Option[
         (Vector[ChunkSealResult], Set[String])]]] =
-        if (!isCluster || !capture.settings.bootstrapLimits.fastSnapshot) None
+        if (!isCluster || !capture.settings.bootstrapLimits.fastSnapshot || capture.settings.postgresCtidSnapshot) None
         else
           Some { (rev, ranges, canceled) =>
             clusterRefsOpt match {

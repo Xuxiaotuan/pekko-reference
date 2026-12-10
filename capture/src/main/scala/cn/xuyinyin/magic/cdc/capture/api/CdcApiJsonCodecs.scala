@@ -11,6 +11,9 @@ import cn.xuyinyin.magic.cdc.config.{
   CdcPlatformStatus,
   CdcSourceTableInfo,
   CdcTaskAcceptance,
+  CdcTaskBatchItem,
+  CdcTaskBatchPage,
+  CdcTaskBatchStatus,
   CdcTaskRequest,
   CdcTaskView
 }
@@ -107,6 +110,14 @@ private[api] object CdcApiJsonCodecs extends DefaultJsonProtocol {
 
   implicit val taskAcceptanceFormat: RootJsonFormat[CdcTaskAcceptance]   = jsonFormat2(CdcTaskAcceptance)
   implicit val batchTaskResultFormat: RootJsonFormat[CdcBatchTaskResult] = jsonFormat4(CdcBatchTaskResult)
+
+  val batchRequestFormat: RootJsonFormat[CdcBatchTaskRequest] = jsonFormat8(CdcBatchTaskRequest)
+  implicit val batchStatusFormat: RootJsonFormat[CdcTaskBatchStatus] = jsonFormat12(CdcTaskBatchStatus)
+  private implicit val batchItemFormat: RootJsonFormat[CdcTaskBatchItem] = jsonFormat5(CdcTaskBatchItem)
+
+  def batchPageJson(page: CdcTaskBatchPage): JsObject =
+    JsObject(page.job.toJson.asJsObject.fields ++ Map(
+      "items" -> page.items.toJson, "nextAfter" -> page.nextAfter.toJson))
 
   def optional(value: Option[String]): JsValue = value.toJson
 

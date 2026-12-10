@@ -1,13 +1,7 @@
 package cn.xuyinyin.magic.cdc.sink.iceberg
 
 import cn.xuyinyin.magic.cdc.model.CdcDomainAliases.{CdcEnvelope, CdcGroup, CdcGroupProtocol, CdcSourcePosition}
-import cn.xuyinyin.magic.cdc.model.{
-  AlreadyCommitted,
-  CdcCaptureCursor,
-  CdcCapturedBatch,
-  CdcOperation,
-  Committed
-}
+import cn.xuyinyin.magic.cdc.model.{AlreadyCommitted, CdcCaptureCursor, CdcCapturedBatch, CdcOperation, Committed}
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
 import spray.json._
@@ -22,7 +16,12 @@ final class IcebergParquetApplyEngineSpec extends AnyWordSpec with Matchers {
   implicit private val ec: ExecutionContext = ExecutionContext.global
   private val proto = CdcGroupProtocol("ice-sub-1", "gen-1", "77777777-7777-7777-7777-777777777777")
 
-  private def mkGroup(pos: Long, op: CdcOperation, id: String, beforeAmt: Option[String], afterAmt: Option[String]): String = {
+  private def mkGroup(
+      pos: Long,
+      op: CdcOperation,
+      id: String,
+      beforeAmt: Option[String],
+      afterAmt: Option[String]): String = {
     val env = CdcEnvelope(
       1,
       op,
@@ -35,6 +34,66 @@ final class IcebergParquetApplyEngineSpec extends AnyWordSpec with Matchers {
   }
 
   "IcebergParquetApplyEngine & MiniParquetCodec (P8 Lakehouse Sink)" should {
+
+    "replay a batch after its files were written but the snapshot pointer could not be published" in {
+      val root   = Files.createTempDirectory("pekko-cdc-iceberg-unpublished-")
+      val config = IcebergSinkConfig(root, "orders_lake", Vector("id", "amount", "region"), Vector("id"))
+      val engine = new IcebergParquetApplyEngine(config, Some(proto))
+      val cursor = """{"sequence":1}"""
+      val batch = CdcCapturedBatch(
+        "source",
+        "orders",
+        0L,
+        "unpublished",
+        CdcCaptureCursor("L", cursor, cursor),
+        Vector(mkGroup(1L, CdcOperation.Create, "101", None, Some("10.00"))))
+      val metadata       = root.resolve("metadata")
+      val blockedPointer = Files.createDirectory(metadata.resolve("version-hint-2.tmp"))
+      try {
+        intercept[java.io.IOException] {
+          Await.result(engine.commit("ice-sub-1", "exec-1", batch), 5.seconds)
+        }
+        engine.materializeTableState() shouldBe empty
+      } finally Files.delete(blockedPointer)
+
+      val restarted = new IcebergParquetApplyEngine(config, Some(proto))
+      Await.result(restarted.commit("ice-sub-1", "exec-1", batch), 5.seconds) shouldBe a[Committed]
+      restarted.materializeTableState().keySet shouldBe Set("""{"id":"101"}""")
+      Await.result(restarted.commit("ice-sub-1", "exec-1", batch), 5.seconds) shouldBe an[AlreadyCommitted]
+    }
+
+    "retain a legacy snapshot's receipts when publishing the first versioned ledger" in {
+      val root   = Files.createTempDirectory("pekko-cdc-iceberg-legacy-")
+      val config = IcebergSinkConfig(root, "orders_lake", Vector("id", "amount", "region"), Vector("id"))
+      val engine = new IcebergParquetApplyEngine(config, Some(proto))
+      def batch(sequence: Long, id: String): CdcCapturedBatch = {
+        val cursor = JsObject("sequence" -> JsNumber(sequence)).compactPrint
+        CdcCapturedBatch(
+          "source",
+          "orders",
+          sequence,
+          s"batch-$sequence",
+          CdcCaptureCursor("L", cursor, cursor),
+          Vector(mkGroup(sequence, CdcOperation.Create, id, None, Some("10.00"))))
+      }
+      val first  = batch(1L, "101")
+      val second = batch(2L, "102")
+      Await.result(engine.commit("ice-sub-1", "exec-1", first), 5.seconds) shouldBe a[Committed]
+
+      val metadata       = root.resolve("metadata")
+      val legacyMetadata = JsObject(engine.currentMetadataJson().fields - "properties")
+      Files.writeString(metadata.resolve("v2.metadata.json"), legacyMetadata.compactPrint)
+      Files.move(metadata.resolve("pekko-cdc-ledger-2.json"), metadata.resolve("pekko-cdc-ledger-v2.json"))
+
+      val upgraded = new IcebergParquetApplyEngine(config, Some(proto))
+      Await.result(upgraded.commit("ice-sub-1", "exec-1", first), 5.seconds) shouldBe an[AlreadyCommitted]
+      Await.result(upgraded.commit("ice-sub-1", "exec-1", second), 5.seconds) shouldBe a[Committed]
+
+      val restarted = new IcebergParquetApplyEngine(config, Some(proto))
+      Await.result(restarted.commit("ice-sub-1", "exec-1", first), 5.seconds) shouldBe an[AlreadyCommitted]
+      Await.result(restarted.commit("ice-sub-1", "exec-1", second), 5.seconds) shouldBe an[AlreadyCommitted]
+      restarted.materializeTableState().keySet shouldBe Set("""{"id":"101"}""", """{"id":"102"}""")
+    }
 
     "write spec-valid PAR1 Parquet Data & Equality-Delete files, annihilate 0_Z cycles, and deduplicate crash replays via Iceberg v2 Snapshot Summary" in {
       val rootDir = Files.createTempDirectory("pekko-cdc-iceberg-spec-")
@@ -79,6 +138,10 @@ final class IcebergParquetApplyEngineSpec extends AnyWordSpec with Matchers {
       val cur1 = """{"sequence":7}"""
       val b1   = CdcCapturedBatch("bootstrap", "orders", 1L, "ice-b1", CdcCaptureCursor("L", cur1, cur1), b1Rows)
       Await.result(engine.commit("ice-sub-1", "exec-1", b1), 5.seconds) shouldBe a[Committed]
+
+      val restarted = new IcebergParquetApplyEngine(cfg, Some(proto))
+      Await.result(restarted.commit("ice-sub-1", "exec-1", b0), 5.seconds) shouldBe an[AlreadyCommitted]
+      Await.result(restarted.commit("ice-sub-1", "exec-1", b1), 5.seconds) shouldBe an[AlreadyCommitted]
 
       // Verify written `.parquet` files on disk carry genuine `PAR1` header & trailing magic
       val parquetFiles = Files.list(rootDir.resolve("data")).iterator()

@@ -197,6 +197,13 @@ final class MySQLCaptureStore(
     appendRaw(c, key, "PROFILE", "", "", "", canonical)
   }
 
+  private[cdc] def captureDecoder: Option[String] = connection { c =>
+    CaptureLogPartitionManager.lookupBySourceKey(jdbc, c, captureId, MySQLCdcGroup.hash("capture-profile"))
+      .flatMap { case (sequence, _) =>
+        frame(c, sequence)("payload").parseJson.asJsObject.fields.get("decoder").collect { case JsString(decoder) => decoder }
+      }
+  }
+
   private[cdc] def proofFrame(c: Connection, sequence: Long): Map[String, String] = frame(c, sequence)
   private[cdc] def proofOffsetKey(offset: String): String                         = ackChainStore.offsetKey(offset)
 
@@ -316,8 +323,8 @@ final class MySQLCaptureStore(
 
   // --- Subscription & Fence Delegation ---
 
-  private[cdc] def subscriptionOn(c: Connection, id: String): Option[CaptureSubscription] =
-    subscriptionStore.find(c, id)
+  private[cdc] def subscriptionStatuses(ids: Vector[String]): Map[String, String] =
+    querySupport.subscriptionStatuses(ids)
   def subscription(id: String): Option[CaptureSubscription] = connection(subscriptionStore.find(_, id))
   def activeSubscription(table: String): Option[CaptureSubscription] = connection(
     subscriptionStore.activeSubscription(_, table))
@@ -373,6 +380,27 @@ final class MySQLCaptureStore(
 
   def fence(id: String): Option[CaptureFence] =
     connection(subscriptionStore.fenceOn(_, id))
+
+  /** A covered source marker and durable target progress for all retained groups before it. */
+  private[cdc] def verificationCut(id: String, subscriptionId: String): Option[Long] = connection { c =>
+    subscriptionStore.fenceOn(c, id)
+      .filter(f => f.subscriptionId == subscriptionId && f.action == "V_END" && f.covered)
+      .flatMap(_.sequence)
+      .filter { cut =>
+        // Active-subscription GC reclaims only groups below the consumer recovery floors.
+        jdbc.query(
+          c,
+          """SELECT 1 FROM pekko_capture_subscriptions s
+            |WHERE s.capture_id=? AND s.request_id=? AND s.status='CAPTURE_READY'
+            |AND COALESCE((SELECT MAX(l.seq) FROM pekko_capture_log l
+            |    WHERE l.capture_id=s.capture_id AND l.subscription_id=s.request_id
+            |    AND l.kind='GROUP' AND l.seq<=?), 0) <=
+            |    COALESCE((SELECT MAX(p.observed_floor) FROM pekko_capture_consumers_v1 p
+            |    WHERE p.capture_id=s.capture_id AND p.subscription_id=s.request_id
+            |    AND p.consumer_kind IN ('BOOTSTRAP','WORKFLOW')), 0)""".stripMargin,
+          captureId, subscriptionId, cut).nonEmpty
+      }
+  }
 
   def fenceIntent(operation: String, table: String, generation: String): Option[(CaptureFence, CaptureSubscription)] =
     connection(subscriptionStore.fenceIntent(_, operation, table, generation))

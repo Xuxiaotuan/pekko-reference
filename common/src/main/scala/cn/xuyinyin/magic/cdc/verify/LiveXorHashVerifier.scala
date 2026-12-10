@@ -6,16 +6,11 @@ import spray.json._
 
 import java.sql.{Connection, ResultSet, Types}
 import java.util.{Base64, Locale}
-import scala.util.control.NonFatal
+import java.util.concurrent.{CompletableFuture, TimeUnit}
+import java.util.concurrent.atomic.AtomicBoolean
+import scala.util.Using
 
-/**
- * Dual-fence online lock-free incremental checksum verifier (`P7`: `LiveXorHashVerifier`).
- *
- * Verifies cryptographic row-by-row equivalence between an active OLTP source table and its
- * replicated target table in $O(1)$ JVM heap (`pageSize = 1,000` streaming cursor) with zero table locks:
- *
- * $$\mathcal{H}_{\text{src}}(R) \oplus \Delta \mathcal{H}_{(R, V_{\text{END}}]} \stackrel{?}{=} \mathcal{H}_{\text{tgt}}(V_{\text{END}})$$
- */
+/** Independent JDBC checksum scans and digest algebra for retained capture log intervals. */
 object LiveXorHashVerifier {
 
   final case class LiveChecksumReport(
@@ -24,21 +19,26 @@ object LiveXorHashVerifier {
       targetTable: String,
       sourceRowsScanned: Long,
       targetRowsScanned: Long,
-      deltaGroupsCompensated: Int,
-      compensatedSourceDigestHex: String,
+      sourceDigestHex: String,
       targetDigestHex: String,
-      consistent: Boolean,
-      elapsedMs: Long) {
+      elapsedMs: Long,
+      cut: Option[(String, Long)] = None) {
+    private val consistent = sourceRowsScanned == targetRowsScanned && sourceDigestHex == targetDigestHex
     def toJson: JsObject = JsObject(
       "taskId"                     -> JsString(taskId),
       "sourceTable"                -> JsString(sourceTable),
       "targetTable"                -> JsString(targetTable),
       "sourceRowsScanned"          -> JsNumber(sourceRowsScanned),
       "targetRowsScanned"          -> JsNumber(targetRowsScanned),
-      "deltaGroupsCompensated"     -> JsNumber(deltaGroupsCompensated),
-      "compensatedSourceDigestHex" -> JsString(compensatedSourceDigestHex),
+      "deltaGroupsCompensated"     -> JsNumber(0),
+      "sourceDigestHex"            -> JsString(sourceDigestHex),
+      "compensatedSourceDigestHex" -> JsNull,
       "targetDigestHex"            -> JsString(targetDigestHex),
-      "consistent"                 -> JsBoolean(consistent),
+      "status"                     -> JsString(if (cut.isDefined) "verified" else "evidence_incomplete"),
+      "reason"                     -> (if (cut.isDefined) JsNull else JsString("SAME_CUT_NOT_ESTABLISHED")),
+      "consistent"                 -> cut.fold[JsValue](JsNull)(_ => JsBoolean(consistent)),
+      "fenceId"                    -> cut.fold[JsValue](JsNull)(x => JsString(x._1)),
+      "fenceSequence"              -> cut.fold[JsValue](JsNull)(x => JsNumber(x._2)),
       "elapsedMs"                  -> JsNumber(elapsedMs)
     )
   }
@@ -49,37 +49,150 @@ object LiveXorHashVerifier {
       table: String,
       projectionOpt: Option[CdcColumnProjection] = None,
       pageSize: Int = 1000): (Long, XorDigest128) = {
-    require(table.matches("[A-Za-z_][A-Za-z0-9_]*"), s"invalid table identifier: $table")
-    val conn = openConn()
-    try {
-      conn.setAutoCommit(false)
-      conn.setReadOnly(true)
-      try conn.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ)
-      catch { case NonFatal(_) => () }
+    Using.resource(openConn()) { conn =>
+      configureSnapshot(conn)
+      scan(conn, quoted(conn, table), projectionOpt, pageSize, CdcXorHash128.rowDigest)
+    }
+  }
 
-      val quote = Option(conn.getMetaData.getIdentifierQuoteString).map(_.trim).filter(_.nonEmpty).getOrElse("\"")
-      val ps    = conn.prepareStatement(s"SELECT * FROM $quote$table$quote")
-      ps.setFetchSize(math.max(1, pageSize))
-      try {
-        val rs   = ps.executeQuery()
-        val meta = rs.getMetaData
-        val nCol = meta.getColumnCount
-        var cnt  = 0L
-        var acc  = XorDigest128.Zero
-        try {
-          while (rs.next()) {
-            val rowObj = resultSetRowToJson(rs, nCol)
-            acc = acc ^ CdcXorHash128.rowDigest(rowObj, projectionOpt)
-            cnt += 1L
+  private def quoted(conn: Connection, table: String): String = {
+    require(table.matches("[A-Za-z_][A-Za-z0-9_]*"), s"invalid table identifier: $table")
+    val quote = conn.getMetaData.getIdentifierQuoteString.trim
+    s"$quote$table$quote"
+  }
+
+  private def mysql(conn: Connection): Boolean = conn.getMetaData.getDatabaseProductName == "MySQL"
+
+  private def configureSnapshot(conn: Connection): Unit = {
+    conn.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ)
+    conn.setReadOnly(true)
+    conn.setAutoCommit(false)
+  }
+
+  private def execute(conn: Connection, sql: String): Unit =
+    Using.resource(conn.createStatement()) { statement =>
+      statement.setQueryTimeout(4)
+      statement.execute(sql)
+      ()
+    }
+
+  private def scan(
+      conn: Connection,
+      table: String,
+      projection: Option[CdcColumnProjection],
+      pageSize: Int,
+      hash: (JsObject, Option[CdcColumnProjection]) => XorDigest128): (Long, XorDigest128) =
+    Using.resource(conn.prepareStatement(s"SELECT * FROM $table", ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY)) { ps =>
+      ps.setFetchSize(if (mysql(conn)) Integer.MIN_VALUE else math.max(1, pageSize))
+      ps.setQueryTimeout(30)
+      Using.resource(ps.executeQuery()) { rs =>
+        val columns = rs.getMetaData.getColumnCount
+        var count = 0L
+        var digest = XorDigest128.Zero
+        while (rs.next()) {
+          digest = digest ^ hash(resultSetRowToJson(rs, columns), projection)
+          count += 1L
+        }
+        (count, digest)
+      }
+    }
+
+  private def requireSnapshotTable(conn: Connection, table: String): Unit = {
+    val sql =
+      if (mysql(conn))
+        "SELECT 1 FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name=? AND engine='InnoDB'"
+      else {
+        require(conn.getMetaData.getDatabaseProductName == "PostgreSQL" && conn.getSchema == "public",
+          "verification requires a public PostgreSQL relation")
+        """SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+          |WHERE n.nspname='public' AND c.relname=? AND c.relkind='r' AND c.relpersistence='p'
+          |AND NOT EXISTS (SELECT 1 FROM pg_inherits i WHERE c.oid IN (i.inhparent,i.inhrelid))""".stripMargin
+      }
+    Using.resource(conn.prepareStatement(sql)) { ps =>
+      ps.setQueryTimeout(4)
+      ps.setString(1, table)
+      Using.resource(ps.executeQuery())(rs => require(rs.next(), "verification requires a transactional base table"))
+    }
+  }
+
+  /**
+   * Block writes to the source table only while binding the two MVCC readers to a covered source marker.
+   * Source and target scans run after the lock connection is physically closed.
+   */
+  private[cdc] def verifyAtCut(
+      taskId: String,
+      sourceTable: String,
+      targetTable: String,
+      openSource: () => Connection,
+      openTarget: () => Connection,
+      projection: Option[CdcColumnProjection],
+      fenceId: String,
+      requestFence: () => Unit,
+      appliedCut: () => Option[Long],
+      stillCurrent: () => Boolean): Option[LiveChecksumReport] = {
+    val started = System.nanoTime()
+    Using.resource(openSource()) { src =>
+      Using.resource(openTarget()) { tgt =>
+        val srcTable = quoted(src, sourceTable)
+        val tgtTable = quoted(tgt, targetTable)
+        requireSnapshotTable(src, sourceTable)
+        requireSnapshotTable(tgt, targetTable)
+        val cut = Using.resource(openSource()) { lock =>
+          val alive = new AtomicBoolean(true)
+          val watchdog = new CompletableFuture[Unit]()
+          watchdog.completeOnTimeout((), 5L, TimeUnit.SECONDS).thenRun(() => {
+            if (alive.compareAndSet(true, false)) lock.abort((r: Runnable) => r.run())
+          })
+          try {
+            val isMysql = mysql(lock)
+            if (isMysql) execute(lock, "SET SESSION lock_wait_timeout=2, innodb_lock_wait_timeout=2")
+            lock.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ)
+            lock.setAutoCommit(false)
+            if (isMysql) {
+              // A complete primary-index locking read takes InnoDB shared next-key locks,
+              // including the final gap. Consume the cursor before opening the source snapshot.
+              requireSnapshotTable(lock, sourceTable)
+              Using.resource(lock.createStatement()) { statement =>
+                statement.setQueryTimeout(4)
+                statement.setFetchSize(Integer.MIN_VALUE)
+                Using.resource(statement.executeQuery(s"SELECT 1 FROM $srcTable FORCE INDEX (PRIMARY) FOR SHARE")) { rows =>
+                  while (rows.next() && alive.get()) ()
+                }
+              }
+              requireSnapshotTable(lock, sourceTable)
+            } else {
+              execute(lock, "SET LOCAL lock_timeout='2s'")
+              execute(lock, s"LOCK TABLE $srcTable IN SHARE MODE")
+            }
+            if (!alive.get()) throw new java.sql.SQLTimeoutException("source snapshot lock expired")
+            configureSnapshot(src)
+            execute(src, s"SELECT 1 FROM $srcTable LIMIT 1")
+            requireSnapshotTable(src, sourceTable)
+            requestFence()
+            var position = appliedCut()
+            while (alive.get() && position.isEmpty) {
+              Thread.sleep(25)
+              position = appliedCut()
+            }
+            if (position.nonEmpty && alive.get() && stillCurrent()) {
+              configureSnapshot(tgt)
+              execute(tgt, s"SELECT 1 FROM $tgtTable LIMIT 1")
+              requireSnapshotTable(tgt, targetTable)
+              execute(lock, "SELECT 1")
+              if (stillCurrent() && alive.compareAndSet(true, false)) position else None
+            } else None
+          } finally {
+            alive.set(false)
+            watchdog.cancel(false)
           }
-        } finally rs.close()
-        (cnt, acc)
-      } finally ps.close()
-    } finally {
-      try conn.rollback()
-      catch { case NonFatal(_) => () }
-      try conn.close()
-      catch { case NonFatal(_) => () }
+        }
+        cut.map { sequence =>
+          val (srcRows, srcDigest) = scan(src, srcTable, projection, 1000, CdcXorHash128.snapshotRowDigest)
+          val (tgtRows, tgtDigest) = scan(tgt, tgtTable, None, 1000, CdcXorHash128.snapshotRowDigest)
+          LiveChecksumReport(taskId, sourceTable, targetTable, srcRows, tgtRows, srcDigest.toHex, tgtDigest.toHex,
+            math.max(1L, (System.nanoTime() - started) / 1000000L), Some(fenceId -> sequence))
+        }
+      }
     }
   }
 
@@ -117,27 +230,16 @@ object LiveXorHashVerifier {
       (groups, acc)
     }
 
-  /**
-   * Executes online lock-free verification between `sourceTable` (compensated by `(srcReadSeq, targetAppliedSeq]`
-   * log delta when provided) and `targetTable`.
-   */
+  /** The two JDBC read views have no shared replication position. Their digests are diagnostic only. */
   def verifyOnline(
       taskId: String,
       openSource: () => Connection,
       sourceTable: String,
       openTarget: () => Connection,
       targetTable: String,
-      projectionOpt: Option[CdcColumnProjection] = None,
-      deltaWindowOpt: Option[(MySQLCaptureStore, String, Long, Long)] = None): LiveChecksumReport = {
+      projectionOpt: Option[CdcColumnProjection] = None): LiveChecksumReport = {
     val t0                   = System.nanoTime()
     val (srcRows, srcDigest) = computeStreamingTableDigest(openSource, sourceTable, projectionOpt)
-    val (deltaGroups, deltaDigest) = deltaWindowOpt match {
-      case Some((store, subId, afterSeq, throughSeq)) =>
-        computeLogDeltaDigest(store, subId, afterSeq, throughSeq, projectionOpt)
-      case None =>
-        (0, XorDigest128.Zero)
-    }
-    val compensated         = srcDigest ^ deltaDigest
     val (tgtRows, tgtDigest) = computeStreamingTableDigest(openTarget, targetTable, None)
     val elapsedMs           = math.max(1L, (System.nanoTime() - t0) / 1000000L)
     LiveChecksumReport(
@@ -146,10 +248,8 @@ object LiveXorHashVerifier {
       targetTable = targetTable,
       sourceRowsScanned = srcRows,
       targetRowsScanned = tgtRows,
-      deltaGroupsCompensated = deltaGroups,
-      compensatedSourceDigestHex = compensated.toHex,
+      sourceDigestHex = srcDigest.toHex,
       targetDigestHex = tgtDigest.toHex,
-      consistent = compensated == tgtDigest,
       elapsedMs = elapsedMs
     )
   }

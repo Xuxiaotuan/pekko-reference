@@ -22,7 +22,7 @@ private[cdc] object CdcTaskStoreSchema {
         Option(c.getCatalog).getOrElse(""))
       val mysql  = c.getMetaData.getDatabaseProductName.toLowerCase(Locale.ROOT).contains("mysql")
       val suffix = if (mysql) " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin" else ""
-      Vector(
+      (Vector(
         """CREATE TABLE IF NOT EXISTS pekko_cdc_tasks_v1(
           |  task_id                 CHAR(64) PRIMARY KEY,
           |  capture_id              VARCHAR(64) NOT NULL,
@@ -107,7 +107,7 @@ private[cdc] object CdcTaskStoreSchema {
           |  checksum   CHAR(64) NOT NULL,
           |  applied_at BIGINT NOT NULL
           |)""".stripMargin
-      ).foreach(sql => update(c, sql + suffix))
+      ) ++ CdcTaskBatchStore.schema).foreach(sql => update(c, sql + suffix))
 
       def index(table: String, name: String, columns: String): Unit = {
         val rs    = c.getMetaData.getIndexInfo(c.getCatalog, null, table, false, false)
@@ -154,6 +154,7 @@ private[cdc] object CdcTaskStoreSchema {
 
       index("pekko_cdc_tasks_v1", "cdc_task_ready_v1", "capture_id,work_pool,schedulable,due_at,task_id")
       index("pekko_cdc_capture_subscription_v1", "idx_sub_capture_updated", "capture_id,updated_at")
+      index("pekko_cdc_capture_subscription_v1", "idx_sub_reconcile_cursor", "capture_id,task_id")
 
       val projectionNow = System.currentTimeMillis()
       // Migrate pre-3-module-split EventSourced manifests in colocated State DB if present.

@@ -53,23 +53,18 @@ class QueuedDispatchRetrySpec extends AnyWordSpec with Matchers {
   "queued eligibility" should {
 
     "accept a queued task whose stored readiness is already ready" in {
-      ShardedCdcWorkerService.queuedEligible("QUEUED", "CAPTURE_READY", live = false) shouldBe true
+      ShardedCdcWorkerService.queuedEligible("QUEUED", "CAPTURE_READY") shouldBe true
     }
 
-    "accept a queued task when this worker observes the capture ready right now" in {
-      // The stored value is a snapshot taken at submit time and is only refreshed once the task has its own
-      // subscription. A task submitted during a brief capture stop was therefore never eligible again.
-      ShardedCdcWorkerService.queuedEligible("QUEUED", "CAPTURE_STOPPED", live = true) shouldBe true
-    }
-
-    "hold a queued task back while neither the stored nor the live readiness is ready" in {
-      ShardedCdcWorkerService.queuedEligible("QUEUED", "CAPTURE_STOPPED", live = false) shouldBe false
-      ShardedCdcWorkerService.queuedEligible("QUEUED", "UNKNOWN", live = false) shouldBe false
+    "wait for a per-task B even if the capture domain itself has started" in {
+      ShardedCdcWorkerService.queuedEligible("QUEUED", "CAPTURE_STOPPED") shouldBe false
+      ShardedCdcWorkerService.queuedEligible("QUEUED", "UNKNOWN") shouldBe false
+      ShardedCdcWorkerService.queuedEligible("QUEUED", "B_PENDING") shouldBe false
     }
 
     "never gate a task that is already past queueing" in {
-      ShardedCdcWorkerService.queuedEligible("BOOTSTRAPPING", "CAPTURE_STOPPED", live = false) shouldBe true
-      ShardedCdcWorkerService.queuedEligible("STREAMING", "UNKNOWN", live = false) shouldBe true
+      ShardedCdcWorkerService.queuedEligible("BOOTSTRAPPING", "CAPTURE_STOPPED") shouldBe true
+      ShardedCdcWorkerService.queuedEligible("STREAMING", "UNKNOWN") shouldBe true
     }
   }
 }

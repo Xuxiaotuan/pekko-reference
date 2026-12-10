@@ -104,6 +104,7 @@ To add a new upstream source or downstream target dialect without modifying the 
 | Endpoint | Description |
 | :--- | :--- |
 | `GET /` &rarr; `GET /ui` | Built-in Two-Layer Pekko Actor Runtime Console (`Cluster Topology`, per-table `Execution Pipeline DAG`, live `Pekko Actor & Mailbox` introspection, `D/L/J/T` watermarks, and parameters) |
+| `GET /ready` | Capture API readiness. Checks startup, cluster membership, and a query to the control database. |
 | `GET /metrics` | Prometheus text exposition endpoint (task phase gauges, fast-path vs fallback counters, snapshot/sink metrics) |
 | `GET /api/v1/cdc-status` | Overall platform health, active sharded entity count, and concurrency capacity |
 | `GET /api/v1/cdc-cluster` | Cluster-wide aggregated node heartbeats (`capture` + `worker` pods), shared-log `L` ledger usage, and summed KPIs |
@@ -114,6 +115,8 @@ To add a new upstream source or downstream target dialect without modifying the 
 | `GET /api/v1/cdc-captures/{captureId}/tables?pattern=` | Discover upstream base tables, ordered PK columns, and estimated row counts |
 | `POST /api/v1/cdc-tasks` | Submit a single resident table sync task (`captureId`, `table`, `targetTable`, `generation`) |
 | `POST /api/v1/cdc-tasks/batch` | Batch-onboard multiple PK tables by regex `tablePattern` or explicit `tables` list |
+| `POST /api/v1/cdc-task-batches` | Accept the same batch definition as a durable job and return HTTP 202 with a job ID. Send an `Idempotency-Key` of 1–128 letters, digits, underscores, or hyphens. Reusing the key for a different definition in the same capture returns HTTP 409. |
+| `GET /api/v1/cdc-task-batches/{jobId}?after=&pageSize=` | Read job status and a page of table results. Start at `after=0` and pass the returned `nextAfter` to continue. A submitted item has a durable task record. Query the task to see its replication phase. |
 | `POST /api/v1/cdc-tasks/batch-action` | Execute bulk lifecycle transitions (`resume`, `pause`, `cancel`) across task IDs or phase filters |
 | `GET /api/v1/cdc-tasks?after=&pageSize=&phase=` | Cursor-paginated list of tasks (up to `100` per page, optional `phase` filter) |
 | `GET /api/v1/cdc-tasks/{taskId}` | Detailed status, recovery evidence, and credential-redacted failure diagnostics for one task |
@@ -122,6 +125,6 @@ To add a new upstream source or downstream target dialect without modifying the 
 | `POST /api/v1/cdc-tasks/{taskId}/resume` | Resume a `PAUSED` table directly from its last durable checkpoint without re-snapshotting |
 | `POST /api/v1/cdc-tasks/{taskId}/resync` | Cancel current generation and trigger a clean lockless resync under the next `generation` |
 | `POST /api/v1/cdc-tasks/{taskId}/cancel` | Idempotently cancel a table task, stopping its `TableActor` stream and sealing `STOP` (`K`) in `L` |
-| `POST /api/v1/cdc-tasks/{taskId}/verify` | Run online lock-free 128-bit Abelian XOR-hash equivalence verification (`LiveXorHashVerifier`) |
+| `POST /api/v1/cdc-tasks/{taskId}/verify` | Verify a streaming task at a covered source fence. The verifier briefly holds a source-table write barrier while the target reaches the fence and both repeatable-read views open. It releases that barrier before hashing rows. A completed check reports `status: verified`, `fenceSequence` and a Boolean `consistent`. A busy task, unsupported relation or unproven cut reports `evidence_incomplete` with `consistent: null`. |
 | `GET / PUT / DELETE /api/v1/cdc-qos/{scope}` | Manage three-tier dynamic token-bucket QoS policies (`task:<id> -> capture:<id> -> global`, hot-broadcast via Pekko DData `LWWMap`) |
 | `GET / POST / DELETE /api/v1/cdc-auto-routes` | Manage database-level regex auto-onboarding rules with idempotent MySQL / PostgreSQL `CREATE TABLE IF NOT EXISTS` provisioning |

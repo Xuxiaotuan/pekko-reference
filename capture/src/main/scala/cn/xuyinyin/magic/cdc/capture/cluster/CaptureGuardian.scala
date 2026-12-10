@@ -55,6 +55,7 @@ object CaptureGuardian {
       nodeAddress: String,
       settings: CdcPlatformSettings,
       telemetryStore: CdcClusterTelemetryStore,
+      nodeTelemetryStore: CdcClusterTelemetryStore,
       buildRuntime: ActorSystem[Nothing] => CdcCaptureRuntime,
       readyPromise: Promise[CdcCaptureRuntime],
       qosCachePromiseOpt: Option[Promise[Option[ActorRef[CdcQosStateCache.Command]]]] = None): Behavior[Command] =
@@ -103,7 +104,7 @@ object CaptureGuardian {
                   role = "capture",
                   address = nodeAddress,
                   stateCache = stateCache,
-                  durableStoreOpt = Some(telemetryStore),
+                  durableStoreOpt = Some(nodeTelemetryStore),
                   activeEntitiesFn = () => settings.captures.count(c => runtime.isDomainActive(c.id)),
                   hostedShardsFn = () => settings.captures.count(c => runtime.isDomainActive(c.id)),
                   incarnationFn = () => runtime.runtimeIncarnation

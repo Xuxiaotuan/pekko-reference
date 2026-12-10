@@ -56,7 +56,7 @@ private[bootstrap] object BootstrapRunLoop {
     mark("REGISTERED")
     registerRetention(state)
     spool.initialize(boundDefinition, state.definition.nonEmpty)
-    source.validate(Some(logStore.lineage))
+    validateSource()
     target.claim()
     val current = state
     if (current.phase == BootstrapPhase.Canceled || current.phase == BootstrapPhase.Paused) false
@@ -145,10 +145,8 @@ private[bootstrap] object BootstrapRunLoop {
   private[bootstrap] def resetBaselineAfterRestart(runner: BootstrapRunner, before: BootstrapProgress): Unit = {
     import runner._
     require(
-      before.phase != BootstrapPhase.Streaming &&
-        before.phase != BootstrapPhase.Canceled &&
-        before.phase != BootstrapPhase.Paused,
-      "baseline reset is only valid before streaming")
+      BootstrapStepContinuation.requiresBaselineReset(before, hasContinuation = false),
+      "baseline reset requires a pre-F scan without replay progress")
     val epoch = (before.revision + 1).toInt
     spool.resetForRescan()
     target.resetForRescan(epoch)

@@ -72,7 +72,10 @@ final case class CdcTaskView(
     retryCount: Int = 0,
     targetId: Option[String] = None,
     columnProjection: Option[CdcColumnProjection] = None,
-    replacesTaskId: Option[String] = None)
+    replacesTaskId: Option[String] = None) {
+  private[cdc] def healthWithCaptureOwner(active: Boolean): String =
+    if (runtimeHealth == "HEALTHY" && !active) "WAITING" else runtimeHealth
+}
 final case class CdcTaskAcceptance(task: CdcTaskView, created: Boolean)
 final case class CdcTaskPage(items: Vector[CdcTaskView], nextAfter: Option[String])
 final case class CdcPlatformStatus(
@@ -149,6 +152,32 @@ final case class CdcBatchTaskResult(
     created: Int,
     skippedNoPrimaryKey: Vector[String],
     tasks: Vector[CdcTaskAcceptance])
+
+final case class CdcTaskBatchStatus(
+    jobId: String,
+    captureId: String,
+    generation: String,
+    state: String,
+    selected: Int,
+    submitted: Int,
+    created: Int,
+    skippedNoPrimaryKey: Int,
+    failed: Int,
+    failureCode: Option[String],
+    createdAt: Long,
+    updatedAt: Long)
+
+final case class CdcTaskBatchItem(
+    ordinal: Int,
+    table: String,
+    state: String,
+    taskId: Option[String],
+    failureCode: Option[String])
+
+final case class CdcTaskBatchPage(
+    job: CdcTaskBatchStatus,
+    items: Vector[CdcTaskBatchItem],
+    nextAfter: Option[Int])
 
 /** Live telemetry pulse reported by a single Capture or Worker node (replicated via Pekko DData LWWMap). */
 final case class CdcNodeHeartbeat(
@@ -250,6 +279,12 @@ trait CdcTaskService {
   def submit(request: CdcTaskRequest): Future[CdcTaskAcceptance]
 
   def submitBatch(request: CdcBatchTaskRequest): Future[CdcBatchTaskResult] =
+    Future.failed(new CdcPlatformException("CDC_PLATFORM_DISABLED"))
+
+  def enqueueBatch(request: CdcBatchTaskRequest, idempotencyKey: String): Future[CdcTaskBatchStatus] =
+    Future.failed(new CdcPlatformException("CDC_PLATFORM_DISABLED"))
+
+  def getBatch(jobId: String, after: Int, limit: Int): Future[Option[CdcTaskBatchPage]] =
     Future.failed(new CdcPlatformException("CDC_PLATFORM_DISABLED"))
 
   def get(taskId: String): Future[Option[CdcTaskView]]

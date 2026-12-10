@@ -49,7 +49,8 @@ final class CdcCaptureRuntime(
     leases: CdcRuntimeLeaseStore,
     onGroupsAppended: Vector[PushedCaptureGroup] => Unit = _ => (),
     onRemotePauseTask: (String, String) => Unit = (_, _) => (),
-    autoRouteEvaluatorOpt: Option[CdcAutoRouteEvaluator] = None
+    autoRouteEvaluatorOpt: Option[CdcAutoRouteEvaluator] = None,
+    onSubscriptionReady: String => Unit = _ => ()
   )(implicit ec: ExecutionContext)
     extends CaptureRuntimeControl with AutoCloseable {
   import CdcCaptureRuntime.Entry
@@ -120,7 +121,7 @@ final class CdcCaptureRuntime(
     }
 
   private val reconciler =
-    new CaptureSubscriptionReconciler(incarnation, openControl, openExternalTarget)(domainBlockingEc)
+    new CaptureSubscriptionReconciler(incarnation, openControl, openExternalTarget, onSubscriptionReady)(domainBlockingEc)
   private val gc = new CaptureGarbageCollector(
     openState = openState,
     openControl = openControl,

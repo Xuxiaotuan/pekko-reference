@@ -1,25 +1,21 @@
 package cn.xuyinyin.magic.cdc.worker.bootstrap.postgres
 
+import cn.xuyinyin.magic.cdc.schema.BootstrapSchemaCompatibility
 import cn.xuyinyin.magic.cdc.worker.bootstrap.mysql.BootstrapRowCodec
 import spray.json.JsObject
 
 import java.sql.Connection
-import scala.util.control.NonFatal
+import scala.util.Using
 
-/**
- * PostgreSQL physical heap-page block splitter (`ctid` partitioning, inspired by PeerDB).
- *
- * For ultra-wide composite primary keys or random UUIDv4 primary keys on PostgreSQL sources,
- * logical B+Tree range predicates incur random heap fetches and multi-column tuple comparisons.
- * Partitioning `pg_class.relpages` into contiguous `[startPage, endPage)` physical block intervals
- * allows sequential heap scans with $O(1)$ arithmetic planning and $O(\text{pageRows})$ bounded heap.
- */
+/** Physical heap ranges are meaningful only inside one stable PostgreSQL read view. */
 object PostgresCtidSplitStrategy {
+  private final case class Heap(oid: Long, fileNode: Long, pages: Long) {
+    def cursor: String = s"postgres-ctid:$oid:$fileNode"
+    def requireSame(expected: Option[String]): Unit =
+      require(expected.forall(_ == cursor), "PostgreSQL CTID relation was replaced or rewritten during bootstrap")
+  }
 
-  final case class CtidBlockRange(
-      index: Int,
-      startPage: Long,
-      endPageExclusive: Option[Long]) {
+  final case class CtidBlockRange(index: Int, startPage: Long, endPageExclusive: Option[Long]) {
     require(startPage >= 0L, "startPage must be non-negative")
     require(endPageExclusive.forall(_ > startPage), "endPageExclusive must exceed startPage")
 
@@ -29,109 +25,156 @@ object PostgresCtidSplitStrategy {
     }
   }
 
-  /** Queries `pg_class.relpages` for `table` (falling back gracefully to `1L` on synthetic/H2 catalogs). */
-  def estimateRelPages(conn: Connection, table: String, schemaOpt: Option[String] = None): Long = {
-    require(table.matches("[A-Za-z_][A-Za-z0-9_]*"), s"invalid PostgreSQL table identifier: $table")
-    try {
-      val ps = conn.prepareStatement(
-        """SELECT GREATEST(c.relpages, 1)::bigint
-          |FROM pg_class c
-          |JOIN pg_namespace n ON n.oid = c.relnamespace
-          |WHERE n.nspname = COALESCE(?, current_schema()) AND c.relname = ?""".stripMargin
-      )
-      try {
-        ps.setString(1, schemaOpt.filter(_.nonEmpty).orNull)
-        ps.setString(2, table)
-        val rs = ps.executeQuery()
-        try if (rs.next()) math.max(1L, rs.getLong(1)) else 1L
-        finally rs.close()
-      } finally ps.close()
-    } catch {
-      case NonFatal(_) => 1L
-    }
-  }
-
-  /**
-   * Pure $O(1)$ physical page planner: partitions `[0, totalPages)` into `pagesPerChunk`-sized blocks,
-   * leaving the final chunk right-open (`endPageExclusive = None`) so pages newly allocated after
-   * `relpages` estimation are never skipped before fence `F`.
-   */
+  /** Adjacent physical ranges, with an unbounded tail for heap growth before snapshot creation. */
   def planBlockRanges(totalPages: Long, pagesPerChunk: Int = 1024): Vector[CtidBlockRange] = {
+    require(totalPages >= 0L && totalPages <= 0xFFFFFFFFL && pagesPerChunk > 0, "invalid PostgreSQL CTID page count")
     val safeTotal = math.max(1L, totalPages)
-    val step      = math.max(1, pagesPerChunk).toLong
+    val step      = pagesPerChunk.toLong
     val out       = Vector.newBuilder[CtidBlockRange]
     var start     = 0L
-    var idx       = 0
+    var index     = 0
     while (start < safeTotal) {
-      val nextEnd = start + step
-      if (nextEnd < safeTotal) {
-        out += CtidBlockRange(idx, start, Some(nextEnd))
-      } else {
-        out += CtidBlockRange(idx, start, None)
-      }
-      start = nextEnd
-      idx += 1
+      val end = start + step
+      out += CtidBlockRange(index, start, Option.when(end < safeTotal)(end))
+      start = end
+      index += 1
     }
     out.result()
   }
 
-  /**
-   * Streams rows in `range` inside a single `REPEATABLE READ READ ONLY` transaction in `pageRows`
-   * batches (falls back to primary-key scan automatically on H2 test connections lacking `ctid`).
-   */
-  def scanBlockPages(
+  private def qualifiedTable(table: String): String = {
+    require(table.matches("[A-Za-z_][A-Za-z0-9_]*"), s"invalid PostgreSQL table identifier: $table")
+    s"""public."$table""""
+  }
+
+  // Match the physical relation and schema that Capture discovers and decodes. These built-in
+  // types have an exact snapshot/WAL representation on both target write paths.
+  private val supportedTypes = Set("int2", "int4", "int8", "text", "varchar", "bpchar", "bool", "numeric")
+
+  private def validateLocked(c: Connection, table: String, codec: BootstrapRowCodec): Heap = {
+    val rel = qualifiedTable(table)
+    val sql = """SELECT c.relkind = 'r' AND c.relpersistence = 'p' AND c.relreplident = 'f'
+                |    AND am.amname = 'heap' AND NOT c.relrowsecurity AND NOT pg_is_in_recovery()
+                |    AND current_schema() = 'public'
+                |    AND NOT EXISTS (SELECT FROM pg_inherits WHERE inhrelid = c.oid OR inhparent = c.oid),
+                |    c.oid::bigint, pg_relation_filenode(c.oid)::bigint,
+                |    pg_relation_size(c.oid) / current_setting('block_size')::bigint
+                |FROM pg_class c JOIN pg_am am ON am.oid = c.relam WHERE c.oid = to_regclass(?)""".stripMargin
+    val heap = Using.resource(c.prepareStatement(sql)) { ps =>
+      ps.setString(1, rel)
+      Using.resource(ps.executeQuery()) { rs =>
+        require(
+          rs.next() && rs.getBoolean(1),
+          "PostgreSQL CTID requires a permanent public heap with REPLICA IDENTITY FULL and without inheritance or row-level security")
+        Heap(rs.getLong(2), rs.getLong(3), rs.getLong(4))
+      }
+    }
+    codec.validateTable(c, table)
+    Using.resource(c.getMetaData.getPrimaryKeys(c.getCatalog, "public", table)) { rs =>
+      val primaryKeys = Iterator.continually(rs.next()).takeWhile(identity)
+        .map(_ => rs.getInt("KEY_SEQ") -> rs.getString("COLUMN_NAME")).toVector.sortBy(_._1).map(_._2)
+      require(primaryKeys == codec.primaryKeyColumns, "PostgreSQL CTID source primary key differs from sealed schema")
+    }
+    Using.resource(c.prepareStatement(
+      """SELECT attname, t.typname, t.typnamespace = 'pg_catalog'::regnamespace AND a.attgenerated = ''
+        |FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid
+        |WHERE attrelid = to_regclass(?) AND attnum > 0 AND NOT attisdropped ORDER BY attnum""".stripMargin)) { ps =>
+      ps.setString(1, rel)
+      Using.resource(ps.executeQuery()) { rs =>
+        while (rs.next()) {
+          require(rs.getBoolean(3) && supportedTypes(rs.getString(2)),
+            s"PostgreSQL CTID unsupported WAL column ${rs.getString(1)} (${rs.getString(2)})")
+        }
+      }
+    }
+    Using.resource(c.getMetaData.getColumns(c.getCatalog, "public", table, null)) { rs =>
+      val columnTypes = Iterator.continually(rs.next()).takeWhile(identity).filter(_ => rs.getString("TABLE_NAME") == table)
+        .map { _ =>
+          rs.getString("COLUMN_NAME") -> BootstrapSchemaCompatibility.normalizePostgresJdbcType(
+            rs.getInt("DATA_TYPE"), rs.getString("TYPE_NAME"))
+        }.toMap
+      require(codec.columns.toMap == columnTypes, "PostgreSQL CTID JDBC types differ from sealed schema")
+    }
+    heap
+  }
+
+  private def withSnapshot[A](open: () => Connection, table: String, codec: BootstrapRowCodec)(body: (Connection, Heap) => A): A =
+    Using.resource(open()) { c =>
+      require(c.getMetaData.getDatabaseProductName == "PostgreSQL" && c.getMetaData.getDatabaseMajorVersion >= 14,
+        "PostgreSQL CTID requires PostgreSQL 14 or newer")
+      c.setReadOnly(true)
+      c.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ)
+      c.setAutoCommit(false)
+      try {
+        // Acquire ACCESS SHARE before the first MVCC read so a completed heap rewrite or truncate
+        // cannot invalidate this view. Writers using ROW EXCLUSIVE can continue during the scan.
+        Using.resource(c.createStatement()) { st =>
+          st.setQueryTimeout(10)
+          st.execute(s"LOCK TABLE ONLY ${qualifiedTable(table)} IN ACCESS SHARE MODE")
+        }
+        body(c, validateLocked(c, table, codec))
+      } finally c.rollback()
+    }
+
+  private[bootstrap] def boundary(
       open: () => Connection,
       table: String,
       codec: BootstrapRowCodec,
+      expected: Option[String] = None): String =
+    withSnapshot(open, table, codec) { (_, heap) =>
+      heap.requireSame(expected)
+      heap.cursor
+    }
+
+  def scanStable[A](
+      open: () => Connection,
+      table: String,
+      codec: BootstrapRowCodec,
+      pageRows: Int,
+      canceled: () => Boolean,
+      pagesPerChunk: Int = 1024,
+      expected: Option[String] = None
+    )(onChunk: (CtidBlockRange, (Vector[JsObject] => Unit) => Int) => A): Vector[A] =
+    withSnapshot(open, table, codec) { (c, heap) =>
+      heap.requireSame(expected)
+      require(pageRows > 0, "invalid PostgreSQL CTID page row count")
+      planBlockRanges(heap.pages, pagesPerChunk).map { range =>
+        require(!canceled(), "PostgreSQL CTID snapshot canceled")
+        onChunk(range, onPage => scanBlockPages(c, table, codec, range, pageRows, canceled)(onPage))
+      }
+    }
+
+  private def scanBlockPages(
+      c: Connection,
+      table: String,
+      codec: BootstrapRowCodec,
       range: CtidBlockRange,
-      pageRows: Int = 1000
-    )(onPage: Vector[JsObject] => Unit): Long = {
-    require(table.matches("[A-Za-z_][A-Za-z0-9_]*"), s"invalid table: $table")
-    val safePageRows = math.max(1, pageRows)
-    val c            = open()
-    try {
-      c.setAutoCommit(false)
-      c.setReadOnly(true)
-      c.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ)
-      val isH2    = Option(c.getMetaData.getDatabaseProductName).exists(_.equalsIgnoreCase("H2"))
-      val colList = codec.columns.map { case (col, _) => s""""$col"""" }.mkString(",")
-      val sql =
-        if (isH2) {
-          if (range.index > 0) return 0L
-          s"""SELECT $colList FROM "$table""""
-        } else {
-          s"""SELECT $colList FROM "$table" WHERE ${range.sqlWherePredicate}"""
+      pageRows: Int,
+      canceled: () => Boolean
+    )(onPage: Vector[JsObject] => Unit): Int = {
+    val cols = codec.columns.map { case (col, _) => s""""$col"""" }.mkString(",")
+    val sql  = s"SELECT $cols FROM ONLY ${qualifiedTable(table)} WHERE ${range.sqlWherePredicate}"
+    Using.resource(c.prepareStatement(sql)) { ps =>
+      ps.setFetchSize(pageRows)
+      Using.resource(ps.executeQuery()) { rs =>
+        val page   = Vector.newBuilder[JsObject]
+        var inPage = 0
+        var total  = 0
+        def emitPage(): Unit = {
+          require(!canceled(), "PostgreSQL CTID snapshot canceled")
+          onPage(page.result())
+          page.clear()
+          inPage = 0
         }
-      val ps = c.prepareStatement(sql)
-      ps.setFetchSize(safePageRows)
-      try {
-        val rs    = ps.executeQuery()
-        val buf   = Vector.newBuilder[JsObject]
-        var inBuf = 0
-        var total = 0L
-        try {
-          while (rs.next()) {
-            buf += codec.read(rs)
-            inBuf += 1
-            total += 1L
-            if (inBuf >= safePageRows) {
-              onPage(buf.result())
-              buf.clear()
-              inBuf = 0
-            }
-          }
-          if (inBuf > 0) {
-            onPage(buf.result())
-            buf.clear()
-          }
-        } finally rs.close()
+        while (rs.next()) {
+          page += codec.read(rs)
+          inPage += 1
+          total = Math.addExact(total, 1)
+          if (inPage == pageRows) emitPage()
+        }
+        if (inPage > 0) emitPage()
         total
-      } finally ps.close()
-    } finally {
-      try c.rollback()
-      catch { case NonFatal(_) => () }
-      try c.close()
-      catch { case NonFatal(_) => () }
+      }
     }
   }
 }

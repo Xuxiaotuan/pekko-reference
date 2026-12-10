@@ -14,7 +14,7 @@ import scala.concurrent.duration._
 import scala.util.control.NonFatal
 
 /**
- * Encapsulates the two baseline snapshot execution strategies driven by [[BootstrapRunner]]:
+ * Encapsulates the baseline snapshot execution strategies driven by [[BootstrapRunner]]:
  *
  *   1. **Lockless Fast Parallel Snapshot (`executeFastParallelAsync`)**:
  *      Splits `(-inf, frozenUpper]` into disjoint primary-key chunks `(k_{i-1}, k_i]` and executes
@@ -26,6 +26,9 @@ import scala.util.control.NonFatal
  *   2. **Windowed Spool Fold (`executeWindowFold`)**:
  *      Per-window `LOW / HIGH` fenced `RAW` spool scan + deterministic in-memory delta fold +
  *      `FINAL` page seal for strict page-by-page audited backfill.
+ *   3. **PostgreSQL CTID**:
+ *      One repeatable-read transaction owns all physical ranges. Bounded full-image replay covers
+ *      the `(B, F]` WAL interval using the same cutover journal as the fast primary-key baseline.
  */
 private[bootstrap] object BootstrapSnapshotStrategy {
 
@@ -38,6 +41,7 @@ private[bootstrap] object BootstrapSnapshotStrategy {
       synchronizeUpdate: Boolean = false
     )(implicit ec: ExecutionContext): Future[Unit] = {
     import runner.{distributedChunkExecutor, emit, id, limits, source, target}
+    if (source.postgresCtid) return executePostgresCtid(runner, current, synchronizeUpdate)
     val isCanceled = () => runner.canceled
     // Chunks in flight across the cluster is what the plan is aligned to. When the distributed executor is
     // unavailable only this JVM's parallelism can run, so the local width is the honest hint.
@@ -136,21 +140,57 @@ private[bootstrap] object BootstrapSnapshotStrategy {
           "elapsedMillis" -> JsNumber(parallelResult.elapsedMillis),
           "rowsPerSec"    -> JsNumber(rowsPerSec))
 
-        val applyState: BootstrapProgress => BootstrapProgress = { x =>
-          x.copy(
-            index = parallelResult.chunks.size.toLong,
-            nextLower = current.upper,
-            window = None,
-            manifest = None,
-            appliedPage = 0,
-            attempt = 0,
-            completionRoot = parallelResult.completionRoot)
-        }
-        if (synchronizeUpdate) runner.synchronized(runner.update(applyState))
-        else runner.update(applyState)
-        ()
+        recordCompletion(runner, current, parallelResult.chunks.size, parallelResult.completionRoot, synchronizeUpdate)
       }
     }(ec)
+  }
+
+  private def executePostgresCtid(
+      runner: BootstrapRunner,
+      current: BootstrapProgress,
+      synchronizeUpdate: Boolean)(implicit ec: ExecutionContext): Future[Unit] = Future(scala.concurrent.blocking {
+    import runner.{emit, id, limits, source, target}
+    val t0 = System.nanoTime()
+    runner.mark("PLAN_START")
+    emit("POSTGRES_CTID_SNAPSHOT_START", "pageRows" -> JsNumber(limits.pageRows))
+    val chunks = source.scanPostgresCtid(current.upper.get, limits.pageRows, () => runner.canceled) { (physical, scan) =>
+      if (physical.index == 0) runner.mark("PLAN_DONE")
+      val chunkStart = System.nanoTime()
+      val range = ChunkRange(physical.index.toLong, Some(physical.startPage.toString),
+        physical.endPageExclusive.fold("tail")(_.toString))
+      val window = BootstrapStepContinuation.windowId(id, current.revision, range.index, 0)
+      val rows   = target.withDirectWriter(scan)
+      val digest = MySQLCdcGroup.hash(s"$window|${physical.sqlWherePredicate}|$rows")
+      ChunkSealResult(range, window, digest, rows, (System.nanoTime() - chunkStart) / 1000000L)
+    }
+    require(!runner.canceled, "PostgreSQL CTID snapshot canceled")
+    val root = ParallelChunkSnapshotExecutor.foldCompletionRoot(current.completionRoot, chunks)
+    runner.mark("CHUNKS_DONE")
+    emit(
+      "POSTGRES_CTID_SNAPSHOT_COMPLETE",
+      "chunks"        -> JsNumber(chunks.size),
+      "totalRows"     -> JsNumber(chunks.map(_.rowCount.toLong).sum),
+      "elapsedMillis" -> JsNumber((System.nanoTime() - t0) / 1000000L))
+    recordCompletion(runner, current, chunks.size, root, synchronizeUpdate)
+  })
+
+  private def recordCompletion(
+      runner: BootstrapRunner,
+      current: BootstrapProgress,
+      chunkCount: Int,
+      root: String,
+      synchronizeUpdate: Boolean): Unit = {
+    val applyState: BootstrapProgress => BootstrapProgress = _.copy(
+      index = chunkCount.toLong,
+      nextLower = current.upper,
+      window = None,
+      manifest = None,
+      appliedPage = 0,
+      attempt = 0,
+      completionRoot = root)
+    if (synchronizeUpdate) runner.synchronized(runner.update(applyState))
+    else runner.update(applyState)
+    ()
   }
 
   /**

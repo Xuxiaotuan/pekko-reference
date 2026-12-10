@@ -6,6 +6,7 @@ import cn.xuyinyin.magic.cdc.model.MySQLCdcGroup
 import cn.xuyinyin.magic.cdc.schema.BootstrapSchemaCompatibility
 import cn.xuyinyin.magic.cdc.spi.SnapshotSourceReader
 import cn.xuyinyin.magic.cdc.worker.bootstrap.BootstrapStore
+import cn.xuyinyin.magic.cdc.worker.bootstrap.postgres.PostgresCtidSplitStrategy
 
 import java.util.Locale
 import java.util.concurrent.locks.LockSupport
@@ -23,7 +24,8 @@ final class BootstrapSnapshot(
     maxBytes: Long,
     observe: (String, JsObject) => Unit = (_, _) => (),
     qosTaskId: String = "",
-    qosCaptureId: String = "")
+    qosCaptureId: String = "",
+    private[bootstrap] val postgresCtid: Boolean = false)
     extends SnapshotSourceReader {
   require(table.matches("[A-Za-z_][A-Za-z0-9_]*") && maxRows > 0 && maxBytes > 0)
   private val jdbc = new BootstrapJdbc(open, 1)
@@ -60,7 +62,17 @@ final class BootstrapSnapshot(
     }
   }
 
-  def validate(expectedLineage: Option[String] = None): Unit = connection { c =>
+  def validate(expectedLineage: Option[String] = None): Unit = {
+    if (postgresCtid) validatePostgresCtid()
+    connection { c => validateJdbcSource(c, expectedLineage) }
+  }
+
+  private[bootstrap] def validatePostgresCtid(expected: Option[String] = None): Unit = {
+    PostgresCtidSplitStrategy.boundary(open, table, codec, expected)
+    ()
+  }
+
+  private def validateJdbcSource(c: Connection, expectedLineage: Option[String]): Unit = {
     if (isPostgres(c)) {
       val st = c.createStatement()
       val walLevel =
@@ -117,17 +129,28 @@ final class BootstrapSnapshot(
     }
   }
 
-  def maximum(): Option[String] = connection { c =>
-    val kc  = keyColsSqlFor(c)
-    val tbl = qIdent(c, table)
-    if (!codec.isCompositeKey) {
-      Option(query(c, s"SELECT MAX($kc) AS n FROM $tbl").head("n"))
-    } else {
-      val descOrder = codec.primaryKeyColumns.map(k => s"${qIdent(c, k)} DESC").mkString(",")
-      query(c, s"SELECT $kc FROM $tbl ORDER BY $descOrder LIMIT 1").headOption
-        .map(codec.encodeCursorFromMap)
+  private[bootstrap] def scanPostgresCtid[A](boundary: String, pageRows: Int, canceled: () => Boolean)(
+      onChunk: (PostgresCtidSplitStrategy.CtidBlockRange, (Vector[JsObject] => Unit) => Int) => A): Vector[A] =
+    PostgresCtidSplitStrategy.scanStable(open, table, codec, pageRows, canceled, expected = Some(boundary)) { (range, scan) =>
+      onChunk(range, onPage => scan { rows =>
+        onPage(rows)
+        throttleDirectPage(rows.size)
+      })
     }
-  }
+
+  def maximum(): Option[String] =
+    if (postgresCtid) Some(PostgresCtidSplitStrategy.boundary(open, table, codec))
+    else connection { c =>
+      val kc  = keyColsSqlFor(c)
+      val tbl = qIdent(c, table)
+      if (!codec.isCompositeKey) {
+        Option(query(c, s"SELECT MAX($kc) AS n FROM $tbl").head("n"))
+      } else {
+        val descOrder = codec.primaryKeyColumns.map(k => s"${qIdent(c, k)} DESC").mkString(",")
+        query(c, s"SELECT $kc FROM $tbl ORDER BY $descOrder LIMIT 1").headOption
+          .map(codec.encodeCursorFromMap)
+      }
+    }
 
   /**
    * Splits `(-inf, frozenUpper]` into primary-key ranges.
@@ -364,12 +387,7 @@ final class BootstrapSnapshot(
           onPage(index, rows)
           total += rows.size
           cursor = Some(codec.encodeCursorFromRow(rows.last))
-          if (qosTaskId.nonEmpty || qosCaptureId.nonEmpty) {
-            val approxBytes = rows.size.toLong * 256L
-            val waitNanos =
-              CdcQosStateCache.globalLimiter.reserveSnapshotDelayNanos(qosTaskId, qosCaptureId, rows.size, approxBytes)
-            if (waitNanos > 0L) LockSupport.parkNanos(waitNanos)
-          }
+          throttleDirectPage(rows.size)
         }
         lastProgress = System.nanoTime()
         index += 1
@@ -377,6 +395,14 @@ final class BootstrapSnapshot(
       }
       total
     } finally c.rollback()
+  }
+
+  private def throttleDirectPage(rows: Int): Unit = {
+    if (qosTaskId.nonEmpty || qosCaptureId.nonEmpty) {
+      val waitNanos = CdcQosStateCache.globalLimiter
+        .reserveSnapshotDelayNanos(qosTaskId, qosCaptureId, rows, rows.toLong * 256L)
+      if (waitNanos > 0L) LockSupport.parkNanos(waitNanos)
+    }
   }
 }
 

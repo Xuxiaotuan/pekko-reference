@@ -1,5 +1,6 @@
 package cn.xuyinyin.magic.cdc.worker.bootstrap
 
+import cn.xuyinyin.magic.cdc.config.BootstrapPhase
 import cn.xuyinyin.magic.cdc.journal.BootstrapProgress
 import cn.xuyinyin.magic.cdc.sharedlog.store.{CaptureFence, CaptureSubscription}
 
@@ -66,11 +67,12 @@ object BootstrapStepContinuation {
   /**
    * A new Runner without a same-owner clean continuation has no proof that
    * any former pre-F Chunk still belongs to a valid read view. Completed
-   * windows are intentionally included in this decision.
+   * windows are intentionally included. Once F is accepted, recovery uses the
+   * sealed baseline and replay cursor to resume the replay or activation audit.
    */
   def requiresBaselineReset(progress: BootstrapProgress, hasContinuation: Boolean): Boolean =
-    !hasContinuation && progress.phase != "STREAMING" && progress.phase != "CANCELED" &&
-      progress.phase != "PAUSED" && (progress.planned || progress.window.nonEmpty || progress.index > 0)
+    !hasContinuation && progress.phase == BootstrapPhase.Scanning && progress.fence.isEmpty &&
+      progress.deltaAfter == 0L && (progress.planned || progress.window.nonEmpty || progress.index > 0)
 
   def windowId(bootstrapId: String, journalRevision: Long, index: Long, attempt: Int): String =
     bootstrapId + "_" + journalRevision + "_" + index + "_" + attempt

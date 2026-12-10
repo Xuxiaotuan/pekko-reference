@@ -16,6 +16,8 @@ import cn.xuyinyin.magic.cdc.config.{
   CdcQosPolicy,
   CdcSourceTableInfo,
   CdcTaskAcceptance,
+  CdcTaskBatchPage,
+  CdcTaskBatchStatus,
   CdcTaskPage,
   CdcTaskRequest,
   CdcTaskService,
@@ -28,14 +30,14 @@ import cn.xuyinyin.magic.cdc.control.{
   CdcSourceCatalogDiscovery,
   CdcTaskStore
 }
-import cn.xuyinyin.magic.cdc.model.CdcLifecycleTypes.{BatchLifecycleAction, CaptureReadiness, DesiredState, TaskPhase}
+import cn.xuyinyin.magic.cdc.model.CdcLifecycleTypes.{BatchLifecycleAction, DesiredState, TaskPhase}
 import cn.xuyinyin.magic.cdc.verify.LiveXorHashVerifier
+import cn.xuyinyin.magic.cdc.sharedlog.client.SharedLogCaptureClient
+import cn.xuyinyin.magic.cdc.sharedlog.store.MySQLCaptureStore
+import cn.xuyinyin.magic.cdc.jdbc.CdcJdbc
 
 import java.sql.{Connection, DriverManager}
-import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicInteger
-import scala.concurrent.duration._
-import scala.concurrent.{ExecutionContext, Future, blocking}
+import scala.concurrent.{ExecutionContext, Future}
 import scala.util.control.NonFatal
 
 import com.typesafe.config.Config
@@ -66,7 +68,8 @@ final class CdcCaptureControlService(
     qosCacheRefOpt: Option[ActorRef[CdcQosStateCache.Command]] = None,
     autoRouteStoreOpt: Option[CdcAutoRouteStore] = None,
     autoRouteEvaluatorOpt: Option[CdcAutoRouteEvaluator] = None,
-    resolveCaptureStoreFn: String => Option[cn.xuyinyin.magic.cdc.sharedlog.store.MySQLCaptureStore] = _ => None
+    resolveCaptureStoreFn: String => Option[MySQLCaptureStore] = _ => None,
+    openVerificationSource: Option[CdcCaptureSettings => Connection] = None
   )(implicit ec: ExecutionContext)
     extends CdcTaskService with AutoCloseable {
 
@@ -75,20 +78,13 @@ final class CdcCaptureControlService(
   @volatile private var stopping       = false
   @volatile private var cachedActiveHw = 0
 
-  private val threadSeq = new AtomicInteger(1)
-  private val controlBlockingPool = Executors.newFixedThreadPool(
-    8,
-    (r: Runnable) => {
-      val t = new Thread(r, s"cdc-control-blocking-${threadSeq.getAndIncrement()}")
-      t.setDaemon(true)
-      t
-    }
-  )
-  private val controlBlockingEc: ExecutionContext =
-    ExecutionContext.fromExecutorService(controlBlockingPool)
+  private val controlBlockingPool = new CdcControlExecutor("cdc-control-blocking", workers = 8, waiting = 32)
+  private val controlBlockingEc = controlBlockingPool.executionContext
+
+  private[capture] def acceptsControlRequests: Boolean = !stopping && controlBlockingPool.acceptsWork
 
   private def blockingFuture[A](thunk: => A): Future[A] =
-    Future(blocking(thunk))(controlBlockingEc)
+    controlBlockingPool.submit(thunk)
 
   private def numberOfShards: Int =
     runtimeConfigOpt
@@ -130,61 +126,15 @@ final class CdcCaptureControlService(
       }
     }
 
-  /**
-   * Can this task be handed to its sharded actor now?
-   *
-   * A `QUEUED` task used to require the *stored* `captureReadiness` to be `READY`. That value is written
-   * once at submit time and is only refreshed by a join against the capture subscription table, which has
-   * no row for a task that has never started - so a task submitted while the capture was momentarily
-   * `CAPTURE_STOPPED` could never become eligible, because becoming ready requires starting and starting
-   * requires being ready. Observed as a benchmark repetition sitting in `QUEUED` long after its siblings
-   * finished in nine seconds.
-   *
-   * Queueing is therefore no longer gated on that snapshot. The consequence is bounded and observable: the
-   * worker's own admission wait (`poll("B")`, 90 s deadline) fails closed into `PAUSED` with a reason,
-   * which an operator can see, instead of the task being stranded in `QUEUED` with nothing in the log.
-   */
-  private def isEligibleToWake(view: CdcTaskView): Boolean = {
-    val desired = DesiredState.fromWire(view.desiredState)
-    val phase   = TaskPhase.fromWire(view.phase)
-    desired.contains(DesiredState.Running) &&
-    !phase.contains(TaskPhase.Canceled) &&
-    !phase.contains(TaskPhase.Paused)
-  }
-
-  private def dispatchWakeWhenReady(taskId: String, attempt: Int): Unit =
+  private def dispatchWakeWhenReady(taskId: String): Unit =
     if (!stopping && shardingSystemOpt.isDefined) {
-      blockingFuture(store.get(taskId)).foreach {
-        case Some(view) if isEligibleToWake(view) =>
-          sendToWorkerEntity(taskId, TablePushProtocol.WakeStart())
-        case Some(view)
-            if DesiredState.fromWire(view.desiredState).contains(DesiredState.Running) &&
-              TaskPhase.fromWire(view.phase).contains(TaskPhase.Queued) =>
-          // Never give up: the old guard stopped after 60 one-second attempts and fell through to
-          // `case _ => ()`, which left the task `QUEUED` for as long as the deployment lived, with no
-          // error and no log line. One state-database read every few seconds is a far better trade.
-          if (attempt % 30 == 0) {
-            logger.warn(
-              "CDC dispatch waiting taskId={} attempt={} phase={} readiness={}",
-              taskId,
-              attempt,
-              view.phase,
-              view.captureReadiness)
-          }
-          val delay = if (attempt < 60) 1.second else 5.seconds
-          shardingSystemOpt.foreach { sys =>
-            sys.scheduler.scheduleOnce(delay, () => dispatchWakeWhenReady(taskId, attempt + 1))(ec)
-          }
-        case Some(view) =>
-          if (attempt % 30 == 0) {
-            logger.warn(
-              "CDC dispatch skipped taskId={} attempt={} phase={} desired={}",
-              taskId,
-              attempt,
-              view.phase,
-              view.desiredState)
-          }
-        case None => ()
+      blockingFuture(store.get(taskId)).foreach { current =>
+        current.filter { view =>
+          val phase = TaskPhase.fromWire(view.phase)
+          DesiredState.fromWire(view.desiredState).contains(DesiredState.Running) &&
+          !phase.contains(TaskPhase.Canceled) && !phase.contains(TaskPhase.Paused) &&
+          (!phase.contains(TaskPhase.Queued) || view.captureReadiness == "CAPTURE_READY")
+        }.foreach(_ => sendToWorkerEntity(taskId, TablePushProtocol.WakeStart()))
       }
     }
 
@@ -205,8 +155,7 @@ final class CdcCaptureControlService(
   }
 
   override def captures(): Future[Vector[CdcCaptureView]] = blockingFuture {
-    val summary     = telemetryStore.aggregate(System.currentTimeMillis(), captureMaxBytes)
-    val ledgerByCap = summary.captureLedgers.map(l => l.captureId -> l).toMap
+    val owners      = telemetryStore.captureOwnerStates(System.currentTimeMillis())
     val failed      = failedCapturesFn()
     settings.captures.map { c =>
       failed.get(c.id) match {
@@ -218,12 +167,12 @@ final class CdcCaptureControlService(
             runtimeHealth = "FAILED",
             reason = Option(err.getMessage))
         case None =>
-          val ledgerOpt = ledgerByCap.get(c.id)
-          val active    = ledgerOpt.flatMap(_.ownerState).contains("ACTIVE")
+          val owner     = owners.get(c.id)
+          val active    = owner.contains("ACTIVE")
           CdcCaptureView(
             captureId = c.id,
             database = c.source.database,
-            readiness = if (active) "ADMISSION_READY" else ledgerOpt.flatMap(_.ownerState).getOrElse("STARTING"),
+            readiness = if (active) "ADMISSION_READY" else owner.getOrElse("STARTING"),
             runtimeHealth = if (active) "HEALTHY" else "WAITING",
             reason = None
           )
@@ -263,63 +212,127 @@ final class CdcCaptureControlService(
       throw new CdcPlatformException("CAPTURE_NOT_CONFIGURED")
     request.targetId.foreach(settings.target)
     val acceptance = store.submit(request, System.currentTimeMillis())
-    dispatchWakeWhenReady(acceptance.task.taskId, 0)
+    dispatchWakeWhenReady(acceptance.task.taskId)
     acceptance
   }
 
+  private def batchCapture(request: CdcBatchTaskRequest): CdcCaptureSettings = {
+    request.validate()
+    val capture = settings.captures.find(_.id == request.captureId)
+      .getOrElse(throw new CdcPlatformException("CAPTURE_NOT_CONFIGURED"))
+    request.targetId.foreach(settings.target)
+    capture
+  }
+
+  private def selectBatchTables(
+      request: CdcBatchTaskRequest,
+      catalogTables: Vector[CdcSourceTableInfo]
+    ): Vector[(String, Boolean)] = {
+    val byName = catalogTables.map(t => t.table -> t.hasPrimaryKey).toMap
+    if (request.tables.exists(table => !byName.contains(table))) {
+      throw new CdcPlatformException("INVALID_DEFINITION")
+    }
+    val regexMatched = request.tablePattern.map(java.util.regex.Pattern.compile)
+      .fold(Vector.empty[String])(re => catalogTables.map(_.table).filter(t => re.matcher(t).matches()))
+    (request.tables ++ regexMatched).distinct.sorted.map(table => table -> byName(table))
+  }
+
+  private def batchTask(request: CdcBatchTaskRequest, table: String): CdcTaskRequest =
+    CdcTaskRequest(
+      requestId = request.requestIdFor(table),
+      captureId = request.captureId,
+      table = table,
+      generation = request.generation,
+      targetTable = request.targetTableFor(table),
+      targetId = request.targetId
+    )
+
   override def submitBatch(request: CdcBatchTaskRequest): Future[CdcBatchTaskResult] = {
-    try {
-      request.validate()
-      if (!settings.captures.exists(_.id == request.captureId))
-        throw new CdcPlatformException("CAPTURE_NOT_CONFIGURED")
-      request.targetId.foreach(settings.target)
-    } catch { case NonFatal(e) => return Future.failed(e) }
+    try batchCapture(request)
+    catch { case NonFatal(e) => return Future.failed(e) }
 
     discoverTables(request.captureId, None).flatMap { catalogTables =>
       blockingFuture {
-        val byName        = catalogTables.map(t => t.table -> t).toMap
-        val compiledRegex = request.tablePattern.map(java.util.regex.Pattern.compile)
-        val regexMatched = compiledRegex
-          .map(re => catalogTables.filter(t => re.matcher(t.table).matches()).map(_.table))
-          .getOrElse(Vector.empty)
-
-        val unknownExplicit = request.tables.filterNot(byName.contains)
-        if (unknownExplicit.nonEmpty) {
-          throw new CdcPlatformException("INVALID_DEFINITION")
-        }
-
-        val selectedNames           = (request.tables ++ regexMatched).distinct.sorted
-        val (pkTables, nonPkTables) = selectedNames.partition(name => byName.get(name).exists(_.hasPrimaryKey))
-        val now                     = System.currentTimeMillis()
-        val acceptances = pkTables.map { srcTable =>
-          val singleReq = CdcTaskRequest(
-            requestId = request.requestIdFor(srcTable),
-            captureId = request.captureId,
-            table = srcTable,
-            generation = request.generation,
-            targetTable = request.targetTableFor(srcTable),
-            targetId = request.targetId
-          )
-          val acc = store.submit(singleReq, now)
-          dispatchWakeWhenReady(acc.task.taskId, 0)
+        val (pkTables, nonPkTables) = selectBatchTables(request, catalogTables).partition(_._2)
+        val now = System.currentTimeMillis()
+        val acceptances = pkTables.map { case (table, _) =>
+          val acc = store.submit(batchTask(request, table), now)
+          dispatchWakeWhenReady(acc.task.taskId)
           acc
         }
-
-        CdcBatchTaskResult(
-          submitted = acceptances.size,
-          created = acceptances.count(_.created),
-          skippedNoPrimaryKey = nonPkTables,
-          tasks = acceptances
-        )
+        CdcBatchTaskResult(acceptances.size, acceptances.count(_.created), nonPkTables.map(_._1), acceptances)
       }
     }
   }
 
-  override def get(taskId: String): Future[Option[CdcTaskView]] =
-    blockingFuture(store.get(taskId))
+  override def enqueueBatch(request: CdcBatchTaskRequest, idempotencyKey: String): Future[CdcTaskBatchStatus] =
+    blockingFuture {
+      if (!idempotencyKey.matches("[A-Za-z0-9_-]{1,128}"))
+        throw new CdcPlatformException("INVALID_DEFINITION")
+      val normalized = request.copy(tables = request.tables.distinct.sorted,
+        requestPrefix = Some(request.requestPrefix.getOrElse("batch")))
+      val json = CdcApiJsonCodecs.batchRequestFormat.write(normalized)
+      // Existing durable receipts remain readable even if the runtime's configuration changes.
+      normalized.validate()
+      store.batches.enqueue(normalized, idempotencyKey,
+        cn.xuyinyin.magic.cdc.model.MySQLCdcGroup.canonical(json), System.currentTimeMillis(),
+        () => { batchCapture(normalized); () })
+    }
 
-  override def listAfter(after: Option[String], limit: Int): Future[CdcTaskPage] =
-    blockingFuture(store.listAfter(after, limit))
+  override def getBatch(jobId: String, after: Int, limit: Int): Future[Option[CdcTaskBatchPage]] =
+    blockingFuture {
+      if (!jobId.matches("[a-f0-9]{64}")) throw new CdcPlatformException("INVALID_TASK_ID")
+      if (after < 0 || limit < 1 || limit > 100) throw new CdcPlatformException("INVALID_PAGE")
+      store.batches.get(jobId, after, limit)
+    }
+
+  private def runBatchStep(): Unit = {
+    try store.batches.claim(System.currentTimeMillis()).foreach { claim =>
+      val heartbeat = batchExecutor.scheduleWithFixedDelay(
+        () => {
+          try store.batches.renew(claim, System.currentTimeMillis())
+          catch { case NonFatal(e) => logger.warn("CDC batch lease renewal failed ({})", e.getClass.getSimpleName) }
+        },
+        20L,
+        20L,
+        java.util.concurrent.TimeUnit.SECONDS
+      )
+      try {
+        val request = CdcApiJsonCodecs.batchDefinition(claim.definition.parseJson)
+        val capture = batchCapture(request)
+        if (claim.state == "DISCOVERING") {
+          val catalog = CdcSourceCatalogDiscovery.discover(() => openSourceForCapture(capture))
+          store.batches.freeze(claim, selectBatchTables(request, catalog), System.currentTimeMillis())
+        } else {
+          store.batches.applySlice(claim, System.currentTimeMillis(), table => batchTask(request, table))
+            .foreach(dispatchWakeWhenReady)
+        }
+      } catch {
+        case e: CdcPlatformException => store.batches.fail(claim, e.code, retry = false, System.currentTimeMillis())
+        case NonFatal(e) =>
+          logger.warn("CDC batch job {} step failed ({})", claim.jobId, e.getClass.getSimpleName)
+          store.batches.fail(claim, "BATCH_STEP_FAILED", retry = true, System.currentTimeMillis())
+      } finally heartbeat.cancel(false)
+    } catch {
+      case NonFatal(e) => logger.warn("CDC batch poll failed ({})", e.getClass.getSimpleName)
+    }
+  }
+
+  private def withCurrentCaptureHealth(tasks: Vector[CdcTaskView]): Vector[CdcTaskView] = {
+    if (tasks.exists(_.runtimeHealth == "HEALTHY")) {
+      val owners = telemetryStore.captureOwnerStates(System.currentTimeMillis())
+      tasks.map(task => task.copy(runtimeHealth = task.healthWithCaptureOwner(owners.get(task.captureId).contains("ACTIVE"))))
+    } else tasks
+  }
+
+  override def get(taskId: String): Future[Option[CdcTaskView]] = blockingFuture {
+    withCurrentCaptureHealth(store.get(taskId).toVector).headOption
+  }
+
+  override def listAfter(after: Option[String], limit: Int): Future[CdcTaskPage] = blockingFuture {
+    val page = store.listAfter(after, limit)
+    page.copy(items = withCurrentCaptureHealth(page.items))
+  }
 
   override def cancel(taskId: String): Future[CdcTaskView] = blockingFuture {
     val view = store.cancel(taskId, System.currentTimeMillis())
@@ -337,14 +350,14 @@ final class CdcCaptureControlService(
   override def resume(taskId: String): Future[CdcTaskView] = blockingFuture {
     val view = store.resume(taskId, System.currentTimeMillis())
     sendToWorkerEntity(taskId, TablePushProtocol.RemoteResume())
-    dispatchWakeWhenReady(taskId, 0)
+    dispatchWakeWhenReady(taskId)
     view
   }
 
   override def resync(taskId: String, nextGeneration: Option[String]): Future[CdcTaskAcceptance] = blockingFuture {
     val (canceledView, acceptance) = store.resync(taskId, nextGeneration, System.currentTimeMillis())
     sendToWorkerEntity(canceledView.taskId, TablePushProtocol.RemoteStop())
-    dispatchWakeWhenReady(acceptance.task.taskId, 0)
+    dispatchWakeWhenReady(acceptance.task.taskId)
     acceptance
   }
 
@@ -366,7 +379,7 @@ final class CdcCaptureControlService(
             case BatchLifecycleAction.Resume =>
               store.resume(tid, now)
               sendToWorkerEntity(tid, TablePushProtocol.RemoteResume())
-              dispatchWakeWhenReady(tid, 0)
+              dispatchWakeWhenReady(tid)
               succeeded += 1
             case BatchLifecycleAction.Pause =>
               val r = reason.map(_.trim).filter(_.nonEmpty).getOrElse("Batch paused by operator")
@@ -453,7 +466,7 @@ final class CdcCaptureControlService(
           (autoRouteEvaluatorOpt, resolveCaptureStoreFn(rule.captureId)) match {
             case (Some(ev), Some(capStore)) =>
               val accs = ev.evaluateExistingSchemas(rule.captureId, capStore, pkTableNames)
-              accs.filter(_.created).foreach(a => dispatchWakeWhenReady(a.task.taskId, 0))
+              accs.filter(_.created).foreach(a => dispatchWakeWhenReady(a.task.taskId))
               accs
             case _ =>
               Vector.empty[CdcTaskAcceptance]
@@ -468,6 +481,23 @@ final class CdcCaptureControlService(
     routeStore.delete(routeId)
   }
 
+  private val verificationSlot = new java.util.concurrent.Semaphore(1)
+  private lazy val verificationStores = settings.captures.map { cap =>
+    val state = cap.sdkState
+    cap.id -> new MySQLCaptureStore(
+      () => DriverManager.getConnection(CdcJdbc.withTimeouts(state.jdbcUrl), state.username, state.password),
+      cap.id, cap.sourceLineage, cap.maxLogBytes)
+  }.toMap
+
+  private def incompleteVerification(task: CdcTaskView, reason: String): JsObject =
+    JsObject(
+      "taskId" -> JsString(task.taskId),
+      "sourceTable" -> JsString(task.table),
+      "targetTable" -> JsString(task.targetTable),
+      "status" -> JsString("evidence_incomplete"),
+      "reason" -> JsString(reason),
+      "consistent" -> JsNull)
+
   override def verifyTaskChecksum(taskId: String): Future[JsObject] = blockingFuture {
     val taskView = store.get(taskId).getOrElse(throw new CdcPlatformException("NOT_FOUND"))
     val capCfg   = settings.captures.find(_.id == taskView.captureId).getOrElse(throw new CdcPlatformException("CAPTURE_NOT_CONFIGURED"))
@@ -480,20 +510,56 @@ final class CdcCaptureControlService(
         val s = capCfg.sdkState
         () => DriverManager.getConnection(s.jdbcUrl, s.username, s.password)
     }
-    LiveXorHashVerifier
-      .verifyOnline(
-        taskId = taskView.taskId,
-        openSource = openSrc,
-        sourceTable = taskView.table,
-        openTarget = openTgt,
-        targetTable = taskView.targetTable,
-        projectionOpt = taskView.columnProjection
-      )
-      .toJson
+    openVerificationSource match {
+      case None =>
+        LiveXorHashVerifier.verifyOnline(taskView.taskId, openSrc, taskView.table, openTgt,
+          taskView.targetTable, taskView.columnProjection).toJson
+      case Some(_) if taskView.phase != "STREAMING" || taskView.desiredState != "RUNNING" =>
+        incompleteVerification(taskView, "TASK_NOT_STREAMING")
+      case Some(_) if !verificationSlot.tryAcquire() =>
+        incompleteVerification(taskView, "VERIFICATION_BUSY")
+      case Some(open) =>
+        val log = verificationStores(capCfg.id)
+        val newSource = () => open(capCfg)
+        val fenceId = java.util.UUID.randomUUID().toString
+        val current = () => store.get(taskId).exists { task =>
+          task.phase == "STREAMING" && task.desiredState == "RUNNING" &&
+          task.controlRevision == taskView.controlRevision
+        }
+        try {
+          scala.util.Using.resource(new SharedLogCaptureClient(capCfg.source, log, Some(newSource))) { client =>
+            LiveXorHashVerifier.verifyAtCut(
+              taskId, taskView.table, taskView.targetTable, newSource, openTgt, taskView.columnProjection,
+              fenceId,
+              () => { client.requestFence(fenceId, taskId, "V_END", "{}"); () },
+              () => log.verificationCut(fenceId, taskId),
+              current
+            ).map(_.toJson).getOrElse(incompleteVerification(taskView, "SAME_CUT_NOT_ESTABLISHED"))
+          }
+        } catch {
+          case NonFatal(error) =>
+            logger.warn("CDC verification could not prove a cut for task {} ({})", taskId, error.getClass.getSimpleName)
+            incompleteVerification(taskView, "SAME_CUT_NOT_ESTABLISHED")
+        } finally verificationSlot.release()
+    }
   }
+
+  private val batchExecutor = new java.util.concurrent.ScheduledThreadPoolExecutor(2, (r: Runnable) => {
+    val thread = new Thread(r, "cdc-control-batch")
+    thread.setDaemon(true)
+    thread
+  })
+  batchExecutor.setRemoveOnCancelPolicy(true)
+  batchExecutor.scheduleWithFixedDelay(
+    () => { if (!stopping) runBatchStep() },
+    250L,
+    250L,
+    java.util.concurrent.TimeUnit.MILLISECONDS
+  )
 
   override def close(): Unit = {
     stopping = true
-    controlBlockingPool.shutdown()
+    batchExecutor.shutdownNow()
+    controlBlockingPool.close()
   }
 }

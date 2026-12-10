@@ -68,7 +68,8 @@ class PostgresLogicalCaptureEngineSpec extends AnyFlatSpec with Matchers {
       store = store,
       walSource = walSource,
       openSourceOverride = Some(openS),
-      onGroupsAppended = groups => groups.foreach(pushedBatches.add)
+      onGroupsAppended = groups => groups.foreach(pushedBatches.add),
+      strictFullImages = true
     )
 
     try {
@@ -145,10 +146,43 @@ class PostgresLogicalCaptureEngineSpec extends AnyFlatSpec with Matchers {
       )
       store.fence("sub-pg-1_F").get.covered shouldBe true
       slotCommits.get() shouldBe 3
+
+      val incomplete = PostgresWalEvent.RowChange(
+        320L, 14L, 0, "orders", CdcOperation.Update, JsObject("id" -> JsNumber(2)),
+        Some(JsObject("id" -> JsNumber(2), "v" -> JsString("pk-migrated"))),
+        Some(JsObject("id" -> JsNumber(2))))
+      intercept[IllegalArgumentException] {
+        feedHandler(Vector(incomplete), () => slotCommits.incrementAndGet())
+      }.getMessage should include("complete WAL after image")
+      intercept[IllegalArgumentException] {
+        feedHandler(Vector(PostgresWalEvent.Truncate(330L, 15L, 0, Vector("unused", "orders"))),
+          () => slotCommits.incrementAndGet())
+      }.getMessage should include("cannot replay TRUNCATE for orders")
+      slotCommits.get() shouldBe 3
+      store.read("sub-pg-1", after = 0L, limit = 10).size shouldBe 2
     } finally {
       engine.close()
       engine.releaseEvidence.reusable shouldBe true
     }
+  }
+
+  "strict PostgreSQL CTID decoding" should "restore unchanged TOAST values from the old tuple and decode all TRUNCATE tables" in {
+    val events = PostgresSlotWalStreamSource.decodeSlotChanges(
+      Vector(
+        ("0/100", 1L, "BEGIN 1"),
+        ("0/110", 1L,
+          """table public.orders: UPDATE: old-key: id[bigint]:4 note[text]:'new-tuple: it''s \\ kept' new-tuple: id[bigint]:5 note[text]:unchanged-toast-datum"""),
+        ("0/120", 1L, "COMMIT 1"),
+        ("0/130", 2L, "BEGIN 2"),
+        ("0/140", 2L, """table private.unrelated, public."Orders", public.items: TRUNCATE: (no-flags)"""),
+        ("0/150", 2L, "COMMIT 2")),
+      _ => Vector("id"),
+      strictFullImages = true)
+    val update = events.head.asInstanceOf[PostgresWalEvent.RowChange]
+    val note = JsString("""new-tuple: it's \ kept""")
+    update.before.get.fields shouldBe Map("id" -> JsNumber(4), "note" -> note)
+    update.after.get.fields shouldBe Map("id" -> JsNumber(5), "note" -> note)
+    events(2).asInstanceOf[PostgresWalEvent.Truncate].tables shouldBe Vector("Orders", "items")
   }
 
   "PostgresSlotWalStreamSource" should "parse/format LSNs, decode wal2json v1/v2 & control markers, and auto-discover catalog schemas" in {

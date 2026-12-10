@@ -1,6 +1,6 @@
 package cn.xuyinyin.magic.cdc.capture.postgres
 
-import cn.xuyinyin.magic.cdc.config.MySQLCdcSourceConfig
+import cn.xuyinyin.magic.cdc.config.{CdcCaptureSettings, MySQLCdcSourceConfig}
 import cn.xuyinyin.magic.cdc.model.{
   CdcCapturedBatch,
   CdcMetrics,
@@ -11,6 +11,7 @@ import cn.xuyinyin.magic.cdc.model.{
   MySQLCdcSourcePosition,
   PushedCaptureGroup
 }
+import cn.xuyinyin.magic.cdc.schema.CdcTableSchema
 import cn.xuyinyin.magic.cdc.sharedlog.ack.CaptureWake
 import cn.xuyinyin.magic.cdc.sharedlog.client.CaptureTableGraphAccess
 import cn.xuyinyin.magic.cdc.sharedlog.store.{
@@ -68,10 +69,12 @@ object PostgresWalEvent {
       extends PostgresWalEvent
 
   final case class TransactionCommit(lsn: Long, xid: Long, eventCount: Long) extends PostgresWalEvent
+  final case class Truncate(lsn: Long, xid: Long, rowOrdinal: Int, tables: Vector[String]) extends PostgresWalEvent
 }
 
 /** Pluggable WAL slot feeder (backed by `pg_logical_slot_peek_changes` in production or deterministic test streams). */
 trait PostgresWalStreamSource extends AutoCloseable {
+  def prepare(): Unit = ()
   def start(onBatch: (Vector[PostgresWalEvent], () => Unit) => Unit): Future[Done]
 }
 
@@ -101,7 +104,8 @@ final class PostgresLogicalCaptureEngine(
     openSourceOverride: Option[() => Connection] = None,
     ownerLockName: Option[String] = None,
     onGroupsAppended: Vector[PushedCaptureGroup] => Unit = _ => (),
-    autoDiscoverSchemas: Boolean = false)
+    autoDiscoverSchemas: Boolean = false,
+    strictFullImages: Boolean = false)
     extends SourceCaptureEngine {
 
   require(source.connectorId == store.captureId, "postgres capture namespace mismatch")
@@ -145,8 +149,9 @@ final class PostgresLogicalCaptureEngine(
       ownerConn = openSource()
       acquireAdvisoryFence(ownerConn)
       ensureControlTable(ownerConn)
+      if (strictFullImages) walSource.prepare()
       if (autoDiscoverSchemas) {
-        PostgresSlotWalStreamSource.discoverCatalogSchemas(ownerConn, store)
+        PostgresSlotWalStreamSource.discoverCatalogSchemas(ownerConn, store, includeNumericScale = strictFullImages)
       }
       val profile = JsObject(
         "version"       -> JsNumber(1),
@@ -154,7 +159,8 @@ final class PostgresLogicalCaptureEngine(
         "database"      -> JsString(source.database),
         "sourceLineage" -> JsString(store.lineage),
         "maxLogBytes"   -> JsNumber(store.maxBytes),
-        "decoder"       -> JsString("postgres-logical-wal/capture-v1")
+        "decoder" -> JsString(
+          if (strictFullImages) CdcCaptureSettings.PostgresCtidDecoder else "postgres-logical-wal/capture-v1")
       )
       profileSeq = store.rememberProfile(profile.compactPrint)
       val initOffset = lsnOffsetJson(0L)
@@ -170,6 +176,7 @@ final class PostgresLogicalCaptureEngine(
     } catch {
       case e: Throwable =>
         error.compareAndSet(null, e)
+        if (strictFullImages) walSource.close()
         closeOwnerQuietly()
         throw e
     }
@@ -217,6 +224,36 @@ final class PostgresLogicalCaptureEngine(
         val stagedGroups = Vector.newBuilder[MySQLCdcGroup]
         val routeCache   = mutable.Map.empty[String, Vector[CaptureSubscription]]
         val pkColsCache  = mutable.Map.empty[String, Vector[String]]
+        val strictSchemas = mutable.Map.empty[(String, String), CdcTableSchema]
+
+        def routesAt(table: String, point: CapturePoint): Vector[CaptureSubscription] =
+          routeCache.getOrElseUpdate(table, store.routesFor(table)).filter(_.accepts(point))
+
+        def normalizeFullImages(
+            table: String,
+            schemaId: String,
+            op: CdcOperation,
+            before: Option[JsObject],
+            after: Option[JsObject]): Option[JsObject] = {
+          val schema = strictSchemas.getOrElseUpdate(
+            table -> schemaId, CdcTableSchema.parse(store.schemaVersion(table, schemaId).definition))
+          if (op != CdcOperation.Delete) {
+            require(
+              after.exists(image => image.fields.keySet == schema.byName.keySet &&
+                schema.columns.forall(c => c.optional || image.fields(c.name) != JsNull)),
+              s"PostgreSQL CTID requires a complete WAL after image for $table")
+          }
+          if (op == CdcOperation.Create) None
+          else {
+            val old = before.getOrElse(throw new IllegalArgumentException(s"PostgreSQL CTID missing WAL before image for $table"))
+            require(
+              old.fields.keySet.subsetOf(schema.byName.keySet) && schema.columns.forall(c =>
+                (c.optional && !schema.primaryKeyColumns.contains(c.name)) || old.fields.get(c.name).exists(_ != JsNull)),
+              s"PostgreSQL CTID requires REPLICA IDENTITY FULL WAL before images for $table")
+            // test_decoding omits NULL attributes from the logged old tuple.
+            Some(JsObject(schema.columns.map(c => c.name -> old.fields.getOrElse(c.name, JsNull)).toMap))
+          }
+        }
 
         def resolveSchemaPks(tbl: String): Vector[String] =
           pkColsCache.getOrElseUpdate(
@@ -259,11 +296,13 @@ final class PostgresLogicalCaptureEngine(
         }
 
         events.foreach {
-          case PostgresWalEvent.RowChange(lsn, _, ord, table, op, key, before, after, ts) =>
+          case PostgresWalEvent.RowChange(lsn, _, ord, table, op, key, beforeImage, after, ts) =>
             val pt      = walPoint(lsn, ord)
-            val matched = routeCache.getOrElseUpdate(table, store.routesFor(table)).filter(_.accepts(pt))
+            val matched = routesAt(table, pt)
             require(matched.size <= 1, "overlapping postgres routing intervals")
             if (matched.nonEmpty) {
+              val before = if (strictFullImages) normalizeFullImages(table, matched.head.schemaId, op, beforeImage, after)
+                else beforeImage
               val pos = MySQLCdcSourcePosition(
                 source.connectorId,
                 source.database,
@@ -299,6 +338,11 @@ final class PostgresLogicalCaptureEngine(
                 stagedGroups += MySQLCdcGroup(gid, Vector(("single." + op.code) -> env))
               }
             }
+
+          case PostgresWalEvent.Truncate(lsn, _, ord, tables) =>
+            val point = walPoint(lsn, ord)
+            val routed = tables.filter(table => routesAt(table, point).nonEmpty)
+            require(routed.isEmpty, s"PostgreSQL CTID cannot replay TRUNCATE for ${routed.mkString(", ")}")
 
           case PostgresWalEvent.ControlInsert(lsn, xid, ord, opId, action, tbl, gen) =>
             flushStaged()
@@ -363,7 +407,7 @@ final class PostgresLogicalCaptureEngine(
             .schema(table)
             .orElse {
               val conn = openSource()
-              try PostgresSlotWalStreamSource.discoverCatalogSchemas(conn, store)
+              try PostgresSlotWalStreamSource.discoverCatalogSchemas(conn, store, includeNumericScale = strictFullImages)
               catch { case NonFatal(_) => 0 }
               finally conn.close()
               store.schema(table)

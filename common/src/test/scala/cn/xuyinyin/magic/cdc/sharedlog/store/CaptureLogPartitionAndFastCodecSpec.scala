@@ -1,8 +1,10 @@
 package cn.xuyinyin.magic.cdc.sharedlog.store
 
 import cn.xuyinyin.magic.cdc.model.{
+  CdcExecutionException,
   CdcFastJson,
   CdcOperation,
+  ExecutionFailure,
   MySQLCdcEnvelope,
   MySQLCdcGroup,
   MySQLCdcGroupProtocol,
@@ -35,6 +37,49 @@ class CaptureLogPartitionAndFastCodecSpec extends STSpec {
     val dbName = "cdc_part_spec_" + UUID.randomUUID().toString.replace("-", "")
     val url    = s"jdbc:h2:mem:$dbName;MODE=MySQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1"
     () => DriverManager.getConnection(url, "sa", "")
+  }
+
+  "Capture log consumers" should {
+    "require resync for an active workflow after K and preserve retained groups for bootstrap drain" in {
+      val store = new MySQLCaptureStore(newH2MySqlModeDb(), "cap-stop", "lineage", maxBytes = 1024L * 1024)
+      store.initialize()
+      val schema = store.rememberSchema(
+        "orders",
+        """{"columns":[{"name":"id","jdbcType":-5,"typeName":"BIGINT"}],"primaryKeyColumnNames":["id"]}""")
+      val subscription = "sub-orders"
+      store.register(subscription, "orders", "g1", schema.id)
+      val file = "mysql-bin.000001"
+      val bSeq = store.bind(subscription, CapturePoint(file, 100L, 0), "{}", stop = false).bSequence.get
+      val workflow = "c" * 64
+      val bootstrap = "b" * 64
+      store.registerConsumer(workflow, "WORKFLOW", subscription, "worker", bSeq)
+      store.registerConsumer(bootstrap, "BOOTSTRAP", subscription, "bootstrap", bSeq)
+
+      val row = JsObject("id" -> JsNumber(1))
+      val env = MySQLCdcEnvelope(
+        1,
+        CdcOperation.Create,
+        row,
+        None,
+        Some(row),
+        MySQLCdcSourcePosition("cap-stop", "shop", "orders", false, Some(file), Some(110L), Some(0), None))
+      val group = MySQLCdcGroup(MySQLCdcGroup.id(store.protocol, env), Vector("single.c" -> env))
+      val groupSeq = store.append(group).get
+      store.readForConsumer(subscription, bSeq, 10, workflow).map(_.sequence) shouldBe Vector(groupSeq)
+      store.readForConsumer(subscription, groupSeq, 10, workflow) shouldBe empty
+
+      store.bind(subscription, CapturePoint(file, 120L, 0), "{}", stop = true).status shouldBe "CAPTURE_STOPPED"
+      for (after <- Vector(bSeq, groupSeq)) {
+        val thrown = intercept[CdcExecutionException] {
+          store.readForConsumer(subscription, after, 10, workflow)
+        }
+        val failure = ExecutionFailure.from(new RuntimeException(thrown), "stream")
+        failure.code shouldBe "capture_subscription_resync_required"
+        ExecutionFailure.Retryable should not contain failure.code
+      }
+      store.readForConsumer(subscription, bSeq, 10, bootstrap).map(_.sequence) shouldBe Vector(groupSeq)
+      store.readForConsumer(subscription, groupSeq, 10, bootstrap) shouldBe empty
+    }
   }
 
   "CdcFastJson hot-path codec" should {

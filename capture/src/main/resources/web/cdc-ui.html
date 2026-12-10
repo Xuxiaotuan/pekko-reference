@@ -1566,7 +1566,7 @@
         </div>
         <div style="display:flex;justify-content:flex-end;gap:8px;padding-top:4px;">
           <button class="btn" onclick="closeModals()">Cancel</button>
-          <button class="btn btn-primary" onclick="submitBatchTasks()">Submit Matching PK Tables</button>
+          <button class="btn btn-primary" onclick="submitBatchTasks(this)">Submit Matching PK Tables</button>
         </div>
         <pre class="code-pre" id="discoverPreview" style="display:none;"></pre>
       </div>
@@ -3138,7 +3138,9 @@
       box.textContent = JSON.stringify(await resp.json(), null, 2);
     }
 
-    async function submitBatchTasks() {
+    let pendingBatchSubmission;
+
+    async function submitBatchTasks(button) {
       const payload = {
         captureId: document.getElementById('obCaptureId').value.trim(),
         generation: document.getElementById('obGeneration').value.trim(),
@@ -3148,18 +3150,40 @@
       };
       const tid = document.getElementById('obTargetId').value.trim();
       if (tid) payload.targetId = tid;
-      const resp = await fetch('/api/v1/cdc-tasks/batch', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
-      });
-      const data = await resp.json();
+      const body = JSON.stringify(payload);
+      if (pendingBatchSubmission?.body !== body) {
+        pendingBatchSubmission = { body, key: crypto.getRandomValues(new Uint32Array(4)).join('-') };
+      }
       const box = document.getElementById('discoverPreview');
       box.style.display = 'block';
-      box.textContent = JSON.stringify(data, null, 2);
-      if (resp.ok) {
-        showToast(`Onboarded ${data.submitted} tables (${data.created} newly created)`);
+      button.disabled = true;
+      let job;
+      try {
+        const accepted = await fetch('/api/v1/cdc-task-batches', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'Idempotency-Key': pendingBatchSubmission.key },
+          body
+        });
+        if (!accepted.ok) throw new Error(await accepted.text());
+        job = await accepted.json();
+        const statusUrl = `/api/v1/cdc-task-batches/${encodeURIComponent(job.jobId)}`;
+        while (!['COMPLETED', 'COMPLETED_WITH_ERRORS', 'FAILED'].includes(job.state)) {
+          box.textContent = JSON.stringify(job, null, 2);
+          await new Promise(resolve => setTimeout(resolve, 1500));
+          const status = await fetch(statusUrl);
+          if (!status.ok) throw new Error(await status.text());
+          job = await status.json();
+        }
+        pendingBatchSubmission = undefined;
+        box.textContent = JSON.stringify(job, null, 2);
+        if (job.state === 'FAILED') showToast('Batch submission failed');
+        else showToast(`Onboarded ${job.submitted} tables (${job.created} newly created, ${job.failed} failed)`);
         refreshAll();
+      } catch (error) {
+        const detail = job?.jobId ? `Batch ${job.jobId}. Submit again to resume watching.` : 'Batch submission could not be confirmed.';
+        box.textContent = `${detail}\n${error.message}`;
+      } finally {
+        button.disabled = false;
       }
     }
 

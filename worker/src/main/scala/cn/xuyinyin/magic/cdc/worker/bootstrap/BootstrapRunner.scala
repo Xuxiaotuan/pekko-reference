@@ -1,12 +1,12 @@
 package cn.xuyinyin.magic.cdc.worker.bootstrap
 
-import cn.xuyinyin.magic.cdc.config.{BootstrapAdmission, BootstrapLimits, BootstrapPhase}
+import cn.xuyinyin.magic.cdc.config.{BootstrapAdmission, BootstrapLimits, BootstrapPhase, CdcCaptureSettings}
 import cn.xuyinyin.magic.cdc.jdbc.BootstrapJdbc
 import cn.xuyinyin.magic.cdc.journal.{BootstrapJournalAccess, BootstrapJournalProgressVerifier, BootstrapPhases, BootstrapProgress}
 import cn.xuyinyin.magic.cdc.model.{CdcExecutionException, CdcReplaySink, ExecutionFailure, MySQLCdcGroup}
 import cn.xuyinyin.magic.cdc.sharedlog.ack.CaptureConsumerIdentity
 import cn.xuyinyin.magic.cdc.sharedlog.client.{CaptureControlClient, CapturedLogReader}
-import cn.xuyinyin.magic.cdc.sharedlog.store.{CaptureFence, CaptureSubscription, MySQLCaptureStore}
+import cn.xuyinyin.magic.cdc.sharedlog.store.{CaptureAdmissionException, CaptureFence, CaptureSubscription, MySQLCaptureStore}
 import cn.xuyinyin.magic.cdc.spi.TargetSchemaEvolver
 import cn.xuyinyin.magic.cdc.worker.bootstrap.mysql.{BootstrapSnapshot, BootstrapSnapshotStrategy, TableGraphSchemaEvolver}
 
@@ -45,17 +45,9 @@ object BootstrapRunner {
       .filter(r => r.nonEmpty && r != ExecutionFailure.BudgetExhausted)
       .getOrElse(ExecutionFailure.Unclassified)
 
-  /**
-   * Failures that clear in *time*, not in attempts: `capture_not_ready` waits for the capture reconciler to
-   * materialise a subscription row, and `admission_busy` waits for a running table to release its bootstrap
-   * slot. Both need several spaced attempts, not three immediate ones.
-   *
-   * `admission_busy` is the second half of the same story as the shared recovery ceiling: the limiter is
-   * `snapshotSteps + tailSteps`, so submitting six tables against a limit of four used to park two of them in
-   * `PAUSED / unclassified_failure` before this was classified at all.
-   */
+  /** Capture subscription reconciliation gets a bounded wait for the admission row to appear. */
   def waitBoundedFor(reason: String): Boolean =
-    reason == ExecutionFailure.CaptureNotReady || reason == ExecutionFailure.AdmissionBusy
+    reason == ExecutionFailure.CaptureNotReady
 
   /**
    * Spacing before the next attempt.
@@ -159,9 +151,10 @@ final class BootstrapRunner(
   private val journalProgressVerifier                  = options.journalProgressVerifier
   private[bootstrap] val distributedChunkExecutor      = options.distributedChunkExecutor
   private val schemaEvolver: TargetSchemaEvolver       = options.schemaEvolver
+  require(!source.postgresCtid || limits.fastSnapshot, "PostgreSQL CTID requires fast snapshot execution")
 
   private[bootstrap] val boundDefinition = MySQLCdcGroup.canonical(
-    JsObject(
+    JsObject(Map(
       "version"    -> JsNumber(1),
       "definition" -> JsString(definition),
       "capture"    -> JsString(logStore.captureId),
@@ -171,7 +164,7 @@ final class BootstrapRunner(
       "generation" -> JsString(generation),
       "target"     -> JsString(target.table),
       "schema"     -> JsString(source.codec.schemaId)
-    ))
+    ) ++ Option.when(source.postgresCtid)("snapshotStrategy" -> JsString("postgres-ctid"))))
 
   private[bootstrap] val log               = new CapturedLogReader(logStore, database)
   private[bootstrap] val retentionConsumer = CaptureConsumerIdentity.bootstrap(logStore.captureId, id, generation)
@@ -192,6 +185,14 @@ final class BootstrapRunner(
     }
 
   def state: BootstrapProgress = waitFor(journal.read())
+
+  private[bootstrap] def validateSource(): Unit = {
+    if (source.postgresCtid) {
+      val decoder = logStore.captureDecoder.getOrElse(throw new CaptureAdmissionException("CAPTURE_NOT_READY"))
+      require(decoder == CdcCaptureSettings.PostgresCtidDecoder, "PostgreSQL CTID requires Capture's full-image WAL profile")
+    }
+    source.validate(Some(logStore.lineage))
+  }
 
   private[bootstrap] def registerRetention(current: BootstrapProgress): Unit =
     if (!retentionRegistered) {
@@ -342,13 +343,18 @@ final class BootstrapRunner(
    * into a wait the runner can ride out.
    */
   private[bootstrap] def recover(reason: String): Unit = {
-    val budget = BootstrapRunner.recoveryBudget(reason)
-    val s      = state
+    val s = state
     // Already parked: the budget decision is durable and write-once. Re-escalating from a `PAUSED` state can
     // only overwrite the recorded cause with the budget code, because `s.failure` is by then the budget code
     // itself - which is how `automatic_recovery_exhausted: automatic_recovery_exhausted` got persisted after a
     // correct `capture_not_ready` diagnosis (bench_k4_102433_r2, 2026-12-10).
     if (s.phase == BootstrapPhase.Paused) return
+    // Shared slots free up as other tasks finish. Keep the recovery budget and journal intact while waiting.
+    if (reason == ExecutionFailure.AdmissionBusy) {
+      Thread.sleep(250L)
+      return
+    }
+    val budget = BootstrapRunner.recoveryBudget(reason)
     val wait   = BootstrapRunner.recoveryBackoffMillis(reason, s.recoveryAttempts)
     if (wait > 0L) Thread.sleep(wait)
     if (s.recoveryAttempts >= budget) {
@@ -379,6 +385,7 @@ final class BootstrapRunner(
       update(_.copy(phase = BootstrapPhase.Scanning, upper = upper, planned = true, nextLower = None))
       emit("BASELINE_PLANNED_AFTER_RESET", "upper" -> upper.map(JsString(_)).getOrElse(JsNull))
     } else if (s.window.isEmpty && s.planned && s.nextLower == s.upper) {
+      if (source.postgresCtid) source.validatePostgresCtid(s.upper)
       emit("BEFORE_F")
       val f = requestCoveredFence(id + "_F", "F", windowContext("F"))
       emit("F_READY", "sequence" -> JsNumber(f.sequence.get))
@@ -539,10 +546,12 @@ final class BootstrapRunner(
       val name = id + "_F"
       logStore.fence(name) match {
         case None =>
+          if (source.postgresCtid) source.validatePostgresCtid(s.upper)
           emit("BEFORE_F")
           capture.requestFence(name, id, "F", windowContext("F"))
           true
         case Some(f) if f.covered =>
+          if (source.postgresCtid) source.validatePostgresCtid(s.upper)
           emit("F_READY", "sequence" -> JsNumber(f.sequence.get))
           update(
             _.copy(
@@ -572,7 +581,7 @@ final class BootstrapRunner(
       require(BootstrapStepContinuation.matches(p, before), "clean bootstrap step no longer matches Journal"))
     if (!stepPrepared) {
       spool.initialize(boundDefinition, before.definition.nonEmpty)
-      source.validate(Some(logStore.lineage))
+      validateSource()
       target.claim()
       if (before.definition.isEmpty) {
         update(_.copy(definition = MySQLCdcGroup.hash(boundDefinition), executionId = UUID.randomUUID().toString))

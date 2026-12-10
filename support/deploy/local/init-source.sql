@@ -1,5 +1,6 @@
 -- Grant required MySQL replication and snapshot privileges to the dedicated capture account
-GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO 'cdc_source'@'%';
+-- The restart admission check reads INNODB_TRX to prove earlier source transactions drained.
+GRANT REPLICATION SLAVE, REPLICATION CLIENT, PROCESS ON *.* TO 'cdc_source'@'%';
 GRANT SELECT, CREATE, INSERT, UPDATE ON shop.* TO 'cdc_source'@'%';
 FLUSH PRIVILEGES;
 

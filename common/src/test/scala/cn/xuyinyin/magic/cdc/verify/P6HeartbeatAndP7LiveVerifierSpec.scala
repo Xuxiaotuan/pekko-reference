@@ -47,7 +47,42 @@ final class P6HeartbeatAndP7LiveVerifierSpec extends AnyWordSpec with Matchers {
   }
 
   "LiveXorHashVerifier (P7 Dual-Fence Abelian Homomorphic Checksum)" should {
-    "prove exact row-by-row equivalence across skewed source snapshot R_i + (R_i, V_END] log delta without locking" in {
+    "preserve distinct text values and report discrepancies at a proven cut" in {
+      val source = CdcXorHash128.snapshotRowDigest(JsObject("account" -> JsString("001")), None)
+      val target = CdcXorHash128.snapshotRowDigest(JsObject("account" -> JsString("1")), None)
+      source should not be target
+      val report = LiveXorHashVerifier.LiveChecksumReport(
+        "task", "source_rows", "target_rows", 1L, 1L, source.toHex, target.toHex, 1L, Some("fence" -> 42L))
+      report.toJson.fields("status") shouldBe JsString("verified")
+      report.toJson.fields("consistent") shouldBe JsBoolean(false)
+      report.toJson.fields("fenceSequence") shouldBe JsNumber(42)
+    }
+
+    "report matching independent scans as incomplete evidence" in {
+      val url = s"jdbc:h2:mem:xor_equal_${UUID.randomUUID()};DB_CLOSE_DELAY=-1"
+      val open = () => DriverManager.getConnection(url, "sa", "")
+      val c = open()
+      try {
+        val s = c.createStatement()
+        try {
+          s.execute("CREATE TABLE source_rows(id INT PRIMARY KEY)")
+          s.execute("CREATE TABLE target_rows(id INT PRIMARY KEY)")
+          s.execute("INSERT INTO source_rows VALUES(1)")
+          s.execute("INSERT INTO target_rows VALUES(1)")
+        } finally s.close()
+      } finally c.close()
+
+      val report = LiveXorHashVerifier.verifyOnline("task", open, "SOURCE_ROWS", open, "TARGET_ROWS").toJson.fields
+      report("status") shouldBe JsString("evidence_incomplete")
+      report("reason") shouldBe JsString("SAME_CUT_NOT_ESTABLISHED")
+      report("consistent") shouldBe JsNull
+      report("sourceRowsScanned") shouldBe JsNumber(1)
+      report("targetRowsScanned") shouldBe JsNumber(1)
+      report("compensatedSourceDigestHex") shouldBe JsNull
+      report("sourceDigestHex") shouldBe report("targetDigestHex")
+    }
+
+    "compute the expected digest over a fixture with a known snapshot and retained log interval" in {
       val dbName = "xor_spec_" + UUID.randomUUID().toString.replace("-", "")
       val srcUrl = s"jdbc:h2:mem:${dbName}_src;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1"
       val tgtUrl = s"jdbc:h2:mem:${dbName}_tgt;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1"
@@ -98,6 +133,19 @@ final class P6HeartbeatAndP7LiveVerifierSpec extends AnyWordSpec with Matchers {
       )
       val vEndSeq = appended.flatMap(_._2.map(_.sequence)).max
 
+      store.registerFence("verify-in-flight", "sub-v1", "V_END", "{}")
+      store.recoveryInventory._4 shouldBe false
+      store.reconcileUnboundControls() shouldBe empty
+      store.verificationCut("verify-in-flight", "sub-v1") shouldBe None
+      val fence = store.bindFence("verify-in-flight", CapturePoint("bin.1", 14L, 0), """{"pos":14}""")
+      store.cover("""{"pos":14}""", Vector(fence))
+      store.verificationCut("verify-in-flight", "sub-v1") shouldBe None
+      val consumer = MySQLCdcGroup.hash("verify-test-consumer")
+      store.registerConsumer(consumer, "WORKFLOW", "sub-v1", "source", vEndSeq)
+      store.projectConsumerJournal(consumer, "WORKFLOW", "sub-v1", "source", vEndSeq, 1L, "checkpoint")
+      store.verificationCut("verify-in-flight", "sub-v1") shouldBe Some(fence)
+      store.verificationCut("verify-in-flight", "other-subscription") shouldBe None
+
       // 3. Target table at V_END reflects the exact post-V_END state {(1, 100, 'silver'), (2, 550, 'platinum'), (4, 900, 'vip')}
       //    while `openSrc` STILL holds the older snapshot state R_i!
       val ct = openTgt()
@@ -109,37 +157,23 @@ final class P6HeartbeatAndP7LiveVerifierSpec extends AnyWordSpec with Matchers {
         } finally s.close()
       } finally ct.close()
 
-      // Without delta compensation, R_i != S(V_END) (detects skew!)
-      val uncompensated = LiveXorHashVerifier.verifyOnline("t-1", openSrc, "ledger_accts", openTgt, "ledger_accts")
-      uncompensated.consistent shouldBe false
+      val independent = LiveXorHashVerifier.verifyOnline("t-1", openSrc, "ledger_accts", openTgt, "ledger_accts")
+      independent.sourceDigestHex should not be independent.targetDigestHex
+      independent.toJson.fields("consistent") shouldBe JsNull
 
-      // With homomorphic delta (R_i, V_END], H_src(R_i) XOR Delta_H == H_tgt(V_END) matches bit-for-bit!
-      val compensated = LiveXorHashVerifier.verifyOnline(
-        "t-1",
-        openSrc,
-        "ledger_accts",
-        openTgt,
-        "ledger_accts",
-        deltaWindowOpt = Some((store, "sub-v1", 0L, vEndSeq))
-      )
-      compensated.consistent shouldBe true
-      compensated.deltaGroupsCompensated shouldBe 3
-      compensated.compensatedSourceDigestHex shouldBe compensated.targetDigestHex
+      val (_, sourceDigest) = LiveXorHashVerifier.computeStreamingTableDigest(openSrc, "ledger_accts")
+      val (_, targetDigest) = LiveXorHashVerifier.computeStreamingTableDigest(openTgt, "ledger_accts")
+      val (groups, delta)   = LiveXorHashVerifier.computeLogDeltaDigest(store, "sub-v1", 0L, vEndSeq)
+      val compensated       = sourceDigest ^ delta
+      groups shouldBe 3
+      compensated shouldBe targetDigest
 
-      // Tamper 1 cent on target -> immediately detected (`consistent = false`)!
       val tamper = openTgt()
       try tamper.createStatement().execute("""UPDATE "ledger_accts" SET "balance" = 550.01 WHERE "id" = 2""")
       finally tamper.close()
 
-      val tamperedReport = LiveXorHashVerifier.verifyOnline(
-        "t-1",
-        openSrc,
-        "ledger_accts",
-        openTgt,
-        "ledger_accts",
-        deltaWindowOpt = Some((store, "sub-v1", 0L, vEndSeq))
-      )
-      tamperedReport.consistent shouldBe false
+      val (_, tamperedDigest) = LiveXorHashVerifier.computeStreamingTableDigest(openTgt, "ledger_accts")
+      compensated should not be tamperedDigest
     }
   }
 }

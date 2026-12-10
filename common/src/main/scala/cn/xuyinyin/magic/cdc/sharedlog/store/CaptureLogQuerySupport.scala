@@ -1,7 +1,7 @@
 package cn.xuyinyin.magic.cdc.sharedlog.store
 
 import cn.xuyinyin.magic.cdc.jdbc.FencedJdbc
-import cn.xuyinyin.magic.cdc.model.{CdcFastJson, MySQLCdcGroup, MySQLCdcGroupProtocol}
+import cn.xuyinyin.magic.cdc.model.{CdcExecutionException, CdcFastJson, ExecutionFailure, MySQLCdcGroup, MySQLCdcGroupProtocol}
 import cn.xuyinyin.magic.cdc.sharedlog.ack.CaptureAckChainStore
 import cn.xuyinyin.magic.cdc.sharedlog.codec.CapturePayloadCodec
 
@@ -92,6 +92,17 @@ final private[store] class CaptureLogQuerySupport(
     MySQLCdcGroup.hash(values.map(r => r.toVector.sortBy(_._1).mkString("|", "=", "|")).mkString("[", ",", "]"))
   }
 
+  /** Status-only lookup for reconcile planning. Re-read through subscription before publishing a proof. */
+  def subscriptionStatuses(ids: Vector[String]): Map[String, String] =
+    if (ids.isEmpty) Map.empty
+    else
+      connection { c =>
+        val placeholders = ids.map(_ => "?").mkString(",")
+        val sql =
+          s"SELECT request_id,status FROM pekko_capture_subscriptions WHERE capture_id=? AND request_id IN ($placeholders)"
+        jdbc.query(c, sql, (captureId +: ids): _*).iterator.map(row => row("request_id") -> row("status")).toMap
+      }
+
   def tableSetDigest: String = connection { c =>
     val sql =
       "SELECT request_id, table_name, generation FROM pekko_capture_subscriptions WHERE capture_id = ? AND status <> 'CANCELED' ORDER BY request_id"
@@ -166,7 +177,7 @@ final private[store] class CaptureLogQuerySupport(
         any("SELECT 1 FROM pekko_capture_log WHERE capture_id = ? AND kind IN ('BARRIER', 'GROUP') LIMIT 1")
     val pending =
       any("SELECT 1 FROM pekko_capture_subscriptions WHERE capture_id = ? AND status = 'B_PENDING' LIMIT 1") ||
-        any("SELECT 1 FROM pekko_capture_fences WHERE capture_id = ? AND seq IS NULL LIMIT 1")
+        any("SELECT 1 FROM pekko_capture_fences WHERE capture_id = ? AND seq IS NULL AND action NOT IN ('V_BEGIN', 'V_END') LIMIT 1")
     (domain, hasEv, bound, pending)
   }
 
@@ -189,18 +200,34 @@ final private[store] class CaptureLogQuerySupport(
           Set("UNKNOWN", "COMPLETE")(state("discovery_status")) && state("barrier_status") == "OPEN",
           "capture read fenced")
         require(state("discovery_status") != "COMPLETE" || consumer.nonEmpty, "capture consumer registration required")
-        consumer.foreach { key =>
+        val registration = consumer.map { key =>
           val registered = jdbc.query(
             c,
-            "SELECT subscription_id, audit_floor FROM pekko_capture_consumers_v1 WHERE capture_id = ? AND consumer_id = ?",
+            "SELECT subscription_id, consumer_kind, audit_floor FROM pekko_capture_consumers_v1 WHERE capture_id = ? AND consumer_id = ?",
             captureId,
             key)
           require(
-            registered.size == 1 && registered
-              .head("subscription_id") == id && after >= registered.head("audit_floor").toLong,
+            registered.size == 1 && registered.head("subscription_id") == id,
             "capture consumer missing or below retained floor")
+          registered.head
         }
-        require(subscriptionStore.find(c, id).exists(_.b.nonEmpty), "subscription not capture-ready")
+        val sub = subscriptionStore
+          .find(c, id)
+          .filter(_.b.nonEmpty)
+          .getOrElse(throw new IllegalArgumentException("subscription not capture-ready"))
+        if (sub.k.nonEmpty && registration.exists(_("consumer_kind") == "WORKFLOW")) {
+          // K closes the subscribed interval. Only bootstrap can drain the retained prefix for cancellation.
+          val (code, detail) = if (subscriptionStore.isDestructivelyFenced(c, id))
+            ExecutionFailure.SchemaIncompatible -> "SCHEMA_EVOLUTION_REJECTED: SOURCE_TABLE_DROPPED_OR_TRUNCATED"
+          else
+            ExecutionFailure.CaptureResyncRequired -> "Capture subscription is sealed at K. Resync with a new generation."
+          throw new CdcExecutionException(
+            ExecutionFailure(code, "capture-log-read", detail = Some(detail)),
+            new IllegalStateException(s"$code: $detail"))
+        }
+        registration.foreach { row =>
+          require(after >= row("audit_floor").toLong, "capture consumer missing or below retained floor")
+        }
         val sql =
           """SELECT * FROM pekko_capture_log
             |WHERE capture_id = ? AND subscription_id = ? AND kind = 'GROUP' AND seq > ?

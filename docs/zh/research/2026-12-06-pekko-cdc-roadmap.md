@@ -56,7 +56,7 @@ flowchart LR
 | **P4** | **基于 $\mathbb{Z}$-Set 群代数的相位感知批内归约折叠器** | Feldera `DBSP` (`PVLDB '23 Best Paper`) | `common/algebra/CdcZSetBatchFolder.scala`, `worker`, `iceberg` | **Phase 2（已落地并通过单测）** |
 | **P5** | **PG `ctid` 物理块 + `LIMIT 1 OFFSET` 零内存切片 + 二级唯一键冲突槽图** | `PeerDB` + `Flink ChunkSplitter` + `TiCDC pkg/causality` | `worker/bootstrap/postgres`, `worker/causality` | **Phase 2（已落地并通过单测）** |
 | **P6** | **内联 `Heartbeat Datamarker` 与静默表新鲜度 SLA 水位** | Meta `Wormhole` (`NSDI '15`) | `common/telemetry/WormholeHeartbeatDatamarker.scala`, `capture` | **Phase 2（已落地并通过单测）** |
-| **P7** | **双围栏在线无锁增量校验器（`Live XOR-Hash Verifier`）** | Meta `Wormhole` + 阿贝尔群同态摘要 | `common/verify/LiveXorHashVerifier.scala`, `capture/api` | **Phase 2（已落地并通过单测）** |
+| **P7** | **双围栏在线增量校验（`Live XOR-Hash Verifier`）** | Meta `Wormhole` + 阿贝尔群同态摘要 | `common/verify/LiveXorHashVerifier.scala`, `capture/api` | **Phase 2（API 已使用有限时的源表写屏障建立同水位读视图，差分补偿仍为实验路径）** |
 | **P8** | **Apache Iceberg / Parquet 开放湖仓直写插件** | `datazip-inc/olake` + `apache/iceberg` | 独立可选模块 `iceberg` (`pekko-cdc-sink-iceberg`) | **Phase 2（已落地并通过单测）** |
 
 ---
@@ -117,17 +117,21 @@ flowchart LR
   - 信标随物理 Binlog / WAL 顺序进入捕获流，化为轻量水位帧经 Artery 广播至本域当前活跃 `TableActor`（已钝化冷表无需唤醒，直接在 Capture 侧按 `globalObservedFloor` 推导）；
   - Prometheus 导出全新核心指标 `cdc_replication_freshness_lag_ms{capture_id}`：**即使业务表 0 行写入，也能实时给出精确到毫秒的端到端物理复制新鲜度证明**。
 
-### P7：双围栏在线无锁增量对账器（`Live XOR-Hash Checksum Verifier`）
+### P7：同水位校验与双围栏增量对账设计
+
+当前 `POST /api/v1/cdc-tasks/{id}/verify` 在源表写屏障内等待已覆盖的 `V_END` 围栏和目标持久化进度，并建立两端读视图。屏障的时间预算为 5 秒，全表摘要比较在释放屏障后进行。未能建立读视图时返回 `evidence_incomplete`。
+
+以下描述无锁增量补偿的研究设计。
 - **理论支撑**：流内双围栏切点对齐 + 交换群同态哈希（Abelian Homomorphic Checksum）。
 - **解决痛点**：传统数据校验工具（如 `pt-table-checksum` 或离线全表比对）在源库持续高频写入时要么加锁，要么因两端采样时刻不同而产生大量假阳性差异（False Positives）。
 - **架构设计**：
-  - 定义行状态映射为 128 位无碰撞交换群元素 $h(k, v) = \text{XXHash128}(\text{canonical}(k, v)) \in (\{0,1\}^{128}, \oplus)$（按位异或 $\oplus$ 满足交换律、结合律与自逆性 $x \oplus x = 0$）；
-  - 当控制面发起 `POST /api/v1/cdc-tasks/{id}/verify` 时：
+  - 将规范化后的行映射为 128 位摘要，按位异或满足交换律、结合律与自逆性 $x \oplus x = 0$。对账同时比对行数与摘要，摘要相等仍有碰撞可能。
+  - 双围栏增量补偿的流程
     1. 向源端打入起始校验信标 `V_BEGIN`；
     2. 异步开启源表只读短事务切片计算扫描摘要 $\mathcal{H}_{\text{src}}(R_i)$，同时捕获流在不中断正常同步的前提下，精确累加区间 $(R_i, V_{\text{END}}]$ 内每条变更的增量差分 $\Delta \mathcal{H}_i = \bigoplus (h_{\text{old}} \oplus h_{\text{new}})$；
     3. 当目标端 `TableActor` 消费到达 `V_END` 精确切点时，计算目标表切片摘要 $\mathcal{H}_{\text{tgt}}(V_{\text{END}})$ 并验证恒等式：
        $$\bigoplus_{i=1}^{m} \big( \mathcal{H}_{\text{src}}(R_i) \oplus \Delta \mathcal{H}_i \big) \stackrel{?}{=} \mathcal{H}_{\text{tgt}}(V_{\text{END}})$$
-  - **核心价值**：**全程零停写、零表锁、零内存驻留原行**，在线给出金融级逐行逐列数学等价证明！
+  - **实现条件**：每个源端读视图都需要可证明的日志位置，补偿区间内的变更必须完整保留，目标端需要在已提交到同一位置的读视图中扫描。当前 API 在证据不足时返回 `evidence_incomplete`。
 
 ### P8：开放湖仓 `IcebergParquetApplyEngine` 扩展插件（OLTP-to-Lakehouse 统一底座）
 - **工程对标**：`datazip-inc/olake`、`apache/iceberg` v2 Row-Level Deletes。

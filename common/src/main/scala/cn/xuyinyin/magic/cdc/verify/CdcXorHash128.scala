@@ -1,6 +1,6 @@
 package cn.xuyinyin.magic.cdc.verify
 
-import cn.xuyinyin.magic.cdc.model.{CdcOperation, MySQLCdcEnvelope}
+import cn.xuyinyin.magic.cdc.model.{CdcOperation, MySQLCdcEnvelope, MySQLCdcGroup}
 import cn.xuyinyin.magic.cdc.schema.CdcColumnProjection
 import spray.json._
 
@@ -57,9 +57,25 @@ object CdcXorHash128 {
     sortedCols.foreach { case (col, normVal) =>
       sb.append(col).append('=').append(normVal).append('|')
     }
+    digest(sb.toString())
+  }
+
+  private[verify] def snapshotRowDigest(row: JsObject, projection: Option[CdcColumnProjection]): XorDigest128 = {
+    val projected = projection.filterNot(_.isIdentity).fold(row)(_.rewriteRowObject(row, isKey = false))
+    val fields = projected.fields.map { case (name, value) =>
+      name.toLowerCase(Locale.ROOT) -> (value match {
+        case JsBoolean(flag) => JsNumber(if (flag) 1 else 0)
+        case JsNumber(n)    => JsNumber(BigDecimal(n.bigDecimal.stripTrailingZeros()))
+        case other          => other
+      })
+    }
+    digest(MySQLCdcGroup.canonical(JsObject(fields)))
+  }
+
+  private def digest(value: String): XorDigest128 = {
     val md    = digestLocal.get()
     md.reset()
-    val bytes = md.digest(sb.toString().getBytes(StandardCharsets.UTF_8))
+    val bytes = md.digest(value.getBytes(StandardCharsets.UTF_8))
     val buf   = ByteBuffer.wrap(bytes)
     val h0    = buf.getLong()
     val l0    = buf.getLong()

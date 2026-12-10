@@ -261,6 +261,18 @@ final class CdcClusterTelemetryStore(
       }
     }
 
+  private def captureOwnerState(row: Map[String, String], nowMillis: Long): String =
+    row("state") match {
+      case "ACTIVE" if !Option(row("lease_expires_at")).exists(_.toLong > nowMillis) => "UNKNOWN"
+      case state => state
+    }
+
+  private[cdc] def captureOwnerStates(nowMillis: Long): Map[String, String] = connection { c =>
+    query(c, "SELECT capture_id, state, lease_expires_at FROM pekko_cdc_capture_owner_v1")
+      .map(row => row("capture_id") -> captureOwnerState(row, nowMillis))
+      .toMap
+  }
+
   def aggregate(
       nowMillis: Long,
       captureMaxBytes: Map[String, Long] = Map.empty,
@@ -279,11 +291,11 @@ final class CdcClusterTelemetryStore(
 
     val ownersByCapture: Map[String, (String, String, Long, String)] =
       try {
-        query(c, "SELECT capture_id, owner_attempt, state, owner_epoch, incarnation FROM pekko_cdc_capture_owner_v1")
+        query(c, "SELECT capture_id, owner_attempt, state, owner_epoch, incarnation, lease_expires_at FROM pekko_cdc_capture_owner_v1")
           .map(r =>
             r("capture_id") -> ((
               r("owner_attempt"),
-              r("state"),
+              captureOwnerState(r, nowMillis),
               r("owner_epoch").toLong,
               Option(r.getOrElse("incarnation", "")).getOrElse(""))))
           .toMap

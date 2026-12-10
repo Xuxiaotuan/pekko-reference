@@ -180,31 +180,14 @@ final class ShardedCdcWorkerService(
         logger.debug("Failed to record permanent pause for taskId={}: {}", taskId, e.getMessage)
     }
 
-  /**
-   * Can this task be handed to its sharded actor now?
-   *
-   * A `QUEUED` task used to require the *stored* `captureReadiness` to be `READY`. That value is written
-   * once, when the task is submitted, and is only refreshed by a join against the capture subscription
-   * table - which has no row for a task that has never started. A task submitted while the capture was
-   * momentarily `CAPTURE_STOPPED` was therefore permanently ineligible: its readiness could never become
-   * `READY`, because becoming ready requires starting, and starting requires being ready. Observed as a
-   * task sitting in `QUEUED` for over ten minutes while every other repetition of the same benchmark ran
-   * in nine seconds.
-   *
-   * The live capture state breaks the cycle: the worker knows the captures it is attached to right now.
-   */
   private def isEligibleToWake(t: CdcTaskView): Boolean = {
     val desired = DesiredState.fromWire(t.desiredState)
-    val phase   = TaskPhase.fromWire(t.phase)
+    val phase = TaskPhase.fromWire(t.phase)
     desired.contains(DesiredState.Running) &&
     !phase.contains(TaskPhase.Paused) &&
     !phase.contains(TaskPhase.Canceled) &&
-    ShardedCdcWorkerService.queuedEligible(t.phase, t.captureReadiness, liveCaptureReady(t.captureId))
+    ShardedCdcWorkerService.queuedEligible(t.phase, t.captureReadiness)
   }
-
-  /** `true` when this worker currently observes the task's capture as ready to accept a subscription. */
-  private def liveCaptureReady(captureId: String): Boolean =
-    kernel.captures.exists(c => c.captureId == captureId && c.readiness == "CAPTURE_READY")
 
   private[worker] def reconcileRunningTasks(log: org.slf4j.Logger): Unit =
     try {
@@ -497,19 +480,10 @@ private[worker] object ShardedCdcWorkerService {
    * terminal**. The previous implementation encoded "give up after 60 attempts" as a guard in the match,
    * which turned a slow admission into a permanently stranded task with no error and no log line.
    */
-  /**
-   * Eligibility of a `QUEUED` task, with the readiness cycle removed.
-   *
-   * `stored` is the readiness recorded when the task was submitted; `live` is what this worker observes
-   * right now. Either being ready is enough: the stored value is a snapshot that nothing refreshes until
-   * the task's own subscription exists, and that subscription can only be created by starting the task.
-   */
-  def queuedEligible(phase: String, stored: String, live: Boolean): Boolean = {
-    val p = TaskPhase.fromWire(phase)
-    !p.contains(TaskPhase.Queued) ||
-    CaptureReadiness.fromWire(stored) == CaptureReadiness.Ready ||
-    live
-  }
+  /** Capture publishes the durable per-task B before a queued task consumes a worker slot. */
+  def queuedEligible(phase: String, readiness: String): Boolean =
+    !TaskPhase.fromWire(phase).contains(TaskPhase.Queued) ||
+    CaptureReadiness.fromWire(readiness) == CaptureReadiness.Ready
 
   def dispatchDelay(attempt: Int): scala.concurrent.duration.FiniteDuration =
     if (attempt < 60) scala.concurrent.duration.DurationInt(1).second

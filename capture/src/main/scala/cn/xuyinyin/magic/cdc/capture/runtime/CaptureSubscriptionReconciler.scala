@@ -18,40 +18,80 @@ import scala.util.control.NonFatal
  */
 private[runtime] object CaptureSubscriptionReconciler {
 
-  /**
-   * Rows one reconcile tick may touch.
-   *
-   * The tick used to be unbounded, which is not a performance preference but a liveness property: it runs on the
-   * domain heartbeat, so a tick that enumerates 10,412 rows takes 128 s and every heartbeat in that window is
-   * dropped. 256 rows keeps a tick at tens of milliseconds on this deployment and lets a backlog of ten thousand
-   * drain over ~40 ticks (about a minute at the 1.5 s heartbeat) instead of blocking everything meanwhile.
-   */
-  val ReconcileBatchSize: Int = 256
+  val ReconcileBatchSize: Int     = 256
+  private val QueryTimeoutSeconds = 5
+  private val ProjectableStatuses = Set("CAPTURE_READY", "CAPTURE_STOPPED", "CANCELED")
 
-  /**
-   * How many consecutive windows the rotation cycles through before it repeats.
-   *
-   * `WindowSlots x ReconcileBatchSize` = 64 x 256 = 16,384 rows are therefore visited within 64 ticks. At the
-   * domain heartbeat (1.5 s) that is under two minutes, which is the bound that matters: a stuck row can delay a
-   * healthy one by at most one cycle, instead of forever.
-   */
-  val WindowSlots: Int = 64
+  final private[runtime] case class Candidate(
+      requestId: String,
+      table: String,
+      generation: String,
+      desired: String,
+      phase: String,
+      readiness: String) {
+    def canceling: Boolean       = desired == "CANCELED" || phase == "CANCELED"
+    def shouldSubscribe: Boolean = desired == "RUNNING" && phase != "PAUSED" && phase != "CANCELED"
+    def needsProjection(status: String): Boolean =
+      ProjectableStatuses(status) && (status != phase || status != readiness)
+  }
 
-  /** Offset for tick `tick`: strides through the window slots and wraps. Pure, so it is unit-testable. */
-  def windowOffset(tick: Long): Long =
-    math.floorMod(tick, WindowSlots.toLong) * ReconcileBatchSize.toLong
+  // Keep the lower time bound fixed throughout a sweep. Rows inserted behind the cursor are
+  // considered again on wrap, and pending work remains eligible independent of the time bound.
+  final private case class Sweep(since: Long, startedAt: Long, after: String) {
+    def advance(page: Vector[Candidate], now: Long): Sweep =
+      if (page.size < ReconcileBatchSize) Sweep(math.max(0L, startedAt - 5000L), now, "")
+      else copy(after = page.last.requestId)
+  }
+
+  private[runtime] def readPage(
+      connection: Connection,
+      captureId: String,
+      since: Long,
+      after: String): Vector[Candidate] = {
+    val query = connection.prepareStatement(
+      """SELECT task_id,table_name,generation,desired_state,state,capture_readiness
+        |FROM pekko_cdc_capture_subscription_v1
+        |WHERE capture_id=? AND task_id>? AND
+        |  (updated_at>=? OR state IN ('QUEUED','B_PENDING','CANCELING')
+        |   OR (desired_state='CANCELED' AND capture_readiness IN ('CAPTURE_READY','B_PENDING')))
+        |ORDER BY task_id LIMIT ?""".stripMargin)
+    try {
+      query.setQueryTimeout(QueryTimeoutSeconds)
+      query.setString(1, captureId)
+      query.setString(2, after)
+      query.setLong(3, since)
+      query.setInt(4, ReconcileBatchSize)
+      val rows = query.executeQuery()
+      val page = Vector.newBuilder[Candidate]
+      try {
+        while (rows.next()) {
+          page += Candidate(
+            rows.getString("task_id"),
+            rows.getString("table_name"),
+            rows.getString("generation"),
+            rows.getString("desired_state"),
+            rows.getString("state"),
+            rows.getString("capture_readiness"))
+        }
+      } finally rows.close()
+      page.result()
+    } finally query.close()
+  }
 }
 
 final private[runtime] class CaptureSubscriptionReconciler(
     incarnation: String,
     openControl: CdcCaptureSettings => Connection,
-    openExternalTarget: String => Option[Connection] = _ => None
+    openExternalTarget: String => Option[Connection] = _ => None,
+    onSubscriptionReady: String => Unit = _ => ()
   )(implicit ec: ExecutionContext) {
 
-  private val logger                  = LoggerFactory.getLogger(getClass)
-  private val lastReconciledUpdatedAt = new ConcurrentHashMap[String, Long]()
-  private val lastStopEmittedAt       = new ConcurrentHashMap[String, Long]()
-  private val startupWakeState        = new ConcurrentHashMap[String, (Long, Int, Long)]()
+  import CaptureSubscriptionReconciler._
+
+  private val logger            = LoggerFactory.getLogger(getClass)
+  private val sweeps            = new ConcurrentHashMap[String, Sweep]()
+  private val lastStopEmittedAt = new ConcurrentHashMap[String, Long]()
+  private val startupWakeState  = new ConcurrentHashMap[String, (Long, Int, Long)]()
 
   /**
    * Coalesces ticks *with a deadline*.
@@ -68,15 +108,9 @@ final private[runtime] class CaptureSubscriptionReconciler(
   /** Ticks dropped because the running one is past its deadline. This is the number an operator needs. */
   @volatile private var reconcileStuck = 0L
 
-  /** Consecutive ticks whose row batch was full, i.e. a backlog is being worked off. */
-  @volatile private var reconcileBacklog = 0L
-
-  /** Per-capture tick counter; only decides where the rotating window starts. */
-  private val reconcileTicks = new ConcurrentHashMap[String, java.lang.Long]()
-
   def resetDomainWake(captureId: String): Unit = {
     startupWakeState.put(captureId, (System.currentTimeMillis(), 0, 0L))
-    lastReconciledUpdatedAt.remove(captureId)
+    sweeps.remove(captureId)
   }
 
   def publishSubscription(entry: Entry, subscription: CaptureSubscription): Unit = {
@@ -121,13 +155,25 @@ final private[runtime] class CaptureSubscriptionReconciler(
 
       val syncTask = connection.prepareStatement(
         "UPDATE pekko_cdc_tasks_v1 SET capture_readiness=? WHERE task_id=? AND capture_readiness<>?")
-      try {
+      val readinessChanged = try {
         syncTask.setString(1, subscription.status)
         syncTask.setString(2, subscription.requestId)
         syncTask.setString(3, subscription.status)
-        syncTask.executeUpdate()
-      } catch { case NonFatal(_) => () }
+        syncTask.executeUpdate() > 0
+      } catch { case NonFatal(_) => false }
       finally syncTask.close()
+
+      if (subscription.status == "CAPTURE_READY" && readinessChanged) {
+        val task = connection.prepareStatement(
+          "SELECT 1 FROM pekko_cdc_tasks_v1 WHERE task_id=? AND desired_state='RUNNING' AND phase='QUEUED'")
+        try {
+          task.setQueryTimeout(QueryTimeoutSeconds)
+          task.setString(1, subscription.requestId)
+          val rows = task.executeQuery()
+          try if (rows.next()) onSubscriptionReady(subscription.requestId)
+          finally rows.close()
+        } finally task.close()
+      }
 
       if (subscription.status == "CAPTURE_STOPPED" || subscription.status == "CANCELED") {
         val finalizeCancel = connection.prepareStatement(
@@ -157,10 +203,12 @@ final private[runtime] class CaptureSubscriptionReconciler(
         try {
           taskCheck.setString(1, subscription.requestId)
           val rs = taskCheck.executeQuery()
-          try if (rs.next()) {
-            preInitCanceled = true
-            extTargetIdOpt = Option(rs.getString(1)).map(_.trim).filter(_.nonEmpty)
-          } finally rs.close()
+          try
+            if (rs.next()) {
+              preInitCanceled = true
+              extTargetIdOpt = Option(rs.getString(1)).map(_.trim).filter(_.nonEmpty)
+            }
+          finally rs.close()
         } catch { case NonFatal(_) => () }
         finally taskCheck.close()
 
@@ -268,183 +316,75 @@ final private[runtime] class CaptureSubscriptionReconciler(
 
   private def reconcileSubscriptions(entry: Entry): Unit = {
     pulseIdleStartupWake(entry)
-    // Monotonic per capture: it only decides where the rotating window starts.
-    val tick = reconcileTicks.merge(entry.config.id, 1L, (a, b) => a + b)
-    val prevUpdated    = Option(lastReconciledUpdatedAt.get(entry.config.id)).getOrElse(0L)
-    val sinceUpdatedAt = math.max(0L, prevUpdated - 5000L)
-    var maxSeenUpdated = sinceUpdatedAt
-    val connection     = openControl(entry.config)
+    val captureId  = entry.config.id
+    val sweep      = sweeps.computeIfAbsent(captureId, _ => Sweep(0L, System.currentTimeMillis(), ""))
+    val connection = openControl(entry.config)
     try {
-      val query = connection.prepareStatement(
-        "SELECT task_id,table_name,generation,desired_state,state AS phase,capture_readiness,updated_at " +
-          "FROM pekko_cdc_capture_subscription_v1 " +
-          "WHERE capture_id=? AND (updated_at>=? OR state IN ('QUEUED','B_PENDING','CANCELING') " +
-          "OR (desired_state='CANCELED' AND capture_readiness IN ('CAPTURE_READY','B_PENDING'))) " +
-          // Three properties this query must have. The first two were learned the hard way on 2026-12-10;
-          // the third on the same day, from the other direction.
-          //
-          // 1. **Bounded work per tick.** Without a LIMIT a tick did one store read plus one projection write per
-          //    row; with 10,412 cancelled rows queued that meant a tick of 128 s (measured:
-          //    `reconcile appears wedged ... runningForMs=127993`), and every heartbeat in that window was
-          //    dropped. A tick must cost O(batch), not O(backlog).
-          // 2. **A rotating window, not a fixed one.** Bounding alone is not enough, because the `OR state IN
-          //    (...)` clause below selects pending rows *regardless of the watermark*: with a plain `LIMIT` the
-          //    same first 256 rows come back every tick, and any of them that cannot make progress becomes
-          //    head-of-line blocking for everything behind it. That is exactly what happened - the warning read
-          //    `batch was full processed=256 backlogPasses=6651`, i.e. 6,651 ticks over the same 256 rows, while
-          //    freshly submitted tables were never reached. An `OFFSET` that advances every tick guarantees each
-          //    row is visited within `slots` ticks no matter how many rows are stuck.
-          // 3. **Rows that need an action come before rows that only need a re-read.** Rotation guarantees
-          //    that a row is *eventually* visited; it says nothing about *how soon*, and the `ORDER BY
-          //    updated_at ASC` made that fatal: a brand-new subscription has the newest timestamp, so it sorts
-          //    LAST - behind every terminal row the watermark still covers. Measured on 2026-12-10 with 449
-          //    `CAPTURE_STOPPED` rows: `bench_k1_104055_r2` was submitted at 10:42:15, the worker spent its
-          //    entire wait budget (8 backoffs, 42.3 s) on `capture_not_ready`, and capture only created the
-          //    subscription at 10:43:24 - 26.5 s after the table had already been parked. The row was at
-          //    position ~480 of ~480, visible only in the offset-0 slot of 64, i.e. ~94 s worst case.
-          //    Nothing was wrong with the capture; it simply had not got there yet.
-          //
-          //    So the actionable states are grouped first (the CASE), and only then does the older-first order
-          //    apply within a group. A newly submitted table now costs one tick instead of up to a full cycle,
-          //    and the bound in (2) still holds for the terminal sweep.
-          // 3. **Rows that need an action come before rows that only need a re-read.**
-          //    [REVERTED 2026-12-10 - see below. Kept here as a record of a hypothesis that did not survive contact
-          //    with the `OFFSET`.] I ordered the actionable states first with a `CASE`, reasoning that a brand-new
-          //    subscription sorts last under `updated_at ASC` and was therefore starved behind terminal rows.
-          //    The starvation was real (a new table waited ~69 s while the worker budgeted 42.3 s), but this was
-          //    the wrong cure: `OFFSET` skips the first N rows of the *ordered* result, so putting the actionable
-          //    rows at the front means every tick with `offset > 0` skips exactly the rows that must not be
-          //    skipped. A fix that makes the important rows easier to jump over is worse than no fix.
-          //    The measured cause of the slow tick was elsewhere: two store reads per row plus a fresh control
-          //    connection per published row, ~199 rows per tick (`runningForMs=6976`). Removing that took the tick
-          //    to `439 ms`, which is the change that is actually verified.
-          "ORDER BY updated_at ASC, task_id ASC LIMIT ? OFFSET ?")
-      try {
-        query.setString(1, entry.config.id)
-        query.setLong(2, sinceUpdatedAt)
-        query.setInt(3, CaptureSubscriptionReconciler.ReconcileBatchSize)
-        query.setLong(4, CaptureSubscriptionReconciler.windowOffset(tick))
-        val rows = query.executeQuery()
-        var processed = 0
-        try
-          while (rows.next()) {
-            processed += 1
-            val rowUpdated = rows.getLong("updated_at")
-            if (rowUpdated > maxSeenUpdated) maxSeenUpdated = rowUpdated
-            val requestId  = rows.getString("task_id")
-            val table      = rows.getString("table_name")
-            val generation = rows.getString("generation")
-            val desired    = rows.getString("desired_state")
-            val phase      = rows.getString("phase")
-            val readiness  = rows.getString("capture_readiness")
-            // Considered and NOT taken: skipping the store read for a row that already looks settled
-            // (`desired=RUNNING`, `state=CAPTURE_READY`, `capture_readiness=CAPTURE_READY`). It would remove ~199
-            // reads per tick, which is exactly what makes the tick `17.5 s` under burst load. It is not safe:
-            // `state` is a *projection* of the subscription status, so it proves the subscription existed, not
-            // that it still exists. If the row were gone, `current.isEmpty` would be the only signal to
-            // re-subscribe, and skipping the read would silently stop recovery. The correct fix is to batch these
-            // reads into one query per window instead of guessing; that is not implemented. Recorded in
-            // docs/zh/research/2026-12-10-defect-reconcile-ordering-starvation.md.
-            val current    = entry.store.subscription(requestId)
-            if (desired == "RUNNING" && !Set("PAUSED", "CANCELED").contains(phase) && current.isEmpty) {
-              entry.store.activeSubscription(table) match {
-                case Some(active) if isSubscriptionCanceledInControl(connection, entry.config.id, active.requestId) =>
-                  logger.debug(
-                    "Deferring replacement subscription {} ({}) while predecessor {} seals K",
-                    requestId,
-                    generation,
-                    active.requestId)
-                case Some(active) =>
-                  pauseConflictingProjection(entry, requestId, table, generation, active)
-                case None =>
-                  try entry.reader.subscribe(requestId, table, generation)
-                  catch {
-                    case NonFatal(error) =>
-                      logger.warn(
-                        "CDC capture subscription deferred capture={} request={} table={} generation={} reason={}",
-                        entry.config.id,
-                        requestId,
-                        table,
-                        generation,
-                        error.toString)
-                  }
-              }
-            } else if (desired == "CANCELED" || phase == "CANCELED") current.foreach { subscription =>
-              try {
-                val nowMs = System.currentTimeMillis()
-                subscription.status match {
-                  case "B_PENDING" =>
-                    entry.reader.cancelPending(requestId)
-                    lastStopEmittedAt.remove(requestId)
-                  case "CAPTURE_READY" =>
-                    val prevStop = Option(lastStopEmittedAt.get(requestId)).getOrElse(0L)
-                    if (nowMs - prevStop >= 5000L) {
-                      entry.reader.unsubscribe(requestId)
-                      lastStopEmittedAt.put(requestId, nowMs)
-                    }
-                  case _ =>
-                    lastStopEmittedAt.remove(requestId)
-                }
-                entry.store.subscription(requestId).foreach(publishSubscription(entry, _))
-              } catch {
-                case NonFatal(error) =>
-                  logger.warn(
-                    "CDC capture cancellation deferred capture={} request={} reason={}",
-                    entry.config.id,
-                    requestId,
-                    error.toString)
-              }
-            }
-            current.foreach { subscription =>
-              // Only project when the control row would actually change.
-              //
-              // `publishSubscription` opens a NEW control connection per call (line 83), and this branch used to run
-              // for every row the tick returned - including ~199 settled rows that only came back because their
-              // `updated_at` was still inside the watermark window. Each one paid a connection open plus a no-op
-              // UPDATE. A tick measured `runningForMs=6976` while the control pool is `maxPoolSize = 3`, which is
-              // also why the public API went unresponsive in the same period. Comparing against the columns this
-              // tick already selected removes that work without changing what gets written: the UPDATE's own WHERE
-              // clause skips a row whose state and readiness already match, so skipping the call is equivalent.
-              //
-              // Also reuses `current` instead of issuing the same store read a second time per row.
-              val unchanged = subscription.status == phase && subscription.status == readiness
-              if (!unchanged && Set("CAPTURE_READY", "CAPTURE_STOPPED", "CANCELED").contains(subscription.status))
-                try publishSubscription(entry, subscription)
-                catch {
-                  case NonFatal(error) =>
-                    logger.warn(
-                      "CDC capture readiness projection deferred capture={} request={} reason={}",
-                      entry.config.id,
-                      requestId,
-                      error.toString)
-                }
-            }
-          }
-        finally rows.close()
-        // The watermark advances unconditionally. Holding it was my first attempt and it was wrong: the
-        // `OR state IN (...)` clause selects pending rows without consulting the watermark at all, so holding it
-        // changed nothing about which rows came back - it only made the same 256 rows repeat forever. Coverage
-        // of the remainder comes from the rotating `OFFSET`, not from withholding the watermark.
-        val truncated = processed >= CaptureSubscriptionReconciler.ReconcileBatchSize
-        if (truncated) {
-          reconcileBacklog += 1L
-          if (reconcileBacklog % 10L == 1L)
+      val page     = readPage(connection, captureId, sweep.since, sweep.after)
+      val statuses = entry.store.subscriptionStatuses(page.map(_.requestId))
+      page.foreach { candidate =>
+        try reconcileCandidate(entry, connection, candidate, statuses.get(candidate.requestId))
+        catch {
+          case NonFatal(error) =>
             logger.warn(
-              "CDC capture reconcile batch was full capture={} processed={} backlogPasses={} " +
-                "- the window rotates each tick, so the remainder is reached within {} ticks",
-              entry.config.id,
-              Int.box(processed),
-              Long.box(reconcileBacklog),
-              Int.box(CaptureSubscriptionReconciler.WindowSlots))
-        } else {
-          reconcileBacklog = 0L
+              "CDC capture reconciliation deferred capture={} request={} reason={}",
+              captureId,
+              candidate.requestId,
+              error.toString)
         }
-        if (maxSeenUpdated > sinceUpdatedAt) {
-          lastReconciledUpdatedAt.put(entry.config.id, maxSeenUpdated)
-        }
-        requeueUnpausedSuccessors(entry, connection)
-      } finally query.close()
+      }
+      sweeps.replace(captureId, sweep, sweep.advance(page, System.currentTimeMillis()))
+      requeueUnpausedSuccessors(entry, connection)
     } finally connection.close()
+  }
+
+  private def reconcileCandidate(
+      entry: Entry,
+      connection: Connection,
+      candidate: Candidate,
+      status: Option[String]): Unit = {
+    val requestId = candidate.requestId
+    if (candidate.shouldSubscribe && status.isEmpty) {
+      entry.store.activeSubscription(candidate.table) match {
+        case Some(active) if active.requestId == requestId =>
+          if (candidate.needsProjection(active.status)) publishSubscription(entry, active)
+        case Some(active) if isSubscriptionCanceledInControl(connection, entry.config.id, active.requestId) =>
+          logger.debug(
+            "Deferring replacement subscription {} while predecessor {} seals K",
+            requestId,
+            active.requestId)
+        case Some(active) =>
+          pauseConflictingProjection(entry, requestId, candidate.table, candidate.generation, active)
+        case None =>
+          entry.reader.subscribe(requestId, candidate.table, candidate.generation)
+      }
+    } else if (candidate.canceling && status.nonEmpty) {
+      val current = entry.store.subscription(requestId)
+      val now     = System.currentTimeMillis()
+      current.foreach { subscription =>
+        subscription.status match {
+          case "B_PENDING" =>
+            entry.reader.cancelPending(requestId)
+            lastStopEmittedAt.remove(requestId)
+          case "CAPTURE_READY" =>
+            val previousStop = Option(lastStopEmittedAt.get(requestId)).getOrElse(0L)
+            if (now - previousStop >= 5000L) {
+              entry.reader.unsubscribe(requestId)
+              lastStopEmittedAt.put(requestId, now)
+            }
+          case _ =>
+            lastStopEmittedAt.remove(requestId)
+        }
+      }
+      entry.store.subscription(requestId).foreach(publishSubscription(entry, _))
+    } else if (status.exists(candidate.needsProjection)) {
+      // Statuses only decide which rows need review. Read and validate the current B/K evidence
+      // before publishing it, so a status sampled before a concurrent change cannot be published.
+      entry.store
+        .subscription(requestId)
+        .filter(sub => candidate.needsProjection(sub.status))
+        .foreach(publishSubscription(entry, _))
+    }
   }
 
   /**
@@ -465,16 +405,20 @@ final private[runtime] class CaptureSubscriptionReconciler(
           |  AND t.phase = 'PAUSED'
           |  AND NOT EXISTS (SELECT 1 FROM pekko_cdc_capture_subscription_v1 s
           |                    WHERE s.capture_id = t.capture_id AND s.task_id <> t.task_id
-          |                      AND s.table_name = t.table_name AND s.state IN ('B_PENDING', 'CAPTURE_READY'))""".stripMargin)
-      val pending = try {
-        select.setString(1, entry.config.id)
-        val rs = select.executeQuery()
+          |                      AND s.table_name = t.table_name AND s.state IN ('B_PENDING', 'CAPTURE_READY'))
+          |ORDER BY t.task_id LIMIT ?""".stripMargin)
+      val pending =
         try {
-          val buf = scala.collection.mutable.ArrayBuffer.empty[(String, String)]
-          while (rs.next()) buf += (rs.getString(1) -> rs.getString(2))
-          buf.toVector
-        } finally rs.close()
-      } finally select.close()
+          select.setQueryTimeout(QueryTimeoutSeconds)
+          select.setString(1, entry.config.id)
+          select.setInt(2, ReconcileBatchSize)
+          val rs = select.executeQuery()
+          try {
+            val buf = scala.collection.mutable.ArrayBuffer.empty[(String, String)]
+            while (rs.next()) buf += (rs.getString(1) -> rs.getString(2))
+            buf.toVector
+          } finally rs.close()
+        } finally select.close()
 
       pending.foreach { case (taskId, table) =>
         val requeue = connection.prepareStatement(

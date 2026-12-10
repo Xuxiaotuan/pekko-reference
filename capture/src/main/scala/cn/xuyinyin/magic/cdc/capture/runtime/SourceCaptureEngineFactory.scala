@@ -54,14 +54,18 @@ object SourceCaptureEngineFactory {
           onSchemaDiscovered = onSchemaDiscovered
         )
       case "postgres" =>
-        val liveSlotSource = new PostgresSlotWalStreamSource(config.source)
+        val liveSlotSource = new PostgresSlotWalStreamSource(
+          config.source,
+          outputPlugin = if (config.postgresCtidSnapshot) "test_decoding" else "wal2json",
+          strictFullImages = config.postgresCtidSnapshot)
         new PostgresLogicalCaptureEngine(
           source = config.source,
           store = store,
           walSource = liveSlotSource,
           ownerLockName = Some(ownerLockName(config.sourceDialect, config.id, ownerAttempt)),
           onGroupsAppended = onGroupsAppended,
-          autoDiscoverSchemas = true
+          autoDiscoverSchemas = true,
+          strictFullImages = config.postgresCtidSnapshot
         )
       case other =>
         throw new IllegalArgumentException(s"unsupported source capture dialect: $other")

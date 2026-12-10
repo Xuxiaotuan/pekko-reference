@@ -194,7 +194,13 @@ i.e. the lease handoff does not wait for SBR. Confirm with
 
 | Account Key | Consuming Modules & Pools | Isolation Rule & Minimum MySQL Privileges |
 | :--- | :--- | :--- |
-| `captures[].username` | `capture` (Debezium dump + fence writer) & `worker` (read-only snapshot chunks) | Dedicated per `captureId`; requires `REPLICATION SLAVE`, `REPLICATION CLIENT`, `SELECT` on captured database, and DDL/DML on `pekko_capture_control` |
+| `captures[].username` | `capture` (Debezium dump + fence writer) & `worker` (read-only snapshot chunks) | Dedicated per `captureId`; requires `REPLICATION SLAVE`, `REPLICATION CLIENT`, `SELECT` on captured database, and DDL/DML on `pekko_capture_control`. Cluster capture recovery additionally uses `PROCESS` to verify the old reader's InnoDB transactions have drained. |
 | `captures[].sdk-state-username` | `capture` (Offset/History tables, `GET_LOCK` owner session, `pekko_capture_log` append & GC) | **Must differ from `state-jdbc.username`** and cannot be shared across capture domains; requires DDL + `SELECT/INSERT/UPDATE/DELETE` on derived offset/history and `pekko_capture_*` tables |
 | `state-jdbc.username` | `worker` & `capture` control plane (task catalog, leases, target tables & deduplication ledger) | Requires auxiliary table creation, target business table DML/DDL (when online DDL is enabled), and `pekko_sync_cdc_group_ledger` read/write |
 | `source-observer-username` (optional) | Bounded release observer | Configured as a username/password pair; mandatory and distinct from `source.username` when `source-fence-v2 = true`; requires `PROCESS` privilege to verify drained sessions and `innodb_trx` |
+
+## 4. PostgreSQL Physical Snapshot
+
+For a fresh PostgreSQL capture, set `source-dialect = "postgres"`, `fast-snapshot = true`, and `postgres-ctid-snapshot = true` on both roles. Capture uses the `test_decoding` output plugin with logical WAL and records the decoder in its capture profile. Use a fresh capture identity and logical slot when enabling this on a deployment with an existing WAL profile.
+
+The source must be a PostgreSQL 14+ primary. Eligible tables are permanent heaps in `public` with a primary key and `REPLICA IDENTITY FULL`. Supported columns include integer, numeric, boolean, and character types. Provision the target with matching columns and primary key before submitting the task. The physical snapshot requires a target without separate secondary unique indexes.

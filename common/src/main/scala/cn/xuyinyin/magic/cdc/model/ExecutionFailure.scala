@@ -19,6 +19,7 @@ object ExecutionFailure {
   val SchemaIncompatible     = "schema_incompatible"
   val TargetConflict         = "target_owner_conflict"
   val QuotaExceeded          = "subscription_log_quota_exceeded"
+  val CaptureResyncRequired  = "capture_subscription_resync_required"
   val CaptureNotReady        = "capture_not_ready"
 
   /**
@@ -150,6 +151,7 @@ object ExecutionFailure {
       // The reason is still preserved in `failureDetail` (`capture_not_ready`), so nothing is lost by
       // classifying on the decision rather than on the condition that led to it.
       if (lower.contains(BudgetExhausted)) BudgetExhausted
+      else if (lower.contains(CaptureResyncRequired)) CaptureResyncRequired
       else if (lower.contains("capture_starting") || lower.contains("capture_subscription_not_ready") ||
         lower.contains("capture_not_ready")) CaptureNotReady
       else if (isAdmissionBusyMessage(message)) AdmissionBusy

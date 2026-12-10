@@ -143,7 +143,7 @@ final private[cdc] class CaptureSubscriptionStore(
       jdbc.query(conn, "SELECT lineage FROM pekko_capture_readers WHERE capture_id = ? FOR UPDATE", captureId).head
     require(h("lineage") == lineage, "capture source lineage conflict")
     val unfinishedFence =
-      jdbc.query(conn, "SELECT 1 FROM pekko_capture_fences WHERE capture_id = ? AND seq IS NULL LIMIT 1", captureId)
+      jdbc.query(conn, "SELECT 1 FROM pekko_capture_fences WHERE capture_id = ? AND seq IS NULL AND action NOT IN ('V_BEGIN', 'V_END') LIMIT 1", captureId)
     require(unfinishedFence.isEmpty, "unfinished capture fence prevents startup")
     val sql =
       "SELECT request_id FROM pekko_capture_subscriptions WHERE capture_id = ? AND status = 'B_PENDING' ORDER BY request_id LIMIT 2"
@@ -422,7 +422,7 @@ final private[cdc] class CaptureSubscriptionStore(
 
   def recoverablePendingAt(conn: Connection, ack: Long, canonicalOffset: String): Vector[String] = {
     val unfinishedFence =
-      jdbc.query(conn, "SELECT 1 FROM pekko_capture_fences WHERE capture_id = ? AND seq IS NULL LIMIT 1", captureId)
+      jdbc.query(conn, "SELECT 1 FROM pekko_capture_fences WHERE capture_id = ? AND seq IS NULL AND action NOT IN ('V_BEGIN', 'V_END') LIMIT 1", captureId)
     if (unfinishedFence.nonEmpty) Vector.empty
     else {
       val pending = jdbc
@@ -656,6 +656,7 @@ final private[cdc] class CaptureSubscriptionStore(
    * returns `(operationId, action, tableName, generation)` tuples for all in-flight `B_PENDING`
    * subscriptions and active unbound fences (`LOW` / `HIGH` / `F`) so startup recovery can
    * idempotently guarantee their presence in `pekko_capture_control` before resuming binlog read.
+   * Verification markers are evidence for one request and are never reissued on recovery.
    */
   def reconcileUnboundControls(conn: Connection): Vector[(String, String, String, String)] = {
     val pruneStaleFencesSql =
@@ -682,6 +683,7 @@ final private[cdc] class CaptureSubscriptionStore(
           |JOIN pekko_capture_subscriptions s
           |  ON f.capture_id = s.capture_id AND f.subscription_id = s.request_id
           |WHERE f.capture_id = ? AND f.seq IS NULL AND s.status = 'CAPTURE_READY'
+          |  AND f.action NOT IN ('V_BEGIN', 'V_END')
           |ORDER BY f.fence_id""".stripMargin,
         captureId)
       .map(r => (r("operation_id"), r("action"), r("table_name"), r("generation")))

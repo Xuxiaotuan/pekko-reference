@@ -16,11 +16,12 @@ import cn.xuyinyin.magic.cdc.model.{
 import cn.xuyinyin.magic.cdc.spi.SinkApplyEngine
 import spray.json._
 
+import java.nio.channels.{FileChannel, OverlappingFileLockException}
 import java.nio.charset.StandardCharsets
-import java.nio.file.{Files, Path, StandardCopyOption}
+import java.nio.file.{Files, Path, StandardCopyOption, StandardOpenOption}
 import java.util.UUID
 import scala.collection.mutable
-import scala.concurrent.{ExecutionContext, Future}
+import scala.concurrent.{ExecutionContext, Future, blocking}
 
 /**
  * Configuration for the Open Lakehouse Apache Iceberg v2 + Parquet `SinkApplyEngine` (`P8`).
@@ -50,63 +51,85 @@ final case class IcebergSinkConfig(
  *      transient `Create(k) -> ... -> Delete(k)` cycles to $0_{\mathbb{Z}}$ before writing any Parquet bytes.
  *   2. **Iceberg v2 Row-Level Deletes**: Writes `PAR1` Parquet **Data Files** (`content = 0`) for folded
  *      `Create / Update` rows and **Equality-Delete Files** (`content = 2`, `equality-ids`) for `Delete / pk.d` keys.
- *   3. **XA-Free Atomic Catalog Commit (Assumption A6 without an RDBMS)**: Embeds deterministic `group_ledger`
- *      SHA-256 receipts inside Iceberg Snapshot Summary metadata (`pekko.cdc.*`) and commits `v<N>.metadata.json`
- *      via optimistic concurrency CAS on `metadata/version-hint.text` (`ATOMIC_MOVE`).
+ *   3. **Local snapshot publication**: The active metadata version references its own group ledger.
+ *      An atomic replacement of `version-hint.text` publishes both after their files have been written.
  */
 final class IcebergParquetApplyEngine(
     val config: IcebergSinkConfig,
     explicitProtocol: Option[CdcGroupProtocol] = None)
     extends SinkApplyEngine {
 
-  private val commitLock  = new AnyRef
-  private val metadataDir = config.tableRootDir.resolve("metadata")
-  private val dataDir     = config.tableRootDir.resolve("data")
-  private val hintPath    = metadataDir.resolve("version-hint.text")
-  private val ledgerPath  = metadataDir.resolve("pekko-cdc-ledger-v2.json")
+  private val metadataDir                                      = config.tableRootDir.resolve("metadata")
+  private val dataDir                                          = config.tableRootDir.resolve("data")
+  private val hintPath                                         = metadataDir.resolve("version-hint.text")
+  private val legacyLedgerPath                                 = metadataDir.resolve("pekko-cdc-ledger-v2.json")
+  private val ledgerBaseProperty                               = "pekko.cdc.ledger-base-version"
+  private var cachedLedger: Option[(Int, Map[String, String])] = None
+
+  private lazy val commitLock = IcebergParquetApplyEngine.writerLock(metadataDir.toRealPath())
 
   private val equalityFieldIds: Vector[Int] =
     config.primaryKeyColumns.map(pk => config.columns.indexOf(pk) + 1)
 
   initializeIfAbsent()
 
-  private def initializeIfAbsent(): Unit = commitLock.synchronized {
+  private def withWriterLock[A](operation: => A): A = commitLock.synchronized {
+    val channel = FileChannel.open(
+      metadataDir.resolve("pekko-cdc-writer.lock"),
+      StandardOpenOption.CREATE,
+      StandardOpenOption.WRITE)
+    try {
+      val lock =
+        try Option(channel.tryLock())
+        catch { case _: OverlappingFileLockException => None }
+      val acquired = lock.getOrElse(
+        throw new CdcExecutionException(
+          ExecutionFailure(ExecutionFailure.Transient, "iceberg-writer-busy"),
+          new IllegalStateException("another writer is publishing an Iceberg snapshot")))
+      try operation
+      finally acquired.release()
+    } finally channel.close()
+  }
+
+  private def initializeIfAbsent(): Unit = {
     Files.createDirectories(metadataDir)
     Files.createDirectories(dataDir)
-    if (!Files.exists(hintPath)) {
-      val schemaFields = config.columns.zipWithIndex.map { case (col, idx) =>
-        JsObject(
-          "id"       -> JsNumber(idx + 1),
-          "name"     -> JsString(col),
-          "required" -> JsBoolean(config.primaryKeyColumns.contains(col)),
-          "type"     -> JsString("string")
-        )
-      }
-      val v1Meta = JsObject(
-        "format-version"       -> JsNumber(2),
-        "table-uuid"           -> JsString(UUID.randomUUID().toString),
-        "location"             -> JsString(config.tableRootDir.toAbsolutePath.toString),
-        "last-sequence-number" -> JsNumber(0),
-        "last-updated-ms"      -> JsNumber(System.currentTimeMillis()),
-        "last-column-id"       -> JsNumber(config.columns.size),
-        "current-schema-id"    -> JsNumber(0),
-        "schemas" -> JsArray(
-          JsObject(
-            "type"                  -> JsString("struct"),
-            "schema-id"             -> JsNumber(0),
-            "identifier-field-ids"  -> JsArray(equalityFieldIds.map(JsNumber(_))),
-            "fields"                -> JsArray(schemaFields)
-          )
-        ),
-        "current-snapshot-id" -> JsNumber(-1),
-        "snapshots"           -> JsArray(),
-        "manifests"           -> JsArray()
-      )
-      Files.write(metadataDir.resolve("v1.metadata.json"), v1Meta.prettyPrint.getBytes(StandardCharsets.UTF_8))
-      Files.write(ledgerPath, JsObject().compactPrint.getBytes(StandardCharsets.UTF_8))
-      Files.write(hintPath, "1".getBytes(StandardCharsets.UTF_8))
-      ()
+    if (!Files.exists(hintPath)) withWriterLock {
+      if (!Files.exists(hintPath)) initializeTable()
     }
+  }
+
+  private def initializeTable(): Unit = {
+    val schemaFields = config.columns.zipWithIndex.map { case (col, idx) =>
+      JsObject(
+        "id"       -> JsNumber(idx + 1),
+        "name"     -> JsString(col),
+        "required" -> JsBoolean(config.primaryKeyColumns.contains(col)),
+        "type"     -> JsString("string")
+      )
+    }
+    val v1Meta = JsObject(
+      "format-version"       -> JsNumber(2),
+      "table-uuid"           -> JsString(UUID.randomUUID().toString),
+      "location"             -> JsString(config.tableRootDir.toAbsolutePath.toString),
+      "last-sequence-number" -> JsNumber(0),
+      "last-updated-ms"      -> JsNumber(System.currentTimeMillis()),
+      "last-column-id"       -> JsNumber(config.columns.size),
+      "current-schema-id"    -> JsNumber(0),
+      "schemas" -> JsArray(
+        JsObject(
+          "type"                 -> JsString("struct"),
+          "schema-id"            -> JsNumber(0),
+          "identifier-field-ids" -> JsArray(equalityFieldIds.map(JsNumber(_))),
+          "fields"               -> JsArray(schemaFields)
+        )
+      ),
+      "current-snapshot-id" -> JsNumber(-1),
+      "snapshots"           -> JsArray(),
+      "manifests"           -> JsArray()
+    )
+    writeAtomically(versionPath(1), v1Meta.prettyPrint)
+    publishVersion(1)
   }
 
   private def resolveProtocol(batch: CdcCapturedBatch): CdcGroupProtocol =
@@ -119,20 +142,72 @@ final class IcebergParquetApplyEngine(
   private def readCurrentVersion(): Int =
     new String(Files.readAllBytes(hintPath), StandardCharsets.UTF_8).trim.toInt
 
-  private def loadLedgerMap(): Map[String, String] =
-    if (!Files.exists(ledgerPath)) Map.empty
-    else
-      new String(Files.readAllBytes(ledgerPath), StandardCharsets.UTF_8).parseJson.asJsObject.fields.map {
-        case (gid, JsString(hash)) => gid -> hash
-        case (gid, other)          => gid -> other.compactPrint
-      }
+  private def versionPath(version: Int): Path = metadataDir.resolve(s"v$version.metadata.json")
+
+  private def readJson(path: Path): JsObject =
+    new String(Files.readAllBytes(path), StandardCharsets.UTF_8).parseJson.asJsObject
+
+  private def properties(metadata: JsObject): JsObject =
+    metadata.fields.getOrElse("properties", JsObject()).asJsObject
+
+  private def ledgerFile(version: Int): String = s"pekko-cdc-ledger-$version.json"
+
+  private def ledgerBase(metadata: JsObject): Option[Int] =
+    properties(metadata).fields.get(ledgerBaseProperty).map {
+      case JsString(value) => value.toInt
+      case _               => throw new IllegalStateException("invalid Iceberg ledger base version")
+    }
+
+  private def readLedger(path: Path): Map[String, String] =
+    readJson(path).fields.map {
+      case (gid, JsString(hash)) => gid -> hash
+      case (gid, other)          => gid -> other.compactPrint
+    }
+
+  private def loadLedgerMap(version: Int, base: Option[Int]): Map[String, String] =
+    base match {
+      case Some(start) =>
+        require(start >= 2 && start <= version, "Iceberg ledger does not match the active snapshot version")
+        val (loadedVersion, loaded) =
+          cachedLedger
+            .filter { case (v, _) => v >= start && v <= version }
+            .getOrElse((start - 1, Map.empty[String, String]))
+        val ledger = ((loadedVersion + 1) to version).foldLeft(loaded) { (entries, v) =>
+          entries ++ readLedger(metadataDir.resolve(ledgerFile(v)))
+        }
+        cachedLedger = Some(version -> ledger)
+        ledger
+      case None if version == 1 => Map.empty
+      case None                 =>
+        // The legacy writer updated one shared ledger before publishing its snapshot.
+        // A staged legacy successor makes that ledger ambiguous. Stop before trusting it.
+        val successor = versionPath(version + 1)
+        require(
+          !Files.exists(successor) || ledgerBase(readJson(successor)).nonEmpty,
+          "Iceberg legacy ledger may include an unpublished snapshot")
+        readLedger(legacyLedgerPath)
+    }
+
+  private def writeAtomically(path: Path, content: String): Unit = {
+    val temp = path.resolveSibling(path.getFileName.toString + ".tmp")
+    Files.write(temp, content.getBytes(StandardCharsets.UTF_8))
+    Files.move(temp, path, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+    ()
+  }
+
+  private def publishVersion(version: Int): Unit = {
+    val tmpHint = metadataDir.resolve(s"version-hint-$version.tmp")
+    Files.write(tmpHint, version.toString.getBytes(StandardCharsets.UTF_8))
+    Files.move(tmpHint, hintPath, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+    ()
+  }
 
   override def commit(
       subscriptionId: String,
       executionId: String,
       batch: CdcCapturedBatch
-    )(implicit ec: ExecutionContext): Future[BatchCommitResult] = Future {
-    commitLock.synchronized {
+    )(implicit ec: ExecutionContext): Future[BatchCommitResult] = Future(blocking {
+    withWriterLock {
       val proto       = resolveProtocol(batch)
       val groups      = batch.rows.map(CdcGroup.parse(_, proto))
       val totalEvents = groups.iterator.map(_.members.size.toLong).sum
@@ -148,10 +223,12 @@ final class IcebergParquetApplyEngine(
 
       if (groups.isEmpty) Committed(checkpoint)
       else {
-        val baseVersion       = readCurrentVersion()
-        val existingLedger    = loadLedgerMap()
-        val identityCanonical = CdcGroup.canonical(batch.cursor.upperBound.parseJson)
-        val unapplied         = Vector.newBuilder[(CdcGroup, String)]
+        val baseVersion        = readCurrentVersion()
+        val prevMetaObj        = readJson(versionPath(baseVersion))
+        val previousLedgerBase = ledgerBase(prevMetaObj)
+        val existingLedger     = loadLedgerMap(baseVersion, previousLedgerBase)
+        val identityCanonical  = CdcGroup.canonical(batch.cursor.upperBound.parseJson)
+        val unapplied          = Vector.newBuilder[(CdcGroup, String)]
 
         groups.foreach { g =>
           val evHash = CdcGroup.hash(
@@ -193,11 +270,8 @@ final class IcebergParquetApplyEngine(
           }
 
           val nextVersion = baseVersion + 1
-          val prevMetaObj = new String(
-            Files.readAllBytes(metadataDir.resolve(s"v$baseVersion.metadata.json")),
-            StandardCharsets.UTF_8).parseJson.asJsObject
-          val nextSeqNum = prevMetaObj.fields("last-sequence-number").asInstanceOf[JsNumber].value.toLong + 1L
-          val snapshotId = System.currentTimeMillis() * 1000L + (nextSeqNum % 1000L)
+          val nextSeqNum  = prevMetaObj.fields("last-sequence-number").asInstanceOf[JsNumber].value.toLong + 1L
+          val snapshotId  = System.currentTimeMillis() * 1000L + (nextSeqNum % 1000L)
 
           val manifestEntries = Vector.newBuilder[JsObject]
 
@@ -241,19 +315,21 @@ final class IcebergParquetApplyEngine(
             )
           }
 
-          val updatedLedger = existingLedger ++ pending.map { case (g, h) => g.groupId -> h }
-          val ledgerDigest  = CdcGroup.hash(JsObject(pending.map { case (g, h) => g.groupId -> JsString(h) }.toMap).compactPrint)
+          val newReceipts   = pending.map { case (g, hash) => g.groupId -> hash }.toMap
+          val updatedLedger = existingLedger ++ newReceipts
+          val ledgerDigest =
+            CdcGroup.hash(JsObject(pending.map { case (g, h) => g.groupId -> JsString(h) }.toMap).compactPrint)
 
           val snapSummary = JsObject(
-            "operation"                    -> JsString(if (deleteRows.nonEmpty) "overwrite" else "append"),
-            "pekko.cdc.subscription-id"    -> JsString(subscriptionId),
-            "pekko.cdc.execution-id"       -> JsString(executionId),
-            "pekko.cdc.batch-seq"          -> JsString(batch.batchSequence.toString),
-            "pekko.cdc.cursor"             -> JsString(batch.cursor.upperBound),
-            "pekko.cdc.ledger-digest"      -> JsString(ledgerDigest),
-            "pekko.cdc.added-data-rows"    -> JsString(upsertRows.size.toString),
-            "pekko.cdc.added-eq-deletes"   -> JsString(deleteRows.size.toString),
-            "pekko.cdc.zset-annihilated"   -> JsString(stats.zeroAnnihilatedKeys.toString)
+            "operation"                  -> JsString(if (deleteRows.nonEmpty) "overwrite" else "append"),
+            "pekko.cdc.subscription-id"  -> JsString(subscriptionId),
+            "pekko.cdc.execution-id"     -> JsString(executionId),
+            "pekko.cdc.batch-seq"        -> JsString(batch.batchSequence.toString),
+            "pekko.cdc.cursor"           -> JsString(batch.cursor.upperBound),
+            "pekko.cdc.ledger-digest"    -> JsString(ledgerDigest),
+            "pekko.cdc.added-data-rows"  -> JsString(upsertRows.size.toString),
+            "pekko.cdc.added-eq-deletes" -> JsString(deleteRows.size.toString),
+            "pekko.cdc.zset-annihilated" -> JsString(stats.zeroAnnihilatedKeys.toString)
           )
 
           val snapObj = JsObject(
@@ -267,6 +343,8 @@ final class IcebergParquetApplyEngine(
           val prevManifests = prevMetaObj.fields("manifests").asInstanceOf[JsArray].elements
           val nextMetaObj = JsObject(
             prevMetaObj.fields ++ Map(
+              "properties" -> JsObject(properties(prevMetaObj).fields +
+                (ledgerBaseProperty -> JsString(previousLedgerBase.getOrElse(nextVersion).toString))),
               "last-sequence-number" -> JsNumber(nextSeqNum),
               "last-updated-ms"      -> JsNumber(System.currentTimeMillis()),
               "current-snapshot-id"  -> JsNumber(snapshotId),
@@ -275,38 +353,22 @@ final class IcebergParquetApplyEngine(
             )
           )
 
-          // Optimistic concurrency CAS verification before atomic `version-hint.text` swap
-          if (readCurrentVersion() != baseVersion) {
-            throw new CdcExecutionException(
-              ExecutionFailure(ExecutionFailure.Transient, "iceberg-cas-conflict", Some(batch.batchId)),
-              new IllegalStateException(s"Iceberg optimistic concurrency conflict on v$baseVersion")
-            )
-          }
-
-          val nextMetaPath = metadataDir.resolve(s"v$nextVersion.metadata.json")
-          Files.write(nextMetaPath, nextMetaObj.prettyPrint.getBytes(StandardCharsets.UTF_8))
-
-          val tmpLedger = metadataDir.resolve(s"ledger-$nextVersion.tmp")
-          Files.write(
-            tmpLedger,
-            JsObject(updatedLedger.map { case (k, v) => k -> JsString(v) }).compactPrint.getBytes(StandardCharsets.UTF_8))
-          Files.move(tmpLedger, ledgerPath, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
-
-          val tmpHint = metadataDir.resolve(s"version-hint-$nextVersion.tmp")
-          Files.write(tmpHint, nextVersion.toString.getBytes(StandardCharsets.UTF_8))
-          Files.move(tmpHint, hintPath, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+          // Store a baseline once for legacy tables, then just the new receipts per version.
+          val receipts   = if (previousLedgerBase.isEmpty) updatedLedger else newReceipts
+          val nextLedger = JsObject(receipts.map { case (gid, hash) => gid -> JsString(hash) })
+          writeAtomically(metadataDir.resolve(ledgerFile(nextVersion)), nextLedger.compactPrint)
+          writeAtomically(versionPath(nextVersion), nextMetaObj.prettyPrint)
+          publishVersion(nextVersion)
+          cachedLedger = Some(nextVersion -> updatedLedger)
 
           Committed(checkpoint)
         }
       }
     }
-  }(ec)
+  })(ec)
 
   /** Reads the active Iceberg v2 metadata JSON (`metadata/v<current>.metadata.json`). */
-  def currentMetadataJson(): JsObject = commitLock.synchronized {
-    val v = readCurrentVersion()
-    new String(Files.readAllBytes(metadataDir.resolve(s"v$v.metadata.json")), StandardCharsets.UTF_8).parseJson.asJsObject
-  }
+  def currentMetadataJson(): JsObject = readJson(versionPath(readCurrentVersion()))
 
   /**
    * Replays all committed Iceberg v2 Data Parquet files (`content = 0`) and Equality-Delete Parquet files
@@ -336,4 +398,11 @@ final class IcebergParquetApplyEngine(
     }
     state.toMap
   }
+}
+
+private object IcebergParquetApplyEngine {
+  // Serialize local instances opening the same lock file before asking the OS for the interprocess lock.
+  private val writerLocks = Array.fill(64)(new AnyRef)
+
+  def writerLock(dir: Path): AnyRef = writerLocks(Math.floorMod(dir.hashCode(), writerLocks.length))
 }

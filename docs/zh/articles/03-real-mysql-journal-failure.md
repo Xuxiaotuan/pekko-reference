@@ -168,9 +168,9 @@ InnoDB 之所以能长年累月跑下去，靠的是后台 Purge 线程不断推
 2. **服务端零拷贝控制帧归档救援（Zero-Heap Control-Frame Rescue）**：当某个旧分区 `p_bound` 的上界严格小于全局安全下界 `globalSafeCeiling` 时，回收器利用二级索引 `idx_capture_kind_seq` 直接在数据库服务端执行 `INSERT IGNORE INTO pekko_capture_log_pinned SELECT ... WHERE kind IN ('PROFILE','SCHEMA','SCHEMA_DROP','BARRIER','B_INTENT','CANCEL')` 与 `SUM(OCTET_LENGTH(...))` 字节统计（**0 字节 `LONGTEXT` 拉回 Capture JVM 堆**，根除宽表分区回收 OOM）；
 3. **$O(1)$ 物理文件级释放与分区级碎片整理**：确认控制帧全部归档后，直接执行 `ALTER TABLE pekko_capture_log DROP PARTITION p_bound` 毫秒级释放 `.ibd` 文件（[`CaptureLogPhysicalReclaimer.scala`](../../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/gc/CaptureLogPhysicalReclaimer.scala) 对 `RANGE` 分区表亦自动改用单分区 `OPTIMIZE PARTITION p_xxx` 避免 MySQL 8.0 `ERROR 1846`）。
 
-### 3.4 双围栏在线无锁同态哈希对账器（`P7`：`LiveXorHashVerifier`）
+### 3.4 在线校验诊断（`LiveXorHashVerifier`）
 
-为在源表持续高频写入期间做到**零停写、零锁表、$O(1)$ 内存**的金融级逐行逐列一致性证明，控制面提供 `POST /api/v1/cdc-tasks/{id}/verify`（[`LiveXorHashVerifier.scala`](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/verify/LiveXorHashVerifier.scala) + [`CdcXorHash128.scala`](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/verify/CdcXorHash128.scala)）：将每行规范化键值映射为 128 位阿贝尔异或群元素 $(\{0,1\}^{128}, \oplus)$，在只读流式游标（`1,000` 行/页）上扫描源表摘要 $\mathcal{H}_{\text{src}}(R_i)$，同时从共享日志 $L$ 在线叠加区间 $(R_i, V_{\text{END}}]$ 的同态差分 $\Delta\mathcal{H} = \bigoplus (h_{\text{before}} \oplus h_{\text{after}})$，严格验证恒等式 $\mathcal{H}_{\text{src}}(R_i) \oplus \Delta\mathcal{H} \stackrel{?}{=} \mathcal{H}_{\text{tgt}}(V_{\text{END}})$。
+接口 `POST /api/v1/cdc-tasks/{id}/verify` 分别在源端和目标端的可重复读事务中扫描，返回各自的行数和 128 位异或摘要。由于两份读视图无法关联到同一复制水位，接口返回 `status=evidence_incomplete`、`reason=SAME_CUT_NOT_ESTABLISHED` 和 `consistent=null`。同水位校验需要源端读视图对应的日志位置、保留完整前后镜像的变更区间，以及对应比较位置的目标端快照。同态差分运算已有已知边界的夹具测试。[JDBC 扫描](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/verify/LiveXorHashVerifier.scala) · [异或摘要运算](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/verify/CdcXorHash128.scala)
 
 在此基础上，下面三层细粒度 Purge 分别负责**尚未跨过整分区边界的慢表局部清理**、**未启用分区环境下的行级兜底**以及**目标端账本滑动裁剪**：
 

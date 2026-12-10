@@ -75,7 +75,6 @@ final private[cdc] class CaptureTableGraphAccess(store: MySQLCaptureStore, datab
       }
     }
 
-    val idleCounter    = new java.util.concurrent.atomic.AtomicInteger(0)
     val backlogBoosted = new java.util.concurrent.atomic.AtomicBoolean(false)
     val maxBoostBatch  = math.min(512, math.max(batchSize, batchSize * 4))
 
@@ -192,7 +191,6 @@ final private[cdc] class CaptureTableGraphAccess(store: MySQLCaptureStore, datab
               nextSequence,
               Some(consumerId)) match {
               case Some(batch) =>
-                idleCounter.set(0)
                 backlogBoosted.set(batch.rows.size >= effectiveBatch)
                 CdcMetrics.recordBatchSource(fromDirectPush = false)
                 BatchShapeDiagnostics.onBatchRead(batch.rows.size, fromDirectPush = false)
@@ -200,9 +198,6 @@ final private[cdc] class CaptureTableGraphAccess(store: MySQLCaptureStore, datab
                 Some(((nextAfter, nextSequence + 1L), Some(batch)))
               case None =>
                 backlogBoosted.set(false)
-                if (idleCounter.incrementAndGet() % 10 == 0 && store.isDestructivelyFenced(subscriptionId)) {
-                  throw new IllegalStateException("SCHEMA_EVOLUTION_REJECTED: SOURCE_TABLE_DROPPED_OR_TRUNCATED")
-                }
                 Some(((current, nextSequence), None))
             }
           }
