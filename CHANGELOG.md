@@ -291,6 +291,27 @@ the cluster before and after.
 - **Not claimed:** that `capture_not_ready` is eliminated. The tick cost is measured; the end-to-end
   subscription latency is load-dependent and I contaminated my own measurement by running the sweep concurrently.
 
+### Retracted — the three-arm comparison measured one configuration nine times
+- The `k1a1` / `k4a1` / `k1a4` table (n=3 each, `9/9` succeeded) is **void**. The sweep's ConfigMap snapshot was
+taken with `kubectl get -o json`, which includes `metadata.resourceVersion`; every arm write was therefore
+rejected with `Operation cannot be fulfilled ... the object has been modified`, and the script had no `set -e`
+and did not check the exit code, so it went on to `rollout restart` and measure. **All three arms ran the shipped
+configuration.** `rollout restart` only proved pods were ready - never that the setting had changed.
+- The conclusion I drew from it ("the three arms cannot be distinguished, consistent with Little's Law") was an
+**error that happened to agree with theory**, which is why it survived review: a wrong experiment produced a
+plausible result. The real warning sign - no evidence that the independent variable ever moved - was read as the
+finding.
+- What those nine runs still support, with a different identity: **repeated measurements of the shipped
+  configuration**, i.e. baseline variance. Range `598 .. 1523 rows/s` (**`2.55x`**) across nine runs of one
+  config; the `598` outlier coincided with `to_streaming = 42.99 s` and `p50 = 6,536 ms`, so the low end is
+  arrival cost. The other eight sit in `1,300 .. 1,523` (`1.17x`). This is now an argument for caution: **any
+  speedup below `2.5x` is not credible at n=3** - including single-point ratios elsewhere in this document.
+- Fixed in `p2_apply_sweep.sh`: snapshot only `data` (`-o jsonpath`, no metadata); write through a fresh
+  GET-modify-apply so `resourceVersion` is always current, failing with `exit 2` on error; read the applied
+  values back and assert them (`live: apply-parallelism=1 sub-span-parallelism=1`) **before measuring**; and
+  verify the restore by asserting the `sub-span-parallelism` line is gone, instead of printing `DONE`.
+  Full account: `docs/zh/research/2026-12-10-defect-arm-config-never-applied.md`.
+
 ### Measured — the write budget, attributed per table (a negative result)
 - `3.05` instance writes per business row is a *sum*, and it cannot justify any optimization. Attribution
   (`n=2`, same table, same `60 x 100` burst, exact `COUNT(*)` deltas):
@@ -315,22 +336,20 @@ the cluster before and after.
   minutes behind `NOW()`, matching `ledger-retention-minutes = 60`; the table is unpartitioned, so no
   `DROP PARTITION` is bypassing the counter).
 
-### Measured — the three-arm comparison cannot distinguish anything
-- `k1a1` / `k4a1` / `k1a4`, three reps each on `bench-116` + `bench-119`:
-
-  | arm | K | apply | n | e2e samples (rows/s) | write amplification |
-  | :--- | :---: | :---: | :---: | :--- | ---: |
-  | `k1a1` | 1 | 1 | 2 | `1,312 / 1,427` | `3.053` |
-  | `k4a1` | 4 | 1 | 2 | `1,320 / 1,421` | `3.057` |
-  | `k1a4` | 1 | 4 | 2 | `1,188 / 1,332` | `3.060` |
-
-- All three sit inside `1,188..1,427`; every arm lost its third rep to `capture_not_ready`. **No arm-to-arm
-  claim is admissible.** `applyParallelism=4` shows no gain, which is what Little's Law predicts here: the
-  target instance shares its buffer pool with the ledger and state store, so raising in-flight commits from 1
-  to 4 cannot pass a `~52 ms` RTT ceiling. This refutes "this deployment can measure it", not the mechanism.
-- The two knobs are **mutually exclusive by code**
+### Retracted — both arm-comparison datasets, and what they still support
+- **Both** the earlier `n=2` table and the later `n=3` table are void, for the same reason: the sweep's ConfigMap
+  snapshot carried `metadata.resourceVersion`, so every arm write was rejected with `Operation cannot be
+  fulfilled ... the object has been modified`. The script swallowed it and measured anyway. Neither dataset has
+  an arm contrast in it.
+- What the runs do support, as repeated measurements of the shipped configuration (`apply-parallelism = 4`):
+  the same config produced `598 .. 1523 rows/s` (**`2.55x`**) across nine runs, with the `598` sample matching
+  `to_streaming = 42.99 s` and `p50 = 6,536 ms`, so the low end is arrival cost. The other eight sit in
+  `1,300 .. 1,523` (`1.17x`).
+- **That variance is the useful result:** any speedup below about `2.5x` is not credible at `n=3`, including
+  single-point ratios elsewhere in this document. Write amplification stayed at `3.041 .. 3.088` throughout.
+- The two knobs remain **mutually exclusive by code**
   (`if (subSpanK > 1 || hasSecUk) baseCfg.copy(applyParallelism = 1)`), so with the shipped `K=4` the
-  target-side PK-bucket parallelism had never executed at all before this run.
+  target-side PK-bucket parallelism had never executed. Whether turning it on helps is **not answered here**.
 
 ### Fixed — three defects in the measurement harness itself, all of which looked like product failures
 - **A missing `server-time-zone` was reported as a Flink job failure.** Without it the `mysql-cdc` source fails

@@ -27,18 +27,32 @@ OUT=results/p2apply
 mkdir -p "$OUT"
 chmod +x p2_ktput.py 2>/dev/null || true
 
-# Snapshot the pristine ConfigMap once. Restoring from a saved copy is the only way to be sure the next arm
-# starts from the deployment's real configuration; string editing to "remove what I added" is how a knob
-# survives into the wrong arm.
-kubectl -n bigdata-lab get cm pekko-cdc-worker-config -o json > "$OUT/cm-original.json"
+# Snapshot the pristine ConfigMap once, **without Kubernetes metadata**.
+#
+# `kubectl get -o json` includes `metadata.resourceVersion`, and feeding that back to `kubectl apply` is a
+# guaranteed conflict on the second write: `the object has been modified; please apply your changes to the latest
+# version and try again`. That is exactly what happened on 2026-12-10 - the snapshot carried one stale
+# resourceVersion, so all three arm injections AND the final restore failed, every arm ran the original
+# configuration, and the script printed APPLYSWEEP_DONE anyway. The three-arm comparison was therefore three
+# repetitions of one configuration, not three arms.
+#
+# Three rules follow from that, and all three are enforced below:
+#   1. Persist only `data`, never metadata; restore by GET-modify-PUT through a fresh read.
+#   2. Fail loudly on every apply. A pipeline that keeps going after a failed config write measures the wrong thing.
+#   3. Prove the arm took effect by reading the value back before measuring, not by trusting the apply's silence.
+kubectl -n bigdata-lab get cm pekko-cdc-worker-config \
+  -o jsonpath='{.data.application-cdc-worker\.conf}' > "$OUT/cm-original.conf"
+if [ ! -s "$OUT/cm-original.conf" ]; then
+  echo "ABORT: could not snapshot the worker ConfigMap data" >&2
+  exit 2
+fi
 
 apply_arm() {
   local K=$1 APPLY=$2
-  python3 - "$K" "$APPLY" "$OUT/cm-original.json" <<'PY'
-import json, sys
+  python3 - "$K" "$APPLY" "$OUT/cm-original.conf" <<'PY'
+import sys
 K, APPLY, src = sys.argv[1], sys.argv[2], sys.argv[3]
-d = json.load(open(src))
-s = d['data']['application-cdc-worker.conf']
+s = open(src, encoding='utf-8').read()
 lines = [l for l in s.split('\n') if 'sub-span-parallelism' not in l]
 
 anchor_span = '      coalesce-ack-batches ='
@@ -57,18 +71,63 @@ for l in lines:
         did_span = True
 if not (did_span and did_apply):
     raise SystemExit('injection failed: span=%s apply=%s' % (did_span, did_apply))
-d['data']['application-cdc-worker.conf'] = '\n'.join(out)
-json.dump(d, open('/tmp/cm-arm.json', 'w'))
+open('/tmp/cm-arm.conf', 'w', encoding='utf-8').write('\n'.join(out))
 print('  injected sub-span-parallelism=%s apply-parallelism=%s' % (K, APPLY))
+PY
+  if [ ! -s /tmp/cm-arm.conf ]; then
+    echo "ABORT: arm config was not produced" >&2
+    exit 2
+  fi
+}
+
+# Apply a conf file as the ConfigMap data, doing a fresh GET so the write always carries the current
+# resourceVersion. `kubectl apply -f <saved json>` cannot be used here: the saved object carries a stale
+# resourceVersion and is rejected with a Conflict, which is precisely how all three arms silently measured the
+# original configuration on 2026-12-10.
+put_conf() {
+  local conf=$1
+  python3 - "$conf" <<'PY'
+import json, subprocess, sys
+conf = open(sys.argv[1], encoding='utf-8').read()
+get = subprocess.run(['kubectl', '-n', 'bigdata-lab', 'get', 'cm', 'pekko-cdc-worker-config', '-o', 'json'],
+                     capture_output=True, text=True)
+if get.returncode != 0:
+    raise SystemExit('cannot read the worker ConfigMap: ' + get.stderr.strip())
+doc = json.loads(get.stdout)
+doc['data']['application-cdc-worker.conf'] = conf
+put = subprocess.run(['kubectl', 'apply', '-f', '-'], input=json.dumps(doc), capture_output=True, text=True)
+if put.returncode != 0:
+    raise SystemExit('ConfigMap write failed: ' + (put.stderr.strip() or put.stdout.strip()))
+print('  ' + put.stdout.strip().splitlines()[-1])
 PY
 }
 
+# Read the live values back. An arm that did not take effect must never be measured: on 2026-12-10 all three
+# arm writes failed and the script still ran three identical measurements and reported them as three arms.
+assert_arm() {
+  local K=$1 APPLY=$2
+  local live
+  live=$(kubectl -n bigdata-lab get cm pekko-cdc-worker-config \
+    -o jsonpath='{.data.application-cdc-worker\.conf}' | grep -E 'apply-parallelism|sub-span-parallelism' | tr -d ' ' | tr '\n' ' ')
+  echo "  live: $live"
+  case "$live" in
+    *"apply-parallelism=$APPLY"*) ;;
+    *) echo "ABORT: apply-parallelism is not $APPLY after the write (live: $live)" >&2; exit 2 ;;
+  esac
+  case "$live" in
+    *"sub-span-parallelism=$K"*) ;;
+    *) echo "ABORT: sub-span-parallelism is not $K after the write (live: $live)" >&2; exit 2 ;;
+  esac
+}
+
 roll() {
-  kubectl apply -f /tmp/cm-arm.json >/dev/null
+  local K=$1 APPLY=$2
+  put_conf /tmp/cm-arm.conf || exit 2
+  assert_arm "$K" "$APPLY"
   kubectl -n bigdata-lab patch deploy/pekko-cdc-worker --type=merge \
     -p '{"spec":{"strategy":{"type":"RollingUpdate","rollingUpdate":{"maxSurge":0,"maxUnavailable":2}}}}' >/dev/null
   kubectl -n bigdata-lab rollout restart deploy/pekko-cdc-worker >/dev/null
-  kubectl -n bigdata-lab rollout status deploy/pekko-cdc-worker --timeout=420s
+  kubectl -n bigdata-lab rollout status deploy/pekko-cdc-worker --timeout=420s || exit 2
 }
 
 # Archive worker logs BEFORE anything rolls the pods. The previous sweep restored the ConfigMap at the end,
@@ -96,7 +155,7 @@ for arm in "$@"; do
   echo "=== $arm (K=$K apply=$APPLY) $(date +%H:%M:%S) ==="
   archive_logs "$arm" "-pre"
   apply_arm "$K" "$APPLY" || exit 1
-  roll
+  roll "$K" "$APPLY"
   sleep 20
   ./p2_ktput.py --lane "$K" --reps 3 --txns 60 --rows-per-tx 100 \
     --out "$OUT/$arm.json" > "$OUT/$arm.log" 2>&1
@@ -106,7 +165,19 @@ for arm in "$@"; do
 done
 
 echo "=== restoring the pristine ConfigMap ==="
-kubectl apply -f "$OUT/cm-original.json" >/dev/null
+# Restore through the same fresh-GET path as the arms, and verify the values actually came back before declaring
+# the sweep done. The previous version applied a saved JSON whose stale resourceVersion made every restore fail,
+# then printed APPLYSWEEP_DONE while the deployment kept the last arm's settings.
+put_conf "$OUT/cm-original.conf" || { echo "ABORT: restore failed" >&2; exit 2; }
 kubectl -n bigdata-lab rollout restart deploy/pekko-cdc-worker >/dev/null
-kubectl -n bigdata-lab rollout status deploy/pekko-cdc-worker --timeout=420s
+kubectl -n bigdata-lab rollout status deploy/pekko-cdc-worker --timeout=420s || exit 2
+echo "  restored live values:"
+kubectl -n bigdata-lab get cm pekko-cdc-worker-config \
+  -o jsonpath='{.data.application-cdc-worker\.conf}' | grep -E 'apply-parallelism|sub-span-parallelism' | sed 's/^/    /'
+# A `sub-span-parallelism` line that survives the restore means the restore did not take effect.
+if kubectl -n bigdata-lab get cm pekko-cdc-worker-config \
+    -o jsonpath='{.data.application-cdc-worker\.conf}' | grep -q 'sub-span-parallelism'; then
+  echo "ABORT: restore left a sub-span-parallelism line behind" >&2
+  exit 2
+fi
 echo "APPLYSWEEP_DONE"

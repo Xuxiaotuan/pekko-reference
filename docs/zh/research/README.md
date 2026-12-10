@@ -34,5 +34,7 @@ The formal system paper, cross-engine source-code comparisons, two-phase `P1-P8`
   —— `n=2` 归因：`business_mirror=1.000`、`shared_log_capture=1.003`、`group_ledger=1.000`、
   `state_journal=0.006~0.009`；**P2「状态库下沉」是阴性结果，应删或降级**
 - [单表多流水线并发三臂对照](2026-12-06-pekko-cdc-sharded-actor-cdc-paper.md)
-  —— **`n=3`、`9/9` 全部成功**：中位 `1,362` / `1,494` / `1,322 rows/s`；两两极差重叠 → 不能声明加速比；
-  两个旋钮由代码强制互斥。上一版 `n=2` 的数据已作废
+  —— **已作废**：三个 arm 的配置写入因过期 `resourceVersion` 全部失败，实际是同一配置跑了九次；
+  仅保留为基线方差证据（`598 ~ 1,523 rows/s`，`2.55x`）
+- [三个 arm 测的是同一份配置：一次静默的 ConfigMap 写入失败，毁掉了一张已发表的表](2026-12-10-defect-arm-config-never-applied.md)
+  —— **已修**：快照只存 `data`、写入走新鲜 GET、测量前 `live:` 回读断言、恢复后验 `sub-span` 已消失
