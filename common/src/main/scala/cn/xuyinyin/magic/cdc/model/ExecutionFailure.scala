@@ -165,6 +165,11 @@ object ExecutionFailure {
         lower.contains("bootstrap key") ||
         lower.contains("bootstrap columns") ||
         lower.contains("target columns differ") ||
+        // A value that cannot be placed in the target column without changing it is a type mismatch, not an
+        // unknown fault. The multi-bit `BIT(n)` tail rejection ("CDC value cannot be converted losslessly for
+        // target column b8") was stored as `unclassified_failure`, which hid the cause from every operator query.
+        lower.contains("cannot be converted losslessly") ||
+        lower.contains("unsupported target column type") ||
         lower.contains("schema_evolution_rejected")) SchemaIncompatible
       else Unclassified
     }

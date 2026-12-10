@@ -15,6 +15,7 @@ tags: [defect, correctness, mysql-sink, bit, postgres, review]
 | P0-① | 并行写入先提交去重账本，重试跳过数据 | **已修** | 5 个用例在旧代码上失败 |
 | P0-② | 同一主键的插入与删除可能分到不同桶 | **已修** | 同上 |
 | P1-③ | 多位 `BIT(n)` 在快照与校验中同时失真 | **已修，真 MySQL 验证** | 2 个用例在旧代码上失败 |
+| P1-③' | 同一条缺陷的增量写入一半：多位 `BIT` 的每一条变更都被拒绝 | **已修，集群端到端** | 4 个用例在旧代码上失败；见下 |
 | P1-④ | PostgreSQL 混淆同名表、回退模式漏 `TRUNCATE` | **已修（解码层）** | 3 个用例在旧代码上失败 |
 | P1-④' | 订阅状态与复制槽位点不因忽略而前进 | **未验证** | 需要真 PostgreSQL |
 
@@ -75,12 +76,24 @@ tags: [defect, correctness, mysql-sink, bit, postgres, review]
 
 第二条尤其关键：不只是读错，**写回也把 2 压成了 1**。
 
-### 仍未做：端到端 `/verify` 验收
+### 端到端 `/verify` 验收（当日稍后已完成；此段曾写「不可达」，是错的）
 
 审查者建议的第二步是「单独改目标端一个比特，要求 `/verify` 返回 `consistent=false`」。
-**这一条目前不可达**：该接口返回 `evidence_incomplete` / `reason=SAME_CUT_NOT_ESTABLISHED` /
-`consistent=null`，因为它拿不到同水位读视图。所以即使 BIT 读对了，校验也给不出 `consistent` 结论。
-**要在端到端层面验证 BIT，必须先解决同水位切点。**这一条明确未做。
+本节最初写的是「这一条目前不可达」，理由是接口返回 `evidence_incomplete` /
+`SAME_CUT_NOT_ESTABLISHED` / `consistent=null`。**这个判断被后续实测推翻**：`SAME_CUT` 只在拿不到
+围栏时才会走，而正常路径能拿到围栏。实测结果：
+
+```text
+目标端 id=3 由 2 改为 7  → {"consistent":false, sourceDigestHex:"cee1c101…", targetDigestHex:"e863a613…"}
+目标端改回 2            → {"consistent":true,  sourceDigestHex:"cee1c101…", targetDigestHex:"cee1c101…"}
+```
+
+同一组操作在**旧镜像**上做，返回 `consistent:true` 且两侧摘要相同——因为旧代码把 `2` 和 `7`
+都读成 `true`。新旧两组的差别就是这条缺陷的证据。
+
+过程里还有一个方法论错误值得留档：第一次只重建了 **worker** 镜像，`/verify` 仍给出
+`consistent:true`。原因是 `LiveXorHashVerifier` 在 **`common`** 里、由 **capture** 调用，
+而 capture 还是旧镜像——**我验错了那一半**。补建 `pekko-cdc-capture:bitfix` 后结论才成立。
 
 ---
 
@@ -133,11 +146,27 @@ test_decoding: Vector(RowChange(100663312, 66, 0, "orders", Create, ...)) was no
 | :--- | :--- |
 | 「业务 DML 与账本同事务提交」 | **适用范围收窄为单连接路径**；分片路径 2026-12-10 之后才成立，且此前从未在出厂配置下执行 |
 | 「同一行的事件按序处理」 | 分片路径上曾不成立（同键分桶），已修 |
-| 「校验比对的语义」 | 多位 `BIT` 曾使 `2` 与 `7` 无法区分；已修，但 `/verify` 的 `consistent` 结论仍不可达 |
+| 「校验比对的语义」 | 多位 `BIT` 曾使 `2` 与 `7` 无法区分；已修，端到端 `/verify` 已验证（见 §二） |
+| 「多位 `BIT` 支持」 | 快照与校验已修；**增量写入**当时仍拒绝每一行，会把表打进 `PAUSED`，已另行修复 |
 | 「PostgreSQL 支持」 | 同名表跨 schema 曾混淆；解码层已修，槽位行为未验 |
 
 **没有任何既有测量需要作废。** 四条缺陷的触发条件分别是 `applyParallelism > 1`（出厂配置下被强制为 1）
 与多位 `BIT`／非 `public` schema（现有 benchmark 均未使用）。这与审查者的判断一致。
+
+---
+
+## 四'、补记：P1-③ 我一开始只修了两处，漏了第三处
+
+审查者给的修法是「让快照、**增量写入**和校验共享保留位宽的表示」。我修了快照与校验，漏了增量写入。
+后果不是读数偏差，而是**表直接停住**：同一张 `BIT(8)` 表，快照五行精确写入，随后每一条增量变更都被
+目标端判成「不可无损转换」，任务进入 `PAUSED / unclassified_failure`。
+
+这条只有在「先订阅空表、再插入」时才会暴露，而所有既有 `BIT` 用例都从快照开始，所以都停在快照层。
+修法与证据见 [`2026-12-10-defect-incremental-multibit-tail.md`](2026-12-10-defect-incremental-multibit-tail.md)：
+4 个用例在旧代码上失败，集群上恢复后 `448 ms` 补齐两条待处理帧，源端与目标端逐行相等。
+
+同时修掉一个诊断缺陷：这条消息原先落到 `unclassified_failure`（不可重试且不说明原因），
+现在归为 `schema_incompatible`。
 
 ---
 
@@ -148,7 +177,7 @@ test_decoding: Vector(RowChange(100663312, 66, 0, "orders", Create, ...)) was no
 > **「测试通过」和「测试在守护某个东西」是两件事。**
 > 判据必须是「在缺陷存在时它会失败」，而不是「在缺陷修好后它会通过」。
 
-本次四条缺陷，我全部执行了「stash 主代码 → 跑测试 → 确认失败 → pop」这个动作。
-其中 P0 五条、BIT 两条、PG 三条给出了具体失败信息；PG 有两条未给出（一条空过，一条靠推断）。
+本次四条缺陷（加 §四' 的补记共五条），我全部执行了「stash 主代码 → 跑测试 → 确认失败 → pop」这个动作。
+其中 P0 五条、BIT 两条、BIT 增量四条、PG 三条给出了具体失败信息；PG 有两条未给出（一条空过，一条靠推断）。
 这类别必须写出来，否则「12 项全过」和「12 项都在守护东西」会被混为一谈——**审查报告自己也指出了这一点**：
 既有 12 项测试全过，而这两个 P0 仍然复现。

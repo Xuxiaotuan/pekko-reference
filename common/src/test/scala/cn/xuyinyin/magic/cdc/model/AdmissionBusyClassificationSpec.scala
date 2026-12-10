@@ -168,6 +168,15 @@ class AdmissionBusyClassificationSpec extends AnyWordSpec with Matchers {
       ExecutionFailure.Retryable should not contain ExecutionFailure.SchemaIncompatible
     }
 
+    "report a value the target cannot hold as a schema incompatibility, not as an unknown fault" in {
+      // Observed on the live cluster: a `BIT(8)` table bootstrapped, then every tail batch of a post-bootstrap
+      // insert was rejected by the binder and stored as `unclassified_failure`, so the operator-visible code said
+      // nothing about the cause.
+      val detail = "IllegalStateException: CDC value cannot be converted losslessly for target column b8"
+      ExecutionFailure.classifyMessage(detail) shouldBe ExecutionFailure.SchemaIncompatible
+      ExecutionFailure.Retryable should not contain ExecutionFailure.SchemaIncompatible
+    }
+
     "keep the upper-case transient fragments working after the change" in {
       ExecutionFailure.classifyMessage("CaptureAdmissionException: CAPTURE_SUBSCRIPTION_NOT_READY") shouldBe
         ExecutionFailure.CaptureNotReady

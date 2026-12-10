@@ -50,10 +50,19 @@ private[cdc] object MySQLRowValueBinder {
     } else {
       column.jdbcType match {
         case Types.BOOLEAN | Types.BIT =>
-          value match {
-            case JsBoolean(v) => ObjectValue(column.jdbcType, Boolean.box(v))
-            case _            => conversion(column)
-          }
+          // `BIT(1)` is a boolean and the capture encodes it as one. `BIT(n>1)` is a bitmap: the capture encodes
+          // it as base64 of the big-endian bytes (Debezium `io.debezium.data.Bits`), and MySQL reports both
+          // widths with the same JDBC type, so the width has to come from `COLUMN_SIZE`. Requiring a boolean
+          // here rejected every incremental change to a multi-bit column with "cannot be converted losslessly",
+          // which parked the table: the snapshot path was fixed but the tail was not, so a `BIT(8)` table
+          // bootstrapped and then silently stopped applying rows.
+          val width = if (column.jdbcType == Types.BIT) math.max(1, column.size) else 1
+          if (width > 1) multiBitValue(value, column, width)
+          else
+            value match {
+              case JsBoolean(v) => ObjectValue(column.jdbcType, Boolean.box(v))
+              case _            => conversion(column)
+            }
 
         case Types.TINYINT | Types.SMALLINT | Types.INTEGER | Types.BIGINT
             if column.typeName.toUpperCase(Locale.ROOT).contains("UNSIGNED") =>
@@ -169,6 +178,37 @@ private[cdc] object MySQLRowValueBinder {
     case ObjectValue(Types.VARCHAR, s: String) => statement.setString(index, s)
     case ObjectValue(jdbcType, v)              => statement.setObject(index, v, jdbcType)
     case other                                 => statement.setObject(index, other.value, other.jdbcType)
+  }
+
+  /**
+   * Decodes one `BIT(n>1)` value without dropping bits.
+   *
+   * The capture encodes a bitmap as base64 of its big-endian bytes, so `BIT(8)=9` arrives as `"CQ=="`. A whole
+   * number is accepted as well because the type may also be produced without a connector (tests, or a future
+   * reader), and it is the natural way to write a bitmap by hand. Both forms are checked against the declared
+   * width: a byte string longer than `ceil(width/8)` or a number with a set bit above `width` is a conversion
+   * failure, never a truncation - silently masking the value would make the target disagree with the source
+   * while the ledger recorded the batch as applied.
+   */
+  private def multiBitValue(value: JsValue, column: TargetColumn, width: Int): BoundValue = {
+    val byteWidth = (width + 7) / 8
+    val decoded = value match {
+      case JsString(text) => try Base64.getDecoder.decode(text) catch { case NonFatal(_) => conversion(column) }
+      case JsNumber(n) if n.isWhole && n >= 0 =>
+        val whole = n.toBigIntExact.getOrElse(conversion(column))
+        if (whole.bitLength > width) conversion(column)
+        val raw     = whole.toByteArray
+        val trimmed = if (raw.length > 1 && raw(0) == 0.toByte) raw.drop(1) else raw
+        trimmed
+      case _ => conversion(column)
+    }
+    if (decoded.length > byteWidth) conversion(column)
+    val bytes =
+      if (decoded.length == byteWidth) decoded
+      else Array.fill(byteWidth - decoded.length)(0.toByte) ++ decoded
+    val unusedHighBits = width % 8
+    if (unusedHighBits != 0 && ((bytes(0) & 0xff) >> unusedHighBits) != 0) conversion(column)
+    BinaryValue(column.jdbcType, bytes)
   }
 
   private def exactLong(value: JsValue, column: TargetColumn): Long = value match {
