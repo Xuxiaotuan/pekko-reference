@@ -108,6 +108,37 @@ def phase_of(table: str) -> str:
     return (pool[0].get("phase") or "") if pool else ""
 
 
+def cancel_tables(tables: list[str], timeout_s: int = 120) -> int:
+    """Cancel every live task for these tables and wait until none is live.
+
+    `p9_4_dynamic_add.py` needed exactly this and `p2_ktput.py` did not have it, which cost a whole sweep:
+    a cancelled task leaves its capture subscription row behind, so re-using a table name makes the new task
+    collide with a row whose status is already `CAPTURE_STOPPED`, and the table then sits in `QUEUED` with no
+    bootstrap and no failure code at all. Three arms x three repetitions all failed that way and the arm reports
+    read `never reached STREAMING` - indistinguishable from a product defect.
+
+    `CANCELING` counts as settled: a task only leaves that phase when the worker entity that owns it writes the
+    terminal state, so if that entity is gone the row stays there forever and no longer holds an admission slot.
+    """
+    settled = ("CANCELED", "COMPLETED", "FAILED", "CANCELING")
+    wanted = set(tables)
+    cancelled = 0
+    for t in all_tasks():
+        if (t.get("table") or "") in wanted and t.get("phase") not in settled:
+            tid = t.get("taskId")
+            if tid:
+                http(f"/api/v1/cdc-tasks/{tid}/cancel", "POST")
+                cancelled += 1
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        live = [t for t in all_tasks()
+                if (t.get("table") or "") in wanted and t.get("phase") not in settled]
+        if not live:
+            break
+        time.sleep(2)
+    return cancelled
+
+
 def wait_streaming(table: str, timeout_s: int = 240) -> float | None:
     t0 = time.time()
     while time.time() - t0 < timeout_s:
@@ -186,11 +217,18 @@ def main() -> int:
     args = ap.parse_args()
 
     os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
-    report = {"lane": args.lane, "reps": args.reps, "rows_per_tx": args.rows_per_tx,
+    run_tag = time.strftime("%H%M%S")
+    report = {"lane": args.lane, "reps": args.reps, "rows_per_tx": args.rows_per_tx, "run_tag": run_tag,
               "txns": args.txns, "samples": [], "started": time.strftime("%Y-%m-%dT%H:%M:%S")}
     for rep in range(1, args.reps + 1):
-        table = f"bench_k{args.lane}_r{rep}"
+        # `run_tag` distinguishes two runs of the same arm. Without it, repeating an arm re-uses table names whose
+        # capture subscription rows are still present (cancelled tasks keep theirs), and the new task collides
+        # with a `CAPTURE_STOPPED` row: it lands in `QUEUED` and is never bootstrapped.
+        table = f"bench_k{args.lane}_{run_tag}_r{rep}"
         print(f"########## K={args.lane} rep {rep}/{args.reps} ({table}) ##########", flush=True)
+        stale = cancel_tables([f"bench_k{args.lane}_{run_tag}_r{rep}", table])
+        if stale:
+            print(f"  cancelled {stale} stale task(s) for this name", flush=True)
         for db, name in (("src", table), ("tgt", f"{table}_mirror")):
             mysql(db, f"DROP TABLE IF EXISTS `{name}`")
             mysql(db, f"CREATE TABLE `{name}` {DDL}")
@@ -228,20 +266,40 @@ def main() -> int:
               f"ledger +{res['ledger_rows_added']} rows / {res['ledger_bytes_added']} B, "
               f"state writes {res['state_write_rows']}", flush=True)
         time.sleep(5)
+        # Release this rep's table before the next one starts.
+        #
+        # Without this every rep left its table `STREAMING`, so capture accumulated work: by the sixth rep the
+        # capture side was materialising subscriptions for six live tables on two pods, and a brand-new table
+        # could stay `capture_not_ready` past the runner's whole wait budget (~42 s at 8 backoffs) and be parked
+        # in `PAUSED`. That is a property of the harness, not of `K`, and it made reps incomparable: the same
+        # arm was measured under a steadily rising baseline. Two of nine reps failed that way on 2026-12-10.
+        cancel_tables([table])
+        time.sleep(2)
 
     ok = [s for s in report["samples"] if "e2e_rows_per_sec" in s]
     if ok:
         vals = sorted(s["e2e_rows_per_sec"] for s in ok)
-        report["e2e_median"] = vals[len(vals) // 2]
         report["e2e_min"], report["e2e_max"] = vals[0], vals[-1]
+        report["n"] = len(vals)
+        report["e2e_samples"] = vals
+        # A median needs an odd count to exist at all. The previous version took `vals[len // 2]`, i.e. the
+        # upper middle, so `n = 2` reported `1355` for the pair `[1264, 1355]` - a number that appears to be a
+        # central tendency and is simply the larger sample. With `n < 3` the median is left undefined and the
+        # caller must read the samples and their range instead.
+        report["e2e_median"] = vals[len(vals) // 2] if len(vals) >= 3 else None
         lr = sorted(s["ledger_rows_per_row"] for s in ok)
         report["ledger_rows_per_row_median"] = lr[len(lr) // 2]
         sw = sorted(s["state_write_rows_per_row"] for s in ok)
         report["state_write_rows_per_row_median"] = sw[len(sw) // 2]
+        report["failed_reps"] = [s["rep"] for s in report["samples"] if "error" in s]
     with open(args.out, "w") as fh:
         json.dump(report, fh, indent=2)
-    print(f"=== K={args.lane} e2e median {report.get('e2e_median')} rows/s "
-          f"[{report.get('e2e_min')} .. {report.get('e2e_max')}], wrote {args.out}", flush=True)
+    if report.get("e2e_median") is None and ok:
+        print(f"=== K={args.lane} n={len(ok)} samples {vals} rows/s "
+              f"(median undefined below n=3), wrote {args.out}", flush=True)
+    else:
+        print(f"=== K={args.lane} e2e median {report.get('e2e_median')} rows/s "
+              f"[{report.get('e2e_min')} .. {report.get('e2e_max')}], wrote {args.out}", flush=True)
     return 0
 
 

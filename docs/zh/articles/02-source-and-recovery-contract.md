@@ -14,6 +14,16 @@
 3. **目标端幂等靠同事务写 `pekko_sync_cdc_group_ledger`，不靠行值比对**。业务 DML 与事件组摘要在同一个 InnoDB 本地事务里提交，严格区分“首次生效（`Committed`）”“崩溃重放（`AlreadyCommitted`）”与“载荷篡改冲突（`ProtocolConflict`）”。
 4. **状态库进度 `J` 降级为重启回扫游标，允许有界合并刷盘**。正因为目标库 `T` 自身具备精确判重能力，流管线不必每提交一批 `T` 都同步写一次状态库 `event_journal`，在满载流量下合并刷盘即可省去 80% 以上的状态库随机写。
 
+补充一条 2026-12-10 的更正，它不属于数据面但属于“恢复契约”的一部分：
+**恢复预算耗尽时，“原因”是一个需要守卫的状态，而不是可以最后写入胜的字段。**
+本条曾把 `failureDetail` 写成 `code=automatic_recovery_exhausted: automatic_recovery_exhausted`
+（`code` 与 `detail` 同一个词），并把 `failureCode` 降为终态的 `unclassified_failure`——
+即对自己的决定报了“原因不明”。根因是暂停后被当成瞬态重试了一次，新内核实例没有记忆，
+把已变成预算码的 `failure` 写成了 `lastReason`，覆盖了 1.07 s 前那份正确的 `capture_not_ready`。
+三条守卫（分类先看“决定”再看“条件”、升级原因不得等于预算码、不重启已刻意暂停的 bootstrap）
+与一份反面样本（我自己写的测试曾把该 bug 锁成期望行为）见
+[`2026-12-10-defect-recovery-cause-overwritten.md`](../research/2026-12-10-defect-recovery-cause-overwritten.md)。
+
 ![一行变更的内核生命周期：跨回调主键配对、双通道指针与目标账本](../../assets/dual-path-group-lifecycle.svg)
 
 ---
@@ -257,8 +267,19 @@ if (toApply.isEmpty) {
 **比值 `1.13x`，而两侧极差重叠**（`K=1` 的最大 `1,354` 高于 `K=4` 的最小 `1,262`）。
 按本文的判据，这个差异**不能**写成加速比，所以实机上「子通道提升单表吞吐」**不成立**。
 
-`K=8` 三次全部失败于「从未到达 `STREAMING`」，同一轮 `K=1` 三次全部成功，
-所以不能归给负载；**原因未诊断完**（诊断窗口被扫描脚本结束时恢复 ConfigMap 触发的 pod 滚动销毁了）。
+`K=8` 三次全部失败于「从未到达 `STREAMING`」。**原因已定位（2026-12-10 修正）：不是负载，也不是 `K` 的性能，
+而是扫描脚本自己把集群劈成了两座岛。** 当时记的是「原因未诊断完，诊断窗口被恢复 ConfigMap 触发的 pod 滚动
+销毁了」——那只解释了日志为什么没了，没解释为什么没到 `STREAMING`。
+
+真相是：换臂时要 `rollout restart deploy/pekko-cdc-worker`，两个 worker 一起被换掉；而 capture 对
+`pekko-cdc-table` 只托管分片**代理**（`withRole("worker")`），协调者必须由 worker 托管，且 Cluster Bootstrap
+只在**未加入**时发现一次。于是 capture 留在了一座没有 `worker` 成员的岛上，9 条唤醒被永久缓冲：
+日志里是 **3,980 次 `No coordinator found`**，而控制面同时报 `CAPTURE_READY` / `RUNNING` / `failureCode` 为空。
+
+所以「`never reached STREAMING`」不是 `K=8` 不行，而是**那九次根本没跑**。修复方式是让两个角色共用一个
+headless Service（发现对称），并让脚本每臂先断言「一个集群、两个角色都在」（`assert_cluster.py`），
+不满足就 `exit 2` —— 不再产出可被误读的 `None`。详见
+[`2026-12-10-defect-cluster-split-island.md`](../research/2026-12-10-defect-cluster-split-island.md)。
 
 **最可能的解释（未验证）**：§8.2.1 的利特尔法则给 `Λ ≈ B / RTT_commit`，`K` 只提高 `W_inflight`；
 当目标端 `RTT_commit`（实测 `~52 ms`，组账本与 `COMMIT` 占主要部分）本身成为饱和点，

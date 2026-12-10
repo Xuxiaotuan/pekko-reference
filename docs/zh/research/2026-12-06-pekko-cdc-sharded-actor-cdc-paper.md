@@ -897,9 +897,23 @@ Flink 的加表**必然打断**它们 `12 ~ 14 s`。后者是架构属性，不�
 
 **结论必须是否定式的：`K = 1 → 4` 的比值是 `1.13x`，而两侧极差重叠**
 （`K=1` 的最大 `1,354` 高于 `K=4` 的最小 `1,262`），按本文的判据不能声明加速比。
-`K=8` 的三次全部失败于「从未到达 `STREAMING`」，而同一轮的 `K=1` 三次全部成功，
-所以它既不能用「负载」解释，也没有可引用的数字；**原因未诊断完**——诊断窗口被扫描脚本
-在结束时恢复 ConfigMap 所触发的 pod 滚动销毁了，这是探针自身的缺陷（见下）。
+
+**`K=8` 三次全部失败的原因已定位（2026-12-10 修正）：不是负载，也不是 `K` 的性能，而是探针破坏了自己的
+前置条件。** 当时的记录写的是「原因未诊断完，诊断窗口被恢复 ConfigMap 触发的 pod 滚动销毁」——
+那只说对了「日志没了」，没说对「为什么没到 `STREAMING`」。真正的原因有两层：
+
+1. **扫描脚本每换一臂就 `rollout restart deploy/pekko-cdc-worker`**（`maxSurge:0, maxUnavailable:2`，
+   即两个 worker 一起换）。worker 全部离开集群后，capture 留在了一座**没有 `worker` 角色成员**的岛上。
+2. capture 对 `pekko-cdc-table` 只托管分片**代理**（`withRole("worker")`），协调者必须由 worker 托管；
+   而 Cluster Bootstrap 只在**未加入**时发现一次，capture 成为成员后不再重新解析 DNS，也不会合并集群。
+   于是 9 条唤醒被永久缓冲，日志里是 3,980 次 `No coordinator found ... Total [9] buffered messages`。
+   控制面同时报 `CAPTURE_READY`、`desiredState=RUNNING`、`failureCode` 为空——**看起来完全正常**。
+
+所以「`never reached STREAMING`」不是「`K=8` 不行」，而是**这九次运行根本没跑**。把它当成性能结论，
+就是拿环境故障冒充实验结果。完整证据链与修复见
+`docs/zh/research/2026-12-10-defect-cluster-split-island.md`；修复后同一脚本的每一臂都会先断言
+「一个集群、两个角色都在」（`assert_cluster.py`），不满足就 `exit 2`，不再产出可被误读的 `None`。
+
 
 **为什么测不出收益，最可能的解释（未验证，但与本文明已有测量一致）**：§8.2.1 的利特尔法则给出
 `Λ ≈ B / RTT_commit`，`K` 提高的只是 `W_inflight`；当目标端 `RTT_commit`
@@ -974,6 +988,61 @@ Flink 源表 DDL 缺 `'server-time-zone'`（被报成 `Global failure triggered 
 [`2026-12-10-defect-measurement-harness.md`](2026-12-10-defect-measurement-harness.md)。
 其中时区一条还纠正了旧记录：`p9_1b` 的「`OperatorCoordinator` 全局失败、原因未定位、已放弃」
 真因就是缺这一个选项，当时放弃的是一条**本来能跑**的路径。
+
+#### 8.2.17 两个“看起来已经修好”的缺陷：集群发现不对称，与诊断被自己的重试擦掉
+
+本节记录 2026-12-10 晚些时候又在“已修复”路径上暴露的两个缺陷。它们值得单独立节，不是因为危害大，
+而是因为它们**都穿过了我自己的验证**，而那正是一个“实打实的产品”最容易被高估的地方。
+
+**(a) 发现是单向的，于是 capture 会被永久孤立。**
+capture 对 `TablePushProtocol` 只托管分片**代理**（`withRole("worker")`），协调者必须由 `worker` 角色托管；
+而两个角色的 Cluster Bootstrap 都只指向 `pekko-cdc-worker-headless`。于是依赖是单向的：
+capture 能找到 worker，worker 永远找不到 capture。**而 Cluster Bootstrap 只在未加入时跑一次。**
+一旦 worker 被整体替换，capture 就留在没有 `worker` 成员的群里——永久地。
+
+实测证据：两个角色各取一次 `/cluster/members`，两个**不同的 leader**、两个**不相交**的成员集。
+capture 侧 `pekko-cdc-table: No coordinator found ...` 刷了 **3,980 次**，`Total [9] buffered messages`
+正好等于待跑的表数；而控制面同时报 `CAPTURE_READY` / `desiredState=RUNNING` / `failureCode` 为空。
+
+这与 §8.2.17 之前已修的四条是**同一种病、相反的极性**：那四条把**瞬态升格成永久失败**，
+这一条把**永久失败降级成无限瞬态**。判据仍是同一句：
+*一个可以永远持续、又永远不升级的状态，等于没有状态。*
+
+修复：一个 headless Service 同时选中两个角色，两边都指向它；并用 `ClusterDiscoverySymmetrySpec`
+固定该不变量（含 `clusterIP: None`、`publishNotReadyAddresses`、`2551` 端口、以及标签必须在
+**pod 模板**而不是 Deployment 对象上）。集群复验方式是**重做当初破坏它的那个动作**：只重启 worker，
+现在得到 `cluster OK: 4 members, roles=capture+worker`，且新 worker 与**未被重启的** capture 在同一群里。
+完整记录：[`2026-12-10-defect-cluster-split-island.md`](2026-12-10-defect-cluster-split-island.md)。
+**未修的部分**：capture 仍然不会在“自己群里缺 `worker` 角色”时升级告警或自杀重启，
+现在只有分片层每 2 秒一次的 WARN。
+
+**(b) 一份正确的诊断存活了 1.07 秒，然后被自己的重试覆盖。**
+`PAUSED` 的 `failureDetail` 曾被持久化为
+`code=automatic_recovery_exhausted: automatic_recovery_exhausted`：`code` 与 `detail` 同一个词，
+而 `failureCode` 还是 `unclassified_failure`（终态）。**系统对一个自己做出的、有明确原因的决定，
+报告了“原因不明”。**
+
+日志把因果钉死了（`bench_k4_102433_r2`）：
+
+```text
+10:26:32.406  RECOVERY_EXHAUSTED attempts=8/8 reason=capture_not_ready   ← 正确的诊断
+10:26:32.430  Bootstrap halted ... code=automatic_recovery_exhausted detail=capture_not_ready
+10:26:33.504  Bootstrap starting ... initialPhase=PAUSED                 ← 1.07 s 后重启
+10:26:33.504  Bootstrap halted ... detail=automatic_recovery_exhausted   ← 覆盖
+```
+
+四步：① 预算耗尽被正确记录；② `classifyMessage` 不认识预算码，却认得消息里的
+`capture_not_ready`，于是把“已停止的决定”当成“可自愈的条件”，允许重试；
+③ 新内核实例没有记忆，把自己已变成预算码的 `failure` 写成 `lastReason`，**自指**；
+④ 覆盖是最后写入胜，正确的原因从此只剩一行日志。
+
+修复三处：分类器先看“决定”再看“条件”（预算码不可重试）；
+`exhaustionReason` 宁可返回 `Unclassified` 也不把预算码当原因；内核不再重启已刻意暂停的 bootstrap。
+**这里必须记录一个反面样本：我当天早些时候写的一个测试，恰好把后来的 bug 锁成了期望行为**
+（它断言上述消息应分类为 `CaptureNotReady`）。该断言已反转并在注释里写明原由。
+完整记录：[`2026-12-10-defect-recovery-cause-overwritten.md`](2026-12-10-defect-recovery-cause-overwritten.md)。
+**未验证的部分**：修复后的镜像尚未复跑“同一次故障”，目前只有单元测试与代码路径证据。
+
 
 ### 8.3 核心子系统机制的独立贡献拆解（Verified Component Attribution）
 

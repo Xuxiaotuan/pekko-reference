@@ -7,6 +7,10 @@ resources:
   - worker-deployment.yaml
   - worker-service.yaml
   - worker-hpa.yaml
+  # Both roles' pods carry `pekko-cdc-cluster: "true"`, and this one Service selects both. Cluster
+  # Bootstrap on each role points at it, so discovery is symmetric and neither role can be stranded on a
+  # cluster that lacks the other (see cluster-service.yaml for the full failure this prevents).
+  - cluster-service.yaml
 configMapGenerator:
   - name: pekko-cdc-capture-config
     files:

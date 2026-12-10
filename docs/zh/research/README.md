@@ -9,3 +9,16 @@ The formal system paper, cross-engine source-code comparisons, two-phase `P1-P8`
 - [Industrial CDC Engines Source Comparison](2026-12-06-pekko-cdc-industrial-engines-comparison.md)
 - [Academic & Frontier Open-Source CDC Survey](2026-12-06-pekko-cdc-academic-and-frontier-survey.md)
 - [Same-Footprint Live Benchmark Record: Pekko CDC vs Flink CDC 3.6 (2026-12-09)](2026-12-09-pekko-vs-flink-cdc-live-benchmark.md)
+
+## 2026-12-10 · 缺陷档案（每条都带「已修 / 未修」的明确边界）
+
+- [集群被劈成两座岛：capture 的推送永远没有协调者](2026-12-10-defect-cluster-split-island.md)
+  —— 发现不对称导致 capture 被孤立在没有 `worker` 成员的集群上，3,980 次 `No coordinator found`；已修（共享 headless Service + 测试），未修（角色缺失的升级告警）
+- [修复把病因写成了自己：自动恢复耗尽后，诊断被自己的重试擦掉](2026-12-10-defect-recovery-cause-overwritten.md)
+  —— 一份正确的 `capture_not_ready` 诊断存活 1.07 秒后被重试覆盖；已修三处，集群复验待做
+- [状态库不可用时，公开 API 挂住而就绪探针仍报健康](2026-12-10-defect-api-unresponsive.md) —— 未修
+- [reconcile 订阅扫描无界 + `CANCELED` 优先排序](2026-12-10-defect-reconcile-unbounded.md) —— 已修
+- [reconcile 窗口轮转：第一次修复本身是个回归](2026-12-10-defect-reconcile-rotation.md) —— 已修，含自我更正
+- [准入耗尽被分类成永久失败](2026-12-10-admission-classification-mechanism.md) —— 已修
+- [测量脚本自身的缺陷](2026-12-10-defect-measurement-harness.md) —— 已修，含「空结果与无行不可区分」一类
+- [10,000 冷表的控制面规模](2026-12-10-cold10k-control-plane.md) —— 已测（控制面），未测（堆占用、排空时长）

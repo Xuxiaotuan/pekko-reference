@@ -33,6 +33,19 @@ object BootstrapRunner {
     if (BootstrapRunner.waitBoundedFor(reason)) BootstrapPhases.MaxRecoveryAttempts else 3
 
   /**
+   * The reason to persist when the recovery budget runs out.
+   *
+   * Returns `Unclassified` rather than the budget code itself when no real cause is known. Persisting
+   * `automatic_recovery_exhausted: automatic_recovery_exhausted` is worse than admitting ignorance: it looks
+   * like a diagnosis while carrying none, and it is the exact field an operator needs.
+   */
+  private[bootstrap] def exhaustionReason(lastFailure: Option[String]): String =
+    lastFailure
+      .map(_.trim)
+      .filter(r => r.nonEmpty && r != ExecutionFailure.BudgetExhausted)
+      .getOrElse(ExecutionFailure.Unclassified)
+
+  /**
    * Failures that clear in *time*, not in attempts: `capture_not_ready` waits for the capture reconciler to
    * materialise a subscription row, and `admission_busy` waits for a running table to release its bootstrap
    * slot. Both need several spaced attempts, not three immediate ones.
@@ -331,6 +344,11 @@ final class BootstrapRunner(
   private[bootstrap] def recover(reason: String): Unit = {
     val budget = BootstrapRunner.recoveryBudget(reason)
     val s      = state
+    // Already parked: the budget decision is durable and write-once. Re-escalating from a `PAUSED` state can
+    // only overwrite the recorded cause with the budget code, because `s.failure` is by then the budget code
+    // itself - which is how `automatic_recovery_exhausted: automatic_recovery_exhausted` got persisted after a
+    // correct `capture_not_ready` diagnosis (bench_k4_102433_r2, 2026-12-10).
+    if (s.phase == BootstrapPhase.Paused) return
     val wait   = BootstrapRunner.recoveryBackoffMillis(reason, s.recoveryAttempts)
     if (wait > 0L) Thread.sleep(wait)
     if (s.recoveryAttempts >= budget) {
@@ -338,10 +356,11 @@ final class BootstrapRunner(
       // happened but not why: the persisted detail read "code=automatic_recovery_exhausted:
       // automatic_recovery_exhausted", which is exactly the field one would want to hold the last real
       // failure. The kernel reads `lastReason` off this event when the code is the budget code.
+      val last = BootstrapRunner.exhaustionReason(s.failure)
       emit(
         "RECOVERY_EXHAUSTED",
-        "reason"    -> JsString(s.failure.getOrElse(ExecutionFailure.Unclassified)),
-        "lastReason" -> JsString(s.failure.getOrElse(ExecutionFailure.Unclassified)),
+        "reason"    -> JsString(last),
+        "lastReason" -> JsString(last),
         "attempts"  -> JsNumber(s.recoveryAttempts),
         "budget"    -> JsNumber(budget))
       update(_.copy(phase = BootstrapPhase.Paused, failure = Some(ExecutionFailure.BudgetExhausted)))

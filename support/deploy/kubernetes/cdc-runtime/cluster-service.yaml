@@ -1,0 +1,25 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: pekko-cdc-cluster-headless
+  namespace: bigdata-lab
+spec:
+  # One headless Service for BOTH roles, and both roles point their Cluster Bootstrap at it.
+  #
+  # Why it cannot be per-role: capture hosts only a Sharding *proxy* (`withRole("worker")`), so it needs a
+  # `worker`-role member in its cluster to have a coordinator, while Cluster Bootstrap only ever discovers
+  # the single `service-name` it is configured with. With `service-name = pekko-cdc-worker-headless` on both
+  # sides the dependency was one-directional: capture could find workers, workers could never find capture.
+  # Replacing every worker therefore left capture on a cluster with no `worker` member - permanently, because
+  # Cluster Bootstrap does not re-run once a node is a member. Observed as 3,980 `No coordinator found`
+  # warnings and every push buffered forever (docs/zh/research/2026-12-10-defect-cluster-split-island.md).
+  #
+  # With a shared Service either side can seed the cluster and the other joins it, whichever direction
+  # survived the rollout.
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    pekko-cdc-cluster: "true"
+  ports:
+    - {name: artery, port: 2551, targetPort: artery}
+    - {name: management, port: 8558, targetPort: management}

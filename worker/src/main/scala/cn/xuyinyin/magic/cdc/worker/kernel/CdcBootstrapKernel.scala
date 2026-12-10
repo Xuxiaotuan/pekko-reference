@@ -201,7 +201,10 @@ final class CdcBootstrapKernel(
           // "automatic_recovery_exhausted: automatic_recovery_exhausted", which explains nothing.
           if (ev == "RECOVERY_EXHAUSTED") {
             payload.fields.get("lastReason").collect { case JsString(r) => r }.foreach { r =>
-              lastRecoveryCause = Some(r)
+              // Never let the budget code overwrite a real cause. A second exhaustion emitted from an
+              // already-paused state carries `lastReason = automatic_recovery_exhausted`, and it used to
+              // replace the correct `capture_not_ready` captured moments earlier.
+              if (r != ExecutionFailure.BudgetExhausted || lastRecoveryCause.isEmpty) lastRecoveryCause = Some(r)
             }
           }
         }
@@ -315,6 +318,20 @@ final class CdcBootstrapKernel(
             onPhase("STREAMING", None)
             onPhaseDetail("STREAMING", None, None)
             Future.successful(Done)
+          } else if (initial.phase == "PAUSED") {
+            // A `PAUSED` bootstrap was halted deliberately and its diagnosis is already durable. Starting the
+            // scheduler again cannot add information - it has no memory of the cause, so its single step
+            // re-halts immediately and rewrites `failureDetail` with the bare budget code, destroying the
+            // reason that was recorded correctly a second earlier. Return the stored diagnosis unchanged.
+            logger.warn(
+              "Bootstrap already PAUSED taskId={} table={} code={} - not restarting a halted bootstrap",
+              taskId.take(12),
+              task.table,
+              initial.failure.getOrElse(ExecutionFailure.Unclassified))
+            Future.failed(
+              new IllegalStateException(
+                s"bootstrap already halted phase=PAUSED code=${initial.failure.getOrElse(
+                    ExecutionFailure.BudgetExhausted)}"))
           } else {
             logger.info(
               "Bootstrap starting taskId={} table={} target={} initialPhase={}",

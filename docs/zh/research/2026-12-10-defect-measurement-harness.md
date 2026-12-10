@@ -110,3 +110,76 @@ $ kill -9 25341 38196
 - `healthy_rows_during_add` 必须为正（排除「表被重建」）；
 - 同一 rep 的 `.log` 摘要与 `.json` 必须一致（排除「文件不是同一次运行写的」）；
 - 目标表在 `STREAMING` 之前不采信任何吞吐数字。
+
+## 2. 第二批（`p2_apply_sweep` 三臂对照期间的五个新缺陷）
+
+| # | 缺陷 | 症状 | 看起来像什么 |
+| :---: | :--- | :--- | :--- |
+| 4 | 只重启 worker，不重启 capture | 9/9 次 `never reached STREAMING`，`No coordinator found ... Total [9] buffered messages` 刷了 3,980 次 | 三个臂全部跑不动，像产品不支持 |
+| 5 | 每个 rep 结束时不停表 | 同一臂内基线逐 rep 升高；第 6 个 rep 时新表会在 `capture_not_ready` 上耗尽 8 次退避（~42 s）而被 `PAUSED` | `sub-span` 或 `apply-parallelism` 不稳定 |
+| 6 | 偶数个样本也报「中位」 | `n=2` 的 `[1264, 1355]` 被报成中位 `1355`（取的是上中位数，实际就是较大值） | 看起来像一个中心趋势，实际只是较大的那个样本 |
+| 7 | 镜像在 arm64 上构建、集群是 x86_64 | `exec /opt/docker/bin/pekko-cdc-worker: exec format error`，Pod `CrashLoopBackOff` | 新代码启动就崩，像改坏了一行 |
+| 8 | 用 jar 做 `grep` 判断代码是否在镜像里 | `grep -c` 返回 `0`，于是我一度判断「部署的是旧镜像」 | 代码没打包进去 |
+
+### 缺陷 4：测量脚本自己的 `rollout restart` 把集群劈成了两座岛
+
+这是本批最贵的一条：它直接葬送了 7 与 8 两个实验的九次运行。根因不在扫描脚本的逻辑里，而在它的
+**前置动作**——换臂时要 `rollout restart deploy/pekko-cdc-worker`，两个 worker 一起被换掉，而 capture
+没有重启，于是 capture 留在了一座没有 `worker` 角色成员的集群上。完整因果链、证据链与修复见
+[`2026-12-10-defect-cluster-split-island.md`](2026-12-10-defect-cluster-split-island.md)。
+
+修复分两层，缺一不可：
+
+1. **环境**：发现对称（一个 headless Service 选中两个角色）。
+2. **脚本**：`roll()` 之后立即断言 `assert_cluster.py`——一个集群、两个角色都在、成员数正确，
+   不满足就 `exit 2`。**一个测量脚本必须验证它所依赖的前置条件，而不是假设它。**
+
+### 缺陷 5：不停表，于是后一个 rep 测的是更重的前置负载
+
+`p2_ktput.py` 每个 rep 建一张新表，跑完就留在 `STREAMING` 里。九个 rep 下来留了 9 张活表，
+而同时段看到的两个 `capture_not_ready` 耗尽都出现在后段的 rep。
+
+这不是猜测：本轮 9 个 rep 中恰好 2 个失败，且都在后来的臂（`k4a1` 的 rep2、`k1a4` 的 rep2）。
+更重要的是它是**系统性**的——它让同一臂内的 rep 之间不可比，而「中位数」这个统计量假设它们可比。
+
+修复：每个 rep 结束后 `cancel_tables([table])`。在修好之前，不允许把任何一臂的中位数写进论文。
+
+### 缺陷 6：“中位数”在偶数样本上不是中位数
+
+```python
+report["e2e_median"] = vals[len(vals) // 2]   # n=2 -> vals[1] -> 较大的那个
+```
+
+这个错误不会报错，只会安静地把一个极值当成中心趋势。`k4a1` 的 `n=2` 因此被写成
+`median 1355 [1264 .. 1355]`——看上去完全合理。
+
+修复：`n >= 3` 才计算中位数，否则写 `None` 并显式报出样本与极差；同时把 `n`、`e2e_samples`、
+`failed_reps` 写进产物 JSON。
+
+### 缺陷 7：跨架构构建不报错，只在运行时报 `exec format error`
+
+在 Apple Silicon 上 `docker build` 得到的镜像，推到 `x86_64` 节点上加载**完全成功**，
+`docker load` / `kubectl set image` 都无异常，直到 Pod 启动才报：
+
+```text
+exec /opt/docker/bin/pekko-cdc-worker: exec format error
+```
+
+这句话很容易被读成“入口脚本坏了”或“新代码崩了”。修法：`docker buildx build --platform linux/amd64`，
+并在推送前用 `docker image inspect <tag> --format '{{.Architecture}}'` 断言 `amd64`。
+
+### 缺陷 8：用 `grep` 查 jar，然后相信了那个 0
+
+排查“镜像里到底有没有对账代码”时，我执行了：
+
+```bash
+grep -ac "reconciled RUNNING tasks" /opt/docker/lib/cn.xuyinyin.pekko-cdc-worker-0.1.jar
+# -> 0
+```
+
+并据此否定了“代码不在镜像里”这个假设。**这个判据是无效的**：zip/jar 的条目是压缩的，
+字符串不会以明文出现在字节流里。一个返回 0 的 `grep` 既不能证明“没有”，也不能证明“有”。
+
+正确的判据是时间戳与提交的先后关系（jar 内嵌时间 vs 该行代码的提交时间），
+或者解包后再看。本条与上一条共享同一个教训：
+**一个看起来“没有”的探针结果，不能当作否定证据。**

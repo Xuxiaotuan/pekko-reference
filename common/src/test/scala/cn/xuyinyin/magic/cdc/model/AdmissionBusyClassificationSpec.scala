@@ -129,10 +129,32 @@ class AdmissionBusyClassificationSpec extends AnyWordSpec with Matchers {
    */
   "case folding in classification" should {
 
-    "recognise the recovery escalation's lower-case reason as a capture wait" in {
+    /**
+      * This assertion **reverses** one that was added earlier the same day, and the reversal is the point.
+      *
+      * The earlier version asserted that a halted-bootstrap message
+      * (`code=automatic_recovery_exhausted: capture_not_ready`) classifies as `CaptureNotReady`, on the
+      * reasoning that the lower-case reason must be recognised. The case folding was right; the *ordering*
+      * was wrong. `CaptureNotReady` is retryable, so `TableActor` re-ran an already-halted bootstrap about
+      * one second later. That run had no memory of the cause, overwrote `failureDetail` with the bare budget
+      * code, and the failure after that no longer contained `capture_not_ready` at all - so the task ended as
+      * `PAUSED / unclassified_failure` with the real reason destroyed. Observed on `bench_k4_102433_r2`.
+      *
+      * A budget halt is a decision, not a condition: the runner already stopped trying. Classifying on the
+      * decision keeps the cause in `failureDetail` and stops the retry loop that erases it.
+      */
+    "classify a budget halt as the halt, even when it names the reason that exhausted the budget" in {
       val detail = "IllegalStateException: bootstrap halted in phase=PAUSED " +
         "code=automatic_recovery_exhausted: capture_not_ready"
-      ExecutionFailure.classifyMessage(detail) shouldBe ExecutionFailure.CaptureNotReady
+      ExecutionFailure.classifyMessage(detail) shouldBe ExecutionFailure.BudgetExhausted
+      // Not retryable: the runner has already spent its budget, so a retry cannot change the outcome and
+      // only serves to overwrite the diagnosis.
+      ExecutionFailure.Retryable should not contain ExecutionFailure.BudgetExhausted
+    }
+
+    "still recognise a plain capture wait, which is the condition the budget was spent on" in {
+      ExecutionFailure.classifyMessage("CaptureAdmissionException: CAPTURE_SUBSCRIPTION_NOT_READY") shouldBe
+        ExecutionFailure.CaptureNotReady
       ExecutionFailure.Retryable should contain(ExecutionFailure.CaptureNotReady)
     }
 

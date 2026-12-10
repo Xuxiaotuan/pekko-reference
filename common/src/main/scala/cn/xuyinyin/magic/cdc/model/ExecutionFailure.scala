@@ -137,7 +137,20 @@ object ExecutionFailure {
     if (message == null) Unclassified
     else {
       val lower = message.toLowerCase(java.util.Locale.ROOT)
-      if (lower.contains("capture_starting") || lower.contains("capture_subscription_not_ready") ||
+      // The budget code is checked **first**, before the fragments of the reason that exhausted it.
+      //
+      // A halted bootstrap's message is `... code=automatic_recovery_exhausted: capture_not_ready`, i.e. it
+      // contains both. Matching `capture_not_ready` first made the failure *retryable*, so `TableActor`
+      // re-ran the bootstrap one second later; that fresh run had no memory of the cause, overwrote the
+      // stored detail with the bare budget code, and the run after that no longer contained
+      // `capture_not_ready` at all and was persisted as `unclassified_failure`. The retry destroyed the
+      // only copy of the reason. Observed on `bench_k4_102433_r2` (2026-12-10 10:26:32 - 10:26:33).
+      //
+      // Retrying cannot help here: the runner has already decided the budget is spent and parked the table.
+      // The reason is still preserved in `failureDetail` (`capture_not_ready`), so nothing is lost by
+      // classifying on the decision rather than on the condition that led to it.
+      if (lower.contains(BudgetExhausted)) BudgetExhausted
+      else if (lower.contains("capture_starting") || lower.contains("capture_subscription_not_ready") ||
         lower.contains("capture_not_ready")) CaptureNotReady
       else if (isAdmissionBusyMessage(message)) AdmissionBusy
       else if (isTransientMessage(message)) Transient

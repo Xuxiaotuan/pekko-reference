@@ -12,7 +12,7 @@ spec:
   selector: {matchLabels: {app: pekko-cdc-capture}}
   template:
     metadata:
-      labels: {app: pekko-cdc-capture}
+      labels: {app: pekko-cdc-capture, pekko-cdc-cluster: "true"}
       annotations:
         prometheus.io/scrape: "true"
         prometheus.io/port: "8080"
