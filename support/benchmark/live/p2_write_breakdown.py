@@ -35,6 +35,10 @@ DDL = ("(id BIGINT NOT NULL, grp INT NOT NULL, payload VARCHAR(256) NOT NULL, "
 SEED_ROWS = 5000
 
 # (label, sql that counts rows). Ordered so the report reads as a cost budget.
+# NOTE: `group_ledger` below is a global COUNT(*) delta, and the ledger trims rows older than
+# `ledger-retention-minutes` (verified: MIN(committed_at) sits exactly 60 minutes behind NOW()). A delta is
+# therefore inserts MINUS deletes and must not be read as an insert count. See
+# docs/zh/research/2026-12-10-defect-ledger-count-method.md. The per-table labels are exact.
 COUNTERS = [
     ("business_mirror", "SELECT COUNT(*) FROM `{mirror}`"),
     ("group_ledger", "SELECT COUNT(*) FROM pekko_sync_cdc_group_ledger"),

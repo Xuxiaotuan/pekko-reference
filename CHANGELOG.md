@@ -291,6 +291,47 @@ the cluster before and after.
 - **Not claimed:** that `capture_not_ready` is eliminated. The tick cost is measured; the end-to-end
   subscription latency is load-dependent and I contaminated my own measurement by running the sweep concurrently.
 
+### Measured — the write budget, attributed per table (a negative result)
+- `3.05` instance writes per business row is a *sum*, and it cannot justify any optimization. Attribution
+  (`n=2`, same table, same `60 x 100` burst, exact `COUNT(*)` deltas):
+
+  | table | rep 1 | rep 2 |
+  | :--- | ---: | ---: |
+  | `business_mirror` | `1.000` | `1.000` |
+  | `shared_log_capture` | `1.003` | `1.004` |
+  | `group_ledger` | `0.000` | `1.000` |
+  | `state_journal` | `0.006` | `0.009` |
+  | `consumer_watermarks` | `0.000` | `0.000` |
+
+- **`state_journal` is already `0.2%` of the budget.** The planned P2 item ("offload state-store writes
+  further, converge by a time-bounded max window") therefore has no target: its ceiling would be `0.2%`,
+  unmeasurable on this deployment. The remaining `~3.0` is `1.0` business write + `1.0` ledger receipt +
+  `1.0` shared-log source, all three of which are load-bearing. **P2's state-store item should be dropped or
+  demoted, not left on the roadmap.**
+- **The ledger column is a natural experiment, and it condemns the probe.** The same probe read `0.000` in
+  rep 1 and `1.000` in rep 2 while `business_mirror` was exactly `1.000` in both. The ledger and the business
+  DML commit in one transaction, so it cannot have written once and not the other. Cause: `COUNT(*)` delta is
+  inserts minus deletes, and retention deletes old rows continuously (`MIN(committed_at)` sits exactly 60
+  minutes behind `NOW()`, matching `ledger-retention-minutes = 60`; the table is unpartitioned, so no
+  `DROP PARTITION` is bypassing the counter).
+
+### Measured — the three-arm comparison cannot distinguish anything
+- `k1a1` / `k4a1` / `k1a4`, three reps each on `bench-116` + `bench-119`:
+
+  | arm | K | apply | n | e2e samples (rows/s) | write amplification |
+  | :--- | :---: | :---: | :---: | :--- | ---: |
+  | `k1a1` | 1 | 1 | 2 | `1,312 / 1,427` | `3.053` |
+  | `k4a1` | 4 | 1 | 2 | `1,320 / 1,421` | `3.057` |
+  | `k1a4` | 1 | 4 | 2 | `1,188 / 1,332` | `3.060` |
+
+- All three sit inside `1,188..1,427`; every arm lost its third rep to `capture_not_ready`. **No arm-to-arm
+  claim is admissible.** `applyParallelism=4` shows no gain, which is what Little's Law predicts here: the
+  target instance shares its buffer pool with the ledger and state store, so raising in-flight commits from 1
+  to 4 cannot pass a `~52 ms` RTT ceiling. This refutes "this deployment can measure it", not the mechanism.
+- The two knobs are **mutually exclusive by code**
+  (`if (subSpanK > 1 || hasSecUk) baseCfg.copy(applyParallelism = 1)`), so with the shipped `K=4` the
+  target-side PK-bucket parallelism had never executed at all before this run.
+
 ### Fixed — three defects in the measurement harness itself, all of which looked like product failures
 - **A missing `server-time-zone` was reported as a Flink job failure.** Without it the `mysql-cdc` source fails
   inside `SourceCoordinator.start` with `ValidationException: The MySQL server has a timezone offset (28800

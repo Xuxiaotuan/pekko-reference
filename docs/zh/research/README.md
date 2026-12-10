@@ -26,3 +26,8 @@ The formal system paper, cross-engine source-code comparisons, two-phase `P1-P8`
 - [准入耗尽被分类成永久失败](2026-12-10-admission-classification-mechanism.md) —— 已修
 - [测量脚本自身的缺陷](2026-12-10-defect-measurement-harness.md) —— 已修，含「空结果与无行不可区分」一类
 - [10,000 冷表的控制面规模](2026-12-10-cold10k-control-plane.md) —— 已测（控制面），未测（堆占用、排空时长）
+- [把 3.05 次写拆到表上：状态库那一侧已经没有可压缩的空间了](2026-12-10-p2-write-attribution.md)
+  —— `n=2` 归因：`business_mirror=1.000`、`shared_log_capture=1.003`、`group_ledger=1.000`、
+  `state_journal=0.006~0.009`；**P2「状态库下沉」是阴性结果，应删或降级**
+- [单表多流水线并发三臂对照：`k1a1` / `k4a1` / `k1a4` 完全不可区分](2026-12-06-pekko-cdc-sharded-actor-cdc-paper.md#8215b-p2-的两项已实现但未量化子通道加速曲线与账本写放大)
+  —— 每臂 `n=2`，三组值均落入 `1,188 ~ 1,427`；两旋钮由代码强制互斥

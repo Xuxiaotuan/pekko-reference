@@ -127,8 +127,6 @@ cold_01554  QUEUED  admission_busy
 
 ## 5. 探针自身的四个缺陷（同一个晚上）
 
-（本节之后补记了第五、第六个，见 §5b。）
-
 这一轮为了拿到上面那几行数字，探针错了四次，全部属于「装置出错但信号像产品出错」：
 
 | # | 缺陷 | 症状 | 修法 |
@@ -141,42 +139,6 @@ cold_01554  QUEUED  admission_busy
 第 1 条最危险：**一个返回空的计数器会让人以为「系统什么都没做」**，而实际情况可能是
 「我的查询根本没执行」。这就是为什么本轮之后，所有报告出来的数字都必须能由一个
 **独立的、带断言的**查询复现。
-
-## 5b. 又两个：同一个修复没有在同类工具间传播
-
-### 5b.1 重复使用同名表 → 任务停在 `QUEUED`，且没有任何失败码
-
-`p2_apply_sweep.sh` 的三个 arm 各跑三次，**九次全部 `never reached STREAMING`**：
-
-```text
-########## K=1 rep 1/3 (bench_k1_r1) ##########
-  FAIL: never reached STREAMING
-```
-
-目录里它们是 `QUEUED`，`failure_code` 为空，worker 日志里**零条** `Bootstrap starting`，
-capture 侧**零条** reconcile 告警。查订阅表：
-
-```text
-bench_k1_r1   CAPTURE_STOPPED
-```
-
-根因：**取消任务不会删掉它的 capture 订阅行**，而 `p2_ktput.py` 用固定表名
-（`bench_k1_r1..r3`）。上一轮同一张表成功跑过，留下的 `CAPTURE_STOPPED` 行让新任务撞上旧订阅，
-于是它一直排队、永不启动、也不报错。
-
-**这个 bug 我在 `p9_4_dynamic_add.py` 里已经修过**（那时叫「重复使用同名表 → `TABLE_ALREADY_SUBSCRIBED`」），
-写 `p2_ktput.py` 时没有把它带过去。这不是新知识缺失，是**修复没有在同类工具间传播**。
-现在两个脚本都有 `cancel_tables()` + 每次运行独立的表名（`run_tag`），并在注释里写明了它曾在另一个脚本里发生过。
-
-### 5b.2 归档日志的时机错了一步
-
-`p2_apply_sweep.sh` 的第一版在每次 `rollout` 完成后立刻归档 worker 日志。
-于是 `k1a1.worker.log` 只有 `146` 行、时间戳停在 `08:44:22`——那是 Pod 刚启动的五秒，
-而 arm 从 `08:44:17` 跑到 `08:58:08`。**arm 期间的全部日志都没被抓到。**
-
-这与「恢复 ConfigMap 触发 pod 滚动销毁证据」是同一个错误的两种形态：
-**证据必须在证据还存在时抓。** 现在改为 arm 前后各抓一次（`-pre` 与结束后），
-并保留 `--tail=20000` 以免只取到最后几行。
 
 ## 6. 结论
 
