@@ -547,10 +547,21 @@ constants when they are single samples, and that five links pointed at files whi
   What each gap would take to close is written down: `200` tables needs `13` TaskManagers to match slots,
   poison-DDL needs an equivalent `DROP COLUMN` injection plus watermarks for the healthy tables, and takeover
   needs a savepoint restore on the Flink side. Until then the paper does not claim those five advantages.
-- **The mirror between the vault and `docs/zh/research/` is now scripted.** Two hand copies in a row had
-  produced `file:///Users/...` links, which pass a link checker that skips URL schemes but are useless to
-  anyone else. `support/scripts/sync-research-mirrors.py --vault <dir>` rewrites both the absolute and the
-  vault-relative forms into `../../../`, and `--check` fails when a mirror has drifted.
+- **The mirror between the vault and `docs/zh/research/` is now scripted, and it refuses to lose content.**
+  Two hand copies in a row had produced `file:///Users/...` links, which pass a link checker that skips URL
+  schemes but are useless to anyone else. `support/scripts/sync-research-mirrors.py` rewrites both the absolute
+  and the vault-relative forms into `../../../` in the `--direction to-repo` direction, and `--check` fails when
+  a mirror has drifted.
+
+  It previously defaulted to copying **vault -> repo unconditionally**, which silently reverted four sections of
+  the paper (191 lines) inside a commit believed to be additions only - while exiting `0`, printing
+  `updated <path>` and having `--check` say "in sync". It is now three changes about refusing to lose work:
+  document headings present in the target but not the source abort the write and are listed (both directions,
+  `--force` to override); the direction is explicit and printed on every line (default `to-vault`, because the
+  documents are edited in the repository); and the tracked set is derived from the directory instead of a
+  hard-coded list, which had been silently skipping five notes. Comparison is done in the repository's canonical
+  link form so a document whose links merely resolve differently is `in sync` rather than rewritten into broken
+  links on the other side. Full account: `docs/zh/research/2026-12-10-defect-sync-overwrote-authored-content.md`.
 - **Section numbering has no gap any more.** `8.2.6` was missing; the isolation/takeover subsections are now
   contiguous (`8.2.7` isolation, `8.2.8` user-visible takeover, `8.2.9` local election), and every `§8.2.x`
   cross-reference in the paper was renumbered with the sections rather than left pointing one section off.

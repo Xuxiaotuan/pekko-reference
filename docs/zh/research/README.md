@@ -26,7 +26,9 @@ The formal system paper, cross-engine source-code comparisons, two-phase `P1-P8`
 - [准入耗尽被分类成永久失败](2026-12-10-admission-classification-mechanism.md) —— 已修
 - [测量脚本自身的缺陷](2026-12-10-defect-measurement-harness.md) —— 已修，含「空结果与无行不可区分」一类
 - [同步脚本把我写的内容覆盖回了旧版，而它报告「成功」](2026-12-10-defect-sync-overwrote-authored-content.md)
-  —— `sync-research-mirrors.py` 方向是 vault → repo，跑一次就盖掉 repo 侧 191 行；退出码 `0`、打印 `in sync`
+  —— `sync-research-mirrors.py` 方向曾是 vault → repo，跑一次就盖掉 repo 侧 191 行而退出码 `0`；
+  **已修**：两个方向都加丢内容检查（沙箱重现验证拒绝写入）、默认方向改为 repo → vault、输出标注方向、
+  跟踪集合改为扫描目录
 - [10,000 冷表的控制面规模](2026-12-10-cold10k-control-plane.md) —— 已测（控制面），未测（堆占用、排空时长）
 - [把 3.05 次写拆到表上：状态库那一侧已经没有可压缩的空间了](2026-12-10-p2-write-attribution.md)
   —— `n=2` 归因：`business_mirror=1.000`、`shared_log_capture=1.003`、`group_ledger=1.000`、
