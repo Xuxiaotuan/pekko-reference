@@ -312,6 +312,29 @@ finding.
   verify the restore by asserting the `sub-span-parallelism` line is gone, instead of printing `DONE`.
   Full account: `docs/zh/research/2026-12-10-defect-arm-config-never-applied.md`.
 
+### Measured — corrected three-arm comparison: noise exceeds the signal by an order of magnitude
+- Arms now provably applied: the sweep reads the values back before measuring
+  (`live: apply-parallelism=1 sub-span-parallelism=1` per arm) and verifies the restore (only
+  `apply-parallelism = 4` remains, the `sub-span` line is gone).
+- One rep is **rejected, not averaged**: `k1a1` rep 1 reported `state writes -3500064` - a cumulative server
+  counter cannot go backwards within one rep, so the target instance restarted mid-run (`Uptime = 567 s` after
+  a ten-minute sweep). `p2_ktput.py` now refuses such a rep.
+
+  | arm | K | apply | n | samples (rows/s) | within-arm spread |
+  | :--- | :---: | :---: | :---: | :--- | ---: |
+  | `k1a1` | 1 | 1 | 2 | `723 / 1151` | `1.59x` |
+  | `k4a1` | 4 | 1 | 3 | `567 / 1154 / 1197` | **`2.11x`** |
+  | `k1a4` | 1 | 4 | 3 | `1194 / 1251 / 1542` | `1.29x` |
+
+- **No speedup is claimable, and this time the reason is quantified:** within-arm spread reaches `2.11x`
+  while the between-arm median difference (`k1a4` over `k4a1`) is `1.08x`. Across all eight valid samples the
+  range is `567 .. 1,542` (`2.72x`). At this noise level nothing below roughly `2.5x` is resolvable.
+- So "`applyParallelism = 4` is ineffective" **is not established by this experiment**. What is established is
+  that this deployment's measurement noise (`2.1x`) exceeds whatever the mechanism could contribute. Those are
+  different claims, and the first one is what I wrongly published in the retracted version.
+- Separately worth recording: the target is a `1 GiB` MySQL that also hosts the group ledger and the state store,
+  and it restarted under a 6,000-row burst. Any single-number comparison on this footprint inherits that risk.
+
 ### Measured — the write budget, attributed per table (a negative result)
 - `3.05` instance writes per business row is a *sum*, and it cannot justify any optimization. Attribution
   (`n=2`, same table, same `60 x 100` burst, exact `COUNT(*)` deltas):
@@ -336,7 +359,7 @@ finding.
   minutes behind `NOW()`, matching `ledger-retention-minutes = 60`; the table is unpartitioned, so no
   `DROP PARTITION` is bypassing the counter).
 
-### Retracted — both arm-comparison datasets, and what they still support
+### Retracted — both earlier arm-comparison datasets measured one configuration
 - **Both** the earlier `n=2` table and the later `n=3` table are void, for the same reason: the sweep's ConfigMap
   snapshot carried `metadata.resourceVersion`, so every arm write was rejected with `Operation cannot be
   fulfilled ... the object has been modified`. The script swallowed it and measured anyway. Neither dataset has

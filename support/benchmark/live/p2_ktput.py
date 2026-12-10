@@ -259,8 +259,28 @@ def main() -> int:
         res["ledger_bytes_added"] = after_s.get(LEDGER, 0) - before_s.get(LEDGER, 0)
         res["state_write_rows"] = (after_c.get("Innodb_rows_inserted", 0) - before_c.get("Innodb_rows_inserted", 0)
                                    + after_c.get("Innodb_rows_updated", 0) - before_c.get("Innodb_rows_updated", 0))
-        res["state_write_rows_per_row"] = round(res["state_write_rows"] / max(1, res["rows"]), 4)
         res["counter_delta"] = {k: after_c.get(k, 0) - before_c.get(k, 0) for k in after_c}
+
+        # A negative delta on a cumulative server counter cannot happen inside one rep. It means the instance
+        # restarted between the two reads, so `before` and `after` belong to different servers - and every number
+        # derived from them (throughput, state writes per row) describes a restart, not this arm. Observed on
+        # 2026-10-12: `k1a1` rep 1 reported `state writes -3500064` and `e2e 123 rows/s` at `p99 45,757 ms`,
+        # with `Uptime = 567 s` after a ten-minute sweep. Rejected rather than averaged: a data point that
+        # cannot be true must not enter a median.
+        premature = {k: v for k, v in res["counter_delta"].items()
+                     if k in ("Innodb_rows_inserted", "Innodb_rows_updated", "Com_insert", "Com_update")
+                     and v < 0}
+        if premature:
+            res["error"] = "instance_restarted_mid_run"
+            res["invalid_counters"] = premature
+            report["samples"].append(res)
+            print(f"  REJECTED rep {rep}: cumulative counters went backwards {premature} "
+                  f"- the target instance restarted during this rep", flush=True)
+            cancel_tables([table])
+            time.sleep(2)
+            continue
+
+        res["state_write_rows_per_row"] = round(res["state_write_rows"] / max(1, res["rows"]), 4)
         report["samples"].append(res)
         print(f"  e2e {res['e2e_rows_per_sec']} rows/s, p99 {res['p99_ms']} ms, "
               f"ledger +{res['ledger_rows_added']} rows / {res['ledger_bytes_added']} B, "
