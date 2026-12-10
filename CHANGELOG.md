@@ -160,6 +160,33 @@ the cluster before and after.
 - The fix is to make `subscribe` drive creation, but that changes capture admission semantics and needs its own
   verification round.
 
+### Measured — the two P2 items, and why one of them produces a negative result
+- **`sub-span-parallelism` does not move the snapshot.** Four settings, five repetitions each (`bench-113`,
+  128,000 rows, unique table name per run): medians `19.46 / 18.58 / 19.18 / 19.29 s`, i.e. **0.88 s apart (4.7%),
+  every one inside its own range**. That is structurally correct - K governs the *incremental* write path, the
+  snapshot is planned by chunking and wave width - and it is worth stating so that the two paths' gains are never
+  borrowed from one another. The `K=1` sample of `74.13 s` is an outlier coincident with a cold rollout; it is
+  left in the record and excluded from the median, because deleting it would be a lie rather than a cleanup.
+- **K=1 vs K=4 on the incremental path: 1,264 vs 1,423 rows/s, ranges overlapping.** So no speedup can be
+  claimed. `K=1` ranged `[633 .. 1354]`, `K=4` `[1262 .. 1424]`; the slowest K=4 run is faster than the fastest
+  K=1 run by `1.13x` on the median only, and the fastest K=1 sample beats the slowest K=4 sample. `K=8` produced
+  **no numbers** (3/3 runs never reached STREAMING) and the cause was not finished being diagnosed.
+  **I first reported this as `2.25x` after seeing a single sample (`633`, the first run after a rollout)** - the
+  third time the same evening that I turned one observation into a ratio.
+- **What does hold, and does not depend on sampling:** write amplification is flat in K. Instance-level
+  `Innodb_rows_inserted + updated` per business row is `3.039 / 3.048 / 3.057` at K=1 and
+  `3.053 / 3.049 / 3.055` at K=4, and the group ledger is **exactly one row per business row**
+  (`6,000/6,000`, six runs). So the lanes were never buying throughput with extra writes - that implementation
+  error is ruled out even though the throughput gain is not there.
+- Likely reason the gain is absent (unverified): Little's Law gives `Λ ≈ B / RTT_commit`, and K only raises
+  `W_inflight`; at `RTT_commit ≈ 52 ms` with the ledger and COMMIT dominating, the target is already the
+  saturation point. Measuring K's benefit needs the target moved out of the way (NVMe, sharding) or its latency
+  deliberately inflated. **Neither was done.**
+- Fifth harness defect of the round, same shape as the others but worse: `p2_ktput_sweep.sh` restores the
+  ConfigMap when it finishes, which rolls the worker pods and **destroys the logs of the runs that just failed**.
+  All evidence for the three K=8 failures was gone before it could be read. Diagnostic evidence has to be
+  archived before the restore, not after.
+
 ### Fixed — classification matched strings case-sensitively, and 8 of 10,000 tables paid for it
 - A `10,000`-table batch registration accepted `10,000/10,000` in `250.9 s`, and then `8` of them sat in
   `PAUSED / unclassified_failure` (`0.08%`). Six said
