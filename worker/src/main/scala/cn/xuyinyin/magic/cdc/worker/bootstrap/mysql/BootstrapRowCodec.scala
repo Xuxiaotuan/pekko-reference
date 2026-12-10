@@ -7,6 +7,7 @@ import java.sql.{Date, PreparedStatement, ResultSet, Timestamp, Types}
 import java.time.{Instant, LocalDate, LocalDateTime, LocalTime}
 import java.util.{Base64, Calendar, Locale, TimeZone}
 import spray.json._
+import scala.util.control.NonFatal
 
 /**
  * V4 Production Row Codec supporting:
@@ -205,6 +206,24 @@ final class BootstrapRowCodec(val schema: String) {
     jdbcType == Types.TIMESTAMP_WITH_TIMEZONE ||
       (jdbcType == Types.TIMESTAMP && typeNamesByCol.get(colName).exists(_.startsWith("TIMESTAMP")))
 
+  /**
+   * Declared width of a `BIT` column, from the result-set metadata.
+   *
+   * MySQL reports `BIT(1)` and `BIT(8)` with the same `jdbcType` (`BIT`), the same type name and even the same
+   * `columnClassName` (`java.lang.Boolean`); only the precision distinguishes them. Verified against the real
+   * server and the shipped connector: `precision = 1` for `BIT(1)` and `8` for `BIT(8)`.
+   *
+   * Reading a multi-bit column with `getBoolean` is lossy: `1`, `2`, `7` and `255` all come back `true`, so a bitmap
+   * drifting from `2` to `7` would compare equal. Confirmed on `BIT(8)` holding exactly those four values.
+   */
+  private def bitWidth(r: ResultSet, columnIndex: Int): Int =
+    try math.max(1, r.getMetaData.getPrecision(columnIndex))
+    catch { case NonFatal(_) => 1 }
+
+  /** `true` when this column is a bit field wider than one bit, which must not be read as a boolean. */
+  private def isMultiBit(r: ResultSet, columnIndex: Int, jdbcType: Int): Boolean =
+    jdbcType == Types.BIT && bitWidth(r, columnIndex) > 1
+
   def read(r: ResultSet): JsObject = JsObject(columns.zipWithIndex.map { case ((n, t), i) =>
     val value: JsValue =
       if (r.getObject(i + 1) == null) JsNull
@@ -212,6 +231,9 @@ final class BootstrapRowCodec(val schema: String) {
       else if (floats(t)) JsNumber(BigDecimal.decimal(r.getDouble(i + 1)))
       else if (strings(t) || isJsonColumn(n, t)) JsString(r.getString(i + 1))
       else if (binaries(t)) JsString(Base64.getEncoder.encodeToString(r.getBytes(i + 1)))
+      // Multi-bit fields are carried as bytes so the width survives. Base64 matches the convention used for every
+      // other binary column, so the payload stays a plain string all the way through.
+      else if (isMultiBit(r, i + 1, t)) JsString(Base64.getEncoder.encodeToString(r.getBytes(i + 1)))
       else
         t match {
           case Types.DECIMAL | Types.NUMERIC => JsString(r.getBigDecimal(i + 1).toPlainString)
@@ -247,6 +269,9 @@ final class BootstrapRowCodec(val schema: String) {
           q.setDouble(i + 1, d)
         case JsString(s) if strings(t) || isJsonColumn(name, t) => q.setString(i + 1, s)
         case JsString(s) if binaries(t)                         => q.setBytes(i + 1, Base64.getDecoder.decode(s))
+        // A multi-bit value arrives base64-encoded, exactly like a binary column, and is written back as bytes so the
+        // declared width is preserved. Writing it with `setBoolean` would collapse it to 0/1.
+        case JsString(s) if t == Types.BIT                       => q.setBytes(i + 1, Base64.getDecoder.decode(s))
         case JsString(s) if t == Types.DECIMAL || t == Types.NUMERIC =>
           q.setBigDecimal(i + 1, new java.math.BigDecimal(s))
         case JsString(s) if t == Types.DATE => q.setDate(i + 1, Date.valueOf(LocalDate.parse(s)))

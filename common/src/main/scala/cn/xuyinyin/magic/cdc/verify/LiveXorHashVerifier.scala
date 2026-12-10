@@ -9,6 +9,7 @@ import java.util.{Base64, Locale}
 import java.util.concurrent.{CompletableFuture, TimeUnit}
 import java.util.concurrent.atomic.AtomicBoolean
 import scala.util.Using
+import scala.util.control.NonFatal
 
 /** Independent JDBC checksum scans and digest algebra for retained capture log intervals. */
 object LiveXorHashVerifier {
@@ -261,9 +262,19 @@ object LiveXorHashVerifier {
     while (i <= colCount) {
       val name     = meta.getColumnLabel(i)
       val jdbcType = meta.getColumnType(i)
+      // A multi-bit `BIT(n)` column must not be read as a boolean: MySQL reports `BIT(1)` and `BIT(8)` with the same
+      // `jdbcType`, type name and `columnClassName`, and only the precision differs. Reading with `getBoolean` maps
+      // 1, 2, 7 and 255 all to `true`, so a bitmap drifting from 2 to 7 would verify as unchanged - the checksum
+      // would confirm the wrong thing. Confirmed against the real server: `BIT(8)` holding those four values reads
+      // back as `true` four times.
+      //
+      // Carrying the bytes keeps the width and matches the convention used for binary columns below.
+      val isMultiBit =
+        jdbcType == Types.BIT && (try meta.getPrecision(i) catch { case NonFatal(_) => 1 }) > 1
       val raw      = rs.getObject(i)
       val jsVal: JsValue =
         if (raw == null || rs.wasNull()) JsNull
+        else if (isMultiBit) JsString(Base64.getEncoder.encodeToString(rs.getBytes(i)))
         else
           jdbcType match {
             case Types.BOOLEAN | Types.BIT =>
