@@ -471,7 +471,7 @@ private[worker] object ShardedCdcWorkerService {
    * bootstrapping - the sweep reported `routed=3025` while the catalog advanced by a handful of rows per minute.
    * A batch sized to the pool keeps the same concurrency without the contention.
    */
-  val WakeBudgetPerPass: Int = 32
+  val WakeBudgetPerPass: Int = 128
 
   /** Rotates a bounded batch out of the eligible ids so no table is starved by a fixed prefix. */
   private[worker] object WakeOrder {
