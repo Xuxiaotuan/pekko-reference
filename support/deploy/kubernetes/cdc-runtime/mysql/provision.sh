@@ -71,8 +71,16 @@ verify() {
   fi
 }
 
+# Use the checked-in DDL before streaming is enabled. Never recreate an existing ledger or erase its evidence.
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+ledger_ddl=${1:-"$script_dir/../../../../../common/src/main/resources/db/mysql/pekko-sync-cdc-group-ledger-schema.sql"}
+if [[ ! -r "$ledger_ddl" ]]; then
+  echo "Target ledger DDL not readable; pass its path as the first argument." >&2
+  exit 1
+fi
 apply_state
 apply_target
+MYSQL_PWD="$CONTROL_PASSWORD" mysql -h 127.0.0.1 -P "$TARGET_PORT" -u cdc_control -D "$TARGET_DB" < "$ledger_ddl"
 verify "$STATE_PORT" "$STATE_ROOT" "$STATE_DB"
 verify "$TARGET_PORT" "$TARGET_ROOT" "$TARGET_DB"
 echo "provision: OK"

@@ -53,6 +53,11 @@ kubectl apply -f support/deploy/kubernetes/cdc-runtime/mysql/state-mysql.yaml
 kubectl apply -f support/deploy/kubernetes/cdc-runtime/mysql/target-mysql.yaml
 ```
 
+After both instances are ready, run `provision.sh` on the benchmark host before starting CDC. It creates the MySQL
+group ledger on the target only. When copying the script out of the checkout, also copy the
+[ledger DDL](../../../../../common/src/main/resources/db/mysql/pekko-sync-cdc-group-ledger-schema.sql) and pass its
+path as the first script argument. Do not recreate or clear an existing ledger to recover a running task.
+
 Recreating `state-mysql` from `emptyDir` to a PVC **discards whatever the old pod held**. Dump first:
 
 ```bash
