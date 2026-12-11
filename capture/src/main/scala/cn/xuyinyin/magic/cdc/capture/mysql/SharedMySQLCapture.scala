@@ -88,6 +88,7 @@ class SharedMySQLCapture(
   private val SubscriptionStageNames = Vector("schema", "source-verify", "checkpoint", "register", "marker")
   private val SubscriptionStageReportEvery = 200
   private val subscriptionStageLogger = org.slf4j.LoggerFactory.getLogger(classOf[SharedMySQLCapture])
+  private val admissionStallReported = new AtomicBoolean(false)
 
   private val startup               = new CaptureStartupState(UUID.randomUUID().toString)
   private val snapshots             = snapshotMonitor.getOrElse(CaptureSnapshotMonitor.platform(store.captureId))
@@ -660,6 +661,18 @@ class SharedMySQLCapture(
       assertOwner()
       val evidence = startupEvidence
       if (evidence.phase != "ADMISSION_READY") {
+        // Once per process, and only when something actually tries to subscribe: this is the state that took the
+        // domain down after the state database was recreated, and the reconciler only ever reports the exception's
+        // code (`CAPTURE_STARTING`), which says nothing about whether the phase was NEW, STARTING or FAILED.
+        if (admissionStallReported.compareAndSet(false, true))
+          subscriptionStageLogger.warn(
+            "CDC capture admission not ready phase={} reason={} snapshot={} durableAck={} confirmedAck={} ackFloor={}",
+            evidence.phase,
+            evidence.reasonCode.getOrElse("-"),
+            evidence.snapshot,
+            Long.box(evidence.durableAck),
+            Long.box(evidence.confirmedAck),
+            Long.box(evidence.ackFloor))
         throw new CaptureAdmissionException(evidence.reasonCode.getOrElse("CAPTURE_STARTING"))
       }
     }
