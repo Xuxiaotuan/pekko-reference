@@ -356,18 +356,25 @@ final private[runtime] class CaptureSubscriptionReconciler(
       val batchable = page.filter { c =>
         c.shouldSubscribe && statuses.get(c.requestId).isEmpty && entry.store.activeSubscription(c.table).isEmpty
       }
-      if (batchable.nonEmpty) {
-        try entry.reader.subscribeBatch(batchable.map(c => (c.requestId, c.table, c.generation)))
-        catch {
-          case NonFatal(error) =>
-            logger.warn(
-              "CDC capture batch subscribe deferred capture={} size={} reason={}",
-              captureId,
-              Int.box(batchable.size),
-              error.toString)
-        }
-      }
-      val batched = batchable.map(_.requestId).toSet
+      val batched =
+        if (batchable.isEmpty) Set.empty[String]
+        else
+          try {
+            entry.reader.subscribeBatch(batchable.map(c => (c.requestId, c.table, c.generation)))
+            batchable.map(_.requestId).toSet
+          } catch {
+            case NonFatal(error) =>
+              // Do not mark the page as batched. One rejected row used to discard every admission in the page: measured
+              // 2026-12-11, a 238-row page failed with `requirement failed: capture proof references a missing frame`
+              // and the catalog advanced at ~60/min with 6,079 subscriptions stuck in `QUEUED`. Falling through makes
+              // the per-candidate path admit the rest and isolate the rejected table.
+              logger.warn(
+                "CDC capture batch subscribe deferred capture={} size={} reason={}",
+                captureId,
+                Int.box(batchable.size),
+                error.toString)
+              Set.empty[String]
+          }
       page.foreach { candidate =>
         if (!batched.contains(candidate.requestId)) {
           try reconcileCandidate(entry, connection, candidate, statuses.get(candidate.requestId))

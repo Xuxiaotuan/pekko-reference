@@ -10,6 +10,7 @@
 | A | 激活器每 pass 唤醒**全部** 3,025 张表 | `ShardedTaskActivator reconciled candidates=3025 routed=3025`，随后单 Pod 上 `Connection is not available, request timed out after 15000ms` 各 59/62 次 | 每次唤醒 32 张 + 游标轮转（`WakeOrder`） |
 | B | capture 每注册**一张**表就做一次全目录路由校验 | 线程栈停在 `registerAnchored → verifiedOffsetSequence → routes`；reconcile pass `runningForMs=264497`，单线程烧掉 62 s CPU 在 `StringValueEncoder.getBytes` | 路由校验每页做一次（`checkRouting = false`） |
 | C | 激活器 tick = 30 s | `ShardedTaskActivator pass still running after 30s; skipped this tick (skips=58)` | tick 30 s → 1 s（pass 本来就有 `ActivatorSweepGate` 单飞保护） |
+| D | 一次 `subscribeBatch` 失败会丢掉**整页** 256 条准入 | `CDC capture batch subscribe deferred size=238 reason=requirement failed: capture proof references a missing frame`；同时 6,079 条订阅停在 `QUEUED` | 批量失败不再标记整页为已处理，回退到逐条准入，坏表单独隔离 |
 
 配套：单 Pod state 连接池 6 → 12（`CdcJdbcConnections.state`）。6 条低于流水线自己配置的并发度
 （`snapshot-steps + tail-steps`），是唤醒风暴变成排队的直接原因。
@@ -38,6 +39,10 @@
 
 ## 仍未解决
 
+- **`capture proof references a missing frame`**：这是现在真正压住吞吐的错误。`verifyBarrier` 会为某个 barrier
+  去找对应的 frame 行，找不到就抛 `IllegalArgumentException`。日志分区被 `maintainPartitions` 回收过之后，
+  历史 barrier 引用的 frame 已经不在了。要么让校验对"已回收区间"宽容，要么在回收时同时清理引用。
+  这一条没有在这次修：它属于数据保留语义，改错了会静默放过真正的缺口。
 - `CdcPlatformLimits` 硬性要求 `snapshotSteps + tailSteps <= 32`。本轮 16/16；`64/64` 会让 capture
   启动即崩在 `CdcPlatformLimits.<init>`（已踩过，别直接改大）。
 - `verifiedOffsetSequence` 的路由校验即使每页一次，仍是 `O(目录)` 次查询（1 万表 ≈ 1 万次 `routes`）。
