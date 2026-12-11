@@ -428,20 +428,20 @@ class SharedMySQLCapture(
   override def subscribeBatch(requests: Vector[(String, String, String)]): Vector[CaptureSubscription] =
     if (requests.isEmpty) Vector.empty
     else if (sharedLogOnly.get())
-      commandLock.synchronized { requests.map { case (id, table, generation) => existingOrFail(id, table, generation) } }
+      requests.map { case (id, table, generation) => existingOrFail(id, table, generation) }
     else {
-      val (known, fresh) = commandLock.synchronized {
+      commandLock.synchronized {
         active()
         assertOwner()
-        require(requests.forall { case (_, table, _) => !ignoreInternalSchema(table) },
-          "internal source control table cannot be subscribed")
-        requests.partition { case (id, table, generation) =>
-          store.subscription(id) match {
-            case Some(existing) =>
-              require(existing.table == table && existing.generation == generation, "subscription request conflict")
-              true
-            case None => false
-          }
+      }
+      require(requests.forall { case (_, table, _) => !ignoreInternalSchema(table) },
+        "internal source control table cannot be subscribed")
+      val (known, fresh) = requests.partition { case (id, table, generation) =>
+        store.subscription(id) match {
+          case Some(existing) =>
+            require(existing.table == table && existing.generation == generation, "subscription request conflict")
+            true
+          case None => false
         }
       }
       val existing = known.map { case (id, table, generation) =>
@@ -476,19 +476,21 @@ class SharedMySQLCapture(
           }
           fresh.map { case (id, table, generation) =>
             val schema = schemas(table)
-            // Short lock: the anchor row and the marker are what the reader must observe in order.
-            commandLock.synchronized {
-              observe("SUBSCRIBE_ADMITTED", JsObject("requestId" -> JsString(id)))
-              val sub = timed(3)(store.registerAnchored(id, table, generation, schema.id, checkpoint.value.get))
-              if (sub.status == "B_PENDING") {
-                if (batchMarkersEnabled && fresh.sizeIs > 1) {
-                  // Deferred: the page-wide marker is written once, after every anchor row exists.
-                  () 
-                } else timed(4)(writeMarker(sub, stop = false))
-              }
-              reportSubscriptionStages()
-              sub
+            // No commandLock here. It is the same lock the binlog reader takes to append frames and seal `B`, and the
+            // anchor write is a transaction - holding the lock across it serialised every subscription behind the
+            // reader and serialised the reader behind every subscription. Measured 2026-12-11 at n=600 admissions:
+            // register=2169 ms of a 2238 ms candidate, while schema/verify/marker stayed at 1/36/31 ms. Nothing in
+            // this block touches the reader's in-memory maps, so the lock bought nothing and cost everything.
+            observe("SUBSCRIBE_ADMITTED", JsObject("requestId" -> JsString(id)))
+            val sub = timed(3)(store.registerAnchored(id, table, generation, schema.id, checkpoint.value.get))
+            if (sub.status == "B_PENDING") {
+              if (batchMarkersEnabled && fresh.sizeIs > 1) {
+                // Deferred: the page-wide marker is written once, after every anchor row exists.
+                ()
+              } else timed(4)(writeMarker(sub, stop = false))
             }
+            reportSubscriptionStages()
+            sub
           }
         }
       val pageAdmitted =
@@ -498,14 +500,12 @@ class SharedMySQLCapture(
           val items = admitted.map(s => (s.requestId, s.table, s.generation))
           val pending = admitted.filter(_.status == "B_PENDING")
           if (pending.nonEmpty)
-            commandLock.synchronized {
-              timed(4)(
-                writeControl(
-                  BatchMarker.id(store.captureId, items),
-                  "SUBSCRIBE_BATCH",
-                  "_batch",
-                  BatchMarker.encode(items)))
-            }
+            timed(4)(
+              writeControl(
+                BatchMarker.id(store.captureId, items),
+                "SUBSCRIBE_BATCH",
+                "_batch",
+                BatchMarker.encode(items)))
           admitted
         } else admitted
       existing ++ pageAdmitted
