@@ -241,3 +241,20 @@ CDC write strategy task=09126cea7618... mode=bucketed parallelism=4 window=1
 ### 尚未满足的
 
 1 万张的「能被激活」还没有达标。要让 5.5 小时变成可用数字，需要把 capture 的逐表订阅改成成批：一次页面内合并 schema 校验与 checkpoint 读取，marker 批量写入，而不是每张表一次源库往返。这是结构性改动，不是参数调整。
+
+### 另一个与规模相关的数字：状态库的稳态查询量
+
+把两个角色分别缩到 0 再测 `Com_select`，得到的是：
+
+| 部署 | `Com_select` |
+|---|---|
+| 全开（capture 2 + worker 2） | 7,771/s |
+| worker 2、capture 0 | 2,617/s |
+| capture 2、worker 0 | 7,810/s |
+
+两点值得记下：
+
+1. **稳态查询绝大部分来自 capture 进程，不是 worker**，也不是随活跃表数增长的量（同时段任务 `STREAMING` 从 202 到 202 完全不动，查询量仍然是 7.5–7.8k/s）。所以激活慢不是被这堆轮询吃掉了 CPU，而是订阅路径本身每张表要付的固定代价。
+2. 两个角色单独测时相加（2.6k + 7.8k）超过全开的 7.7k，说明它们本来就在争抢同一批连接/线程，不是两个互不相干的负载。这条需要在批量化之后重测，否则无法判断收益。
+
+为了让这个「固定代价」可度量而不是靠猜，`SharedMySQLCapture.subscribe` 已埋了分段计时（`schema` / `source-verify` / `checkpoint` / `register` / `marker`，每 200 次以 INFO 输出均值）。这版已编译通过，但尚未构建镜像上线，所以下面没有它的读数。

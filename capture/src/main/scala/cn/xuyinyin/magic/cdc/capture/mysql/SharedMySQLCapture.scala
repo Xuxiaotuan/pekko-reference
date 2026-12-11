@@ -72,6 +72,23 @@ class SharedMySQLCapture(
   import SharedCaptureStartupSupport.releaseUnknown
 
   private val captureOwnerLock      = ownerLockName.getOrElse("pekko_capture_" + store.captureId)
+
+  /**
+   * Per-stage timings for subscription admission.
+   *
+   * Why this exists: at 10,000 tables the reconciler advanced about 30 subscriptions per minute, and "one page of
+   * 256 takes three minutes" says nothing about *which* step owns the time. Every candidate opens its own state and
+   * source connections, so the suspects were connection setup, source schema verification, checkpoint read,
+   * anchor registration and the control marker write. Guessing between those five costs more than measuring them.
+   * Aggregated per [[SubscriptionStageReportEvery]] admissions and logged at INFO, so the cost of a run is visible
+   * without a profiler and without one line per table.
+   */
+  private val subscriptionStages = Array.fill(5)(new java.util.concurrent.atomic.AtomicLong(0L))
+  private val subscriptionAdmissions = new java.util.concurrent.atomic.AtomicInteger(0)
+  private val SubscriptionStageNames = Vector("schema", "source-verify", "checkpoint", "register", "marker")
+  private val SubscriptionStageReportEvery = 200
+  private val subscriptionStageLogger = org.slf4j.LoggerFactory.getLogger(classOf[SharedMySQLCapture])
+
   private val startup               = new CaptureStartupState(UUID.randomUUID().toString)
   private val snapshots             = snapshotMonitor.getOrElse(CaptureSnapshotMonitor.platform(store.captureId))
   private lazy val tableGraphAccess = new CaptureTableGraphAccess(store, source.database)
@@ -393,21 +410,43 @@ class SharedMySQLCapture(
           existing
         case None =>
           requireAdmission()
-          val schema =
-            store.schema(table).getOrElse(throw new IllegalArgumentException("BLOCKED_SCHEMA: Reader schema not ready"))
-          withSourceConnection { conn =>
-            SourceMetadataValidator.verifyJdbcMatchesCapturedSchema(conn, source.database, table, schema.definition)
-          }
+          val schema = timed(0)(
+            store.schema(table).getOrElse(throw new IllegalArgumentException("BLOCKED_SCHEMA: Reader schema not ready")))
+          timed(1)(
+            withSourceConnection { conn =>
+              SourceMetadataValidator.verifyJdbcMatchesCapturedSchema(conn, source.database, table, schema.definition)
+            })
           requireAdmission()
           observe("SUBSCRIBE_ADMITTED", JsObject("requestId" -> JsString(id)))
-          val checkpoint = readCheckpoint()
+          val checkpoint = timed(2)(readCheckpoint())
           require(
             checkpoint.status == "COMPLETE" && checkpoint.value.nonEmpty,
             "completed checkpoint required for marker intent")
-          val sub = store.registerAnchored(id, table, generation, schema.id, checkpoint.value.get)
-          if (sub.status == "B_PENDING") writeMarker(sub, stop = false)
+          val sub = timed(3)(store.registerAnchored(id, table, generation, schema.id, checkpoint.value.get))
+          if (sub.status == "B_PENDING") timed(4)(writeMarker(sub, stop = false))
+          reportSubscriptionStages()
           sub
       }
+    }
+  }
+
+  private def timed[A](stage: Int)(body: => A): A = {
+    val startedAt = System.nanoTime()
+    try body
+    finally subscriptionStages(stage).addAndGet(System.nanoTime() - startedAt)
+  }
+
+  private def reportSubscriptionStages(): Unit = {
+    val done = subscriptionAdmissions.incrementAndGet()
+    if (done % SubscriptionStageReportEvery == 0) {
+      val perForm = SubscriptionStageNames.indices
+        .map(i => f"${SubscriptionStageNames(i)}=${subscriptionStages(i).get() / 1e6 / done}%.1fms")
+        .mkString(" ")
+      subscriptionStageLogger.info(
+        "CDC capture subscription admission cost n={} total/candidate={}ms {}",
+        Integer.valueOf(done),
+        java.lang.Double.valueOf(subscriptionStages.map(_.get()).sum / 1e6 / done),
+        perForm)
     }
   }
 
