@@ -24,7 +24,11 @@
 
 按代码，`CaptureStartupGuard.ready` 要求 `durableAck > floor && durableAck <= confirmedAck`。空域下 `0 > 0` 不成立，需要 `freshDomain` 分支兜底（上一轮为「空域准入死锁」加的），本次在该场景下没有生效。**这是清空状态域后无法自举的真实缺陷，不是测量脚本问题。**
 
-尝试过的一版修复（`coldstart2`）：让 `observed()` 对「只是还没就绪」的判定（`CONTROL_TABLE_MISSING` / `CHECKPOINT_MISSING` / `CAPTURE_STARTING`）允许重新评估，而 `CHECKPOINT_UNCOVERED` 仍然钉死。单测 13/13 通过，镜像已上线，但两副本都换成新镜像后订阅仍然全部被 `CAPTURE_STARTING` 拒绕。说明实际卡住的位置不在 `PAUSED_UNPROVEN` 这个分支上，下一次要直接打点 `startupEvidence.phase`（它现在看起来停在 `NEW`，因此 `observed()` 根本不进入分支），不要继续猜。
+尝试过的一版修复（`coldstart2`）：让 `observed()` 对「只是还没就绪」的判定（`CONTROL_TABLE_MISSING` / `CHECKPOINT_MISSING` / `CAPTURE_STARTING`）允许重新评估，而 `CHECKPOINT_UNCOVERED` 仍然钉死。单测 13/13 通过，镜像已上线，但两副本都换成新镜像后订阅仍然全部被 `CAPTURE_STARTING` 拒绕。
+
+第二轮诊断（`diag3`）加了进准入门控的输入打点（phase / snapshot / checkpoint / ackFloor / durable / confirmed / grace）。部署后**这行日志一次也没出现**，说明 `observed()` 根本没被调到。结合代码：`refreshStartupEvidence` 只在 phase 为 `STARTING` / `ADMISSION_READY` 时才调 `observed()`；而 `starting()` 只在 `evaluateStartupAdmission` 里把 `NEW` 推成 `STARTING`。所以只要那一次评估里在 `starting()` 之前或之后抛了异常（或 `fail()` 把 phase 推成 `FAILED`），域就永久停在不可重评的状态，重启 Pod 也只是重复一次同样的失败。
+
+与此同时，`pekko_capture_readers` 里已有 `next_seq=4730`、`used_bytes=2.4MB`、frontier 带 `snapshot: INITIAL`，说明 Debezium 引擎实际在跑、在写入日志（那就是那 34,225 条 schema change 的重放）。**所以不是「什么都没发生」，而是「引警在跑、准入状态机自己走不出去」**。下一步应直接打印 `startupEvidence.phase`（当前只能推断是 `NEW` 或 `FAILED`），而不是继续在 `observed()` 里猜。
 
 ## 现场影响与遗留
 

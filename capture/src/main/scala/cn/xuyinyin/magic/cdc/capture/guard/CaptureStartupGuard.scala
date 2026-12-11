@@ -99,6 +99,7 @@ final class CaptureStartupState(attempt: String, admissionGraceMillis: Long = Ca
 
   private var current    = CaptureStartupEvidence(attempt, "NEW", None, "MISSING", "UNKNOWN", "MISSING", 0, 0, 0)
   private var startingAt = System.currentTimeMillis()
+  private var loggedStall = false
 
   def evidence: CaptureStartupEvidence = synchronized(current)
 
@@ -157,6 +158,23 @@ final class CaptureStartupState(attempt: String, admissionGraceMillis: Long = Ca
     val emptyDomain = current.ackFloor == 0L && durable == 0L
       val freshDomain = !strict && (current.phase == "STARTING" || retryable) && emptyDomain && graceElapsed
       val allowed     = strict || durableOnly || freshDomain
+      if (!allowed && !loggedStall) {
+        loggedStall = true
+        log.warn(
+          "CDC capture admission still starting: phase={} snapshot={} loadedCheckpoint={} currentCheckpoint={} " +
+            "ackFloor={} durable={} confirmed={} graceElapsed={} strict={} durableOnly={} freshDomain={}",
+          current.phase,
+          snapshot,
+          current.loadedCheckpoint,
+          checkpoint.status,
+          Long.box(current.ackFloor),
+          Long.box(durable),
+          Long.box(confirmed),
+          Boolean.box(graceElapsed),
+          Boolean.box(strict),
+          Boolean.box(durableOnly),
+          Boolean.box(freshDomain))
+      }
       if (freshDomain)
         log.warn(
           "CDC capture admission admitted an empty domain after {}ms: ackFloor=0 durable=0, so there is no history " +
