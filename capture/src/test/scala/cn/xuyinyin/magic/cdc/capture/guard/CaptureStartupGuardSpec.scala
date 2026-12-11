@@ -115,8 +115,16 @@ class CaptureStartupGuardSpec extends STSpec {
 
       val floorState = new CaptureStartupState("attempt", admissionGraceMillis = 0L)
       floorState.starting("COMPLETE", 10)
-      floorState.observed("COMPLETED", checkpoint(), 10, 0)
+      floorState.observed("COMPLETED", checkpoint(), 9, 0)
       floorState.evidence.phase shouldBe "STARTING"
+    }
+    "admit when the verified chain sits exactly on the entry floor" in {
+      // A live reader samples floor and durable from the same ACK head, so they are equal; with a strict `>` nothing
+      // could ever be admitted.
+      val state = new CaptureStartupState("attempt", admissionGraceMillis = 0L)
+      state.starting("COMPLETE", 27237)
+      state.observed("SKIPPED", checkpoint(), 27237, 0)
+      state.evidence.phase shouldBe "ADMISSION_READY"
     }
     "recover from a start-up verdict that only said 'not ready yet'" in {
       // The wiped-domain case: the state schema is being created, so classify sees a missing table, and the pause used

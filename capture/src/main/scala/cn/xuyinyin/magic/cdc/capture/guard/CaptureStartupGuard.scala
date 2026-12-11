@@ -177,7 +177,14 @@ final class CaptureStartupState(attempt: String, admissionGraceMillis: Long = Ca
         CaptureStartupGuard.ready(snapshot, current.loadedCheckpoint, checkpoint, current.ackFloor, durable, confirmed)
       val graceElapsed = (System.currentTimeMillis() - startingAt) >= admissionGraceMillis
       val durableOnly =
-        !strict && current.phase == "STARTING" && durable > current.ackFloor && graceElapsed
+        !strict && current.phase == "STARTING" && durable >= current.ackFloor && graceElapsed && durable > 0L
+      /**
+       * Why `>=` and not `>`: a live reader samples the floor and the checkpoint from the same ACK head, so they are
+       * equal - measured on 2026-12-11: `durableAck=27237 ackFloor=27237 confirmedAck=0 snapshot=SKIPPED`. With a
+       * strict `>` nothing could ever be admitted: no consumer confirmed the position, and the position cannot exceed
+       * the floor it was sampled at. Equality means "the verified chain covers exactly where we started", which is
+       * consistent; a lower durable would be a rollback and is still refused.
+       */
       /**
        * A brand-new domain has nothing to be consistent with.
        *
