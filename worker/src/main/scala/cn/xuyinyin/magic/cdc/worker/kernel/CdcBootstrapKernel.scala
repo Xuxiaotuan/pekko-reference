@@ -47,7 +47,12 @@ final class CdcBootstrapKernel(
 
   private val graphBlockingPool = CdcBlockingExecutors.create(
     namePrefix = "cdc-graph-blocking",
-    fallbackThreads = math.max(8, settings.limits.snapshotSteps + settings.limits.tailSteps))
+    // Three threads per admitted step, not one. Measured 2026-12-11 with `snapshotSteps + tailSteps = 32`: an empty
+    // table took 18.2 s from `Bootstrap starting` to `REGISTERED`, while the actual work in that window (`mark`,
+    // `registerRetention`, `spool.initialize`, `validateSource`, `target.claim`) is sub-100 ms - the rest was
+    // queueing behind other bootstraps' blocking steps, because a step chain hops this pool once per stage and a
+    // bootstrap can nest (snapshot chunk fan-out uses the same pool).
+    fallbackThreads = math.max(8, (settings.limits.snapshotSteps + settings.limits.tailSteps) * 3))
   private val graphBlockingExecutor             = graphBlockingPool.executor
   private val graphBlockingEc: ExecutionContext = graphBlockingPool.ec
 
