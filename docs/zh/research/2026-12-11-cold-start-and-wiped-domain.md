@@ -35,7 +35,16 @@
 - 目标库 1 万张镜像、源端 1 万张表都保留；重建的只是状态域（`L/J/D`、订阅、任务目录）。
 - 之前删除 743 条 `pekko_capture_subscriptions` 行是错误操作：它破坏了 ACK 链对 checkpoint 的覆盖证明，直接把域锁在 `CHECKPOINT_UNCOVERED`。正确路径应是先 cancel 任务、再让域自己回收，或同时清理 ACK/日志。这条要写进运维说明。
 - 2026-12-11 的三臂压测与万表数字都是在重建之前测的，仍然成立；重建之后尚未重测。
-- **当前实验集群的 CDC 尚未恢复**：capture 两副本 Ready、API 正常，但域停在 `CAPTURE_STARTING`，不接受任何订阅。需要先把上面第 1 条修好。
+- **当前实验集群的 CDC 尚未恢复**：域已能激活、准入已放行（见下），但 reconciler 仍对每个订阅拿到 `CAPTURE_STARTING`，订阅停在 `QUEUED`。
+
+## 后半段定位（19:27–19:30）
+
+两个实测结论，都是线程转储与日志直接给出的：
+
+1. **每次读启动证据都新建一条 JDBC 连接，驱动在建连时做反向 DNS 解析。** 线程栈：`requireAdmission → startupEvidence → readCheckpoint → stateConnection → InetAddress.getHostName()`，卡在 `getHostByAddr`。这解释了「tick 一直 wedged、单表约 0.7 秒」。已给 capture 加 `-Dsun.net.inetaddr.ttl=60` 等参数（部署级）。
+2. **准入门槛量纲不一致。** 诊断行：`phase=STARTING snapshot=UNKNOWN durableAck=0 confirmedAck=0 ackFloor=6428`。`ackFloor` 是日志的 ACK 头，`durable` 来自 checkpoint（无 checkpoint 时为 0）。已改成 checkpoint 非 `COMPLETE` 时 floor 取 0；之后日志开始出现 `admitted an empty domain ... ackFloor=0 durable=0`，域也在 `19:29:01` 报 `CaptureDomainActor activated`。
+
+剩下的唯一阻塞点：准入已放行，但 reconciler 手里的 reader 仍然回 `CAPTURE_STARTING`——两者不是同一个状态实例。下一步应把启动状态做成每个 capture 唯一的共享对象（或让 `subscribe` 读 `bootstrapReady`），而不是每个 reader 各持一份。
 
 ## 下一步
 
