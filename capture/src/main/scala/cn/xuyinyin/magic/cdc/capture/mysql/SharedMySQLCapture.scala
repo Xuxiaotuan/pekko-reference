@@ -4,6 +4,7 @@ import cn.xuyinyin.magic.cdc.capture.guard.{
   CaptureCloseBudget,
   CaptureResourceObserver,
   CaptureSnapshotMonitor,
+  CaptureStartupGuard,
   CaptureStartupState
 }
 import cn.xuyinyin.magic.cdc.config.{MySQLCdcSourceConfig, MySQLCdcStateConfig}
@@ -90,7 +91,10 @@ class SharedMySQLCapture(
   private val subscriptionStageLogger = org.slf4j.LoggerFactory.getLogger(classOf[SharedMySQLCapture])
   private val admissionStallReported = new AtomicBoolean(false)
 
-  private val startup               = new CaptureStartupState(UUID.randomUUID().toString)
+  // Resolved per call, not captured: a re-activation replaces the shared state, and every reader in this JVM must see
+  // the same one (see CaptureStartupState.begin).
+  private def startup: CaptureStartupState =
+    CaptureStartupState.forCapture(store.captureId, CaptureStartupGuard.AdmissionGraceMillis)
   private val snapshots             = snapshotMonitor.getOrElse(CaptureSnapshotMonitor.platform(store.captureId))
   private lazy val tableGraphAccess = new CaptureTableGraphAccess(store, source.database)
   private lazy val callbackRouter = new SharedCaptureCallbackRouter(

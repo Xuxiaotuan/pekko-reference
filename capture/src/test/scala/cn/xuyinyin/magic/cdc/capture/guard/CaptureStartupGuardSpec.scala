@@ -135,5 +135,25 @@ class CaptureStartupGuardSpec extends STSpec {
       state.evidence.phase shouldBe "PAUSED_UNPROVEN"
       state.evidence.reasonCode shouldBe Some("CHECKPOINT_UNCOVERED")
     }
+    "keep admission once granted instead of re-deciding it on every heartbeat" in {
+      // The flip-flop: admit on one sample, then the next sample (snapshot UNKNOWN, no checkpoint) collapses it back
+      // to STARTING, so roughly half of the samples `requireAdmission` reads say "not ready".
+      val state = new CaptureStartupState("attempt", admissionGraceMillis = 0L)
+      state.starting("MISSING", 0)
+      state.observed("UNKNOWN", CaptureCheckpoint.missing, 0, 0)
+      state.evidence.phase shouldBe "ADMISSION_READY"
+      state.observed("UNKNOWN", CaptureCheckpoint.missing, 0, 0)
+      state.evidence.phase shouldBe "ADMISSION_READY"
+      state.observed("STARTING", CaptureCheckpoint.missing, 0, 0)
+      state.evidence.phase shouldBe "ADMISSION_READY"
+    }
+    "still revoke admission when the domain is explicitly paused" in {
+      val state = new CaptureStartupState("attempt", admissionGraceMillis = 0L)
+      state.starting("MISSING", 0)
+      state.observed("UNKNOWN", CaptureCheckpoint.missing, 0, 0)
+      state.evidence.phase shouldBe "ADMISSION_READY"
+      state.pause("CHECKPOINT_UNCOVERED")
+      state.evidence.phase shouldBe "PAUSED_UNPROVEN"
+    }
   }
 }

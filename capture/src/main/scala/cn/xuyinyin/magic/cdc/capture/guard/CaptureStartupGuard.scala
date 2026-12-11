@@ -5,6 +5,7 @@ import cn.xuyinyin.magic.cdc.sharedlog.store.CaptureStartupEvidence
 import scala.util.control.NonFatal
 
 import java.lang.management.ManagementFactory
+import java.util.UUID
 import javax.management.ObjectName
 import spray.json._
 import scala.jdk.CollectionConverters._
@@ -94,6 +95,40 @@ object CaptureStartupGuard {
       durableAck > floor && durableAck <= confirmedAck
 }
 
+/**
+  * One start-up state per capture inside a JVM.
+  *
+  * Re-activation builds a new `SharedMySQLCapture`, and each used to carry its own state. The observable effect was
+  * contradictory logs from the same pod: one instance reporting `admitted an empty domain`, while the reconciler -
+  * which still held the previous instance - answered every subscription with `CAPTURE_STARTING`. Measured on
+  * 2026-12-11 after the state database was recreated: `CaptureDomainActor activated`, admission repeatedly admitted,
+  * and 500 tasks stayed `QUEUED` with `reconciliation deferred ... CAPTURE_STARTING`.
+  *
+  * A pod owns at most one capture domain, so the state belongs to the capture, not to whichever reader object
+  * happens to be current. Keying by capture id makes the two views agree; a real restart is a new JVM, so nothing
+  * stale survives.
+  */
+object CaptureStartupState {
+  private val shared = new java.util.concurrent.ConcurrentHashMap[String, CaptureStartupState]()
+
+  def forCapture(captureId: String, graceMillis: Long): CaptureStartupState =
+    shared.computeIfAbsent(captureId, _ => new CaptureStartupState(UUID.randomUUID().toString, graceMillis))
+
+  /**
+   * Starts a new attempt, replacing whatever the previous activation left behind.
+   *
+   * Without this, `computeIfAbsent` hands every later reader the *first* state created in the JVM - the one owned by
+   * an activation that no longer observes anything, which therefore stays `STARTING` forever. That is the mirror
+   * image of the problem this object was introduced to fix, and it is what kept the reconciler refusing
+   * subscriptions after the domain had already admitted.
+   */
+  def begin(captureId: String, graceMillis: Long): CaptureStartupState = {
+    val fresh = new CaptureStartupState(UUID.randomUUID().toString, graceMillis)
+    shared.put(captureId, fresh)
+    fresh
+  }
+}
+
 final class CaptureStartupState(attempt: String, admissionGraceMillis: Long = CaptureStartupGuard.AdmissionGraceMillis) {
   private val log = org.slf4j.LoggerFactory.getLogger(classOf[CaptureStartupState])
 
@@ -158,7 +193,21 @@ final class CaptureStartupState(attempt: String, admissionGraceMillis: Long = Ca
     val emptyDomain = current.ackFloor == 0L && durable == 0L
       val freshDomain = !strict && (current.phase == "STARTING" || retryable) && emptyDomain && graceElapsed
       val allowed     = strict || durableOnly || freshDomain
-      if (!allowed && !loggedStall) {
+      /*
+       * Admission is a latch, not a per-sample verdict.
+       *
+       * Every observation used to recompute `allowed` and write the phase back, so a single non-matching sample - and
+       * there is one on every heartbeat while the snapshot is `UNKNOWN` and no checkpoint exists yet - put the phase
+       * back to `STARTING`. The domain then admitted and un-admitted many times a second: the logs showed
+       * `admitted an empty domain` over and over while the reconciler kept catching the collapsed phase and refused
+       * every subscription with `CAPTURE_STARTING`. `requireAdmission` is a sample of this field, so admission has to
+       * be stable once granted.
+       *
+       * Revoking admission stays explicit: `pause`, `fail` and `stop` set their own phases, and a later observation
+       * cannot silently take it back.
+       */
+      val staysAdmitted = current.phase == "ADMISSION_READY"
+      if (!allowed && !staysAdmitted && !loggedStall) {
         loggedStall = true
         log.warn(
           "CDC capture admission still starting: phase={} snapshot={} loadedCheckpoint={} currentCheckpoint={} " +
@@ -193,8 +242,8 @@ final class CaptureStartupState(attempt: String, admissionGraceMillis: Long = Ca
           Long.box(durable),
           Long.box(confirmed))
       current = current.copy(
-        phase = if (allowed) "ADMISSION_READY" else "STARTING",
-        reasonCode = if (allowed) None else Some("CAPTURE_STARTING"),
+        phase = if (allowed || staysAdmitted) "ADMISSION_READY" else "STARTING",
+        reasonCode = if (allowed || staysAdmitted) None else Some("CAPTURE_STARTING"),
         snapshot = snapshot,
         currentCheckpoint = checkpoint.status,
         durableAck = durable,
