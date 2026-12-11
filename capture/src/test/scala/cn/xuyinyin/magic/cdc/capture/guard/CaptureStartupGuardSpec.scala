@@ -118,5 +118,22 @@ class CaptureStartupGuardSpec extends STSpec {
       floorState.observed("COMPLETED", checkpoint(), 10, 0)
       floorState.evidence.phase shouldBe "STARTING"
     }
+    "recover from a start-up verdict that only said 'not ready yet'" in {
+      // The wiped-domain case: the state schema is being created, so classify sees a missing table, and the pause used
+      // to be terminal - pods ready, HTTP 200, every subscription rejected with CAPTURE_STARTING, forever.
+      val state = new CaptureStartupState("attempt", admissionGraceMillis = 0L)
+      state.starting("MISSING", 0)
+      state.pause("CONTROL_TABLE_MISSING")
+      state.observed("COMPLETED", CaptureCheckpoint.missing, 0, 0)
+      state.evidence.phase shouldBe "ADMISSION_READY"
+    }
+    "keep a coverage failure pinned even though the clock moved" in {
+      val state = new CaptureStartupState("attempt", admissionGraceMillis = 0L)
+      state.starting("COMPLETE", 10)
+      state.pause("CHECKPOINT_UNCOVERED")
+      state.observed("COMPLETED", checkpoint(), 11, 11)
+      state.evidence.phase shouldBe "PAUSED_UNPROVEN"
+      state.evidence.reasonCode shouldBe Some("CHECKPOINT_UNCOVERED")
+    }
   }
 }

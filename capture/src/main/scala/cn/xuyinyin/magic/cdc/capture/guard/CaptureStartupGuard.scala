@@ -63,6 +63,14 @@ object CaptureStartupGuard {
    */
   val AdmissionGraceMillis: Long = 30000L
 
+  /**
+   * Start-up verdicts that mean "the platform is not ready yet", not "the state is inconsistent".
+   *
+   * These may be re-evaluated once the domain looks better; `CHECKPOINT_UNCOVERED` is deliberately absent, because
+   * covering that again requires the data to be covered, not the clock to move.
+   */
+  val RetryableReasons: Set[String] = Set("CONTROL_TABLE_MISSING", "CHECKPOINT_MISSING", "CAPTURE_STARTING")
+
   def classify(f: CaptureRecoveryFacts): Option[String] = {
     if (f.existingDomain && !f.controlPresent) Some("CONTROL_TABLE_MISSING")
     else if (f.checkpoint.status == "INVALID") Some("CHECKPOINT_INVALID")
@@ -113,7 +121,22 @@ final class CaptureStartupState(attempt: String, admissionGraceMillis: Long = Ca
   def stop(): Unit = synchronized { current = current.copy(phase = "STOPPING", reasonCode = Some("CAPTURE_STOPPING")) }
 
   def observed(snapshot: String, checkpoint: CaptureCheckpoint, durable: Long, confirmed: Long): Unit = synchronized {
-    if (Set("STARTING", "ADMISSION_READY").contains(current.phase)) {
+    /**
+     * A start-up verdict taken while the state domain was still being created must not be permanent.
+     *
+     * `classify` runs against whatever exists at that instant. When the state schema is being created (or a table is
+     * still missing for a moment) it returns `CONTROL_TABLE_MISSING` / `CHECKPOINT_MISSING`, which calls `pause`.
+     * That phase was terminal for `observed`, so the domain stayed `PAUSED_UNPROVEN` - and every subscription was
+     * rejected with `CAPTURE_STARTING` - even after the table showed up a second later. Observed on 2026-12-11 after
+     * recreating the state database: pods ready, HTTP 200, domain stuck for >10 minutes, restarting the pods did not
+     * help because the same transient verdict landed in the same instant.
+     *
+     * Only reasons that describe "not yet", never "inconsistent": a coverage failure (`CHECKPOINT_UNCOVERED`) still
+     * pins the domain, because resuming there would skip data.
+     */
+    val retryable = current.phase == "PAUSED_UNPROVEN" &&
+      CaptureStartupGuard.RetryableReasons.contains(current.reasonCode.getOrElse(""))
+    if (Set("STARTING", "ADMISSION_READY").contains(current.phase) || retryable) {
       val strict =
         CaptureStartupGuard.ready(snapshot, current.loadedCheckpoint, checkpoint, current.ackFloor, durable, confirmed)
       val graceElapsed = (System.currentTimeMillis() - startingAt) >= admissionGraceMillis
@@ -131,8 +154,8 @@ final class CaptureStartupState(attempt: String, admissionGraceMillis: Long = Ca
        * The grace window is still required, so a domain that is momentarily empty because it is *starting* is not
        * admitted ahead of its first observation.
        */
-      val emptyDomain = current.ackFloor == 0L && durable == 0L
-      val freshDomain = !strict && current.phase == "STARTING" && emptyDomain && graceElapsed
+    val emptyDomain = current.ackFloor == 0L && durable == 0L
+      val freshDomain = !strict && (current.phase == "STARTING" || retryable) && emptyDomain && graceElapsed
       val allowed     = strict || durableOnly || freshDomain
       if (freshDomain)
         log.warn(
