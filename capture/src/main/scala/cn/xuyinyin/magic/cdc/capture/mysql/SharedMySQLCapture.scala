@@ -90,6 +90,7 @@ class SharedMySQLCapture(
   private val SubscriptionStageReportEvery = 200
   private val subscriptionStageLogger = org.slf4j.LoggerFactory.getLogger(classOf[SharedMySQLCapture])
   private val admissionStallReported = new AtomicBoolean(false)
+  private val activeStallReported = new AtomicBoolean(false)
 
   // Resolved per call, not captured: a re-activation replaces the shared state, and every reader in this JVM must see
   // the same one (see CaptureStartupState.begin).
@@ -654,7 +655,20 @@ class SharedMySQLCapture(
 
   private def active(): Unit = {
     require(!closed.get(), "shared capture closed")
-    if (!started.get() && !sharedLogOnly.get()) throw new CaptureAdmissionException("CAPTURE_STARTING")
+    if (!started.get() && !sharedLogOnly.get()) {
+      // Which reader is being refused, and was it ever started? The reconciler holds one object while a later
+      // activation starts another, and the exception alone cannot tell them apart.
+      if (activeStallReported.compareAndSet(false, true))
+        subscriptionStageLogger.warn(
+          "CDC capture subscribe refused before admission: reader={} started={} closed={} sharedLogOnly={} " +
+            "startupPhase={}",
+          Integer.valueOf(System.identityHashCode(this)),
+          Boolean.box(started.get()),
+          Boolean.box(closed.get()),
+          Boolean.box(sharedLogOnly.get()),
+          startupEvidence.phase)
+      throw new CaptureAdmissionException("CAPTURE_STARTING")
+    }
     failure.foreach(throw _)
   }
 

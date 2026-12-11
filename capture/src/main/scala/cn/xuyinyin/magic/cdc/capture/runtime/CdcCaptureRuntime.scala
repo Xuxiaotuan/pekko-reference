@@ -504,6 +504,11 @@ final class CdcCaptureRuntime(
             onSchemaDiscovered = onSchemaDiscovered)
           val readerStart = System.nanoTime()
           startedReaderOpt = Some(reader)
+          logger.info(
+            "CDC capture reader created capture={} reader={} identity={}",
+            config.id,
+            reader.getClass.getSimpleName,
+            Integer.valueOf(System.identityHashCode(reader)))
           reader.start()
           readerStarted = true
           readerMs = elapsedMs(readerStart)
