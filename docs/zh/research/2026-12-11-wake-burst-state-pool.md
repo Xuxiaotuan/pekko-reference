@@ -49,6 +49,43 @@
 > 结论边界：这三处修复把"完全不前进"变成了"稳定前进"，但 1 万张表还没到秒级/分钟级。
 > 现在压住它的是第 D 条背后的数据问题——`capture proof references a missing frame`。
 
+## 20 分钟静默窗口（00:21 → 02:07，无任何重启）
+
+```
+00:21:39  3953 / 10000
+02:07:22  4730 / 10000      +777 / 106 min ≈ 7.3 /min
+```
+
+短窗口里能跑到 80–155/min，跑一小时却掉到 7.3/min。这不是"表越多越慢"，是**准入链在积累失败**：
+同一时刻 capture 侧 `deferred`（批量准入被拒）**367 次 / 5 分钟 ≈ 1.2 次/秒**，
+而 5 分钟内 worker 侧 `Bootstrap starting` 只有 36 次。
+
+## 决定性数据（只读查询，2026-12-12 02:07）
+
+```
+pekko_capture_log          seq 1..53149，实际 41,715 行  -> 缺 11,434 帧
+pekko_capture_log_pinned   0 行
+readers                    next_seq=53150
+subs B_PENDING             0        <- capture 侧根本没建出行
+control 投影 state=QUEUED  5,964    <- 全卡在"等待准入"
+consumers                  4,734
+```
+
+两件事因此可以定性：
+
+1. **`pekko_capture_log_pinned` 是空的**。`lookupFrameRow` / `lookupBySourceKey` 都把它当作"分区被回收后的兜底"，
+   但一旦真的发生回收，兜底里什么都没有，引用就直接断。
+2. **缺的 11,434 帧落在 `floor` 之上**。`verifyChain` 的容忍条件是
+   `toleratedGap(seq) = seq < floor || anchorAttests(seq)`；启动观测到 `ackFloor=42212`，日志最大 seq=53149，
+   所以 42212..53149 之间被回收的帧一律不被容忍；`anchorAttests` 也必然为 false（它要求 `seq < ckptSeq`
+   且 checkpoint 锚帧本身还在）。
+
+结论：**回收与证明链的 floor 没有一起推进**。`checkpointAndReclaimHistoricalAcks(retainRecentAcks=256)` 删的是
+"最新 256 条之前"的 ACK——在 5 万级 seq 上是 52,893 以下的一大段，而 floor 停在 42,212。
+每回收一轮就有更多帧落进"已删但 floor 未过"的区间，`verifyChain` 逐次硬失败，准入永久卡住。
+
+这条我没有动：它是密码学证明链的容忍语义 + 回收策略，改错会静默放过真正的缺口（那正是论文 §8 要证明的东西）。
+
 ## 仍未解决
 
 - **`capture proof references a missing frame`**：这是现在真正压住吞吐的错误。`verifyBarrier` 会为某个 barrier
