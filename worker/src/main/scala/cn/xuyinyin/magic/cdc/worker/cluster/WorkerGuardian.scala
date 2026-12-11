@@ -143,8 +143,11 @@ object WorkerGuardian {
                     val reconcileGate = new ActivatorSweepGate
                     val reconcileSkips    = new java.util.concurrent.atomic.AtomicLong(0L)
                     Behaviors.withTimers { timers =>
-                      timers.startSingleTimer("initial-reconcile", ReconcileActiveTasksTick, 12.seconds)
-                      timers.startTimerAtFixedRate("periodic-reconcile", ReconcileActiveTasksTick, 30.seconds)
+                      timers.startSingleTimer("initial-reconcile", ReconcileActiveTasksTick, 2.seconds)
+                      // One second, not thirty: the pass wakes a bounded batch (see `WakeBudgetPerPass`), so the
+                      // catalog drains at batch*1s instead of batch/30s. The sweep gate still skips a tick whose
+                      // predecessor has not returned, so a slow pass cannot overlap itself.
+                      timers.startTimerAtFixedRate("periodic-reconcile", ReconcileActiveTasksTick, 1.second)
                       Behaviors.receiveMessage { case ReconcileActiveTasksTick =>
                         val log = actCtx.log
                         if (!reconcileGate.trySchedule(kernel.blockingEc) {

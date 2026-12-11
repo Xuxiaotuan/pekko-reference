@@ -14,7 +14,7 @@ import java.sql.Connection
  */
 final private[cdc] class CdcJdbcConnections(
     poolSettings: CdcPoolSettings = CdcPoolSettings(
-      maxPoolSize = 8,
+      maxPoolSize = 16,
       minIdle = 0,
       connectionTimeoutMs = 15000L,
       idleTimeoutMs = 15000L,
@@ -52,7 +52,9 @@ final private[cdc] class CdcJdbcConnections(
       ensureUtcSession(capture.controlState.jdbcUrl),
       capture.controlState.username,
       capture.controlState.password,
-      maxPoolSize = math.min(poolSettings.maxPoolSize, 6))
+      // 12, not 6: the state connection is what a waking TableActor needs first, and at 10k tables a burst of
+      // wakes spent its whole budget queueing for 6 connections (`timed out after 15000ms`).
+      maxPoolSize = math.min(poolSettings.maxPoolSize, 12))
 
   def material(capture: CdcCaptureSettings): Connection = capture.materialState match {
     case Some(account) =>

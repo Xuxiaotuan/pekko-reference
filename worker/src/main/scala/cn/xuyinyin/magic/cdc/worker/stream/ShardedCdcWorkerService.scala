@@ -63,6 +63,9 @@ final class ShardedCdcWorkerService(
   // Accessed by the single-flight reconciler only. A new singleton starts at the beginning.
   private var wakeCursor: Option[String] = None
 
+  /** Rotation cursor for the bounded wake batch; independent of `wakeCursor`, which pages the fallback query. */
+  private var wakeRotation: Option[String] = None
+
   def activeLocalEntityCount: Int = activeLocalEntities.get()
 
   def activeLocalEntityIds: Vector[String] = hotness.ids
@@ -203,10 +206,22 @@ final class ShardedCdcWorkerService(
         now - ShardedCdcWorkerService.StaleAfterMillis, ShardedCdcWorkerService.FallbackPageSize, wakeCursor)
       wakeCursor = if (fallback.size < ShardedCdcWorkerService.FallbackPageSize) None else fallback.lastOption.map(_.taskId)
       val pending = settings.captures.flatMap(c => kernel.subscriptionsWithPendingStreamWork(c.id)).toSet
-      val candidates = fallback ++ store.tasksForSubscriptionIds(pending)
+      val eligible = (fallback ++ store.tasksForSubscriptionIds(pending)).filter(isEligibleToWake)
+      // Waking every eligible task at once asks every TableActor on every pod to open a state connection in the
+      // same instant. The state pool is 12 connections per pod, so the burst only produced
+      // `SQLTransientConnectionException ... timed out after 15000ms` retry storms and the catalog stopped
+      // advancing. A bounded, rotated batch keeps the pipeline saturated without ever queueing on the pool.
+      val byId   = eligible.iterator.map(task => task.taskId -> task).toMap
+      val (batch, nextRotation) =
+        ShardedCdcWorkerService.WakeOrder.next(
+          byId.keys.toVector.sorted,
+          wakeRotation,
+          ShardedCdcWorkerService.WakeBudgetPerPass)
+      wakeRotation = nextRotation
       var routed = 0
-      candidates.iterator.filter(isEligibleToWake).takeWhile(_ => !stopping).foreach { task =>
-        val ref = TableCdcSharding.entityRef(system, task.taskId)
+      batch.iterator.takeWhile(_ => !stopping).foreach { taskId =>
+        val task    = byId(taskId)
+        val ref     = TableCdcSharding.entityRef(system, task.taskId)
         val replyTo = system.ignoreRef[TableActor.Reply]
         if (ShardedCdcWorkerService.wakeWithRecovery(task.phase, task.initializationEvidence))
           ref ! TableActor.StartRecovered(replyTo)
@@ -220,7 +235,7 @@ final class ShardedCdcWorkerService(
           Int.box(stuck.size), stuck.head.taskId.take(12))
       }
       log.info("ShardedTaskActivator reconciled candidates={} routed={} pendingSubscriptionWork={}",
-        Int.box(candidates.size), Int.box(routed), Int.box(pending.size))
+        Int.box(eligible.size), Int.box(routed), Int.box(pending.size))
     } catch {
       case NonFatal(e) => log.warn("ShardedTaskActivator reconcile failed: {}", e.getClass.getSimpleName)
     }
@@ -447,6 +462,45 @@ private[worker] object ShardedCdcWorkerService {
 
   /** Upper bound on fallback rows per pass; a larger backlog is drained over several passes rather than one long one. */
   val FallbackPageSize: Int = 200
+
+  /**
+   * Upper bound on wake messages per pass.
+   *
+   * Measured at 10k tables: waking all ~3,000 outstanding tasks in one pass exhausted the per-pod state pool
+   * (12 connections) on every tick, so the tables spent their time in `transient_infrastructure` retries instead of
+   * bootstrapping - the sweep reported `routed=3025` while the catalog advanced by a handful of rows per minute.
+   * A batch sized to the pool keeps the same concurrency without the contention.
+   */
+  val WakeBudgetPerPass: Int = 32
+
+  /** Rotates a bounded batch out of the eligible ids so no table is starved by a fixed prefix. */
+  private[worker] object WakeOrder {
+
+    def next(
+        ordered: Vector[String],
+        cursor: Option[String],
+        budget: Int): (Vector[String], Option[String]) =
+      if (ordered.isEmpty || budget <= 0) (Vector.empty, cursor)
+      else {
+        val start = cursor match {
+          case Some(value) =>
+            val idx = ordered.indexWhere(_ > value)
+            if (idx < 0) 0 else idx
+          case None => 0
+        }
+        val count = math.min(budget, ordered.size)
+        val taken = Vector.newBuilder[String]
+        var idx   = start
+        var left  = count
+        while (left > 0) {
+          taken += ordered(idx)
+          idx = (idx + 1) % ordered.size
+          left -= 1
+        }
+        val batch = taken.result()
+        (batch, batch.lastOption)
+      }
+  }
 
   /**
    * Should waking this task resume from the journal, or run a full bootstrap?
