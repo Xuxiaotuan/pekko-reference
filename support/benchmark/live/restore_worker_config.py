@@ -22,9 +22,8 @@ LOCAL = "support/deploy/kubernetes/cdc-runtime/application-cdc-worker.conf"
 
 # (pattern to find, replacement, required)
 RULES = [
-    (r"^(\s*)apply-parallelism\s*=\s*\S+", r"\g<1>apply-parallelism = 4", True),
-    (r"^\s*sub-span-parallelism\s*=\s*\S+\n", "", False),  # absent in the shipped file
-    (r"^(\s*)coalesce-ack-batches\s*=\s*\S+", r"\g<1>coalesce-ack-batches = 8", True),
+    (r"^[ \t]*(?:apply-parallelism|sub-span-parallelism|write-strategy)[ \t]*=.*\n", "", False),
+    (r"^([ \t]*)coalesce-ack-batches[ \t]*=[ \t]*\S+", r'\g<1>coalesce-ack-batches = 8\n\g<1>write-strategy = { mode = "sub-span", parallelism = 4 }', True),
 ]
 
 

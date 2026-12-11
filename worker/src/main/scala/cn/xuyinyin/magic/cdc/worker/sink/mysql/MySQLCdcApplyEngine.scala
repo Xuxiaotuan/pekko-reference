@@ -23,7 +23,7 @@ import scala.util.control.NonFatal
 import org.apache.pekko.Done
 import spray.json._
 
-import java.sql.{Connection, DriverManager, ResultSet, SQLException}
+import java.sql.{Connection, DriverManager, ResultSet, SQLException, Types}
 import java.util.Locale
 import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
 import scala.concurrent.{ExecutionContext, Future}
@@ -244,8 +244,12 @@ class MySQLCdcApplyEngine {
       // Whether this batch may be sharded is decided **before** claiming, because in the sharded route the
       // claim has to happen inside each bucket's own transaction: de-duplication and business DML must commit
       // atomically together, or the ledger can end up ahead of the data.
+      // SQL equality for text keys may differ from JVM equality (case, accents, or padding).
+      // Until routing is collation-aware, use buckets only for integral primary keys.
       val shardable =
-        config.applyParallelism > 1 && expectedByGroup.size >= 16 && expectedByGroup.forall(_._3.size == 1)
+        config.applyParallelism > 1 && !config.preserveCrossKeyOrder &&
+          target.primaryKeys.forall(pk => Set(Types.TINYINT, Types.SMALLINT, Types.INTEGER, Types.BIGINT)(pk.jdbcType)) &&
+          expectedByGroup.size >= 16 && expectedByGroup.forall(_._3.size == 1)
 
       /** Report what the batch actually covered. `appliedGroups` counts newly claimed groups only, so a replay
         * reports `AlreadyCommitted` even though the batch was re-delivered - which is the distinction the caller

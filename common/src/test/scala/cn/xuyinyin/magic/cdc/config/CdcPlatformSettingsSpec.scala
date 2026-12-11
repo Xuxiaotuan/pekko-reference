@@ -17,6 +17,34 @@ class CdcPlatformSettingsSpec extends STSpec {
     }
   """)
   "CDC platform settings" should {
+    "select exactly one incremental write strategy and preserve legacy effective defaults" in {
+      import IncrementalWriteStrategy._
+      def read(fields: String) = CdcPlatformSettings.load(materialConfig(fields)).get.captures.head.bootstrapLimits.writeStrategy
+      read("apply-parallelism=4") shouldBe SubSpan(4)
+      read("sub-span-parallelism=1, apply-parallelism=4") shouldBe Bucketed(4)
+      read("""write-strategy={mode="serial", parallelism=1}""") shouldBe Serial
+      read("""write-strategy={mode="sub-span", parallelism=8}""").pipelineWindow shouldBe 4
+      val bucketed = read("""write-strategy={mode="bucketed", parallelism=4}""")
+      bucketed.lanes shouldBe 1
+      bucketed.buckets shouldBe 4
+      bucketed.pipelineWindow shouldBe 1
+      effective(bucketed, "mysql", hasSecondaryUniqueKeys = false) shouldBe bucketed
+      effective(bucketed, "mysql", hasSecondaryUniqueKeys = true) shouldBe Serial
+      effective(bucketed, "postgres", hasSecondaryUniqueKeys = false) shouldBe Serial
+    }
+
+    "reject ambiguous, out-of-range and mixed write configurations" in {
+      for (fields <- Vector(
+        "sub-span-parallelism=4, apply-parallelism=4",
+        """write-strategy={mode="serial", parallelism=1}, apply-parallelism=1""",
+        """write-strategy={mode="serial", parallelism=2}""",
+        """write-strategy={mode="bucketed", parallelism=17}""")) {
+        intercept[IllegalArgumentException](CdcPlatformSettings.load(materialConfig(fields)))
+      }
+      val overridden = materialConfig("").withValue("cdc.stream.pipeline-window", ConfigValueFactory.fromAnyRef(Int.box(8)))
+      intercept[IllegalArgumentException](CdcPlatformSettings.load(overridden))
+    }
+
     "stay disabled unless explicitly enabled" in {
       CdcPlatformSettings.load(ConfigFactory.empty()) shouldBe None
     }

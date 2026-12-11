@@ -103,7 +103,8 @@ private[api] object CdcRuntimeConfigView {
           s"capture.${c.id}.page-rows"                -> bl.pageRows.toString,
           s"capture.${c.id}.batch-size"               -> bl.groupBatch.toString,
           s"capture.${c.id}.snapshot-parallelism"     -> bl.snapshotParallelism.toString,
-          s"capture.${c.id}.apply-parallelism"        -> bl.applyParallelism.toString,
+          s"capture.${c.id}.write-strategy.mode"      -> bl.writeStrategy.mode,
+          s"capture.${c.id}.write-strategy.parallelism" -> bl.writeStrategy.parallelism.toString,
           s"capture.${c.id}.coalesce-ack-batches"     -> bl.coalesceAckBatches.toString,
           s"capture.${c.id}.ledger-retention-minutes" -> s"${bl.ledgerRetentionMinutes} min",
           s"capture.${c.id}.fast-snapshot"            -> bl.fastSnapshot.toString

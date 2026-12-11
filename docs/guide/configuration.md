@@ -119,10 +119,9 @@ pekko.cdc.cdc-platform {
       batch-size = 500                    # Max transaction groups per streaming batch (1..1000, default 128)
       fast-snapshot = true                # Distributed direct scan-and-apply across Worker pods (default false)
       snapshot-parallelism = 8            # Cluster-wide snapshot chunk parallelism (1..16, default 1)
-      apply-parallelism = 4               # PK-hash bucketed target JDBC connections (1..16, default 1)
+      write-strategy = { mode = "sub-span", parallelism = 4 }
       coalesce-ack-batches = 8            # Coalesce J / L flushes across N batches under burst load (1..64, default 1)
       ledger-retention-minutes = 60       # Sliding-window retention for pekko_sync_cdc_group_ledger (default 0)
-      sub-span-parallelism = 4            # Intra-table PK-hash lanes K (1..32, default 4)
     }
   ]
 
@@ -130,16 +129,11 @@ pekko.cdc.cdc-platform {
   # These let one deployed image be re-shaped for an A/B without rewriting the capture list. Each one falls
   # back to the per-capture setting above when absent, so leaving this block out changes nothing.
   #
-  #   cdc.stream.sub-span-parallelism : override K for every table
-  #   cdc.stream.pipeline-window      : in-flight batches per TableActor stream, clamped to 1..8
   #   cdc.stream.push-linger-ms       : bounded accumulation window before emitting an Artery-pushed batch
   #
-  # Two measured facts to avoid repeating a dead end: raising `pipeline-window` from 4 to 8 was strictly
-  # worse (2,066 -> 1,137 rows/s), and raising the container CPU limit from 1 to 4 cores changed nothing.
   # `push-linger-ms` matters only for low-rate single-table streams, where one transaction per few dozen
   # milliseconds otherwise degenerates to one group per batch and the K lanes never overlap.
   #
-  # cdc.stream.pipeline-window = 4
   # cdc.stream.push-linger-ms = 0
 
   # Temporary verbose instrumentation. Off by default; the Prometheus phase metrics on :9090/metrics are
@@ -204,3 +198,15 @@ i.e. the lease handoff does not wait for SBR. Confirm with
 For a fresh PostgreSQL capture, set `source-dialect = "postgres"`, `fast-snapshot = true`, and `postgres-ctid-snapshot = true` on both roles. Capture uses the `test_decoding` output plugin with logical WAL and records the decoder in its capture profile. Use a fresh capture identity and logical slot when enabling this on a deployment with an existing WAL profile.
 
 The source must be a PostgreSQL 14+ primary. Eligible tables are permanent heaps in `public` with a primary key and `REPLICA IDENTITY FULL`. Supported columns include integer, numeric, boolean, and character types. Provision the target with matching columns and primary key before submitting the task. The physical snapshot requires a target without separate secondary unique indexes.
+
+
+### Incremental write strategy
+
+Set one `write-strategy` per capture: `serial` with `parallelism = 1`, or `sub-span` / `bucketed`
+with `parallelism = 2..16`. `sub-span` overlaps batches using key lanes and a derived batch window;
+`bucketed` processes one batch at a time but can commit independent buckets separately within that batch.
+Bucketed mode falls back to serial on PostgreSQL or with secondary unique keys. Non-integral primary keys and unsupported batch shapes also remain serial. The Worker logs the effective strategy when constructing a session.
+
+Do not mix `write-strategy` and old keys. For a legacy configuration that only sets `apply-parallelism`,
+the previous four-lane `sub-span` behavior is preserved with a warning. An explicit legacy lane count of 1
+allows the bucket count to take effect; explicit parallel lanes and parallel buckets are rejected together.

@@ -55,10 +55,9 @@ final case class BootstrapLimits(
     windowBytes: Long = 8L * 1024 * 1024,
     snapshotParallelism: Int = 1,
     fastSnapshot: Boolean = false,
-    applyParallelism: Int = 1,
     ledgerRetentionMinutes: Int = 0,
     coalesceAckBatches: Int = 1,
-    subSpanParallelism: Int = 4) {
+    writeStrategy: IncrementalWriteStrategy = IncrementalWriteStrategy.SubSpan(4)) {
   require(
     chunkRows > 0 &&
       pageRows > 0 &&
@@ -66,10 +65,8 @@ final case class BootstrapLimits(
       windowRows >= chunkRows &&
       windowBytes > 0 &&
       snapshotParallelism >= 1 && snapshotParallelism <= 16 &&
-      applyParallelism >= 1 && applyParallelism <= 16 &&
       ledgerRetentionMinutes >= 0 &&
-      coalesceAckBatches >= 1 && coalesceAckBatches <= 64 &&
-      subSpanParallelism >= 1 && subSpanParallelism <= 16
+      coalesceAckBatches >= 1 && coalesceAckBatches <= 64
   )
 }
 

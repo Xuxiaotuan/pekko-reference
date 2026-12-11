@@ -161,6 +161,8 @@ object CdcPlatformSettings {
     val path = "pekko.cdc.cdc-platform"
     if (!root.hasPath(path + ".enabled") || !root.getBoolean(path + ".enabled")) None
     else {
+      require(!root.hasPath("cdc.stream.sub-span-parallelism") && !root.hasPath("cdc.stream.pipeline-window"),
+        "legacy process-wide write overrides are unsupported; configure each capture's write-strategy")
       val cfg                                  = root.getConfig(path)
       val control                              = MySQLCdcStateConfig.load(root)
       def number(c: Config, k: String, d: Int) = if (c.hasPath(k)) c.getInt(k) else d
@@ -220,10 +222,9 @@ object CdcPlatformSettings {
             groupBatch = number(c, "batch-size", 128),
             snapshotParallelism = number(c, "snapshot-parallelism", 1),
             fastSnapshot = if (c.hasPath("fast-snapshot")) c.getBoolean("fast-snapshot") else false,
-            applyParallelism = number(c, "apply-parallelism", 1),
             ledgerRetentionMinutes = number(c, "ledger-retention-minutes", 0),
             coalesceAckBatches = number(c, "coalesce-ack-batches", 1),
-            subSpanParallelism = number(c, "sub-span-parallelism", 4)),
+            writeStrategy = IncrementalWriteStrategy.load(c)),
           if (c.hasPath("source-observer-username")) Some(c.getString("source-observer-username")) else None,
           if (c.hasPath("source-observer-password")) Some(c.getString("source-observer-password")) else None,
           if (c.hasPath("source-fence-v2")) c.getBoolean("source-fence-v2") else false,

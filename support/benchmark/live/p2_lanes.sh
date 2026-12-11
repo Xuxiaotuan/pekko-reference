@@ -1,5 +1,5 @@
 #!/bin/bash
-# Lane-scaling sweep: how much does `sub-span-parallelism = K` actually buy on one table?
+# Lane-scaling sweep: how much does `sub-span` width K actually buy on one table?
 #
 # Both P2 claims in the paper ("single-table multi-pipeline concurrency" and "shrink the state-store
 # write") were implemented earlier (K-lane pipeline with dual-lane barriers; ledger evidence reduced to a
@@ -12,7 +12,7 @@
 # capture block and the deployment is rolled; the original ConfigMap is restored at the end.
 #
 # Usage: ./p2_lanes.sh 4 1 8      (K values, in the order you want them run)
-set -u
+set -eu
 cd /tmp/flink-bench
 source ./env.sh >/dev/null 2>&1
 OUT=results/p2lanes
@@ -22,40 +22,36 @@ mkdir -p "$OUT"
 # which reads like a missing file in a driver log and cost a restart here. Assert instead of hoping.
 chmod +x p10b_measure.py p2_ktput.py p2_lanes.sh 2>/dev/null || true
 
+kubectl -n bigdata-lab get cm pekko-cdc-worker-config \
+  -o jsonpath='{.data.application-cdc-worker\.conf}' > "$OUT/original.conf" || exit 2
+[ -s "$OUT/original.conf" ] || exit 2
+
 patch_cm() {
   local K=$1
   kubectl -n bigdata-lab get cm pekko-cdc-worker-config -o json > /tmp/cm.json
-  python3 - "$K" <<'PY'
+  python3 - "$K" "$OUT/original.conf" <<'PY'
 import json, sys
 K = sys.argv[1]
 p = '/tmp/cm.json'
 d = json.load(open(p))
-s = d['data']['application-cdc-worker.conf']
-s = '\n'.join(l for l in s.split('\n')
-              if 'sub-span-parallelism' not in l and 'cdc.diagnostics.batch-shape' not in l)
+s = open(sys.argv[2], encoding='utf-8').read()
 if K != 'off':
-    # Anchor on the line that actually exists in the ConfigMap. The first version of this script looked for
-    # `coalesce-ack-batches = 8` and the real file has a different value, so the injection silently did nothing
-    # and every "K" measured the same configuration. `str.replace` returns the string unchanged when the needle
-    # is absent, which is exactly the kind of no-op that produces six identical numbers and looks like a result.
-    anchor = '      coalesce-ack-batches ='
-    if anchor not in s:
-        raise SystemExit('ConfigMap layout changed: %r not found' % anchor)
-    lines = s.split('\n')
-    injected = False
-    out = []
-    for line in lines:
-        out.append(line)
-        if line.startswith(anchor):
-            out.append('      sub-span-parallelism = %s' % K)
-            injected = True
-    if not injected:
-        raise SystemExit('failed to inject sub-span-parallelism')
-    s = '\n'.join(out)
-    s = s.rstrip('\n') + '\ncdc.diagnostics.batch-shape = true\n'
+    import re
+    n = int(K)
+    if not 1 <= n <= 16:
+        raise SystemExit('Invalid lane count')
+    mode = 'serial' if n == 1 else 'sub-span'
+    line = f'      write-strategy = {{ mode = "{mode}", parallelism = {n} }}'
+    s = re.sub(r'(?m)^[ \t]*(?:apply-parallelism|sub-span-parallelism)[ \t]*=.*\n', '', s)
+    s, count = re.subn(r'(?m)^      write-strategy = \{[^\n]*\}$', lambda _: line, s)
+    if count == 0 and 'write-strategy' not in s:
+        s, count = re.subn(r'(?m)^      coalesce-ack-batches =.*$', lambda m: m[0] + '\n' + line, s)
+    if count != 1:
+        raise SystemExit('Expected exactly one capture strategy slot')
+    s += "\ncdc.diagnostics.batch-shape = true\n"
 d['data']['application-cdc-worker.conf'] = s
 json.dump(d, open(p, 'w'))
-print(f"  injected sub-span-parallelism={K}")
+print(f"  configured lane run: {K}")
 PY
   kubectl apply -f /tmp/cm.json >/dev/null
   # No surge. With the default strategy a third pod joins while the two old ones are still streaming, and on

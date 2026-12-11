@@ -16,7 +16,6 @@ private[cdc] object CdcTargetConfig {
         settings.controlState.username,
         settings.controlState.password)
       .copy(
-        applyParallelism = settings.bootstrapLimits.applyParallelism,
         ledgerRetentionMinutes = settings.bootstrapLimits.ledgerRetentionMinutes)
 
   def forEndpoint(
@@ -31,7 +30,6 @@ private[cdc] object CdcTargetConfig {
     MySQLCdcApplyConfig
       .trusted(host, port, db, table, endpoint.username, endpoint.password)
       .copy(
-        applyParallelism = settings.bootstrapLimits.applyParallelism,
         ledgerRetentionMinutes = settings.bootstrapLimits.ledgerRetentionMinutes)
   }
 }

@@ -1,18 +1,7 @@
 #!/bin/bash
 # Single-table throughput: which mechanism actually beats the per-transaction RTT?
 #
-# Why this sweep exists
-# --------------------
-# Measuring `sub-span-parallelism` (K) alone produced no demonstrable gain: K=1 gave 1,264 rows/s median,
-# K=4 gave 1,423, with overlapping ranges. The stated reason is Little's Law - `Lambda ~ B / RTT_commit` -
-# and K only raises `W_inflight`, the number of *batches* in flight inside one table actor. At
-# `RTT_commit ~ 52 ms` the round trip is the ceiling, so raising batch concurrency cannot help.
-#
-# `CdcTableSessionFactory` makes the two mechanisms **mutually exclusive**
-# (`if (subSpanK > 1 || hasSecUk) baseCfg.copy(applyParallelism = 1)`), so with the shipped `K = 4` the
-# target-side mechanism has never been exercised at all. `applyParallelism > 1` splits a batch by PK hash into
-# up to 16 buckets, gives each its own connection and its own COMMIT, and runs them concurrently: it raises the
-# number of *commits* in flight, which is the term Little's Law says is limiting.
+# Compare mutually exclusive write strategies on the same workload.
 #
 # Three arms, same table shape, same burst, only the mechanism varies:
 #   k1a1  one lane, one commit at a time            (baseline)
@@ -49,30 +38,21 @@ fi
 
 apply_arm() {
   local K=$1 APPLY=$2
-  python3 - "$K" "$APPLY" "$OUT/cm-original.conf" <<'PY'
+  python3 - "$K" "$APPLY" "$OUT/cm-original.conf" <<'PY' || return 2
 import sys
 K, APPLY, src = sys.argv[1], sys.argv[2], sys.argv[3]
 s = open(src, encoding='utf-8').read()
-lines = [l for l in s.split('\n') if 'sub-span-parallelism' not in l]
-
-anchor_span = '      coalesce-ack-batches ='
-if anchor_span not in s:
-    raise SystemExit('ConfigMap layout changed: %r not found' % anchor_span)
-
-out, did_span, did_apply = [], False, False
-for l in lines:
-    if 'apply-parallelism' in l:
-        out.append('      apply-parallelism = %s' % APPLY)
-        did_apply = True
-        continue
-    out.append(l)
-    if l.startswith(anchor_span):
-        out.append('      sub-span-parallelism = %s' % K)
-        did_span = True
-if not (did_span and did_apply):
-    raise SystemExit('injection failed: span=%s apply=%s' % (did_span, did_apply))
-open('/tmp/cm-arm.conf', 'w', encoding='utf-8').write('\n'.join(out))
-print('  injected sub-span-parallelism=%s apply-parallelism=%s' % (K, APPLY))
+import re
+mode, n = {(1, 1): ("serial", 1), (4, 1): ("sub-span", 4), (1, 4): ("bucketed", 4)}[(int(K), int(APPLY))]
+line = f'      write-strategy = {{ mode = "{mode}", parallelism = {n} }}'
+s = re.sub(r'(?m)^[ \t]*(?:apply-parallelism|sub-span-parallelism)[ \t]*=.*\n', '', s)
+s, count = re.subn(r'(?m)^      write-strategy = \{[^\n]*\}$', lambda _: line, s)
+if count == 0 and 'write-strategy' not in s:
+    s, count = re.subn(r'(?m)^      coalesce-ack-batches =.*$', lambda m: m[0] + '\n' + line, s)
+if count != 1:
+    raise SystemExit('Expected exactly one capture strategy slot')
+open('/tmp/cm-arm.conf', 'w', encoding='utf-8').write(s)
+print('  injected ' + line.strip())
 PY
   if [ ! -s /tmp/cm-arm.conf ]; then
     echo "ABORT: arm config was not produced" >&2
@@ -106,18 +86,17 @@ PY
 # arm writes failed and the script still ran three identical measurements and reported them as three arms.
 assert_arm() {
   local K=$1 APPLY=$2
-  local live
+  local live expected
   live=$(kubectl -n bigdata-lab get cm pekko-cdc-worker-config \
-    -o jsonpath='{.data.application-cdc-worker\.conf}' | grep -E 'apply-parallelism|sub-span-parallelism' | tr -d ' ' | tr '\n' ' ')
+    -o jsonpath='{.data.application-cdc-worker\.conf}' | grep -E '^ *write-strategy *=' | tr -d ' ' | tr '\n' ' ')
   echo "  live: $live"
-  case "$live" in
-    *"apply-parallelism=$APPLY"*) ;;
-    *) echo "ABORT: apply-parallelism is not $APPLY after the write (live: $live)" >&2; exit 2 ;;
+  case "$K:$APPLY" in
+    1:1) expected='write-strategy={mode="serial",parallelism=1}' ;;
+    4:1) expected='write-strategy={mode="sub-span",parallelism=4}' ;;
+    1:4) expected='write-strategy={mode="bucketed",parallelism=4}' ;;
+    *) return 2 ;;
   esac
-  case "$live" in
-    *"sub-span-parallelism=$K"*) ;;
-    *) echo "ABORT: sub-span-parallelism is not $K after the write (live: $live)" >&2; exit 2 ;;
-  esac
+  [ "$live" = "$expected " ] || { echo "ABORT: expected $expected" >&2; exit 2; }
 }
 
 roll() {
@@ -184,13 +163,9 @@ kubectl -n bigdata-lab rollout restart deploy/pekko-cdc-worker >/dev/null
 kubectl -n bigdata-lab rollout status deploy/pekko-cdc-worker --timeout=420s || exit 2
 echo "  restored live values:"
 kubectl -n bigdata-lab get cm pekko-cdc-worker-config \
-  -o jsonpath='{.data.application-cdc-worker\.conf}' | grep -E 'apply-parallelism|sub-span-parallelism' | sed 's/^/    /'
-# A `sub-span-parallelism` line that survives the restore means the restore did not take effect.
-if kubectl -n bigdata-lab get cm pekko-cdc-worker-config \
-    -o jsonpath='{.data.application-cdc-worker\.conf}' | grep -q 'sub-span-parallelism'; then
-  echo "ABORT: restore left a sub-span-parallelism line behind" >&2
-  exit 2
-fi
+  -o jsonpath='{.data.application-cdc-worker\.conf}' | grep -E '^ *write-strategy *=' | sed 's/^/    /'
+kubectl -n bigdata-lab get cm pekko-cdc-worker-config \
+  -o jsonpath='{.data.application-cdc-worker\.conf}' | cmp - "$OUT/cm-original.conf" || exit 2
 
 echo "=== restoring the rolling strategy ==="
 kubectl -n bigdata-lab patch deploy/pekko-cdc-worker --type=merge \
