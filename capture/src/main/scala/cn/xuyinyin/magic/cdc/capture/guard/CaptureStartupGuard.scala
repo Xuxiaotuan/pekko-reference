@@ -116,10 +116,31 @@ final class CaptureStartupState(attempt: String, admissionGraceMillis: Long = Ca
     if (Set("STARTING", "ADMISSION_READY").contains(current.phase)) {
       val strict =
         CaptureStartupGuard.ready(snapshot, current.loadedCheckpoint, checkpoint, current.ackFloor, durable, confirmed)
+      val graceElapsed = (System.currentTimeMillis() - startingAt) >= admissionGraceMillis
       val durableOnly =
-        !strict && current.phase == "STARTING" && durable > current.ackFloor &&
-          (System.currentTimeMillis() - startingAt) >= admissionGraceMillis
-      val allowed = strict || durableOnly
+        !strict && current.phase == "STARTING" && durable > current.ackFloor && graceElapsed
+      /**
+       * A brand-new domain has nothing to be consistent with.
+       *
+       * `durable > ackFloor` is the right test when there is history: it proves some consumer has confirmed a position
+       * past the point this attempt started from. On an empty deployment both are `0`, so the test is `0 > 0` and
+       * admission can never become ready - and because the *first* subscription is what makes a snapshot run and a
+       * consumer exist, the system deadlocks before it can accept its first table. Observed on a freshly initialised
+       * state instance: `subs=0 consumers=0 log=0` while the reconciler logged `CAPTURE_STARTING` indefinitely.
+       *
+       * The grace window is still required, so a domain that is momentarily empty because it is *starting* is not
+       * admitted ahead of its first observation.
+       */
+      val emptyDomain = current.ackFloor == 0L && durable == 0L
+      val freshDomain = !strict && current.phase == "STARTING" && emptyDomain && graceElapsed
+      val allowed     = strict || durableOnly || freshDomain
+      if (freshDomain)
+        log.warn(
+          "CDC capture admission admitted an empty domain after {}ms: ackFloor=0 durable=0, so there is no history " +
+            "this attempt could be inconsistent with. snapshot={} checkpoint={}",
+          Long.box(System.currentTimeMillis() - startingAt),
+          snapshot,
+          checkpoint.status)
       if (durableOnly)
         log.warn(
           "CDC capture admission used the durable ACK chain after {}ms without a live consumer confirmation: " +

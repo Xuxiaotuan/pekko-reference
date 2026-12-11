@@ -82,6 +82,37 @@ final case class CdcPlatformSettings(
   require(Set("combined", "capture", "worker").contains(runtimeRole), "invalid CDC runtime role")
   require(targets.map(_.id).distinct.size == targets.size, "duplicate CDC target endpoint id")
 
+  /**
+   * Refuses a target endpoint that resolves to the same MySQL instance as the state endpoint.
+   *
+   * The state domain (`L` capture log, `J` actor journal, `D` source anchors) and the target domain (`T` mirror
+   * tables plus the group ledger) were served by one instance with the default 128 MB buffer pool while holding
+   * ~1.1 GB of live data. Page replacement became the steady state, the two access patterns evicted each other, and
+   * the resulting per-insert random-page cost was published as an intrinsic ledger cost before four isolated probes
+   * showed it was cache pressure. Keeping them on one instance is therefore not a neutral default: it silently caps
+   * throughput and makes any variance measurement an artifact of the other domain's workload.
+   *
+   * Only *explicitly configured* endpoints are checked, because the implicit path derives the target from the state
+   * endpoint by construction (see `CdcTargetConfig.forTarget`). That implicit coupling is reported at load time
+   * instead - a hard failure there would break every existing deployment without offering a way to comply.
+   */
+  targets.filter(_.dialect == "mysql").foreach { endpoint =>
+    val endpointUri = URI.create(endpoint.jdbcUrl.stripPrefix("jdbc:").takeWhile(_ != '?'))
+    val stateUri    = URI.create(controlStateUri)
+    val sameHost =
+      Option(endpointUri.getHost).exists(h => Option(stateUri.getHost).exists(_.equalsIgnoreCase(h)))
+    val endpointPort = if (endpointUri.getPort > 0) endpointUri.getPort else 3306
+    val statePort    = if (stateUri.getPort > 0) stateUri.getPort else 3306
+    if (sameHost && endpointPort == statePort) {
+      throw new CdcPlatformException("STATE_AND_TARGET_SHARE_AN_INSTANCE")
+    }
+  }
+
+  private def controlStateUri: String =
+    // `jdbc:` must be stripped, otherwise `URI.getHost` is null for a scheme-specific part and every comparison below
+    // silently matches nothing - a guard that cannot fire is worse than no guard, because it looks like one.
+    captures.headOption.map(_.controlState.jdbcUrl.stripPrefix("jdbc:")).getOrElse("")
+
   def target(targetId: String): CdcTargetEndpointSettings =
     targets.find(_.id == targetId).getOrElse(throw new CdcPlatformException("TARGET_NOT_CONFIGURED"))
   require(
@@ -201,16 +232,37 @@ object CdcPlatformSettings {
       val targets: Vector[CdcTargetEndpointSettings] =
         if (!cfg.hasPath("targets")) Vector.empty
         else
-          cfg.getConfigList("targets").asScala.toVector.map { tc =>
-            CdcTargetEndpointSettings(
-              id = tc.getString("id"),
-              dialect = tc.getString("dialect").trim.toLowerCase(Locale.ROOT),
-              jdbcUrl = tc.getString("url"),
-              username = tc.getString("username"),
-              password = tc.getString("password")
-            )
-          }
+          // Filter the *raw* config before constructing, because the endpoint's own `require` correctly rejects an
+          // empty url - and it runs before any post-construction filter could drop the entry. An unset optional
+          // substitution yields an empty string, so this is the only place that can treat "not supplied" as "no
+          // target" while still refusing a half-configured one.
+          cfg
+            .getConfigList("targets")
+            .asScala
+            .toVector
+            .filter(tc => tc.hasPath("url") && tc.getString("url").trim.nonEmpty)
+            .map { tc =>
+              CdcTargetEndpointSettings(
+                id = tc.getString("id"),
+                dialect = tc.getString("dialect").trim.toLowerCase(Locale.ROOT),
+                jdbcUrl = tc.getString("url"),
+                username = tc.getString("username"),
+                password = tc.getString("password")
+              )
+            }
       val runtimeRole = if (cfg.hasPath("runtime-role")) cfg.getString("runtime-role") else "combined"
+      if (targets.isEmpty) {
+        // Say it out loud instead of leaving it implicit. On this path the target tables are written to the same
+        // MySQL instance that holds the capture log and the actor journal, so `T`'s bulk upserts and `L/J`'s short
+        // high-concurrency transactions share one buffer pool and one restart. Every number measured in this mode
+        // inherits that coupling.
+        org.slf4j.LoggerFactory
+          .getLogger("CdcPlatformSettings")
+          .warn(
+            "CDC target domain is not configured: business tables will be written to the same MySQL instance as the " +
+              "state domain (capture log `L`, journal `J`, anchors `D`). They will share one buffer pool and one " +
+              "restart. Configure `pekko.cdc.cdc-platform.targets` and submit tasks with `targetId` to separate them.")
+      }
       Some(
         CdcPlatformSettings(
           captures,

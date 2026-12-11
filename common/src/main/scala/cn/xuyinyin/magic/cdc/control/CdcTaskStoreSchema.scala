@@ -109,6 +109,11 @@ private[cdc] object CdcTaskStoreSchema {
           |)""".stripMargin
       ) ++ CdcTaskBatchStore.schema).foreach(sql => update(c, sql + suffix))
 
+      // The journal/snapshot schema lives in a bundled resource and used to be applied by hand. Creating it here is
+      // what makes a fresh state database usable at all; the two manifest rewrites below explicitly tolerate the
+      // tables being absent, which is how the gap stayed invisible until a table tried to recover its journal.
+      PersistenceSchema.ensure(c, mysql)
+
       def index(table: String, name: String, columns: String): Unit = {
         val rs    = c.getMetaData.getIndexInfo(c.getCatalog, null, table, false, false)
         var found = false
@@ -162,12 +167,12 @@ private[cdc] object CdcTaskStoreSchema {
         update(
           c,
           "UPDATE event_journal SET event_ser_manifest = REPLACE(event_ser_manifest, 'cn.xuyinyin.magic.cdc.bootstrap.', 'cn.xuyinyin.magic.cdc.journal.') WHERE event_ser_manifest LIKE 'cn.xuyinyin.magic.cdc.bootstrap.%'")
-      catch { case NonFatal(_) => () } // swallowed: legacy manifest rewrite; the table or column does not exist on a fresh install
+      catch { case NonFatal(_) => () } // swallowed: column renamed in a later schema version; PersistenceSchema.ensure made the table itself
       try
         update(
           c,
           "UPDATE snapshot SET snapshot_ser_manifest = REPLACE(snapshot_ser_manifest, 'cn.xuyinyin.magic.cdc.bootstrap.', 'cn.xuyinyin.magic.cdc.journal.') WHERE snapshot_ser_manifest LIKE 'cn.xuyinyin.magic.cdc.bootstrap.%'")
-      catch { case NonFatal(_) => () } // swallowed: legacy manifest rewrite; the table or column does not exist on a fresh install
+      catch { case NonFatal(_) => () } // swallowed: column renamed in a later schema version; PersistenceSchema.ensure made the table itself
       // Finalize any tasks whose desired_state was already CANCELED before an in-flight worker paused/restarted.
       update(
         c,

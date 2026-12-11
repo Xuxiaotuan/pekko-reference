@@ -171,5 +171,53 @@ class CdcPlatformSettingsSpec extends STSpec {
       intercept[CdcPlatformException](
         settings.requireMaterialInfrastructureIsolation(Vector(c.stateLineage -> "spool")))
     }
+
+    "refuse a target that resolves to the state instance's host and port" in {
+      // Measured reason: one instance served both domains with the default 128 MB buffer pool while holding ~1.1 GB
+      // of live data. Page replacement became the steady state, the two access patterns evicted each other, and the
+      // group ledger's random-digest primary key then cost a random B+tree page touch per insert (`12 ms` sequential
+      // vs `205 ms` random on the same 277 rows). That cost was published as an intrinsic ledger property before
+      // four isolated probes disproved it. A different database on the same host:port shares pool and restart, so it
+      // must be refused just like the same database.
+      val stateHost = "127.0.0.1"
+      val statePort = 14376
+      val cfg = materialConfig("")
+        .withValue(
+          "pekko.cdc.cdc-platform.targets",
+          ConfigValueFactory.fromAnyRef(java.util.Arrays.asList(
+            java.util.Map.of(
+              "id", "business",
+              "dialect", "mysql",
+              "url", s"jdbc:mysql://$stateHost:$statePort/target",
+              "username", "tgt",
+              "password", "tgt-secret"))))
+      intercept[CdcPlatformException](CdcPlatformSettings.load(cfg)).code shouldBe
+        "STATE_AND_TARGET_SHARE_AN_INSTANCE"
+    }
+
+    "accept a target on a different port, and drop one whose url was never supplied" in {
+      val base = materialConfig("")
+      val otherPort = base
+        .withValue(
+          "pekko.cdc.cdc-platform.targets",
+          ConfigValueFactory.fromAnyRef(java.util.Arrays.asList(
+            java.util.Map.of(
+              "id", "business",
+              "dialect", "mysql",
+              "url", "jdbc:mysql://127.0.0.1:14377/target",
+              "username", "tgt",
+              "password", "tgt-secret"))))
+      CdcPlatformSettings.load(otherPort).get.targets.map(_.id) shouldBe Vector("business")
+
+      // The repository template carries `url = ""${?CDC_TARGET_URL}`; an unset variable yields an empty string. The
+      // entry must be dropped rather than surfacing as a configured-but-unusable target.
+      val unset = base.withValue(
+        "pekko.cdc.cdc-platform.targets",
+        ConfigValueFactory.fromAnyRef(java.util.Arrays.asList(
+          java.util.Map.of("id", "business", "dialect", "mysql", "url", "", "username", "", "password", ""))))
+      withClue("an empty url must not survive as a configured target: ") {
+        CdcPlatformSettings.load(unset).get.targets shouldBe empty
+      }
+    }
   }
 }

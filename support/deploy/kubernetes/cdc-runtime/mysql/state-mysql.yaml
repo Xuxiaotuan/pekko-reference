@@ -1,0 +1,94 @@
+# State-only MySQL instance: the durable side of `L` (capture log), `J` (actor journal), `D` (source anchors) and the
+# control catalog. It holds **no business target table**.
+#
+# Separating it from the target instance is the one change that improves throughput, variance and blast radius
+# together:
+#   - each domain gets its own buffer pool, so `T`'s wide upserts can no longer evict `L/J`'s index roots;
+#   - each domain gets its own restart, so a benchmark run is no longer invalidated when the target instance restarts
+#     under an unrelated workload (observed three times as a cumulative counter going backwards mid-run);
+#   - the state working set (175 MB) is sized against its own pool instead of competing with 958 MB of mirrors.
+#
+# Storage is a PVC, not `emptyDir`. With `emptyDir` every pod recreation silently discarded the entire state domain,
+# which is indistinguishable from a run that "produced no numbers" - and that happened for real on 2026-12-10.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: state-mysql-data
+  namespace: cdc-runtime-acceptance
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 20Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: state-mysql
+  namespace: cdc-runtime-acceptance
+spec:
+  replicas: 1
+  # Recreate, not RollingUpdate: the volume is ReadWriteOnce and two mysqld processes must never share a data
+  # directory, however briefly.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: state-mysql
+  template:
+    metadata:
+      labels:
+        app: state-mysql
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: xjw
+      containers:
+        - name: mysql
+          image: mysql:8
+          args:
+            - --defaults-extra-file=/etc/mysql/conf.d/my.cnf
+          env:
+            - name: MYSQL_ROOT_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: state-root
+                  key: password
+          ports:
+            - containerPort: 3306
+              name: mysql
+          resources:
+            # 2 GiB so a 512 MB pool plus per-connection buffers fits without the OOM killer deciding the run.
+            limits:
+              cpu: "2"
+              memory: 2Gi
+            requests:
+              cpu: 200m
+              memory: 512Mi
+          volumeMounts:
+            - mountPath: /var/lib/mysql
+              name: data
+            - mountPath: /etc/mysql/conf.d
+              name: tuning
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: state-mysql-data
+        - name: tuning
+          configMap:
+            name: mysql-tuning
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: state-mysql
+  namespace: cdc-runtime-acceptance
+spec:
+  type: NodePort
+  selector:
+    app: state-mysql
+  ports:
+    - name: mysql
+      port: 3306
+      targetPort: 3306
+      nodePort: 32373

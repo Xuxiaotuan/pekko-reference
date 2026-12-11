@@ -63,7 +63,13 @@ final class CdcBootstrapKernel(
       admission,
       graphBlockingEc,
       observe,
-      targetId => settings.target(targetId))
+      targetId => settings.target(targetId),
+      defaultTarget =
+        // With exactly one configured target there is no ambiguity, so it becomes the default instead of leaving a
+        // task without `targetId` silently writing to the state instance. That silent fallback is the whole reason
+        // `STATE_AND_TARGET_SHARE_AN_INSTANCE` exists: after this change a single-target deployment cannot measure
+        // the wrong instance by omitting a field.
+        if (settings.targets.size == 1) Some(settings.targets.head) else None)
   private val captureRegistry =
     new CdcCaptureRegistry(settings, jdbcConnections, stopping, captureClientFactory)
 

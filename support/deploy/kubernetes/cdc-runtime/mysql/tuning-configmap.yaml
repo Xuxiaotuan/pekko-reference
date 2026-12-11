@@ -1,0 +1,29 @@
+# Tuning shared by the state and the target instance. One ConfigMap, referenced by both Deployments, so the two can
+# never drift into different durability settings - a silent difference there would make any comparison meaningless.
+#
+# Why the pool is 512 MB and not the default 128 MB:
+#
+# The state domain (L/J/D) and the target domain (T) used to share one instance whose pool was the stock 128 MB, while
+# the two domains together held ~1.1 GB of live data (958 MB of target mirrors, 175 MB of state). InnoDB page
+# replacement was therefore the steady state, and the two access patterns evicted each other.
+#
+# That is what made the group ledger look intrinsically slow. Its primary key is a random SHA-256 digest, so once the
+# table stops fitting in what the instance can keep readable, every insert costs a random B+tree page touch: measured
+# 12 ms for sequential keys versus 205 ms for random digests at the same 277 rows. The "1.1 ms/row" was cache
+# pressure, not ledger cost, and four isolated probes were needed to tell the two apart.
+#
+# Durability settings are the strict ones on purpose. A looser `sync_binlog` or `innodb_flush_log_at_trx_commit` would
+# make throughput look better while silently weakening the guarantee every comparison in the paper relies on.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mysql-tuning
+  namespace: cdc-runtime-acceptance
+data:
+  my.cnf: |
+    [mysqld]
+    innodb_buffer_pool_size = 512M
+    innodb_flush_log_at_trx_commit = 1
+    sync_binlog = 1
+    max_connections = 400
+    binlog_expire_logs_seconds = 86400
