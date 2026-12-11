@@ -176,8 +176,18 @@ final class CaptureStartupState(attempt: String, admissionGraceMillis: Long = Ca
       val strict =
         CaptureStartupGuard.ready(snapshot, current.loadedCheckpoint, checkpoint, current.ackFloor, durable, confirmed)
       val graceElapsed = (System.currentTimeMillis() - startingAt) >= admissionGraceMillis
+      val progressed          = durable > current.ackFloor
+      val noConsumersAtFloor   = durable == current.ackFloor && durable > 0L && confirmed == 0L
       val durableOnly =
-        !strict && current.phase == "STARTING" && durable >= current.ackFloor && graceElapsed && durable > 0L
+        !strict && current.phase == "STARTING" && (progressed || noConsumersAtFloor) && graceElapsed
+      /**
+       * Why `noConsumersAtFloor` exists: when a reader is already streaming and no consumer has ever confirmed
+       * anything, the floor and the checkpoint are sampled from the same ACK head - measured on 2026-12-11:
+       * `durableAck=27237 ackFloor=27237 confirmedAck=0 snapshot=SKIPPED`. Waiting for `durable > floor` there waits
+       * for a consumer that cannot exist until a subscription is admitted, which is the empty-domain deadlock one
+       * level up. A consumer that *does* exist but has not confirmed past the floor is a different situation and is
+       * still refused (see EmptyDomainAdmissionSpec).
+       */
       /**
        * Why `>=` and not `>`: a live reader samples the floor and the checkpoint from the same ACK head, so they are
        * equal - measured on 2026-12-11: `durableAck=27237 ackFloor=27237 confirmedAck=0 snapshot=SKIPPED`. With a

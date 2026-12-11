@@ -397,44 +397,86 @@ class SharedMySQLCapture(
    * existing table streams, emitting a `SUBSCRIBE` control marker into `pekko_capture_control` so
    * the exact binlog lower boundary `B` is sealed when the marker transaction's `END` event arrives.
    */
-  def subscribe(id: String, table: String, generation: String): CaptureSubscription = commandLock.synchronized {
-    if (sharedLogOnly.get()) {
-      store
-        .subscription(id)
-        .map { existing =>
-          require(existing.table == table && existing.generation == generation, "subscription request conflict")
-          existing
+  def subscribe(id: String, table: String, generation: String): CaptureSubscription =
+    subscribeBatch(Vector((id, table, generation))).head
+
+  /**
+   * Admits several subscriptions under one lock, one owner check, one checkpoint read and one source connection.
+   *
+   * Why this exists: at 10,000 tables the reconciler admitted ~65 per minute at steady state, and every candidate paid
+   * the same fixed costs - a new state-database connection for `readCheckpoint`, a new source connection for the
+   * metadata check, and a fresh `store.schema` round trip. Measured 2026-12-11: one page of 256 took about four
+   * minutes. The per-table work that *must* stay per table is the anchor row and the `SUBSCRIBE` marker, because the
+   * marker's transaction boundary is what defines `B`; everything else is shared.
+   */
+  override def subscribeBatch(requests: Vector[(String, String, String)]): Vector[CaptureSubscription] =
+    commandLock.synchronized {
+      if (requests.isEmpty) Vector.empty
+      else if (sharedLogOnly.get()) requests.map { case (id, table, generation) => existingOrFail(id, table, generation) }
+      else {
+        active()
+        assertOwner()
+        require(requests.forall { case (_, table, _) => !ignoreInternalSchema(table) },
+          "internal source control table cannot be subscribed")
+        val (known, fresh) = requests.partition { case (id, table, generation) =>
+          store.subscription(id) match {
+            case Some(existing) =>
+              require(existing.table == table && existing.generation == generation, "subscription request conflict")
+              true
+            case None => false
+          }
         }
-        .getOrElse(throw new CaptureAdmissionException("CAPTURE_SUBSCRIPTION_NOT_READY"))
-    } else {
-      active()
-      assertOwner()
-      require(!ignoreInternalSchema(table), "internal source control table cannot be subscribed")
-      store.subscription(id) match {
-        case Some(existing) =>
-          require(existing.table == table && existing.generation == generation, "subscription request conflict")
-          existing
-        case None =>
-          requireAdmission()
-          val schema = timed(0)(
-            store.schema(table).getOrElse(throw new IllegalArgumentException("BLOCKED_SCHEMA: Reader schema not ready")))
-          timed(1)(
-            withSourceConnection { conn =>
-              SourceMetadataValidator.verifyJdbcMatchesCapturedSchema(conn, source.database, table, schema.definition)
-            })
-          requireAdmission()
-          observe("SUBSCRIBE_ADMITTED", JsObject("requestId" -> JsString(id)))
-          val checkpoint = timed(2)(readCheckpoint())
-          require(
-            checkpoint.status == "COMPLETE" && checkpoint.value.nonEmpty,
-            "completed checkpoint required for marker intent")
-          val sub = timed(3)(store.registerAnchored(id, table, generation, schema.id, checkpoint.value.get))
-          if (sub.status == "B_PENDING") timed(4)(writeMarker(sub, stop = false))
-          reportSubscriptionStages()
-          sub
+        val existing = known.map { case (id, table, generation) =>
+          store.subscription(id).map { s =>
+            require(s.table == table && s.generation == generation, "subscription request conflict")
+            s
+          }.getOrElse(throw new CaptureAdmissionException("CAPTURE_SUBSCRIPTION_NOT_READY"))
+        }
+        val admitted =
+          if (fresh.isEmpty) Vector.empty
+          else {
+            requireAdmission()
+            val checkpoint = timed(2)(readCheckpoint())
+            require(
+              checkpoint.status == "COMPLETE" && checkpoint.value.nonEmpty,
+              "completed checkpoint required for marker intent")
+            timed(1) {
+              withSourceConnection { conn =>
+                fresh.foreach { case (_, table, _) =>
+                  val schema = timed(0)(store
+                    .schema(table)
+                    .getOrElse(throw new IllegalArgumentException("BLOCKED_SCHEMA: Reader schema not ready")))
+                  SourceMetadataValidator.verifyJdbcMatchesCapturedSchema(
+                    conn,
+                    source.database,
+                    table,
+                    schema.definition)
+                }
+              }
+            }
+            fresh.map { case (id, table, generation) =>
+              val schema = store
+                .schema(table)
+                .getOrElse(throw new IllegalArgumentException("BLOCKED_SCHEMA: Reader schema not ready"))
+              observe("SUBSCRIBE_ADMITTED", JsObject("requestId" -> JsString(id)))
+              val sub = timed(3)(store.registerAnchored(id, table, generation, schema.id, checkpoint.value.get))
+              if (sub.status == "B_PENDING") timed(4)(writeMarker(sub, stop = false))
+              reportSubscriptionStages()
+              sub
+            }
+          }
+        existing ++ admitted
       }
     }
-  }
+
+  private def existingOrFail(id: String, table: String, generation: String): CaptureSubscription =
+    store
+      .subscription(id)
+      .map { existing =>
+        require(existing.table == table && existing.generation == generation, "subscription request conflict")
+        existing
+      }
+      .getOrElse(throw new CaptureAdmissionException("CAPTURE_SUBSCRIPTION_NOT_READY"))
 
   private def timed[A](stage: Int)(body: => A): A = {
     val startedAt = System.nanoTime()

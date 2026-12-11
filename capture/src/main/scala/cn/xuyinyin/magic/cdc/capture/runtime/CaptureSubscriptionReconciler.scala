@@ -350,15 +350,35 @@ final private[runtime] class CaptureSubscriptionReconciler(
     try {
       val page     = readPage(connection, captureId, sweep.since, sweep.after)
       val statuses = entry.store.subscriptionStatuses(page.map(_.requestId))
-      page.foreach { candidate =>
-        try reconcileCandidate(entry, connection, candidate, statuses.get(candidate.requestId))
+      // Admitting a page one call at a time cost a checkpoint read and a source connection per table; at 10,000
+      // tables that was the whole throughput. Candidates whose table has no live subscription are admitted in one
+      // call, and skipped in the per-candidate pass below so the conflict/pause logic runs exactly once for them.
+      val batchable = page.filter { c =>
+        c.shouldSubscribe && statuses.get(c.requestId).isEmpty && entry.store.activeSubscription(c.table).isEmpty
+      }
+      if (batchable.nonEmpty) {
+        try entry.reader.subscribeBatch(batchable.map(c => (c.requestId, c.table, c.generation)))
         catch {
           case NonFatal(error) =>
             logger.warn(
-              "CDC capture reconciliation deferred capture={} request={} reason={}",
+              "CDC capture batch subscribe deferred capture={} size={} reason={}",
               captureId,
-              candidate.requestId,
+              Int.box(batchable.size),
               error.toString)
+        }
+      }
+      val batched = batchable.map(_.requestId).toSet
+      page.foreach { candidate =>
+        if (!batched.contains(candidate.requestId)) {
+          try reconcileCandidate(entry, connection, candidate, statuses.get(candidate.requestId))
+          catch {
+            case NonFatal(error) =>
+              logger.warn(
+                "CDC capture reconciliation deferred capture={} request={} reason={}",
+                captureId,
+                candidate.requestId,
+                error.toString)
+          }
         }
       }
       sweeps.replace(captureId, sweep, sweep.advance(page, System.currentTimeMillis()))

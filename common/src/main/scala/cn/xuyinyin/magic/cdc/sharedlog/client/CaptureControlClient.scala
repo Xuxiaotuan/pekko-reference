@@ -47,6 +47,14 @@ trait CaptureControlClient extends TableGraphCapture with AutoCloseable {
   def failure: Option[Throwable]
 
   def subscribe(id: String, table: String, generation: String): CaptureSubscription
+
+  /**
+   * Admits several subscriptions at once. The default keeps engines honest one by one; engines that can share the
+   * fixed costs (owner check, checkpoint read, source connection) override it. The reconciler calls this with a whole
+   * page, because at 10,000 tables the per-candidate fixed cost was the whole bottleneck.
+   */
+  def subscribeBatch(requests: Vector[(String, String, String)]): Vector[CaptureSubscription] =
+    requests.map { case (id, table, generation) => subscribe(id, table, generation) }
   def cancelPending(id: String): Unit
   def unsubscribe(id: String): Unit
   def requestFence(id: String, subscriptionId: String, action: String, context: String): CaptureFence
