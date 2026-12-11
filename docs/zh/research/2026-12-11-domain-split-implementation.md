@@ -134,7 +134,7 @@ on a fresh install」——**代码知道表可能不存在，并选择容忍**�
 ## 六、仍未完成
 
 - ② 激活器复用已有的 `CAPTURE_READY` 推送，Worker 兜底改为单飞和轮转分页；万表实机与数据库查询计划仍待验证。
-- ③ 已统一增量写入策略配置；默认流水线通过实机冒烟，分桶策略的集群验收待做（见 §九）。
+- ③ 已统一增量写入策略配置；默认流水线和分桶策略都已通过实机验收（见 §九、§十）。
 - 拆分前的完整备份在 `xjw:~/cdc-backup/cdc_runtime_b9f6daf-20261211-1101.sql.gz`（53 MB），含 1 万张历史镜像表；
   没有恢复到新实例（那些是实验残留，重新 bootstrap 会重建）。
 
@@ -161,3 +161,19 @@ Worker 兜底采用单飞门闸和轮转游标；不再每轮分页读取全目�
 每个 capture 只配置一个 `write-strategy`：`serial`、`sub-span` 或 `bucketed`。不再叠加两种并发机制，也不再接受进程级旧覆盖项。只有旧 `apply-parallelism` 的部署保留原先实际生效的四路 `sub-span`，并提示迁移；显式冲突配置启动时拒绝。分桶仅用于满足约束的 MySQL 批次，不把数据库可能视为等价的字符串主键交给不同桶。
 
 回归：407 通过、5 取消，布局门禁通过。Capture 和 Worker 各两个副本升级至 `write-strategy`，保留线上旧配置以验证兼容行为。Worker 日志出现 `mode=sub-span parallelism=4 window=4`；已有探测任务收到更新后，独立目标库最终为 `1=505 / 3=404`，`/verify` 返回 `verified / consistent=true`。此次未切换到分桶模式，也未运行三臂实机压测、万表复测或论文 §8.2.0 性能复测。
+
+## 十、分桶策略实机验收
+
+把 Worker 的 `write-strategy` 改成 `{ mode = "bucketed", parallelism = 4 }`（去掉旧的 `apply-parallelism`），滚动重启后提交 `bkt_probe` 任务。日志确认策略生效：
+
+```text
+CDC write strategy task=09126cea7618... mode=bucketed parallelism=4 window=1
+```
+
+负载刻意覆盖两类组：40 条各自独立的自动提交插入（每条事务一个单成员组），外加一个 4 行的多成员事务、一次更新和一次删除。源端 `bkt_probe` 与目标端 `bkt_probe_mirror` 最终都是 43 行，`SUM(id)=1123`，逐行 CRC 合计相同；`/verify` 返回 `verified / consistent=true`（`sourceDigestHex = targetDigestHex = 22d056e6…`）。
+
+这证明分桶路径在独立目标实例上能正确落数，且单成员组（这次的主负载）不会因为分桶而丢更新。之后把 ConfigMap 恢复为验收前的旧配置并再次滚动，以免线上长期停在实验模式。
+
+仍未由这次验收覆盖的：分桶在多成员大事务下的吞吐对比、三臂压测、万表复测、实例故障注入、论文 §8.2.0 复测。
+
+**一条操作记录**：`POST /cdc-tasks/batch` 首次调用会等源端目录连接池初始化，超过 20 s 请求超时后会返回 503，但**任务其实已经建好**；重试同一 generation 会得到 `TABLE_ALREADY_SUBSCRIBED` 的暂停任务。这不是缺陷修复项，但重测时要先查任务列表再决定是否重提。
