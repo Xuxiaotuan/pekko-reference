@@ -24,11 +24,14 @@
 
 按代码，`CaptureStartupGuard.ready` 要求 `durableAck > floor && durableAck <= confirmedAck`。空域下 `0 > 0` 不成立，需要 `freshDomain` 分支兜底（上一轮为「空域准入死锁」加的），本次在该场景下没有生效。**这是清空状态域后无法自举的真实缺陷，不是测量脚本问题。**
 
+尝试过的一版修复（`coldstart2`）：让 `observed()` 对「只是还没就绪」的判定（`CONTROL_TABLE_MISSING` / `CHECKPOINT_MISSING` / `CAPTURE_STARTING`）允许重新评估，而 `CHECKPOINT_UNCOVERED` 仍然钉死。单测 13/13 通过，镜像已上线，但两副本都换成新镜像后订阅仍然全部被 `CAPTURE_STARTING` 拒绕。说明实际卡住的位置不在 `PAUSED_UNPROVEN` 这个分支上，下一次要直接打点 `startupEvidence.phase`（它现在看起来停在 `NEW`，因此 `observed()` 根本不进入分支），不要继续猜。
+
 ## 现场影响与遗留
 
 - 目标库 1 万张镜像、源端 1 万张表都保留；重建的只是状态域（`L/J/D`、订阅、任务目录）。
 - 之前删除 743 条 `pekko_capture_subscriptions` 行是错误操作：它破坏了 ACK 链对 checkpoint 的覆盖证明，直接把域锁在 `CHECKPOINT_UNCOVERED`。正确路径应是先 cancel 任务、再让域自己回收，或同时清理 ACK/日志。这条要写进运维说明。
 - 2026-12-11 的三臂压测与万表数字都是在重建之前测的，仍然成立；重建之后尚未重测。
+- **当前实验集群的 CDC 尚未恢复**：capture 两副本 Ready、API 正常，但域停在 `CAPTURE_STARTING`，不接受任何订阅。需要先把上面第 1 条修好。
 
 ## 下一步
 
