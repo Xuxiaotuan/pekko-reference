@@ -356,8 +356,9 @@ final class MySQLCaptureStore(
       table: String,
       generation: String,
       schemaId: String,
-      offset: String): CaptureSubscription = {
-    val ack = verifiedOffsetSequence(offset)
+      offset: String,
+      checkRouting: Boolean = true): CaptureSubscription = {
+    val ack = verifiedOffsetSequence(offset, checkRouting)
     tx(subscriptionStore.register(_, id, table, generation, schemaId, Some(ackChainStore.offsetKey(offset) -> ack)))
   }
 
@@ -665,6 +666,11 @@ final class MySQLCaptureStore(
 
   def verifyOffset(offset: String): Unit           = { verifiedOffsetSequence(offset); () }
   def verifiedOffsetSequence(offset: String): Long = querySupport.verifiedOffsetSequence(offset)
+  def verifiedOffsetSequence(offset: String, checkRouting: Boolean): Long =
+    querySupport.verifiedOffsetSequence(offset, checkRouting)
+
+  /** Routing consistency check for a whole page of admissions; see `registerAnchored(checkRouting = false)`. */
+  def verifyRouteTable(): Unit = querySupport.verifyRouteTable()
   def lastAckSequence: Long                        = querySupport.lastAckSequence
   def frontier: Option[String]                     = querySupport.frontier
   def routeDigest: String                          = querySupport.routeDigest

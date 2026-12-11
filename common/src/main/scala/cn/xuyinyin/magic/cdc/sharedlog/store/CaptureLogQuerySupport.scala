@@ -44,7 +44,16 @@ final private[store] class CaptureLogQuerySupport(
     next
   }
 
-  def verifiedOffsetSequence(offset: String): Long = connection { c =>
+  /**
+   * Routing-table consistency check: one UNION over every routing source, then `routes` per table.
+   *
+   * It is `O(catalog)` queries, so it must not run once per admitted table. At 10,000 tables a page of 256 paid it
+   * 256 times - measured: the reconcile pass had been inside `registerAnchored` for 264 s and the capture thread had
+   * burned 62 s of CPU just encoding bind parameters, while every subscription stayed `QUEUED`.
+   */
+  def verifyRouteTable(): Unit = connection(c => verifyRouteTableOn(c))
+
+  private[store] def verifyRouteTableOn(c: Connection): Unit = {
     val unionSql =
       """SELECT table_name FROM pekko_capture_subscriptions WHERE capture_id = ?
         |UNION
@@ -55,6 +64,18 @@ final private[store] class CaptureLogQuerySupport(
       .query(c, unionSql, captureId, captureId, captureId)
       .map(_("table_name"))
       .foreach(subscriptionStore.routes(c, _))
+  }
+
+  def verifiedOffsetSequence(offset: String): Long = connection { c =>
+    verifiedOffsetSequenceOn(c, offset, checkRouting = true)
+  }
+
+  def verifiedOffsetSequence(offset: String, checkRouting: Boolean): Long = connection { c =>
+    verifiedOffsetSequenceOn(c, offset, checkRouting)
+  }
+
+  private[store] def verifiedOffsetSequenceOn(c: Connection, offset: String, checkRouting: Boolean): Long = {
+    if (checkRouting) verifyRouteTableOn(c)
     val offsetHash = MySQLCdcGroup.hash(ackChainStore.offsetKey(offset))
     val ackSql =
       """SELECT seq FROM (

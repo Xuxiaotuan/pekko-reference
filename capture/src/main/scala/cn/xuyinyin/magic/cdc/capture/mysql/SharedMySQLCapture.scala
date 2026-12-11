@@ -474,6 +474,10 @@ class SharedMySQLCapture(
               }.toMap
             }
           }
+          // One routing-table check for the whole page. It is `O(catalog)` queries, so paying it per admitted table
+          // made a 256-table page quadratic - measured 2026-12-11: the pass sat here for 264 s with no admission.
+          // Untimed on purpose: it must not be folded into the per-table `register` stage.
+          store.verifyRouteTable()
           fresh.map { case (id, table, generation) =>
             val schema = schemas(table)
             // No commandLock here. It is the same lock the binlog reader takes to append frames and seal `B`, and the
@@ -482,7 +486,8 @@ class SharedMySQLCapture(
             // register=2169 ms of a 2238 ms candidate, while schema/verify/marker stayed at 1/36/31 ms. Nothing in
             // this block touches the reader's in-memory maps, so the lock bought nothing and cost everything.
             observe("SUBSCRIBE_ADMITTED", JsObject("requestId" -> JsString(id)))
-            val sub = timed(3)(store.registerAnchored(id, table, generation, schema.id, checkpoint.value.get))
+            val sub = timed(3)(
+              store.registerAnchored(id, table, generation, schema.id, checkpoint.value.get, checkRouting = false))
             if (sub.status == "B_PENDING") {
               if (batchMarkersEnabled && fresh.sizeIs > 1) {
                 // Deferred: the page-wide marker is written once, after every anchor row exists.
