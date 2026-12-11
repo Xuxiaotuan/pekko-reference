@@ -340,7 +340,7 @@ final class BootstrapJournalAccess(
         else
           Future.failed(
             new CdcExecutionException(
-              ExecutionFailure("checkpoint_rejected", "bootstrap-journal"),
+              ExecutionFailure(ExecutionFailure.CheckpointRejected, "bootstrap-journal"),
               new IllegalStateException("bootstrap checkpoint explicitly rejected")))
       }
     }

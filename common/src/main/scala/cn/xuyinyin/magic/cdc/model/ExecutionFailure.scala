@@ -12,15 +12,33 @@ final case class ExecutionFailure(
     extends CborSerializable
 
 object ExecutionFailure {
-  val CommitUnknown          = "commit_outcome_unknown"
-  val ProgressUnknown        = "progress_outcome_unknown"
-  val Transient              = "transient_infrastructure"
-  val ProtocolConflict       = "protocol_conflict"
-  val SchemaIncompatible     = "schema_incompatible"
-  val TargetConflict         = "target_owner_conflict"
-  val QuotaExceeded          = "subscription_log_quota_exceeded"
-  val CaptureResyncRequired  = "capture_subscription_resync_required"
-  val CaptureNotReady        = "capture_not_ready"
+
+  /**
+   * Builds a failure from the taxonomy instead of a string literal.
+   *
+   * Prefer this at every throw site: a literal can name a code that no case owns, and nothing notices until an
+   * operator sees a `failure_code` that no query, dashboard or retry rule knows about.
+   */
+  def of(
+      failure: CdcFailure,
+      stage: String,
+      batchId: Option[String] = None,
+      releaseConfirmed: Boolean = true,
+      detail: Option[String] = None): ExecutionFailure =
+    ExecutionFailure(failure.code, stage, batchId, releaseConfirmed, detail)
+
+  // Every code below is derived from [[CdcFailure]] rather than restated. A restated string can drift from the
+  // taxonomy without anything failing; a derived one cannot, and `CdcFailure.all` gives the test suite something to
+  // compare the emitted codes against.
+  val CommitUnknown          = CdcFailure.CommitUnknown.code
+  val ProgressUnknown        = CdcFailure.ProgressUnknown.code
+  val Transient              = CdcFailure.Transient.code
+  val ProtocolConflict       = CdcFailure.ProtocolConflict.code
+  val SchemaIncompatible     = CdcFailure.SchemaIncompatible.code
+  val TargetConflict         = CdcFailure.TargetConflict.code
+  val QuotaExceeded          = CdcFailure.QuotaExceeded.code
+  val CaptureResyncRequired  = CdcFailure.CaptureResyncRequired.code
+  val CaptureNotReady        = CdcFailure.CaptureNotReady.code
 
   /**
    * The worker's own per-pod bootstrap budget is full (`BootstrapAdmission.reserveRun`).
@@ -32,7 +50,7 @@ object ExecutionFailure {
    * to a limit of four therefore left two of them permanently dead, which is exactly what happened on the
    * cluster (`1/6` healthy in a six-table cold start).
    */
-  val AdmissionBusy          = "admission_busy"
+  val AdmissionBusy          = CdcFailure.AdmissionBusy.code
 
   /**
    * Every message a fixed-size permit pool can raise when it cannot admit work in time.
@@ -55,12 +73,20 @@ object ExecutionFailure {
   def isAdmissionBusyMessage(message: String): Boolean =
     message != null && admissionPhrases.exists(message.contains)
 
-  val Unclassified           = "unclassified_failure"
-  val ReleaseUnknown         = "local_release_unconfirmed"
-  val BudgetExhausted        = "automatic_recovery_exhausted"
-  val Interrupted            = "execution_interrupted"
-  val Retryable: Set[String] =
-    Set(CommitUnknown, ProgressUnknown, Transient, CaptureNotReady, AdmissionBusy, Interrupted)
+  val Unclassified           = CdcFailure.Unclassified.code
+  val ReleaseUnknown         = CdcFailure.ReleaseUnknown.code
+  val BudgetExhausted        = CdcFailure.BudgetExhausted.code
+  val Interrupted            = CdcFailure.Interrupted.code
+  val CheckpointRejected     = CdcFailure.CheckpointRejected.code
+
+  /**
+   * Derived from the taxonomy, not maintained by hand.
+   *
+   * The hand-maintained set is how `AdmissionBusy` shipped as "permanent" while five permit pools were throwing it: the
+   * case existed, the set did not list it, and the omission was silent. A set computed from `retryable` cannot omit a
+   * case that was added later.
+   */
+  val Retryable: Set[String] = CdcFailure.all.filter(_.retryable).map(_.code).toSet
 
   private val transientMessageFragments: Vector[String] = Vector(
     "CAPTURE_STARTING",
@@ -134,8 +160,8 @@ object ExecutionFailure {
    * escalation) matched none of the upper-case fragments, and `SCHEMA_NOT_READY` matched none of the lower-case
    * ones. Both are conditions that clear by themselves, and both were parked as `unclassified_failure`.
    */
-  def classifyMessage(message: String): String =
-    if (message == null) Unclassified
+  def classify(message: String): CdcFailure =
+    if (message == null) CdcFailure.Unclassified
     else {
       val lower = message.toLowerCase(java.util.Locale.ROOT)
       // The budget code is checked **first**, before the fragments of the reason that exhausted it.
@@ -150,14 +176,14 @@ object ExecutionFailure {
       // Retrying cannot help here: the runner has already decided the budget is spent and parked the table.
       // The reason is still preserved in `failureDetail` (`capture_not_ready`), so nothing is lost by
       // classifying on the decision rather than on the condition that led to it.
-      if (lower.contains(BudgetExhausted)) BudgetExhausted
-      else if (lower.contains(CaptureResyncRequired)) CaptureResyncRequired
+      if (lower.contains(BudgetExhausted)) CdcFailure.BudgetExhausted
+      else if (lower.contains(CaptureResyncRequired)) CdcFailure.CaptureResyncRequired
       else if (lower.contains("capture_starting") || lower.contains("capture_subscription_not_ready") ||
-        lower.contains("capture_not_ready")) CaptureNotReady
-      else if (isAdmissionBusyMessage(message)) AdmissionBusy
-      else if (isTransientMessage(message)) Transient
-      else if (lower.contains("target already belongs to another initialization")) TargetConflict
-      else if (lower.contains("subscription_log_quota_exceeded")) QuotaExceeded
+        lower.contains("capture_not_ready")) CdcFailure.CaptureNotReady
+      else if (isAdmissionBusyMessage(message)) CdcFailure.AdmissionBusy
+      else if (isTransientMessage(message)) CdcFailure.Transient
+      else if (lower.contains("target already belongs to another initialization")) CdcFailure.TargetConflict
+      else if (lower.contains("subscription_log_quota_exceeded")) CdcFailure.QuotaExceeded
       // Schema *incompatibility* is checked after the transient conditions above, because `SCHEMA_NOT_READY`
       // contains the word "schema" too and must not be mistaken for a terminal incompatibility.
       else if (lower.contains("schema") ||
@@ -170,9 +196,12 @@ object ExecutionFailure {
         // target column b8") was stored as `unclassified_failure`, which hid the cause from every operator query.
         lower.contains("cannot be converted losslessly") ||
         lower.contains("unsupported target column type") ||
-        lower.contains("schema_evolution_rejected")) SchemaIncompatible
-      else Unclassified
+        lower.contains("schema_evolution_rejected")) CdcFailure.SchemaIncompatible
+      else CdcFailure.Unclassified
     }
+
+  /** The string form of [[classify]]. Kept because operator queries and the persistence column are strings. */
+  def classifyMessage(message: String): String = classify(message).code
 
   def from(error: Throwable, stage: String): ExecutionFailure = {
     val chain = Iterator
