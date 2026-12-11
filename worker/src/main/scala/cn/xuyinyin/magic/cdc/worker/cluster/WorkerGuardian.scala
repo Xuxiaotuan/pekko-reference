@@ -6,6 +6,7 @@ import cn.xuyinyin.magic.cdc.cluster.ddata.{
   CdcQosStateCache,
   CdcSnapshotSlotCounter
 }
+import cn.xuyinyin.magic.cdc.model.CdcMetrics
 import cn.xuyinyin.magic.cdc.config.CdcPlatformSettings
 import cn.xuyinyin.magic.cdc.control.CdcClusterTelemetryStore
 import cn.xuyinyin.magic.cdc.worker.kernel.CdcBootstrapKernel
@@ -139,11 +140,36 @@ object WorkerGuardian {
               Behaviors
                 .supervise[ReconcilerCommand] {
                   Behaviors.setup { actCtx =>
+                    val reconcileInFlight = new java.util.concurrent.atomic.AtomicBoolean(false)
+                    val reconcileSkips    = new java.util.concurrent.atomic.AtomicLong(0L)
                     Behaviors.withTimers { timers =>
                       timers.startSingleTimer("initial-reconcile", ReconcileActiveTasksTick, 12.seconds)
                       timers.startTimerAtFixedRate("periodic-reconcile", ReconcileActiveTasksTick, 30.seconds)
                       Behaviors.receiveMessage { case ReconcileActiveTasksTick =>
-                        Future(blocking(workerService.reconcileRunningTasks(actCtx.log)))(kernel.blockingEc)
+                        // One pass at a time.
+                        //
+                        // The tick is fixed-rate, so a pass that outlives its interval used to be *overlapped*: the
+                        // next tick started another full sweep on the same blocking pool while the previous one was
+                        // still running. Measured shape: `runningForMs=13998 droppedSoFar=51` - a pass that could not
+                        // finish inside the interval, squeezed by the passes behind it. Nothing in the logs said
+                        // "skipped", because the skip did not exist.
+                        //
+                        // Skipping is reported rather than silent, for the same reason every other swallowed failure
+                        // in this codebase is now counted: a slower-than-expected sweep is a real signal.
+                        if (reconcileInFlight.compareAndSet(false, true)) {
+                          Future(blocking {
+                            try workerService.reconcileRunningTasks(actCtx.log)
+                            finally reconcileInFlight.set(false)
+                          })(kernel.blockingEc)
+                        } else {
+                          reconcileSkips.incrementAndGet()
+                          CdcMetrics.recordReconcileSkip()
+                          actCtx.log.warn(
+                            "ShardedTaskActivator pass still running after {}s; skipped this tick (skips={}). " +
+                              "A sustained skip means the sweep is no longer bounded by the catalog query alone.",
+                            Long.box(30L),
+                            Long.box(reconcileSkips.get()))
+                        }
                         // Ledger retention must not depend on traffic: on the apply path it only ran
                         // while rows were arriving, so an idle deployment kept hours of ledger rows at a
                         // 60-minute retention setting.

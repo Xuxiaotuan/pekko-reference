@@ -21,6 +21,8 @@ import org.slf4j.LoggerFactory
 import spray.json._
 
 import java.sql.{Connection, SQLException}
+import java.util.Collection
+import scala.jdk.CollectionConverters._
 
 /**
  * Slim control-plane task catalog (`pekko_cdc_tasks_v1`).
@@ -265,6 +267,66 @@ final class CdcTaskStore(
       now,
       id)
     row(c, id).map(_.view.retryCount).getOrElse(1)
+  }
+
+  /**
+   * Tasks that a reconciler pass could still act on, without reading the catalog.
+   *
+   * The activator used to page the whole task table every tick (`listAfter`) and filter in memory. That is
+   * `O(catalog)`: at 10,000 tasks it is 100 pages per pass, every 30 s, forever - and it grows with the number of
+   * tables that are *settled*, which is the steady state a resident CDC platform is supposed to be in. The measured
+   * symptom was `QUEUED 9,992` after a 10,000-table registration, with the pass itself reporting
+   * `runningForMs=13998 droppedSoFar=51`.
+   *
+   * This query returns the same set in `O(stale)` by pushing the predicates into SQL: only rows that are still
+   * supposed to move *and* have not been touched since `staleBefore`. A healthy deployment returns almost nothing.
+   */
+  def listAwaitingWake(staleBefore: Long, limit: Int): Vector[CdcTaskView] = {
+    if (limit < 1 || limit > 1000) throw new CdcPlatformException("INVALID_PAGE")
+    connection { c =>
+      query(
+        c,
+        """SELECT t.*, COALESCE(s.capture_readiness, t.capture_readiness) AS live_capture_readiness
+          |FROM pekko_cdc_tasks_v1 t
+          |LEFT JOIN pekko_cdc_capture_subscription_v1 s ON s.task_id = t.task_id
+          |WHERE t.desired_state = 'RUNNING'
+          |  AND t.schedulable = TRUE
+          |  AND t.phase IN ('QUEUED','SCANNING','REPLAYING','ACTIVATING')
+          |  AND t.observed_at < ?
+          |ORDER BY t.observed_at
+          |LIMIT ?""".stripMargin,
+        staleBefore,
+        limit)
+        .map(m => record(m.updated("capture_readiness", m.getOrElse("live_capture_readiness", m("capture_readiness")))))
+        .map(_.view)
+    }
+  }
+
+  /**
+   * Tasks for a known set of subscription ids.
+   *
+   * `subscriptionsWithPendingStreamWork` already answers "which subscriptions have unconsumed frames" with one
+   * targeted query. The activator then had to page the entire catalog to translate those ids into task rows. This
+   * goes the other way: given N ids, fetch exactly N rows, so a pass that finds nothing pending costs nothing.
+   */
+  def tasksForSubscriptionIds(ids: Collection[String]): Vector[CdcTaskView] = {
+    val wanted = ids.asScala.iterator.filter(_ != null).map(_.trim).filter(_.nonEmpty).toVector.distinct
+    if (wanted.isEmpty) Vector.empty
+    else {
+      connection { c =>
+        val placeholders = wanted.map(_ => "?").mkString(",")
+        query(
+          c,
+          s"""SELECT t.*, COALESCE(s.capture_readiness, t.capture_readiness) AS live_capture_readiness
+             |FROM pekko_cdc_tasks_v1 t
+             |LEFT JOIN pekko_cdc_capture_subscription_v1 s ON s.task_id = t.task_id
+             |WHERE t.task_id IN ($placeholders)""".stripMargin,
+          wanted: _*)
+          .map(m =>
+            record(m.updated("capture_readiness", m.getOrElse("live_capture_readiness", m("capture_readiness")))))
+          .map(_.view)
+      }
+    }
   }
 
   def listAfter(after: Option[String], limit: Int): CdcTaskPage = {

@@ -117,6 +117,29 @@ object CdcMetrics {
     ()
   }
 
+  /**
+   * Activator sweeps skipped because the previous one had not finished, and tasks woken repeatedly without moving.
+   *
+   * Both are liveness signals that were previously invisible: a skipped sweep simply did not happen, and a wake that
+   * could not be delivered produced no output at all (the shard-coordinator trap). Neither is an error, so neither
+   * belongs in a failure code - but an operator needs to see them before concluding "it is just slow".
+   */
+  private val reconcileSkipsTotal = new AtomicLong(0L)
+  private val stuckWakeHintsTotal = new AtomicLong(0L)
+
+  def recordReconcileSkip(): Unit = {
+    reconcileSkipsTotal.incrementAndGet()
+    ()
+  }
+
+  def recordStuckWakeHint(): Unit = {
+    stuckWakeHintsTotal.incrementAndGet()
+    ()
+  }
+
+  def reconcileSkipCount(): Long     = reconcileSkipsTotal.get()
+  def stuckWakeHintCount(): Long     = stuckWakeHintsTotal.get()
+
   def swallowedFailureCount(site: String): Long = {
     val counter = swallowedFailures.get(site)
     if (counter == null) 0L else counter.get()
