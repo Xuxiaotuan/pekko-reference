@@ -183,6 +183,20 @@ private[mysql] object SharedCaptureStartupSupport {
     }
   }
 
+  /**
+   * The floor this attempt is measured from, on the same axis as `durable`.
+   *
+   * `durable` is derived from the checkpoint (`verifiedOffsetSequence`), so it is 0 whenever there is no completed
+   * checkpoint. `lastAckSequence` is the ACK head of the whole log. Comparing one against the other is meaningless
+   * when they describe different things - and it made admission impossible: measured on 2026-12-11 after the state
+   * database was recreated, `ackFloor=6428 durable=0` with `checkpoint=MISSING`, so `durable > ackFloor` was false,
+   * `freshDomain` was false because the floor was not 0, and the domain sat in `STARTING` forever. `durable > floor`
+   * is meant to prove "an ACK arrived after this attempt started"; with no checkpoint there is no position to be
+   * inconsistent with, so the floor is 0 and the empty-domain rule applies.
+   */
+  private def entryFloor(checkpoint: CaptureCheckpoint, store: MySQLCaptureStore): Long =
+    if (checkpoint.status == "COMPLETE") store.lastAckSequence else 0L
+
   def evaluateStartupAdmission(
       ownerConn: Connection,
       ownerId: Long,
@@ -209,7 +223,7 @@ private[mysql] object SharedCaptureStartupSupport {
       }
     }
 
-    startup.starting(checkpoint.status, store.lastAckSequence)
+    startup.starting(checkpoint.status, entryFloor(checkpoint, store))
 
     val preconditions = CaptureRecoveryFacts(
       existing,
