@@ -12,12 +12,13 @@ Per repetition it reports:
   * `e2e_rows_per_sec`    - rows / seconds until every row is visible in the target
   * `p50/p95/p99_ms`      - per-transaction visibility latency
   * `ledger_rows_per_row` - group-ledger rows inserted per business row (structural, not sampled)
-  * `target_write_rows`   - `Innodb_rows_inserted + updated` on the instance per business row
+  * `state_write_rows`    - `Innodb_rows_inserted + updated` on the **state** instance per business row
 
-Why the target instance doubles as the "state store": `CDC_STATE_HOST` and `TGT_HOST` are the same MySQL
-(`192.168.31.115:32373`), so the group ledger, the offset store and the business table share one buffer
-pool. That is a property of this deployment, not a design claim, and it is why the ledger's digest change
-matters for throughput rather than only for storage.
+Why the state instance is read separately: the deployment was split so `L/J/D` (capture log, actor journal,
+source anchors) live on their own MySQL with their own buffer pool, and the business mirrors plus the group
+ledger live on the target instance. Reading counters from the target and calling them "state writes" was true
+only before the split; after it, that number would describe the mirrors and be silently mislabelled. `TGT_*`
+is the target instance; `STATE_*` is the state instance; both are read, and neither is inferred from the other.
 
 Usage: ./p2_ktput.py --lane 4 --reps 5 --rows-per-tx 100 --txns 100 --out results/p2/k4.json
 """
@@ -36,11 +37,14 @@ DDL = ("(id BIGINT NOT NULL, grp INT NOT NULL, payload VARCHAR(256) NOT NULL, "
        "sent_ms BIGINT NOT NULL, PRIMARY KEY(id)) ENGINE=InnoDB")
 SEED_ROWS = 5000
 LEDGER = "pekko_sync_cdc_group_ledger"
-STATE_TABLES = [LEDGER, "capture_offsets", "capture_history", "pekko_cdc_tasks_v1"]
+# Tables that live on the state instance (capture offsets/history and the control tables).
+STATE_TABLES = ["capture_offsets", "capture_history", "pekko_cdc_tasks_v1"]
+# Tables that live on the target instance (the group ledger moved there with the mirrors).
+TARGET_TABLES = [LEDGER]
 
 
 def mysql(which: str, sql: str) -> str:
-    p = "SRC" if which == "src" else "TGT"
+    p = {"src": "SRC", "tgt": "TGT", "state": "STATE"}[which]
     cmd = ["mysql", "-N", "-B", "-h", os.environ[f"{p}_HOST"], "-P", os.environ[f"{p}_PORT"],
            "-u", os.environ[f"{p}_USER"], f"-p{os.environ[f'{p}_PASS']}",
            "-D", os.environ[f"{p}_DB"], "-e", sql]
@@ -49,8 +53,12 @@ def mysql(which: str, sql: str) -> str:
 
 
 def status_counters() -> dict[str, int]:
-    """Instance-wide row counters, so write amplification is measured rather than inferred."""
-    raw = mysql("tgt", "SHOW GLOBAL STATUS WHERE Variable_name IN "
+    """Instance-wide row counters of the **state** instance, so write amplification is measured, not inferred.
+
+    Deliberately not the target: since the domain split these counters describe `L/J/D` only, and reading them
+    from the target instance would report the mirrors' writes under the state-write column.
+    """
+    raw = mysql("state", "SHOW GLOBAL STATUS WHERE Variable_name IN "
                        "('Innodb_rows_inserted','Innodb_rows_updated','Innodb_rows_deleted',"
                        "'Com_insert','Com_update','Com_select')")
     out = {}
@@ -65,15 +73,17 @@ def status_counters() -> dict[str, int]:
 
 
 def table_sizes() -> dict[str, int]:
-    names = ",".join(f"'{t}'" for t in STATE_TABLES)
-    raw = mysql("tgt", f"SELECT table_name, IFNULL(data_length,0)+IFNULL(index_length,0) "
-                       f"FROM information_schema.tables "
-                       f"WHERE table_schema='{os.environ['TGT_DB']}' AND table_name IN ({names})")
-    out = {}
-    for line in raw.splitlines():
-        parts = line.split("\t")
-        if len(parts) == 2:
-            out[parts[0]] = int(parts[1])
+    """Bytes held by the ledger (target) and by the control tables (state), read from each instance."""
+    out: dict[str, int] = {}
+    for which, db_key, names in (("tgt", "TGT_DB", TARGET_TABLES), ("state", "STATE_DB", STATE_TABLES)):
+        listed = ",".join(f"'{t}'" for t in names)
+        raw = mysql(which, f"SELECT table_name, IFNULL(data_length,0)+IFNULL(index_length,0) "
+                           f"FROM information_schema.tables "
+                           f"WHERE table_schema='{os.environ[db_key]}' AND table_name IN ({listed})")
+        for line in raw.splitlines():
+            parts = line.split("\t")
+            if len(parts) == 2:
+                out[parts[0]] = int(parts[1])
     return out
 
 
