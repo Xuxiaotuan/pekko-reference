@@ -51,6 +51,12 @@ spec:
           resources:
             requests: {cpu: 250m, memory: 512Mi}
             limits: {cpu: "1", memory: 1Gi}
+          # Same reasoning as the capture deployment: start-up (including the batched catalog projection) is not a
+          # hang, and must not be treated as one.
+          startupProbe:
+            httpGet: {path: /alive, port: management}
+            periodSeconds: 8
+            failureThreshold: 30
           livenessProbe:
             httpGet: {path: /alive, port: management}
             initialDelaySeconds: 20

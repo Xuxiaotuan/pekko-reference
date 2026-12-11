@@ -13,7 +13,7 @@ private[cdc] object CdcTaskStoreSchema {
 
   private val logger = org.slf4j.LoggerFactory.getLogger(classOf[CdcTaskStore])
 
-  def initialize(jdbc: BootstrapJdbc, syncCaptureSubscription: (Connection, String, Long) => Unit): Unit =
+  def initialize(jdbc: BootstrapJdbc, syncCaptureSubscriptions: (Connection, Vector[String], Long) => Unit): Unit =
     jdbc.connection { c =>
       import jdbc._
       logger.info(
@@ -177,8 +177,12 @@ private[cdc] object CdcTaskStoreSchema {
       update(
         c,
         "UPDATE pekko_cdc_tasks_v1 SET phase='CANCELED',schedulable=FALSE,cancel_evidence=COALESCE(cancel_evidence,'CANCELED_RECONCILED') WHERE desired_state='CANCELED' AND phase<>'CANCELED'")
-      query(c, "SELECT task_id FROM pekko_cdc_tasks_v1 ORDER BY task_id").foreach(r =>
-        syncCaptureSubscription(c, r("task_id"), projectionNow))
+      // Projected in batches, not row by row: see CdcTaskStore.syncCaptureSubscriptions for the cold-start failure
+      // this replaced (two pods contending on per-row locks at 10,000 queued tasks).
+      syncCaptureSubscriptions(
+        c,
+        query(c, "SELECT task_id FROM pekko_cdc_tasks_v1 ORDER BY task_id").map(_("task_id")),
+        projectionNow)
       CdcRuntimeSchemaVersion.record(c, CdcRuntimeSchemaVersion.taskVersion, CdcRuntimeSchemaVersion.taskChecksum)
     }
 }

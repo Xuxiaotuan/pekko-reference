@@ -53,6 +53,14 @@ spec:
           resources:
             requests: {cpu: 250m, memory: 512Mi}
             limits: {cpu: "1", memory: 1Gi}
+          # A start-up probe, not a longer liveness delay: a pod that is still initialising must not be killed for
+          # failing a liveness check, but a pod that is up and then hangs must still be restarted. `failureThreshold x
+          # periodSeconds` = 240 s, which covers the batched catalog projection on a large catalog; liveness only
+          # starts counting once this succeeds.
+          startupProbe:
+            httpGet: {path: /alive, port: management}
+            periodSeconds: 8
+            failureThreshold: 30
           livenessProbe:
             httpGet: {path: /alive, port: management}
             initialDelaySeconds: 20

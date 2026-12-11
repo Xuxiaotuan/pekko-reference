@@ -44,50 +44,72 @@ final class CdcTaskStore(
 
   private[cdc] val batches = new CdcTaskBatchStore(new BootstrapJdbc(open, 2), submitInTransaction)
 
-  def initialize(): Unit = CdcTaskStoreSchema.initialize(jdbc, syncCaptureSubscription)
+  def initialize(): Unit = CdcTaskStoreSchema.initialize(jdbc, syncCaptureSubscriptions)
 
   private def validateId(id: String): Unit =
     if (id == null || !id.matches("[a-f0-9]{64}")) throw new CdcPlatformException("INVALID_TASK_ID")
 
-  /** Projects only the capture-owned fields so CaptureRuntime stays decoupled from worker scheduling. */
-  private def syncCaptureSubscription(c: Connection, id: String, now: Long): Unit = {
-    val selectSql =
-      """SELECT task_id, capture_id, request_id, table_name, generation,
-        |       desired_state, phase, control_revision, capture_readiness, initialization_evidence
-        |FROM pekko_cdc_tasks_v1 WHERE task_id = ?""".stripMargin
-    val upsertSql =
-      """INSERT INTO pekko_cdc_capture_subscription_v1(
-        |  task_id, capture_id, request_id, table_name, generation,
-        |  desired_state, state, control_revision, capture_readiness, initialization_evidence, updated_at
-        |) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        |ON DUPLICATE KEY UPDATE
-        |  capture_id              = VALUES(capture_id),
-        |  request_id              = VALUES(request_id),
-        |  table_name              = VALUES(table_name),
-        |  generation              = VALUES(generation),
-        |  desired_state           = VALUES(desired_state),
-        |  state                   = VALUES(state),
-        |  control_revision        = VALUES(control_revision),
-        |  capture_readiness       = VALUES(capture_readiness),
-        |  initialization_evidence = VALUES(initialization_evidence),
-        |  updated_at              = VALUES(updated_at)""".stripMargin
-    query(c, selectSql, id).headOption.foreach { r =>
-      update(
-        c,
-        upsertSql,
-        r("task_id"),
-        r("capture_id"),
-        r("request_id"),
-        r("table_name"),
-        r("generation"),
-        r("desired_state"),
-        r("phase"),
-        r("control_revision").toLong,
-        r("capture_readiness"),
-        Option(r("initialization_evidence")).orNull,
-        now)
+  /** Projects one task's capture-owned fields after a single-task change. */
+  private def syncCaptureSubscription(c: Connection, id: String, now: Long): Unit =
+    syncCaptureSubscriptions(c, Vector(id), now)
+
+  /**
+   * Projects only the capture-owned fields so CaptureRuntime stays decoupled from worker scheduling.
+   *
+   * Batched on purpose. The projection used to run two statements per task (`SELECT` then an upsert) for every row in
+   * the catalog, on every start-up. At 10,000 queued tasks that is 20,000 round trips per pod - and because two pods
+   * start together and touch the same rows in the same order, they spent the start-up budget waiting on each other's
+   * row locks. Measured on 2026-12-11: both capture pods stopped after `persistence schema ensured`, never bound
+   * HTTP, and were killed by the liveness probe every 66 s, for as long as the catalog held 10,000 rows. One
+   * statement per [[SubscriptionProjectionBatch]] rows makes the start-up cost independent of how contended the rows
+   * are, and keeps the two pods from interleaving per-row locks at all.
+   */
+  private def syncCaptureSubscriptions(c: Connection, ids: Vector[String], now: Long): Unit =
+    ids.grouped(SubscriptionProjectionBatch).foreach { batch =>
+      val placeholders = List.fill(batch.size)("?").mkString(", ")
+      val selectSql =
+        s"""SELECT task_id, capture_id, request_id, table_name, generation,
+           |       desired_state, phase, control_revision, capture_readiness, initialization_evidence
+           |FROM pekko_cdc_tasks_v1 WHERE task_id IN ($placeholders)""".stripMargin
+      val rows = query(c, selectSql, batch: _*)
+      if (rows.nonEmpty) {
+        val valueGroups = List.fill(rows.size)("(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").mkString(", ")
+        val upsertSql =
+          s"""INSERT INTO pekko_cdc_capture_subscription_v1(
+             |  task_id, capture_id, request_id, table_name, generation,
+             |  desired_state, state, control_revision, capture_readiness, initialization_evidence, updated_at
+             |) VALUES $valueGroups
+             |ON DUPLICATE KEY UPDATE
+             |  capture_id              = VALUES(capture_id),
+             |  request_id              = VALUES(request_id),
+             |  table_name              = VALUES(table_name),
+             |  generation              = VALUES(generation),
+             |  desired_state           = VALUES(desired_state),
+             |  state                   = VALUES(state),
+             |  control_revision        = VALUES(control_revision),
+             |  capture_readiness       = VALUES(capture_readiness),
+             |  initialization_evidence = VALUES(initialization_evidence),
+             |  updated_at              = VALUES(updated_at)""".stripMargin
+        val params = rows.flatMap { r =>
+          Vector[Any](
+            r("task_id"),
+            r("capture_id"),
+            r("request_id"),
+            r("table_name"),
+            r("generation"),
+            r("desired_state"),
+            r("phase"),
+            r("control_revision").toLong,
+            r("capture_readiness"),
+            Option(r("initialization_evidence")).orNull,
+            now)
+        }
+        update(c, upsertSql, params: _*)
+      }
     }
-  }
+
+  /** Rows per projection statement. 200 keeps 2,200 bind parameters, well inside every driver's limit. */
+  private val SubscriptionProjectionBatch = 200
 
   private def record(r: Map[String, String]): CdcTaskRecord = {
     val targetIdOpt       = Option(r.getOrElse("target_id", null)).map(_.trim).filter(_.nonEmpty)
