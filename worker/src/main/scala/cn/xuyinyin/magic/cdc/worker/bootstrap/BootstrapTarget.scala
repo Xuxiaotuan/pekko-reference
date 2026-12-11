@@ -2,7 +2,7 @@ package cn.xuyinyin.magic.cdc.worker.bootstrap
 
 import cn.xuyinyin.magic.cdc.jdbc.BootstrapJdbc
 import cn.xuyinyin.magic.cdc.model.{MySQLCdcGroup, SwallowedFailures}
-import cn.xuyinyin.magic.cdc.schema.{BootstrapSchemaCompatibility, CdcColumnProjection, CdcTableSchema}
+import cn.xuyinyin.magic.cdc.schema.{BootstrapSchemaCompatibility, CdcColumnProjection, CdcTableSchema, CdcTargetTableProvisioner}
 import cn.xuyinyin.magic.cdc.worker.bootstrap.mysql.BootstrapRowCodec
 import cn.xuyinyin.magic.cdc.worker.sink.mysql.{GroupLedgerStore, MySQLCdcApplyEngine}
 import cn.xuyinyin.magic.cdc.worker.sink.postgres.PostgresSinkApplyEngine
@@ -247,6 +247,20 @@ final class BootstrapTarget(
 
   private def claimMySql(): Unit = {
     connection { c =>
+      // Create the target table before inspecting it.
+      //
+      // `claimMySql` requires the target to exist, be InnoDB and be empty - the last part deliberately, so a claim
+      // can never overwrite an initialization that produced data. But "must exist" quietly assumed somebody had
+      // created it beforehand: on the co-located deployment the mirror tables were simply there, and on a freshly
+      // provisioned *target* instance the very first table failed with `bootstrap target table not found` (which was
+      // only legible at all after `HaltDiagnosis` stopped discarding the message).
+      //
+      // `CREATE TABLE IF NOT EXISTS` is idempotent, so this changes nothing when the table is pre-created, and
+      // `targetRowCount` still refuses a populated target immediately below.
+      if (targetRowCount(c).isEmpty) {
+        CdcTargetTableProvisioner.ensureTargetTable(c, table, CdcTableSchema.parse(codec.schema), dialect, activeProjOpt)
+        log.info("bootstrap created missing target table table={} dialect={}", table, dialect)
+      }
       Vector(
         "CREATE TABLE IF NOT EXISTS pekko_bootstrap_targets(target_key CHAR(64) PRIMARY KEY,bootstrap_id VARCHAR(128) NOT NULL,table_name VARCHAR(128) NOT NULL,schema_id CHAR(64) NOT NULL)",
         "CREATE TABLE IF NOT EXISTS pekko_bootstrap_receipts(bootstrap_id VARCHAR(128),operation_id VARCHAR(160),payload LONGTEXT NOT NULL,digest CHAR(64) NOT NULL,PRIMARY KEY(bootstrap_id,operation_id))"
