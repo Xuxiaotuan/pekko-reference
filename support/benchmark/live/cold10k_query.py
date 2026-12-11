@@ -17,7 +17,7 @@ import sys
 
 
 def mysql(sql: str, which: str = "tgt") -> list[list[str]]:
-    p = "SRC" if which == "src" else "TGT"
+    p = {"src": "SRC", "tgt": "TGT", "state": "STATE"}[which]
     cmd = ["mysql", "-N", "-B",
            "-h", os.environ[f"{p}_HOST"], "-P", os.environ[f"{p}_PORT"],
            "-u", os.environ[f"{p}_USER"], "-p" + os.environ[f"{p}_PASS"],
@@ -42,19 +42,19 @@ def main(prefix: str) -> int:
                 f"AND table_name REGEXP '^{prefix}_[0-9]{{5}}_mirror$'")
     print(f"source tables {prefix}_NNNNN        {src_n}")
     print(f"target mirrors {prefix}_NNNNN_mirror {tgt_n}")
-    print(f"catalog rows (all)                 {one('SELECT COUNT(*) FROM pekko_cdc_tasks_v1')}")
-    prefix_n = one("SELECT COUNT(*) FROM pekko_cdc_tasks_v1 WHERE table_name LIKE '%s'" % like)
+    print(f"catalog rows (all)                 {one('SELECT COUNT(*) FROM pekko_cdc_tasks_v1', 'state')}")
+    prefix_n = one("SELECT COUNT(*) FROM pekko_cdc_tasks_v1 WHERE table_name LIKE '%s'" % like, "state")
     print("catalog rows (prefix %s_)      %s" % (prefix, prefix_n))
 
     print("phase histogram")
     for row in mysql(f"SELECT phase, COUNT(*) FROM pekko_cdc_tasks_v1 "
-                     f"WHERE table_name LIKE '{like}' GROUP BY phase ORDER BY 2 DESC"):
+                     f"WHERE table_name LIKE '{like}' GROUP BY phase ORDER BY 2 DESC", "state"):
         print(f"  {row[0]:16} {row[1] if len(row) > 1 else ''}")
 
     print("a few newest rows")
     for row in mysql(f"SELECT table_name, phase, IFNULL(failure_code,'-'), observed_at "
                      f"FROM pekko_cdc_tasks_v1 WHERE table_name LIKE '{like}' "
-                     f"ORDER BY observed_at DESC LIMIT 5"):
+                     f"ORDER BY observed_at DESC LIMIT 5", "state"):
         print("  " + "  ".join(row))
     return 0
 

@@ -31,6 +31,10 @@ mkdir -p "$OUT"
 
 SRC() { mysql -N -B -h "$SRC_HOST" -P "$SRC_PORT" -u "$SRC_USER" -p"$SRC_PASS" -D "$SRC_DB" -e "$1"; }
 TGT() { mysql -N -B -h "$TGT_HOST" -P "$TGT_PORT" -u "$TGT_USER" -p"$TGT_PASS" -D "$TGT_DB" -e "$1"; }
+# The task catalog and the phase histogram live in the state domain, not on the target: since the 2026-12-11
+# split `L/J/D` have their own instance, and reading `pekko_cdc_tasks_v1` from TGT now fails with an empty
+# result - which would look like "every task vanished" rather than "wrong endpoint".
+STATE() { mysql -N -B -h "$STATE_HOST" -P "$STATE_PORT" -u "$STATE_USER" -p"$STATE_PASS" -D "$STATE_DB" -e "$1"; }
 SRC_RAW() { mysql -h "$SRC_HOST" -P "$SRC_PORT" -u "$SRC_USER" -p"$SRC_PASS" -D "$SRC_DB" "$@"; }
 TGT_RAW() { mysql -h "$TGT_HOST" -P "$TGT_PORT" -u "$TGT_USER" -p"$TGT_PASS" -D "$TGT_DB" "$@"; }
 
@@ -52,7 +56,7 @@ heap_mb() { # resident set of the worker JVMs, summed, in MiB
 }
 
 phase_histogram() {
-  TGT "SELECT phase, COUNT(*) FROM pekko_cdc_tasks_v1 WHERE table_name LIKE '${PREFIX}\\_%' GROUP BY phase ORDER BY 2 DESC" \
+  STATE "SELECT phase, COUNT(*) FROM pekko_cdc_tasks_v1 WHERE table_name LIKE '${PREFIX}\\_%' GROUP BY phase ORDER BY 2 DESC" \
     | awk '{printf "%s=%s ", $1, $2} END {print ""}'
 }
 
@@ -80,7 +84,7 @@ src_n=$(SRC "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='
 tgt_n=$(TGT "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='$TGT_DB' AND table_name REGEXP '^${PREFIX}_[0-9]{5}_mirror$'")
 echo "  source DDL: $((t1 - t0))s ($src_n tables)   target DDL: $((t2 - t1))s ($tgt_n tables)"
 echo "  heap before registration: $(heap_mb) MiB   api list latency: $(api_latency) ms"
-echo "  catalog rows before: $(TGT "SELECT COUNT(*) FROM pekko_cdc_tasks_v1")"
+echo "  catalog rows before: $(STATE "SELECT COUNT(*) FROM pekko_cdc_tasks_v1")"
 
 echo "=== [cold10k] one batch registration, regex ^${PREFIX}_[0-9]{5}\$ ==="
 reg0=$(date +%s%3N)
@@ -98,7 +102,7 @@ except Exception as exc:
     print("  api response unparseable: %s" % exc)
 PY
 echo "  wall clock for the accept call: $(( (reg1 - reg0) / 1000 ))s"
-echo "  catalog rows after: $(TGT "SELECT COUNT(*) FROM pekko_cdc_tasks_v1")   api list latency: $(api_latency) ms"
+echo "  catalog rows after: $(STATE "SELECT COUNT(*) FROM pekko_cdc_tasks_v1")   api list latency: $(api_latency) ms"
 
 echo "=== [cold10k] bounded observation window (admission paces the bootstraps) ==="
 for k in $(seq 1 10); do
@@ -108,7 +112,7 @@ done
 
 echo "=== [cold10k] cold -> hot on up to 100 tables that reached STREAMING ==="
 : > "$OUT/activation.tsv"
-mapfile -t HOT < <(TGT "SELECT table_name FROM pekko_cdc_tasks_v1 WHERE table_name LIKE '${PREFIX}\\_%' AND phase='STREAMING' LIMIT 100")
+mapfile -t HOT < <(STATE "SELECT table_name FROM pekko_cdc_tasks_v1 WHERE table_name LIKE '${PREFIX}\\_%' AND phase='STREAMING' LIMIT 100")
 echo "  sampled ${#HOT[@]} streaming table(s)"
 for t in "${HOT[@]}"; do
   before=$(TGT "SELECT COUNT(*) FROM ${t}_mirror")

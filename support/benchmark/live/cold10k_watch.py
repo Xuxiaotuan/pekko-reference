@@ -22,10 +22,12 @@ import urllib.request
 
 
 def mysql(sql: str) -> str:
+    # The task catalog lives in the state domain. Reading it from TGT after the 2026-12-11 split returns nothing,
+    # which this script cannot tell apart from "the batch was never accepted".
     cmd = ["mysql", "-N", "-B",
-           "-h", os.environ["TGT_HOST"], "-P", os.environ["TGT_PORT"],
-           "-u", os.environ["TGT_USER"], "-p" + os.environ["TGT_PASS"],
-           "-D", os.environ["TGT_DB"], "-e", sql]
+           "-h", os.environ["STATE_HOST"], "-P", os.environ["STATE_PORT"],
+           "-u", os.environ["STATE_USER"], "-p" + os.environ["STATE_PASS"],
+           "-D", os.environ["STATE_DB"], "-e", sql]
     out = subprocess.run(cmd, capture_output=True, text=True)
     return (out.stdout or "").strip()
 
