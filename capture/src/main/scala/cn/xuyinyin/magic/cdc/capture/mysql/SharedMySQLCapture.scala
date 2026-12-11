@@ -401,24 +401,30 @@ class SharedMySQLCapture(
     subscribeBatch(Vector((id, table, generation))).head
 
   /**
-   * Admits several subscriptions under one lock, one owner check, one checkpoint read and one source connection.
+   * Admits several subscriptions sharing the fixed costs: one owner check, one checkpoint read, one source connection.
    *
    * Why this exists: at 10,000 tables the reconciler admitted ~65 per minute at steady state, and every candidate paid
    * the same fixed costs - a new state-database connection for `readCheckpoint`, a new source connection for the
-   * metadata check, and a fresh `store.schema` round trip. Measured 2026-12-11: one page of 256 took about four
-   * minutes. The per-table work that *must* stay per table is the anchor row and the `SUBSCRIBE` marker, because the
-   * marker's transaction boundary is what defines `B`; everything else is shared.
+   * metadata check. Measured 2026-12-11: one page of 256 took about four minutes.
+   *
+   * Why the lock is taken per table and not around the page: `commandLock` is the same lock the reader's callback
+   * pipeline takes, and it is what binds a `SUBSCRIBE` marker's transaction `END` to the subscription's lower boundary
+   * `B`. Holding it for a whole page starved the reader for minutes - measured: 2,403 tasks streaming with 190
+   * registrations queued behind a page that never yielded, so nothing could become `CAPTURE_READY` until the page
+   * finished. Only the anchor row and the marker need the lock; the schema lookups, the metadata checks and the
+   * checkpoint read do not.
    */
   override def subscribeBatch(requests: Vector[(String, String, String)]): Vector[CaptureSubscription] =
-    commandLock.synchronized {
-      if (requests.isEmpty) Vector.empty
-      else if (sharedLogOnly.get()) requests.map { case (id, table, generation) => existingOrFail(id, table, generation) }
-      else {
+    if (requests.isEmpty) Vector.empty
+    else if (sharedLogOnly.get())
+      commandLock.synchronized { requests.map { case (id, table, generation) => existingOrFail(id, table, generation) } }
+    else {
+      val (known, fresh) = commandLock.synchronized {
         active()
         assertOwner()
         require(requests.forall { case (_, table, _) => !ignoreInternalSchema(table) },
           "internal source control table cannot be subscribed")
-        val (known, fresh) = requests.partition { case (id, table, generation) =>
+        requests.partition { case (id, table, generation) =>
           store.subscription(id) match {
             case Some(existing) =>
               require(existing.table == table && existing.generation == generation, "subscription request conflict")
@@ -426,38 +432,41 @@ class SharedMySQLCapture(
             case None => false
           }
         }
-        val existing = known.map { case (id, table, generation) =>
-          store.subscription(id).map { s =>
-            require(s.table == table && s.generation == generation, "subscription request conflict")
-            s
-          }.getOrElse(throw new CaptureAdmissionException("CAPTURE_SUBSCRIPTION_NOT_READY"))
-        }
-        val admitted =
-          if (fresh.isEmpty) Vector.empty
-          else {
-            requireAdmission()
-            val checkpoint = timed(2)(readCheckpoint())
-            require(
-              checkpoint.status == "COMPLETE" && checkpoint.value.nonEmpty,
-              "completed checkpoint required for marker intent")
-            timed(1) {
-              withSourceConnection { conn =>
-                fresh.foreach { case (_, table, _) =>
-                  val schema = timed(0)(store
-                    .schema(table)
-                    .getOrElse(throw new IllegalArgumentException("BLOCKED_SCHEMA: Reader schema not ready")))
-                  SourceMetadataValidator.verifyJdbcMatchesCapturedSchema(
-                    conn,
-                    source.database,
-                    table,
-                    schema.definition)
-                }
-              }
+      }
+      val existing = known.map { case (id, table, generation) =>
+        store.subscription(id).map { s =>
+          require(s.table == table && s.generation == generation, "subscription request conflict")
+          s
+        }.getOrElse(throw new CaptureAdmissionException("CAPTURE_SUBSCRIPTION_NOT_READY"))
+      }
+      val admitted =
+        if (fresh.isEmpty) Vector.empty
+        else {
+          requireAdmission()
+          val checkpoint = timed(2)(readCheckpoint())
+          require(
+            checkpoint.status == "COMPLETE" && checkpoint.value.nonEmpty,
+            "completed checkpoint required for marker intent")
+          // One source session for the whole page: verification is a read of the upstream catalog, not a mutation.
+          val schemas = timed(1) {
+            withSourceConnection { conn =>
+              fresh.map { case (_, table, _) =>
+                val schema = timed(0)(store
+                  .schema(table)
+                  .getOrElse(throw new IllegalArgumentException("BLOCKED_SCHEMA: Reader schema not ready")))
+                SourceMetadataValidator.verifyJdbcMatchesCapturedSchema(
+                  conn,
+                  source.database,
+                  table,
+                  schema.definition)
+                table -> schema
+              }.toMap
             }
-            fresh.map { case (id, table, generation) =>
-              val schema = store
-                .schema(table)
-                .getOrElse(throw new IllegalArgumentException("BLOCKED_SCHEMA: Reader schema not ready"))
+          }
+          fresh.map { case (id, table, generation) =>
+            val schema = schemas(table)
+            // Short lock: the anchor row and the marker are what the reader must observe in order.
+            commandLock.synchronized {
               observe("SUBSCRIBE_ADMITTED", JsObject("requestId" -> JsString(id)))
               val sub = timed(3)(store.registerAnchored(id, table, generation, schema.id, checkpoint.value.get))
               if (sub.status == "B_PENDING") timed(4)(writeMarker(sub, stop = false))
@@ -465,8 +474,8 @@ class SharedMySQLCapture(
               sub
             }
           }
-        existing ++ admitted
-      }
+        }
+      existing ++ admitted
     }
 
   private def existingOrFail(id: String, table: String, generation: String): CaptureSubscription =
