@@ -203,7 +203,7 @@ CDC write strategy task=09126cea7618... mode=bucketed parallelism=4 window=1
 
 两处都是在「基础设施变了、测量没变」时才会出现的错误：结果不报错，只是安静地变成另一个量。
 
-## 十二、万表复测（2026-12-11 18:00–18:36）
+## 十二、万表复测（2026-12-11 18:00–18:40）
 
 目的不是再刷一个数字，而是回答两个问题：**1 万张表能不能被目录化并保持 API 可用**，以及**排队的那一批到底会不会被推进**。上一轮的结论是「`QUEUED 9,992` 不动」，当时只能归因到激活器兜底。
 
@@ -216,17 +216,19 @@ CDC write strategy task=09126cea7618... mode=bucketed parallelism=4 window=1
 | 一条正则批量注册 10,000 个任务 | 目录行数 0 → 10,000 约 60–90 s（>100 个/秒） |
 | 目录 10,000 行时的列表接口 | 3–5 ms（最差一次 38.7 ms） |
 | Worker 堆 | 注册前 718 MiB，观察期 715–719 MiB |
-| 40 分钟后的相位 | `QUEUED 9,958` / `STREAMING 42`，仍在推进 |
+| 45 分钟后的相位 | `QUEUED 9,836` / `STREAMING 164`，仍在推进 |
 
 **目录化成立**：一次正则、10,000 个任务、API 仍然毫秒级，worker 堆几乎不动。
 
-**激活不成立**：40 分钟只推进了约 40 张。这不是「卡死」，是**每分钟约 36 张**的稳定速率——按此外推，1 万张需要约 4.6 小时。
+**激活不成立**：这不是「卡死」，是**每分钟约 30 张**的稳定速率。5 分钟采样序列（任务相位 `STREAMING`）：5 → 39 → 80 → 102 → 139 → 164；同期订阅 `CAPTURE_READY` 为 163。按此外推，1 万张需要约 5.5 小时。
+
+一处容易读错的细节：订阅表里的 `STREAMING` 只有 16，而任务表是 164。前者是订阅状态词表里的一个桶，不是任务相位；判断 worker 是否跟得上要看任务表。164 对 163 说明 **worker 严格跟住了 capture 的就绪速率，准入不是瓶颈**。
 
 ### 卡点已从 worker 移到 capture
 
 - 9,939 个订阅停在 `state=QUEUED`，对应任务的 `captureReadiness` 是 `UNKNOWN`；worker 的 `listAwaitingWake` 只接受 `CAPTURE_READY`，所以**它没有可派发的对象**。上一轮修的兜底、轮转、单飞都没有被触发，也就无从发挥。
 - `CaptureSubscriptionReconciler` 的 tick 持续报 `reconcile appears wedged ... runningForMs=80000..169000 warnings=296`：一页 256 个候选串行处理，单个约 0.7 s（查 schema、连源库做 JDBC 元数据校验、读 checkpoint、写一条 `SUBSCRIBE` marker），一页约 3 分钟，期间所有 tick 被丢弃。
-- Worker 侧一拿到 `CAPTURE_READY` 就立刻自举，日志可见 `coldx_03125`、`coldx_03370` 这类分布在不同位置的表 `QUEUED -> SCANNING`，**没有看到「只处理前几页」的饥饿**。所以这一轮的意义是：排除 worker 激活器，把问题定位到 capture 的逐表订阅路径。
+- Worker 侧一拿到 `CAPTURE_READY` 就立刻自举，日志可见 `coldx_03125`、`coldx_03370` 这类分布在不同位置的表 `QUEUED -> SCANNING`，**没有看到「只处理前几页」的饥饿**；任务 `STREAMING` 也始终紧贴订阅 `CAPTURE_READY`。所以这一轮的意义是：排除 worker 激活器与准入，把问题定位到 capture 的逐表订阅路径。
 
 另外一条与规模相关的现象：建 1 万张表在源库产生 34,225 条 schema change，Debezium 在引擎重启时用 3 秒重放了全部记录；建表速率因此只有 7.7 张/秒（目标端无 binlog 负担，是 33.7 张/秒）。
 
@@ -238,4 +240,4 @@ CDC write strategy task=09126cea7618... mode=bucketed parallelism=4 window=1
 
 ### 尚未满足的
 
-1 万张的「能被激活」还没有达标。要让 4.6 小时变成可用数字，需要把 capture 的逐表订阅改成成批：一次页面内合并 schema 校验与 checkpoint 读取，marker 批量写入，而不是每张表一次源库往返。这是结构性改动，不是参数调整。
+1 万张的「能被激活」还没有达标。要让 5.5 小时变成可用数字，需要把 capture 的逐表订阅改成成批：一次页面内合并 schema 校验与 checkpoint 读取，marker 批量写入，而不是每张表一次源库往返。这是结构性改动，不是参数调整。
