@@ -44,7 +44,7 @@ final private[mysql] class SharedCaptureCallbackRouter(
   import SharedCaptureCallbackRouter.{Marker, Pending, StagedGroup}
 
   private val assemblers         = mutable.Map.empty[String, MySQLCdcGroupAssembler]
-  private val markers            = mutable.Map.empty[String, Marker]
+  private val markers            = mutable.Map.empty[String, mutable.ArrayBuffer[Marker]]
   private val stagedGroups       = mutable.LinkedHashMap.empty[String, StagedGroup]
   private val lastPushedSeqBySub = mutable.Map.empty[String, Long]
   private val quarantinedSubs    = mutable.Set.empty[String]
@@ -233,9 +233,13 @@ final private[mysql] class SharedCaptureCallbackRouter(
       value: Struct,
       markDone: () => Unit): Unit = {
     if (value.getString("status") == "END") {
-      markers.remove(value.getString("id")).foreach { marker =>
-        require(value.getInt64("event_count") == 1L, "control marker requires its own transaction")
-        val isSubscriptionBarrier = marker.action == "SUBSCRIBE" || marker.action == "STOP"
+      markers.remove(value.getString("id")).foreach { pending =>
+        // A source transaction may legitimately contain more than one control insert - a writer that batches them, or a
+        // manual repair. Refusing that used to be fatal for the whole capture (one shared binlog connection serves
+        // every table), and a replayed transaction could take the engine down permanently. Each marker still seals its
+        // own boundary at this transaction's END.
+        pending.foreach { marker =>
+          val isSubscriptionBarrier = marker.action == "SUBSCRIBE" || marker.action == "STOP"
         val isBatchBarrier        = marker.action == "SUBSCRIBE_BATCH"
         val barrierSeqOpt =
           if (isBatchBarrier) {
@@ -280,6 +284,7 @@ final private[mysql] class SharedCaptureCallbackRouter(
           else if (isSubscriptionBarrier) { if (marker.action == "STOP") "K_BOUND" else "B_BOUND" }
           else marker.action + "_BOUND"
         observe(eventName, JsObject("requestId" -> JsString(marker.id), "point" -> marker.point.json.parseJson))
+        }
       }
     }
     markDone()
@@ -318,8 +323,7 @@ final private[mysql] class SharedCaptureCallbackRouter(
         require(intent.table == table && intent.generation == gen, "marker intent conflict")
       }
       val txId = value.getStruct("transaction").getString("id")
-      require(!markers.contains(txId), "multiple markers in one transaction")
-      markers(txId) = Marker(
+      markers.getOrElseUpdate(txId, mutable.ArrayBuffer.empty) += Marker(
         id = operationId,
         table = tableName,
         generation = generation,
@@ -354,8 +358,7 @@ final private[mysql] class SharedCaptureCallbackRouter(
           markDone()
         case Some(intentId) =>
           val txId = value.getStruct("transaction").getString("id")
-          require(!markers.contains(txId), "multiple markers in one transaction")
-          markers(txId) = Marker(
+          markers.getOrElseUpdate(txId, mutable.ArrayBuffer.empty) += Marker(
             id = intentId,
             table = tableName,
             generation = generation,
