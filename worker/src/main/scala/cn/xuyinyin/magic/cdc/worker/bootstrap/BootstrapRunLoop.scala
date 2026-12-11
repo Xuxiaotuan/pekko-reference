@@ -228,7 +228,7 @@ private[bootstrap] object BootstrapRunLoop {
         try st.execute(s"SET SESSION wait_timeout = $seconds")
         finally st.close()
       }
-    } catch { case NonFatal(_) => () }
+    } catch { case NonFatal(_) => () } // swallowed: best-effort session tuning; the lease still works with the server default
 
   private def startLeaseKeepalive(conn: Connection): () => Unit = {
     val stopped = new AtomicBoolean(false)
@@ -312,14 +312,14 @@ private[bootstrap] object BootstrapRunLoop {
                 case e: Throwable =>
                   setMySqlLeaseWaitTimeout(conn, 28800)
                   try conn.close()
-                  catch { case NonFatal(_) => () }
+                  catch { case NonFatal(_) => () } // swallowed: closing the lease connection on the GET_LOCK failure path, which rethrows the original error
                   admission.releaseRun()
                   throw e
               }
             if (!acquired) {
               setMySqlLeaseWaitTimeout(conn, 28800)
               try conn.close()
-              catch { case NonFatal(_) => () }
+              catch { case NonFatal(_) => () } // swallowed: closing the lease connection after GET_LOCK returned not-acquired; the caller retries
               admission.releaseRun()
               throw new IllegalArgumentException("bootstrap already running")
             }
@@ -388,7 +388,7 @@ private[bootstrap] object BootstrapRunLoop {
                     conn.synchronized {
                       setMySqlLeaseWaitTimeout(conn, 28800)
                       try conn.close()
-                      catch { case NonFatal(_) => () }
+                      catch { case NonFatal(_) => () } // swallowed: closing the lease connection in a finally after the guarded work has completed
                     }
                     if (release) admission.releaseRun()
                     stepActive.set(false)

@@ -2,6 +2,7 @@ package cn.xuyinyin.magic.cdc.capture.runtime
 
 import cn.xuyinyin.magic.cdc.capture.runtime.CdcCaptureRuntime.Entry
 import cn.xuyinyin.magic.cdc.config.CdcCaptureSettings
+import cn.xuyinyin.magic.cdc.model.SwallowedFailures
 import cn.xuyinyin.magic.cdc.sharedlog.store.CaptureSubscription
 
 import org.slf4j.LoggerFactory
@@ -192,8 +193,15 @@ final private[runtime] class CaptureSubscriptionReconciler(
           finalizeCancel.setLong(1, System.currentTimeMillis())
           finalizeCancel.setString(2, subscription.requestId)
           finalizeCancel.executeUpdate()
-        } catch { case NonFatal(_) => () }
-        finally finalizeCancel.close()
+        } catch {
+          case NonFatal(error) =>
+            // The subscription is already released, so a failure here leaves the task in CANCELING for good: it
+            // cannot be cancelled again (that path requires CANCELING) and it will never reach CANCELED.
+            SwallowedFailures.run(
+              "capture.reconcile.finalize-cancel",
+              "the task stays in CANCELING forever because the release is already recorded"
+            )(throw error)(logger)
+        } finally finalizeCancel.close()
 
         var preInitCanceled = false
         var extTargetIdOpt  = Option.empty[String]
@@ -209,8 +217,17 @@ final private[runtime] class CaptureSubscriptionReconciler(
               extTargetIdOpt = Option(rs.getString(1)).map(_.trim).filter(_.nonEmpty)
             }
           finally rs.close()
-        } catch { case NonFatal(_) => () }
-        finally taskCheck.close()
+        } catch {
+          case NonFatal(error) =>
+            // This query decides whether the ownership row should be released. Swallowing it left
+            // `preInitCanceled = false`, so the release block was skipped and the table name stayed occupied by a
+            // task that no longer exists - the operator got `target_owner_conflict` on an empty target and the only
+            // recovery was a hand-written DELETE.
+            SwallowedFailures.run(
+              "capture.reconcile.pre-init-cancel-probe",
+              "the bootstrap ownership row is not released, so the table name stays occupied by a cancelled task"
+            )(throw error)(logger)
+        } finally taskCheck.close()
 
         if (preInitCanceled) {
           extTargetIdOpt match {
@@ -220,8 +237,13 @@ final private[runtime] class CaptureSubscriptionReconciler(
               try {
                 releaseTarget.setString(1, subscription.requestId)
                 releaseTarget.executeUpdate()
-              } catch { case NonFatal(_) => () }
-              finally releaseTarget.close()
+              } catch {
+                case NonFatal(error) =>
+                  SwallowedFailures.run(
+                    "capture.reconcile.release-ownership-row",
+                    "the ownership row survives the cancel and the table name stays occupied"
+                  )(throw error)(logger)
+              } finally releaseTarget.close()
             case Some(tid) =>
               try {
                 openExternalTarget(tid).foreach { targetConn =>
@@ -233,7 +255,13 @@ final private[runtime] class CaptureSubscriptionReconciler(
                     } finally ps.close()
                   } finally targetConn.close()
                 }
-              } catch { case NonFatal(_) => () }
+              } catch {
+                case NonFatal(error) =>
+                  SwallowedFailures.run(
+                    "capture.reconcile.release-external-ownership-row",
+                    "an external target endpoint keeps an ownership row for a cancelled task"
+                  )(throw error)(logger)
+              }
           }
         }
       }
@@ -501,8 +529,15 @@ final private[runtime] class CaptureSubscriptionReconciler(
         syncTask.setLong(2, nowMs)
         syncTask.setString(3, requestId)
         syncTask.executeUpdate()
-      } catch { case NonFatal(_) => () }
-      finally syncTask.close()
+      } catch {
+        case NonFatal(error) =>
+          // The subscription is already paused by this point. Leaving the task row un-paused makes it look runnable
+          // while its subscription can never be activated, so the worker re-dispatches it forever.
+          SwallowedFailures.run(
+            "capture.reconcile.sync-task-paused",
+            "the task row stays schedulable while its subscription is paused, so it is re-dispatched forever"
+          )(throw error)(logger)
+      } finally syncTask.close()
       logger.warn(
         "CDC capture subscription paused due to active table capture={} request={} table={} generation={} activeRequest={} activeGeneration={}",
         entry.config.id,

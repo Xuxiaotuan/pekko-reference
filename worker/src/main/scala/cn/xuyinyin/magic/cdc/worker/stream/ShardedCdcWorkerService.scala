@@ -16,6 +16,7 @@ import cn.xuyinyin.magic.cdc.config.{
 }
 import cn.xuyinyin.magic.cdc.control.{CdcMetricsRegistry, CdcTaskStore}
 import cn.xuyinyin.magic.cdc.model.CdcLifecycleTypes.{CaptureReadiness, DesiredState, TaskPhase}
+import cn.xuyinyin.magic.cdc.model.SwallowedFailures
 import cn.xuyinyin.magic.cdc.worker.bootstrap.SnapshotTimeline
 import cn.xuyinyin.magic.cdc.worker.kernel.CdcBootstrapKernel
 
@@ -114,7 +115,10 @@ final class ShardedCdcWorkerService(
       if (DesiredState.fromWire(record.view.desiredState).contains(DesiredState.Running) &&
         (!TaskPhase.fromWire(record.view.phase).contains(TaskPhase.Streaming) ||
           record.view.failureCode.nonEmpty || record.view.failureDetail.nonEmpty || record.view.runtimeHealth != "HEALTHY")) {
-        try
+        SwallowedFailures.run(
+          "worker.activation.persist-streaming-phase",
+          "the graph is streaming but the durable row keeps its old phase, so an operator reading the catalog sees a stuck table that is not stuck"
+        )(
           store.updatePhase(
             taskId,
             TaskPhase.Streaming.wire,
@@ -122,8 +126,7 @@ final class ShardedCdcWorkerService(
             None,
             System.currentTimeMillis(),
             None,
-            Some(0))
-        catch { case NonFatal(_) => () }
+            Some(0)))(logger.underlying)
       }
       g
     } catch {

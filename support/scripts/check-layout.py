@@ -119,7 +119,40 @@ assert not broken, (
     f"{len(broken)} broken relative link(s):\n" + "\n".join(broken)
 )
 
+# 4. Every silently swallowed exception carries a reason.
+#
+# The retention defect is the reason this check exists: a `catch { case NonFatal(_) => () }` hid a `BEFORE DELETE`
+# rejection for hours, the ledger grew to 730,405 overdue rows, and the resulting `1.1 ms/row` was published as an
+# intrinsic cost before four isolated probes disproved it. One silent catch produced one wrong conclusion.
+#
+# The rule is deliberately narrow. It does not forbid swallowing - cleanup and best-effort paths legitimately do -
+# it forbids swallowing *without saying why*, so that "the author considered this" and "the author forgot" stop
+# looking identical. `SwallowedFailures.run(...)` counts and logs by construction and needs no annotation.
+SWALLOW_RE = re.compile(r"catch\s*\{\s*case\s+(?:[\w.]*NonFatal|.*?)\s*\(?\s*_\s*\)?\s*=>\s*\(\s*\)\s*\}")
+EXEMPT_MARKER = "swallowed:"
+unannotated = []
+swallow_sites = 0
+for mod in ("common", "capture", "worker", "iceberg"):
+    for path in sorted((root / mod / "src/main/scala").rglob("*.scala")):
+        lines = path.read_text().splitlines()
+        for lineno, line in enumerate(lines, start=1):
+            # `run(...)` form is self-documenting; only bare `catch { case NonFatal(_) => () }` is checked.
+            if not SWALLOW_RE.search(line):
+                continue
+            safeguard = " ".join(lines[max(0, lineno - 3):lineno])
+            if EXEMPT_MARKER in safeguard:
+                continue
+            swallow_sites += 1
+            unannotated.append(f"  {path.relative_to(root)}:{lineno}")
+
+if unannotated:
+    raise AssertionError(
+        f"{len(unannotated)} silently swallowed exception(s) with no reason given.\n"
+        "Use SwallowedFailures.run(site, consequence)(...), or add a trailing comment "
+        f"`// {EXEMPT_MARKER} <why this failure is safe to ignore>`:\n" + "\n".join(unannotated)
+    )
+
 print(
     f"4-module isolation (0 split packages), SPI structure, Apache-2.0 license, English purity, "
-    f"and {checked} relative doc links: PASS"
+    f"{swallow_sites} unannotated swallowed-exception sites, and {checked} relative doc links: PASS"
 )

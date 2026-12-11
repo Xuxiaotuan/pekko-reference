@@ -60,7 +60,7 @@ final class PostgresSlotWalStreamSource(
     pollConn = null
     if (cur != null) {
       try cur.close()
-      catch { case NonFatal(_) => () }
+      catch { case NonFatal(_) => () } // swallowed: closing the previous poll connection after it is detached from the field
     }
   }
 

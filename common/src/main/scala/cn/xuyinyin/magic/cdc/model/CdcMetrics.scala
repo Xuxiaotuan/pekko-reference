@@ -100,6 +100,33 @@ object CdcMetrics {
     ()
   }
 
+  /**
+   * Per-site count of exceptions a `catch` decided not to rethrow.
+   *
+   * This exists because a swallowed exception is not only a lost stack trace: the retention defect showed that one
+   * silent `catch` can preserve a wrong belief for hours (the ledger looked empty while 730,405 rows were past
+   * retention) and that belief reached the paper. A counter cannot be rotated away by log GC and cannot be missed by
+   * an operator who is not grepping for one specific string.
+   *
+   * `site` is a stable `file:line-ish` label chosen by the call site, never a message, because messages change.
+   */
+  private val swallowedFailures = new ConcurrentHashMap[String, AtomicLong]()
+
+  def recordSwallowedFailure(site: String): Unit = {
+    swallowedFailures.computeIfAbsent(site, _ => new AtomicLong(0L)).incrementAndGet()
+    ()
+  }
+
+  def swallowedFailureCount(site: String): Long = {
+    val counter = swallowedFailures.get(site)
+    if (counter == null) 0L else counter.get()
+  }
+
+  def swallowedFailureSnapshot: Map[String, Long] =
+    swallowedFailures.asScala.map { case (site, counter) => site -> counter.get() }.toMap
+
+  def resetSwallowedFailures(): Unit = swallowedFailures.clear()
+
   def recordQuotaEviction(): Unit = {
     quotaEvictionsTotal.incrementAndGet()
     ()

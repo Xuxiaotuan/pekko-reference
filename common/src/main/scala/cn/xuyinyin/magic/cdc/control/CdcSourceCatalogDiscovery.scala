@@ -76,7 +76,7 @@ object CdcSourceCatalogDiscovery {
       }
     } finally {
       try conn.close()
-      catch { case NonFatal(_) => () }
+      catch { case NonFatal(_) => () } // swallowed: closing a discovery connection in a finally; the result is already built
     }
   }
 }

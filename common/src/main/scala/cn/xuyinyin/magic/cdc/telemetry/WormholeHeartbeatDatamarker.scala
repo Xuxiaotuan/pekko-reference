@@ -74,7 +74,7 @@ object WormholeHeartbeatDatamarker {
       epochMs
     } finally {
       try conn.close()
-      catch { case NonFatal(_) => () }
+      catch { case NonFatal(_) => () } // swallowed: closing the heartbeat connection in a finally; the epoch was already returned
     }
   }
 

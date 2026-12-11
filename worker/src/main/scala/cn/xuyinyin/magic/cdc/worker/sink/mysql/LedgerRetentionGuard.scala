@@ -122,6 +122,6 @@ private[cdc] object LedgerRetentionGuard {
   private def closeQuietly(connection: Connection): Unit =
     if (connection != null) {
       try connection.close()
-      catch { case NonFatal(_) => () }
+      catch { case NonFatal(_) => () } // swallowed: closing the retention connection; failures here are already reported as a failed trim pass
     }
 }

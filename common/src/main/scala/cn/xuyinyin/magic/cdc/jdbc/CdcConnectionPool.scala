@@ -118,7 +118,7 @@ final class CdcConnectionPool(
       pools.clear()
       snapshot.foreach { ds =>
         try ds.close()
-        catch { case NonFatal(_) => () }
+        catch { case NonFatal(_) => () } // swallowed: closing a pool during shutdown; the pool is already removed from the map
       }
     }
   }

@@ -126,7 +126,7 @@ object CdcNodeTelemetryActor {
                     try {
                       store.upsertHeartbeat(hb)
                       if (role == "capture") store.pruneStaleNodes(now - 90000L)
-                    } catch { case NonFatal(_) => () }
+                    } catch { case NonFatal(_) => () } // swallowed: node heartbeat telemetry only; a missed beat shows up as staleness in the cluster view
                   })
                 }
               }

@@ -10,7 +10,7 @@ import cn.xuyinyin.magic.cdc.config.{
   CdcTaskRequest
 }
 import cn.xuyinyin.magic.cdc.journal.{BootstrapJournal, BootstrapJournalAccess, BootstrapJournalProgressVerifier}
-import cn.xuyinyin.magic.cdc.model.{BatchCheckpoint, CdcCapturedBatch, CdcReplaySink, Committed, SourceCursor}
+import cn.xuyinyin.magic.cdc.model.{BatchCheckpoint, CdcCapturedBatch, CdcReplaySink, Committed, SourceCursor, SwallowedFailures}
 import cn.xuyinyin.magic.cdc.schema.{
   CdcColumnProjection,
   CdcSchemaEvolutionExecutor,
@@ -352,7 +352,15 @@ final private[cdc] class CdcTableSessionFactory(
               q.setString(2, id)
               q.executeUpdate()
             } finally q.close()
-          } catch { case scala.util.control.NonFatal(_) => () }
+          } catch {
+            case scala.util.control.NonFatal(error) =>
+              // A stale schema_id here means the target table evolved but the ownership row still names the old
+              // schema, so a restart either replays the migration or rejects the table as incompatible.
+              SwallowedFailures.run(
+                "worker.session-factory.persist-online-ddl-schema",
+                "the ownership row keeps the pre-evolution schema_id, so a restart may reject or re-evolve the table"
+              )(throw error)(org.slf4j.LoggerFactory.getLogger(getClass))
+          }
           finally c.close()
           onEvent(
             "ONLINE_DDL_EVOLVED",

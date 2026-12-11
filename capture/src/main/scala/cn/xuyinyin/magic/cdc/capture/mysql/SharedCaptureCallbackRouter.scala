@@ -84,7 +84,7 @@ final private[mysql] class SharedCaptureCallbackRouter(
       val toPush = pushed.result()
       if (toPush.nonEmpty) {
         try onGroupsAppended(toPush)
-        catch { case NonFatal(_) => () }
+        catch { case NonFatal(_) => () } // swallowed: push hint; the reader falls back to polling L when a push is missed
       }
     }
 
@@ -187,7 +187,7 @@ final private[mysql] class SharedCaptureCallbackRouter(
           assemblers.remove(table).foreach(_.close())
           routeCache.remove(table)
           try onSubscriptionDecodeError.get(targetSub.requestId, table, err.message)
-          catch { case NonFatal(_) => () }
+          catch { case NonFatal(_) => () } // swallowed: quarantine notification; the subscription is already marked quarantined in durable state
           markDone()
         case Left(err) =>
           throw new IllegalArgumentException(err.message)
@@ -389,7 +389,7 @@ private[mysql] object SharedCaptureCallbackRouter {
             references += store.schemaSequence(table, schema.id)
             if (changeType == "CREATE") {
               try onSchemaDiscovered(table, schemaJson)
-              catch { case NonFatal(_) => () }
+              catch { case NonFatal(_) => () } // swallowed: auto-route hint; the schema itself is already persisted by rememberSchema above
             }
           } else if (srcOpt.flatMap(s => Option(s.get("snapshot"))).forall(_.toString == "false")) {
             dropped += table

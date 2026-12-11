@@ -236,7 +236,7 @@ final class PostgresSinkApplyEngine(
           throw e
       } finally {
         try conn.close()
-        catch { case NonFatal(_) => () }
+        catch { case NonFatal(_) => () } // swallowed: closing the apply connection in a finally; the original error is rethrown
       }
     }
   }
@@ -588,5 +588,5 @@ final class PostgresSinkApplyEngine(
 
   private def safeRollback(conn: Connection): Unit =
     try conn.rollback()
-    catch { case NonFatal(_) => () }
+    catch { case NonFatal(_) => () } // swallowed: rollback helper used while unwinding
 }

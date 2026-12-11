@@ -13,7 +13,10 @@ import cn.xuyinyin.magic.cdc.config.{
   CdcTaskView
 }
 import cn.xuyinyin.magic.cdc.jdbc.BootstrapJdbc
+import cn.xuyinyin.magic.cdc.model.SwallowedFailures
 import cn.xuyinyin.magic.cdc.schema.CdcColumnProjection
+
+import org.slf4j.LoggerFactory
 
 import spray.json._
 
@@ -36,6 +39,7 @@ final class CdcTaskStore(
     requireCaptureReadiness: Boolean = false,
     releaseExternalTargetClaim: CdcTaskView => Unit = _ => ()) {
   private val jdbc = new BootstrapJdbc(open, 2)
+  private implicit val logger: org.slf4j.Logger = LoggerFactory.getLogger(classOf[CdcTaskStore])
   import jdbc._
 
   private[cdc] val batches = new CdcTaskBatchStore(new BootstrapJdbc(open, 2), submitInTransaction)
@@ -308,8 +312,13 @@ final class CdcTaskStore(
           !immediate,
           id)
         if (v.initializationEvidence.isEmpty) {
-          try update(c, "DELETE FROM pekko_bootstrap_targets WHERE bootstrap_id=?", id)
-          catch { case NonFatal(_) => () }
+          // Leaving this row behind permanently occupies the table name: the next submit fails with
+          // `target_owner_conflict` even though the target table is empty. The failure is recorded rather than
+          // swallowed so the leak is visible before an operator has to rediscover it by hand.
+          SwallowedFailures.run(
+            "control.task-cancel.release-ownership-row",
+            "the bootstrap ownership row survives the cancel and the table name stays occupied")(
+            update(c, "DELETE FROM pekko_bootstrap_targets WHERE bootstrap_id=?", id))
         }
         syncCaptureSubscription(c, id, now)
       }
@@ -317,8 +326,10 @@ final class CdcTaskStore(
     }
     val out = connection(c => row(c, id).get.view)
     if (out.initializationEvidence.isEmpty && out.targetId.nonEmpty) {
-      try releaseExternalTargetClaim(out)
-      catch { case NonFatal(_) => () }
+      SwallowedFailures.run(
+        "control.task-cancel.release-external-claim",
+        "an external target endpoint keeps a claim this task will never use again")(
+        releaseExternalTargetClaim(out))
     }
     out
   }

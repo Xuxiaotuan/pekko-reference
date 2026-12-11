@@ -114,7 +114,7 @@ final private[runtime] class CaptureGarbageCollector(
               q.executeUpdate()
             } finally q.close()
             try onSubscriptionPaused(subId, detail)
-            catch { case NonFatal(_) => () }
+            catch { case NonFatal(_) => () } // swallowed: pause notification; the subscription row is already written by the statement above
           } finally ctrl.close()
         } catch {
           case NonFatal(err) =>

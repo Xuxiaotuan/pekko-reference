@@ -162,12 +162,12 @@ private[cdc] object CdcTaskStoreSchema {
         update(
           c,
           "UPDATE event_journal SET event_ser_manifest = REPLACE(event_ser_manifest, 'cn.xuyinyin.magic.cdc.bootstrap.', 'cn.xuyinyin.magic.cdc.journal.') WHERE event_ser_manifest LIKE 'cn.xuyinyin.magic.cdc.bootstrap.%'")
-      catch { case NonFatal(_) => () }
+      catch { case NonFatal(_) => () } // swallowed: legacy manifest rewrite; the table or column does not exist on a fresh install
       try
         update(
           c,
           "UPDATE snapshot SET snapshot_ser_manifest = REPLACE(snapshot_ser_manifest, 'cn.xuyinyin.magic.cdc.bootstrap.', 'cn.xuyinyin.magic.cdc.journal.') WHERE snapshot_ser_manifest LIKE 'cn.xuyinyin.magic.cdc.bootstrap.%'")
-      catch { case NonFatal(_) => () }
+      catch { case NonFatal(_) => () } // swallowed: legacy manifest rewrite; the table or column does not exist on a fresh install
       // Finalize any tasks whose desired_state was already CANCELED before an in-flight worker paused/restarted.
       update(
         c,

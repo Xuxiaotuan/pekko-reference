@@ -667,16 +667,16 @@ class MySQLCdcApplyEngine {
   private def rollback(connection: Connection): Unit =
     if (connection != null)
       try connection.rollback()
-      catch { case NonFatal(_) => () }
+      catch { case NonFatal(_) => () } // swallowed: rollback helper used while unwinding; the caller throws the original failure
 
   private def close(connection: Connection): Unit =
     if (connection != null)
       try connection.close()
-      catch { case NonFatal(_) => () }
+      catch { case NonFatal(_) => () } // swallowed: close helper used in finally blocks; an unclosed connection is returned by the pool's own eviction
 
   private def safeLog(onLog: String => Unit, message: String): Unit =
     try onLog(message)
-    catch { case NonFatal(_) => () }
+    catch { case NonFatal(_) => () } // swallowed: logging callback failure must never replace the error being reported
 
   private def using[A <: AutoCloseable, B](resource: A)(body: A => B): B =
     try body(resource)

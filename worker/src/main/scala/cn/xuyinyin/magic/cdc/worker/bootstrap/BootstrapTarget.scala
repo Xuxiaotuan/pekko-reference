@@ -1,7 +1,7 @@
 package cn.xuyinyin.magic.cdc.worker.bootstrap
 
 import cn.xuyinyin.magic.cdc.jdbc.BootstrapJdbc
-import cn.xuyinyin.magic.cdc.model.MySQLCdcGroup
+import cn.xuyinyin.magic.cdc.model.{MySQLCdcGroup, SwallowedFailures}
 import cn.xuyinyin.magic.cdc.schema.{BootstrapSchemaCompatibility, CdcColumnProjection, CdcTableSchema}
 import cn.xuyinyin.magic.cdc.worker.bootstrap.mysql.BootstrapRowCodec
 import cn.xuyinyin.magic.cdc.worker.sink.mysql.{GroupLedgerStore, MySQLCdcApplyEngine}
@@ -217,7 +217,16 @@ final class BootstrapTarget(
           update(c, s"""DELETE FROM "$table"""")
           update(c, "DELETE FROM pekko_bootstrap_receipts WHERE bootstrap_id=?", prevId)
           try update(c, """DELETE FROM "pekko_sync_pg_group_ledger" WHERE subscription_id=?""", prevId)
-          catch { case scala.util.control.NonFatal(_) => () }
+          catch {
+            case scala.util.control.NonFatal(error) =>
+              // The previous owner's receipts must go before the row is reassigned. If they survive, the next
+              // replay sees a group it believes it already applied and skips the write - the same failure shape as
+              // the parallel-apply P0, one domain over.
+              SwallowedFailures.run(
+                "worker.bootstrap-target.clear-previous-pg-ledger",
+                "the previous owner's group receipts survive the takeover and can make the next replay skip data"
+              )(throw error)(org.slf4j.LoggerFactory.getLogger(getClass))
+          }
           update(
             c,
             "UPDATE pekko_bootstrap_targets SET bootstrap_id=?, table_name=?, schema_id=? WHERE target_key=?",

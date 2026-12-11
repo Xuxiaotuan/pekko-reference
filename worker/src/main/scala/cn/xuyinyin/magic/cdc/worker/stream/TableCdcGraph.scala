@@ -127,7 +127,7 @@ final class TableCdcGraph(
   private def runOnClosedOnce(): Unit =
     if (closedOnce.compareAndSet(false, true)) {
       try onClosed()
-      catch { case NonFatal(_) => () }
+      catch { case NonFatal(_) => () } // swallowed: hotness bookkeeping only; it affects the active-entity gauge, not whether the table streams
     }
 
   def materialize(): TableGraphMaterialized = {

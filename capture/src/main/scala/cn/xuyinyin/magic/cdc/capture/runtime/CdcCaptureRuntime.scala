@@ -9,7 +9,7 @@ import cn.xuyinyin.magic.cdc.cluster.{
 }
 import cn.xuyinyin.magic.cdc.config.{CdcCaptureSettings, CdcPlatformSettings}
 import cn.xuyinyin.magic.cdc.jdbc.{CdcBlockingExecutors, CdcConnectionPool, CdcPoolSettings}
-import cn.xuyinyin.magic.cdc.model.PushedCaptureGroup
+import cn.xuyinyin.magic.cdc.model.{PushedCaptureGroup, SwallowedFailures}
 import cn.xuyinyin.magic.cdc.sharedlog.store.MySQLCaptureStore
 import cn.xuyinyin.magic.cdc.spi.SourceCaptureEngine
 import cn.xuyinyin.magic.cdc.telemetry.WormholeHeartbeatDatamarker
@@ -391,9 +391,17 @@ final class CdcCaptureRuntime(
             "CDC capture lease marked DRAINING for handoff capture={} graceMs={}",
             captureId,
             Long.box(DrainGraceMillis))
-      } catch { case NonFatal(_) => () }
+      } catch {
+        case NonFatal(error) =>
+          // A lease that is not marked DRAINING still hands off, but the successor takes over abruptly instead of
+          // after the grace window this method exists to provide, so the delay shows up as unexplained latency.
+          SwallowedFailures.run(
+            "capture.runtime.begin-drain.mark-draining",
+            "the successor takes over abruptly instead of after the drain grace window"
+          )(throw error)(logger)
+      }
       try e.reader.requestClose()
-      catch { case NonFatal(_) => () }
+      catch { case NonFatal(_) => () } // swallowed: the reader is discarded right after regardless
     }
   }
 
@@ -436,7 +444,15 @@ final class CdcCaptureRuntime(
               try {
                 synchronized(entries.get(config.id)).foreach { activeEntry =>
                   try activeEntry.reader.unsubscribe(subId)
-                  catch { case NonFatal(_) => () }
+                  catch {
+                    case NonFatal(error) =>
+                      // Publishing the subscription anyway would advertise a table this reader still routes, which is
+                      // exactly how two readers end up consuming one capture.
+                      SwallowedFailures.run(
+                        "capture.runtime.unsubscribe.reader",
+                        "the reader keeps routing a subscription the control plane now considers removed"
+                      )(throw error)(logger)
+                  }
                   activeEntry.store.subscription(subId).foreach(reconciler.publishSubscription(activeEntry, _))
                 }
                 val ctrl = openControl(config)
@@ -459,14 +475,23 @@ final class CdcCaptureRuntime(
                   } finally q.close()
                   onRemotePauseTask(subId, detail)
                 } finally ctrl.close()
-              } catch { case NonFatal(_) => () }
+              } catch {
+                case NonFatal(error) =>
+                  // This is the per-table decode quarantine: the capture has stopped decoding this table, and the only
+                  // durable trace of that is the PAUSED row written above. Swallowing a failure here leaves the
+                  // catalog reporting a healthy table that will never apply another row.
+                  SwallowedFailures.run(
+                    "capture.runtime.decode-quarantine.mark-paused",
+                    "the quarantined table stays reported as healthy while the capture no longer decodes it"
+                  )(throw error)(logger)
+              }
             }(domainBlockingEc)
           }
           val onSchemaDiscovered: (String, String) => Unit = { (tbl, schemaJson) =>
             autoRouteEvaluatorOpt.foreach { evaluator =>
               Future {
                 try evaluator.evaluateTable(config.id, tbl, schemaJson)
-                catch { case NonFatal(_) => () }
+                catch { case NonFatal(_) => () } // swallowed: auto-route hint; a missed evaluation is retried by the next schema discovery
               }(domainBlockingEc)
             }
           }
@@ -502,7 +527,7 @@ final class CdcCaptureRuntime(
             // so close it before releasing and rethrowing.
             if (readerStarted) {
               try startedReaderOpt.foreach(_.requestClose())
-              catch { case NonFatal(_) => () }
+              catch { case NonFatal(_) => () } // swallowed: the reader is released right after regardless
             }
             leases.releaseCapture(lease, "UNKNOWN")
             throw error

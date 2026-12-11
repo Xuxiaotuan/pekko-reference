@@ -162,7 +162,7 @@ object CaptureSnapshotMonitor {
       // (called only after exclusive MySQL GET_LOCK ownership has already been proven).
       names.foreach { n =>
         try server.unregisterMBean(n)
-        catch { case NonFatal(_) => () }
+        catch { case NonFatal(_) => () } // swallowed: unregistering a stale MBean left by a prior incarnation; absence is the normal case
       }
     }
     override def streamingConnected: Option[Boolean] = try {

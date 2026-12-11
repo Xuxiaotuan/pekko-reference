@@ -59,7 +59,7 @@ final class CdcRuntimeLeaseStore(open: () => Connection) {
     } catch {
       case error: Throwable =>
         try connection.rollback()
-        catch { case NonFatal(_) => () }
+        catch { case NonFatal(_) => () } // swallowed: rollback on the failure path; the original error is rethrown immediately after
         throw error
     } finally connection.setAutoCommit(previous)
   }

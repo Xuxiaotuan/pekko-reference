@@ -290,7 +290,7 @@ final class PostgresLogicalCaptureEngine(
             val toPush = pushed.result()
             if (toPush.nonEmpty) {
               try onGroupsAppended(toPush)
-              catch { case NonFatal(_) => () }
+              catch { case NonFatal(_) => () } // swallowed: push hint; the reader falls back to polling the slot
             }
           }
         }
@@ -604,7 +604,7 @@ final class PostgresLogicalCaptureEngine(
   private def closeOwnerQuietly(): Unit =
     if (ownerConn != null) {
       try ownerConn.close()
-      catch { case NonFatal(_) => () }
+      catch { case NonFatal(_) => () } // swallowed: closing the owner connection; the reference is nulled either way so it cannot be reused
       ownerConn = null
     }
 

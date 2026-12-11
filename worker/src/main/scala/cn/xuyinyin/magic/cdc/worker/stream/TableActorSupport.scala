@@ -1,7 +1,7 @@
 package cn.xuyinyin.magic.cdc.worker.stream
 
 import cn.xuyinyin.magic.cdc.cluster.TablePushProtocol
-import cn.xuyinyin.magic.cdc.model.{ExecutionFailure, TablePhase}
+import cn.xuyinyin.magic.cdc.model.{ExecutionFailure, SwallowedFailures, TablePhase}
 
 import org.apache.pekko.Done
 import org.apache.pekko.actor.typed.{ActorRef, Behavior, BehaviorInterceptor, TypedActorContext}
@@ -180,15 +180,19 @@ private[stream] object TableActorSupport {
           Long.box(backoffSec),
           code,
           reason.take(240))
-        try policy.onTransientRetry(nextAttempt, code, reason)
-        catch { case NonFatal(_) => () }
+        SwallowedFailures.run(
+          "worker.table-actor.record-transient-retry",
+          "the durable retry counter and RETRYING phase are not updated, so the attempt count restarts on the next replica"
+        )(policy.onTransientRetry(nextAttempt, code, reason))(context.log)
       }
       ScheduleRetry(nextAttempt, backoffSec, code, reason)
     } else {
       val finalCode = if (retryable && retryAttempt >= policy.maxTransientRetries) ExecutionFailure.BudgetExhausted
       else code
-      try policy.onPermanentPause(finalCode, reason)
-      catch { case NonFatal(_) => () }
+      SwallowedFailures.run(
+        "worker.table-actor.record-permanent-pause",
+        "the durable row still says STREAMING while this actor is parked, so an operator sees a healthy table that will never apply another row"
+      )(policy.onPermanentPause(finalCode, reason))(context.log)
       PermanentPause(finalCode, reason)
     }
   }

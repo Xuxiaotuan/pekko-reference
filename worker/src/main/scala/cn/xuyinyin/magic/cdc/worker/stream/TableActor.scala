@@ -654,7 +654,7 @@ object TableActor extends TableActorProtocolAliases {
                   25.millis,
                   () => {
                     try ClusterSharding(sys).entityRefFor(TableCdcSharding.TypeKey, tid) ! WakeStart()
-                    catch { case NonFatal(_) => () }
+                    catch { case NonFatal(_) => () } // swallowed: best-effort wake after passivation; the reconciler re-wakes this table on its next tick
                   }
                 )(sys.executionContext)
               }

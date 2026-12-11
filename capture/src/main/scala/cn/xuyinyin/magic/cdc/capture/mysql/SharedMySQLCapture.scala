@@ -658,5 +658,5 @@ class SharedMySQLCapture(
 
   private def diagnostic(kind: String, data: JsObject): Unit =
     try observe(kind, data)
-    catch { case NonFatal(_) => () }
+    catch { case NonFatal(_) => () } // swallowed: diagnostic observer failure must not fail the capture callback it describes
 }

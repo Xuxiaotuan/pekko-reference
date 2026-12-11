@@ -247,7 +247,7 @@ final class SharedLogCaptureClient(
         throw unknown
     } finally {
       try conn.close()
-      catch { case NonFatal(_) => () }
+      catch { case NonFatal(_) => () } // swallowed: closing a control connection in a finally; any real error is already propagating
     }
   }
 }
