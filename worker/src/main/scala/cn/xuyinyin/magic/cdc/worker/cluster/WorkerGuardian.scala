@@ -19,7 +19,7 @@ import org.apache.pekko.cluster.typed.{Cluster, ClusterSingleton, ClusterSinglet
 import org.apache.pekko.management.cluster.bootstrap.ClusterBootstrap
 import org.apache.pekko.management.scaladsl.PekkoManagement
 
-import scala.concurrent.{Future, Promise, blocking}
+import scala.concurrent.{Promise, blocking}
 import scala.concurrent.duration._
 import scala.util.control.NonFatal
 
@@ -140,28 +140,16 @@ object WorkerGuardian {
               Behaviors
                 .supervise[ReconcilerCommand] {
                   Behaviors.setup { actCtx =>
-                    val reconcileInFlight = new java.util.concurrent.atomic.AtomicBoolean(false)
+                    val reconcileGate = new ActivatorSweepGate
                     val reconcileSkips    = new java.util.concurrent.atomic.AtomicLong(0L)
                     Behaviors.withTimers { timers =>
                       timers.startSingleTimer("initial-reconcile", ReconcileActiveTasksTick, 12.seconds)
                       timers.startTimerAtFixedRate("periodic-reconcile", ReconcileActiveTasksTick, 30.seconds)
                       Behaviors.receiveMessage { case ReconcileActiveTasksTick =>
-                        // One pass at a time.
-                        //
-                        // The tick is fixed-rate, so a pass that outlives its interval used to be *overlapped*: the
-                        // next tick started another full sweep on the same blocking pool while the previous one was
-                        // still running. Measured shape: `runningForMs=13998 droppedSoFar=51` - a pass that could not
-                        // finish inside the interval, squeezed by the passes behind it. Nothing in the logs said
-                        // "skipped", because the skip did not exist.
-                        //
-                        // Skipping is reported rather than silent, for the same reason every other swallowed failure
-                        // in this codebase is now counted: a slower-than-expected sweep is a real signal.
-                        if (reconcileInFlight.compareAndSet(false, true)) {
-                          Future(blocking {
-                            try workerService.reconcileRunningTasks(actCtx.log)
-                            finally reconcileInFlight.set(false)
-                          })(kernel.blockingEc)
-                        } else {
+                        val log = actCtx.log
+                        if (!reconcileGate.trySchedule(kernel.blockingEc) {
+                          blocking(workerService.reconcileRunningTasks(log))
+                        }) {
                           reconcileSkips.incrementAndGet()
                           CdcMetrics.recordReconcileSkip()
                           actCtx.log.warn(

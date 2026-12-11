@@ -233,6 +233,15 @@ object CdcMetrics {
 
   def renderPrometheus(phaseCounts: Map[String, Long] = Map.empty): String = {
     val sb = new StringBuilder(2048)
+    sb.append("# TYPE cdc_activator_reconcile_skips_total counter\n")
+    sb.append(s"cdc_activator_reconcile_skips_total ${reconcileSkipCount()}\n")
+    sb.append("# TYPE cdc_activator_stuck_wake_hints_total counter\n")
+    sb.append(s"cdc_activator_stuck_wake_hints_total ${stuckWakeHintCount()}\n")
+    sb.append("# TYPE cdc_swallowed_failures_total counter\n")
+    swallowedFailureSnapshot.toVector.sortBy(_._1).foreach { case (site, count) =>
+      sb.append(s"cdc_swallowed_failures_total{site=\"$site\"} $count\n")
+    }
+
     sb.append("# HELP cdc_rows_applied_total Total incremental CDC rows/groups applied to target tables.\n")
     sb.append("# TYPE cdc_rows_applied_total counter\n")
     sb.append(s"cdc_rows_applied_total ${rowsAppliedTotal.get()}\n")

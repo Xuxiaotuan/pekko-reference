@@ -502,9 +502,8 @@ final class CdcCaptureControlService(
     val taskView = store.get(taskId).getOrElse(throw new CdcPlatformException("NOT_FOUND"))
     val capCfg   = settings.captures.find(_.id == taskView.captureId).getOrElse(throw new CdcPlatformException("CAPTURE_NOT_CONFIGURED"))
     val openSrc  = () => openSourceForCapture(capCfg)
-    val openTgt: () => Connection = taskView.targetId match {
-      case Some(tid) =>
-        val ep = settings.target(tid)
+    val openTgt: () => Connection = settings.resolveTarget(taskView.targetId) match {
+      case Some(ep) =>
         () => DriverManager.getConnection(ep.jdbcUrl, ep.username, ep.password)
       case None =>
         val s = capCfg.sdkState

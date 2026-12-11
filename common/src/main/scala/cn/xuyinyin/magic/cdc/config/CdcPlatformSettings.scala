@@ -115,6 +115,11 @@ final case class CdcPlatformSettings(
 
   def target(targetId: String): CdcTargetEndpointSettings =
     targets.find(_.id == targetId).getOrElse(throw new CdcPlatformException("TARGET_NOT_CONFIGURED"))
+
+  /** The same destination for initialisation, distributed chunks and verification. */
+  def resolveTarget(targetId: Option[String]): Option[CdcTargetEndpointSettings] =
+    targetId.map(target).orElse(if (targets.size == 1) targets.headOption else None)
+
   require(
     captures.nonEmpty && captures.size <= 32 && captures.map(_.id).distinct.size == captures.size &&
       captures.map(_.controlState.jdbcUrl).distinct.size == 1 && pollIntervalMillis > 0)

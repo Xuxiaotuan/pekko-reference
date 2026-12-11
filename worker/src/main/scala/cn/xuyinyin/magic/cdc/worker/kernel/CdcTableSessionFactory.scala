@@ -86,9 +86,7 @@ final private[cdc] class CdcTableSessionFactory(
     admission: BootstrapAdmission,
     graphBlockingEc: ExecutionContext,
     observe: (String, JsObject) => Unit,
-    resolveTargetEndpoint: String => CdcTargetEndpointSettings = id =>
-      throw new CdcPlatformException(s"TARGET_NOT_CONFIGURED:$id"),
-    defaultTarget: Option[CdcTargetEndpointSettings] = None) {
+    resolveTargetEndpoint: Option[String] => Option[CdcTargetEndpointSettings]) {
 
   implicit private val actorEc: ExecutionContext = system.executionContext
   implicit private val scheduler: Scheduler      = system.scheduler
@@ -164,7 +162,7 @@ final private[cdc] class CdcTableSessionFactory(
     try {
       val access         = new BootstrapJournalAccess(journal)
       val spool          = new BootstrapStore(() => jdbc.material(capture.settings), id, capture.settings.maxSpoolBytes)
-      val targetEndpoint = task.targetId.map(resolveTargetEndpoint).orElse(defaultTarget)
+      val targetEndpoint = resolveTargetEndpoint(task.targetId)
       val targetDialect  = targetEndpoint.map(_.dialect).getOrElse("mysql")
       val openTargetConn: () => java.sql.Connection = targetEndpoint match {
         case Some(ep) => () => jdbc.target(ep)

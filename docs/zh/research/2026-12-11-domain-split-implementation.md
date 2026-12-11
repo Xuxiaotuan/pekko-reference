@@ -1,6 +1,6 @@
 ---
-title: "2026-12-11 域拆分实施记录：状态库与目标库分开，以及它暴露的五个冷启动缺陷"
-subtitle: "L/J/D 与 T 分实例；端到端已跑通，过程中挖出五个「只在干净环境里才暴露」的假设"
+title: "2026-12-11 域拆分实施记录：状态库与目标库分开，以及它暴露的冷启动缺陷"
+subtitle: "L/J/D 与 T 分实例；已验证快照落库，记录冷启动中的缺陷与未归因现象"
 date: 2026-12-11
 tags: [refactor, deployment, mysql, cold-start, defect]
 ---
@@ -15,7 +15,7 @@ tags: [refactor, deployment, mysql, cold-start, defect]
 - **端到端已跑通**：`prov_probe` → `STREAMING / HEALTHY`，目标库 32374 的 `prov_probe_mirror` 得到
   `1=a / 2=b / 3=c`，与源表逐行相等；镜像表由系统**自动创建**。
 
-过程中共修复**五个**缺陷，它们的共同点：在「有人手工喂过 DDL、且积累过历史状态」的旧环境里都不会出现。
+下面区分已定位的缺陷与尚未归因的分片日志。
 
 ---
 
@@ -63,10 +63,9 @@ storage                               emptyDir ← pod 重建即清空
 
 测试：`TargetIsolationContractSpec` 3 项 + `CdcPlatformSettingsSpec` 新增 2 项。
 
-## 四、拆分暴露的五个冷启动缺陷
+## 四、冷启动缺陷与分片日志
 
-它们的共性：**旧环境里都不存在**，因为旧环境被人手工喂过 DDL、也积累过订阅行与分片状态。换成干净实例后，
-五个「从未被走到」的假设同时暴露。
+干净实例暴露了旧环境的初始化依赖。
 
 ### 1. 空域准入死锁
 
@@ -108,19 +107,15 @@ on a fresh install」——**代码知道表可能不存在，并选择容忍**�
 `BootstrapTarget.claimMySql` 要求目标表**已存在**、且为空。空这一条是刻意的（防止接管已有数据），
 但「已存在」隐含假设了「有人预先建好」——同实例部署时镜像表恰好都在。
 
-实机表现：`IllegalArgumentException: bootstrap target table not found: prov_probe_mirror`。
+实机表现：`IllegalArgumentException: bootstrap target table not found: diag_probe_mirror`。
 
 修法：`claimMySql` 在 `targetRowCount` 判空之前，用已有的 `CdcTargetTableProvisioner.ensureTargetTable`
 幂等建表（`CREATE TABLE IF NOT EXISTS`），因此表已存在时行为不变，而已有数据仍会被下一行拒绝。
 
-### 5. 集群换配置后 ddata 分片数残留
+### 5. 分片日志不能证明配置不一致
 
-配置是 `number-of-shards = 100`，但 `DDataShardCoordinator` 报 `moved to the active state with [2] shards`：
-`state-store-mode = ddata` 把分片分配持久在 CRDT 里，**换镜像不重置**。表已 admitted、订阅已 `CAPTURE_READY`，
-任务却长期停在 `QUEUED`，日志里没有任何报错。
-
-修法（运维层面）：把所有 worker 缩到 0 再拉起，协调器以 `[0] shards` 重建。这不是代码修复，而是一条
-**部署前提**：改了分片数或分片类型之后，必须整组重启 worker。应写进运维文档，而不是留给下一个人去猜。
+`number-of-shards = 100` 是哈希路由的配置；协调器日志中的 `[2] shards` 是当时已记录的分片，不是配置值。
+空闲集群显示 `[0] shards` 也正常。没有证据表明任务因「只能路由到 2 个分片」而停滞，或全组 Worker 重启是必要条件。
 
 ## 五、端到端证据
 
@@ -134,22 +129,21 @@ on a fresh install」——**代码知道表可能不存在，并选择容忍**�
 镜像表**由系统自动创建**（日志 `bootstrap created missing target table table=prov_probe_mirror dialect=mysql`），
 不是人工预建。这一条是本次与之前几次失败的关键区别。
 
-仍存在的一处**前置条件**：`number-of-shards` 变更后必须整组重启 worker（缺陷 5），否则任务会静默停在 `QUEUED`。
+此处只验证快照落库和任务进入 `STREAMING`；不等同于验证增量位点推进或数据库实例重启恢复。
 
 ## 六、仍未完成
 
-- ② 激活器推式 + 闸门、③ 合并并行度旋钮尚未开始。
-- 缺陷 5 只是运维绕法，没有代码守卫：改分片数后忘记重启，症状是「任务 `QUEUED` 且无任何报错」。这与 §8.2.14
-  记录的两个静默活性缺陷同类，应在本轮之后补一条启动期断言（配置分片数 vs 协调器实际分片数不一致时 WARN）。
+- ② 激活器复用已有的 `CAPTURE_READY` 推送，Worker 兜底改为单飞和轮转分页；万表实机与数据库查询计划仍待验证。
+- ③ 合并并行度旋钮尚未开始。
 - 拆分前的完整备份在 `xjw:~/cdc-backup/cdc_runtime_b9f6daf-20261211-1101.sql.gz`（53 MB），含 1 万张历史镜像表；
   没有恢复到新实例（那些是实验残留，重新 bootstrap 会重建）。
 
 ## 七、这一轮的教训
 
 **「能部署」与「能自举」是两件事。** 旧库之所以能跑，是因为它被手工喂过 DDL、也积累过订阅行与分片状态；
-换成干净实例后，五个从未被走到的假设同时暴露。这与 §8.2.13 的两个「跑到第 N 次才现形」缺陷同源：
+换成干净实例后，初始化依赖随之暴露。这与 §8.2.13 的两个「跑到第 N 次才现形」缺陷同源：
 **系统的可用性依赖于「上一次留下的状态」，而不是依赖它能从零建起。**
 
 还有一条更具体：**诊断本身就是一项功能。** 缺陷 3 修好之前，同一套代码的失败信息是 `unclassified_failure`；
-修好之后它是 `bootstrap target table not found: prov_probe_mirror`。后者直接说出了缺陷 4 的名字，
+修好之后它是 `bootstrap target table not found: diag_probe_mirror`。后者直接说出了缺陷 4 的名字，
 使得修复只需顺着字面意思做，不必猜。**先把「为什么失败」做对，再修失败本身——顺序反了会付出几倍的时间。**

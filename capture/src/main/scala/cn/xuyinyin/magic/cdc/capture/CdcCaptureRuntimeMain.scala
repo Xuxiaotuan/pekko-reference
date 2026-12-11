@@ -163,9 +163,8 @@ object CdcCaptureRuntimeMain {
     autoRouteStore.initialize()
 
     val openTargetForRule: (String, Option[String]) => (Connection, String) = { (capId, targetIdOpt) =>
-      targetIdOpt match {
-        case Some(tid) =>
-          val ep = settings.target(tid)
+      settings.resolveTarget(targetIdOpt) match {
+        case Some(ep) =>
           val c = masterPool.open(
             s"autoroute-target-${ep.id}",
             ep.jdbcUrl,

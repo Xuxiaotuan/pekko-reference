@@ -207,7 +207,12 @@ class CdcPlatformSettingsSpec extends STSpec {
               "url", "jdbc:mysql://127.0.0.1:14377/target",
               "username", "tgt",
               "password", "tgt-secret"))))
-      CdcPlatformSettings.load(otherPort).get.targets.map(_.id) shouldBe Vector("business")
+      val loaded = CdcPlatformSettings.load(otherPort).get
+      loaded.targets.map(_.id) shouldBe Vector("business")
+      loaded.resolveTarget(None).map(_.id) shouldBe Some("business")
+      loaded.resolveTarget(Some("business")) shouldBe loaded.resolveTarget(None)
+      intercept[CdcPlatformException](loaded.resolveTarget(Some("missing")))
+      loaded.copy(targets = Vector.empty).resolveTarget(None) shouldBe None
 
       // The repository template carries `url = ""${?CDC_TARGET_URL}`; an unset variable yields an empty string. The
       // entry must be dropped rather than surfacing as a configured-but-unusable target.

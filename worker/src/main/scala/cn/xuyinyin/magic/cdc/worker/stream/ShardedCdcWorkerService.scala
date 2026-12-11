@@ -24,7 +24,7 @@ import spray.json._
 
 import com.typesafe.scalalogging.Logger
 import org.apache.pekko.Done
-import org.apache.pekko.actor.typed.{ActorRef, ActorSystem}
+import org.apache.pekko.actor.typed.ActorSystem
 import org.apache.pekko.util.Timeout
 
 import java.util.concurrent.atomic.AtomicInteger
@@ -60,9 +60,8 @@ final class ShardedCdcWorkerService(
   })
   @volatile private var stopping            = false
 
-  /** Per-task wake counter for [[recordWakeForWatchdog]]; cleared when a task leaves `QUEUED`. */
-  private val wakeAttempts  = new java.util.concurrent.ConcurrentHashMap[String, java.util.concurrent.atomic.AtomicLong]()
-  private val wakeFirstSeen = new java.util.concurrent.ConcurrentHashMap[String, java.util.concurrent.atomic.AtomicLong]()
+  // Accessed by the single-flight reconciler only. A new singleton starts at the beginning.
+  private var wakeCursor: Option[String] = None
 
   def activeLocalEntityCount: Int = activeLocalEntities.get()
 
@@ -196,105 +195,34 @@ final class ShardedCdcWorkerService(
     ShardedCdcWorkerService.queuedEligible(t.phase, t.captureReadiness)
   }
 
-  private[worker] def reconcileRunningTasks(log: org.slf4j.Logger): Unit =
+  private[worker] def reconcileRunningTasks(log: org.slf4j.Logger): Unit = {
+    if (stopping) return
     try {
-      // Two targeted sources replace one full-catalog sweep.
-      //
-      // (1) Subscriptions with unconsumed frames - already a narrow query on the log side, so the task rows are
-      //     fetched by id rather than found by scanning the catalog.
-      // (2) Tasks that are still supposed to move but have not been touched recently. `staleBefore` is a full tick
-      //     behind, so a task woken moments ago is not re-woken here.
-      val pendingSubscriptionIds: Set[String] =
-        settings.captures.flatMap(c => kernel.subscriptionsWithPendingStreamWork(c.id)).toSet
-      val staleBefore = System.currentTimeMillis() - ShardedCdcWorkerService.StaleAfterMillis
-
-      val candidates =
-        (store.tasksForSubscriptionIds(scala.jdk.CollectionConverters.SetHasAsJava(pendingSubscriptionIds).asJava) ++
-          store.listAwaitingWake(staleBefore, ShardedCdcWorkerService.FallbackPageSize))
-          .groupBy(_.taskId)
-          .values
-          .map(_.head)
-          .toVector
-
-      var routed      = 0
-      var skippedCold = 0
-      candidates.filter(isEligibleToWake).foreach { task =>
-        val isStreaming = TaskPhase.fromWire(task.phase).contains(TaskPhase.Streaming)
-        val shouldWake =
-          if (!isStreaming) true
-          else pendingSubscriptionIds.contains(task.taskId)
-
-        if (!shouldWake) {
-          skippedCold += 1
-        } else {
-          val ref = TableCdcSharding.entityRef(system, task.taskId)
-          // Bootstrap runs once per table. Keying this off the *current phase* meant a capture failover
-          // re-entered the bootstrap path for tables that were no longer STREAMING. That path is only
-          // defined for an empty, unclaimed target: `BootstrapTarget.claim()` requires this task to own the
-          // `pekko_bootstrap_targets` row **and** the target table to be empty. `CdcBootstrapKernel` still
-          // short-circuits to "Bootstrap already STREAMING" when it can see durable evidence, which is why
-          // this did not fail on every run - but when it cannot, the table stops with
-          // "target already belongs to another initialization" and stays there. `StartRecovered` resumes
-          // from the journal, which is what a restarted capture actually needs.
-          val initialized = ShardedCdcWorkerService.wakeWithRecovery(task.phase, task.initializationEvidence)
-          // `tell`, not `ask`. The activator only needs the wake to be delivered; the phase it produces is written
-          // back to `pekko_cdc_tasks_v1` by the entity itself and read on the next pass. `ask` made a 10,000-table
-          // pass cost 10,000 round trips with a 15 s timeout each, which is one of the reasons a pass could run
-          // longer than the 30 s tick and overlap the next one.
-          val replyTo = system.ignoreRef[TableActor.Reply]
-          if (initialized) ref ! TableActor.StartRecovered(replyTo)
-          else ref ! TableActor.Start(replyTo)
-          routed += 1
-          recordWakeForWatchdog(log, task)
-        }
+      val now = System.currentTimeMillis()
+      val fallback = store.listAwaitingWake(
+        now - ShardedCdcWorkerService.StaleAfterMillis, ShardedCdcWorkerService.FallbackPageSize, wakeCursor)
+      wakeCursor = if (fallback.size < ShardedCdcWorkerService.FallbackPageSize) None else fallback.lastOption.map(_.taskId)
+      val pending = settings.captures.flatMap(c => kernel.subscriptionsWithPendingStreamWork(c.id)).toSet
+      val candidates = fallback ++ store.tasksForSubscriptionIds(pending)
+      var routed = 0
+      candidates.iterator.filter(isEligibleToWake).takeWhile(_ => !stopping).foreach { task =>
+        val ref = TableCdcSharding.entityRef(system, task.taskId)
+        val replyTo = system.ignoreRef[TableActor.Reply]
+        if (ShardedCdcWorkerService.wakeWithRecovery(task.phase, task.initializationEvidence))
+          ref ! TableActor.StartRecovered(replyTo)
+        else ref ! TableActor.Start(replyTo)
+        routed += 1
       }
-      log.info(
-        "ShardedTaskActivator reconciled candidates={} routed={} skippedColdPassivated={} pendingSubscriptionWork={}",
-        Int.box(candidates.size),
-        Int.box(routed),
-        Int.box(skippedCold),
-        Int.box(pendingSubscriptionIds.size))
-    } catch {
-      case NonFatal(e) =>
-        log.warn("ShardedTaskActivator reconcile failed (will retry in 30s): {}", e.getMessage)
-    }
-
-  /**
-   * Warns when a task keeps being woken and keeps not moving.
-   *
-   * A wake is now fire-and-forget, which is what makes a 10,000-table pass cheap - but it also means a wake that
-   * cannot land is invisible. That already happened once: the shard coordinator had persisted 2 shards from an
-   * earlier configuration while `number-of-shards` was 100, so every entity whose shard id fell outside 0..1 was
-   * unreachable. Tasks sat in `QUEUED` with `capture_readiness = CAPTURE_READY` and **no error anywhere**.
-   *
-   * `cluster.sharding.state-store-mode = ddata` keeps that allocation across image changes, so this is a recurring
-   * deployment trap rather than a one-off. The hint below names it explicitly because nothing else in the logs does.
-   */
-  private def recordWakeForWatchdog(log: org.slf4j.Logger, task: CdcTaskView): Unit = {
-    val now     = System.currentTimeMillis()
-    val attempt = wakeAttempts.computeIfAbsent(task.taskId, _ => new java.util.concurrent.atomic.AtomicLong(0L))
-    val count   = attempt.incrementAndGet()
-    if (count >= ShardedCdcWorkerService.WakeWatchdogAttempts) {
-      val firstSeen = wakeFirstSeen.computeIfAbsent(task.taskId, _ => new java.util.concurrent.atomic.AtomicLong(now))
-      val stuckMs   = now - firstSeen.get()
-      if (stuckMs >= ShardedCdcWorkerService.WakeWatchdogMillis) {
-        // Re-arm so the warning repeats at most once per watchdog window instead of every tick.
-        attempt.set(0L)
-        wakeFirstSeen.put(task.taskId, new java.util.concurrent.atomic.AtomicLong(now))
+      val stuck = fallback.filter(t => t.phase == "QUEUED" && now - t.observedAt >= 300000L)
+      if (stuck.nonEmpty) {
         CdcMetrics.recordStuckWakeHint()
-        log.warn(
-          "ShardedTaskActivator task was woken {} times over {}ms and is still phase={} table={} taskId={} " +
-            "captureReadiness={}. If the shard coordinator was initialised under a different " +
-            "`number-of-shards`, entities outside that range can never be hosted: check the " +
-            "`ShardCoordinator was moved to the active state with [N] shards` line against the configured N and, " +
-            "if they differ, restart the whole worker group.",
-          Long.box(count),
-          Long.box(stuckMs),
-          task.phase,
-          task.table,
-          task.taskId.take(12),
-          task.captureReadiness)
+        log.warn("ShardedTaskActivator found {} ready tasks queued for at least 5 minutes; sampleTaskId={}",
+          Int.box(stuck.size), stuck.head.taskId.take(12))
       }
+      log.info("ShardedTaskActivator reconciled candidates={} routed={} pendingSubscriptionWork={}",
+        Int.box(candidates.size), Int.box(routed), Int.box(pending.size))
+    } catch {
+      case NonFatal(e) => log.warn("ShardedTaskActivator reconcile failed: {}", e.getClass.getSimpleName)
     }
   }
 
@@ -519,12 +447,6 @@ private[worker] object ShardedCdcWorkerService {
 
   /** Upper bound on fallback rows per pass; a larger backlog is drained over several passes rather than one long one. */
   val FallbackPageSize: Int = 200
-
-  /** A task woken this many times ... */
-  val WakeWatchdogAttempts: Long = 6L
-
-  /** ... and still not moved after this long is reported, naming the shard-count trap explicitly. */
-  val WakeWatchdogMillis: Long = 300000L
 
   /**
    * Should waking this task resume from the journal, or run a full bootstrap?

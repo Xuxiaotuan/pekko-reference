@@ -34,6 +34,17 @@ class AwaitingWakeQuerySpec extends AnyWordSpec with Matchers {
   private def request(n: String): CdcTaskRequest =
     CdcTaskRequest(s"req-$n", "cap", s"tbl_$n", s"gen-$n", s"mirror_$n")
 
+  private def ready(s: CdcTaskStore, name: String): String = {
+    val id = s.submit(request(name), 10L).task.taskId
+    val c = s.open()
+    try {
+      val st = c.prepareStatement("UPDATE pekko_cdc_capture_subscription_v1 SET capture_readiness='CAPTURE_READY' WHERE task_id=?")
+      try { st.setString(1, id); st.executeUpdate() shouldBe 1 }
+      finally st.close()
+    } finally c.close()
+    id
+  }
+
   /** `observed_at` is written by the store; the query compares against an explicit instant. */
   private val FarFuture = System.currentTimeMillis() + 3600000L
 
@@ -41,10 +52,10 @@ class AwaitingWakeQuerySpec extends AnyWordSpec with Matchers {
 
     "return a newly queued task once it is stale, and nothing before that" in {
       val s = store()
-      s.submit(request("a"), System.currentTimeMillis())
+      ready(s, "a")
 
       withClue("a task touched just now must not be re-woken by the fallback sweep: ") {
-        s.listAwaitingWake(System.currentTimeMillis() - 60000L, 100) shouldBe empty
+        s.listAwaitingWake(10L, 100) shouldBe empty
       }
       withClue("once stale, it is a candidate: ") {
         s.listAwaitingWake(FarFuture, 100).map(_.table) shouldBe Vector("tbl_a")
@@ -53,10 +64,10 @@ class AwaitingWakeQuerySpec extends AnyWordSpec with Matchers {
 
     "exclude tasks that are not supposed to move" in {
       val s  = store()
-      val a  = s.submit(request("a"), System.currentTimeMillis())
-      s.submit(request("b"), System.currentTimeMillis())
+      val a  = ready(s, "a")
+      ready(s, "b")
 
-      s.cancel(a.task.taskId, System.currentTimeMillis())
+      s.cancel(a, System.currentTimeMillis())
 
       withClue("a canceled task must never be a wake candidate, however stale: ") {
         s.listAwaitingWake(FarFuture, 100).map(_.table) should contain only "tbl_b"
@@ -75,9 +86,13 @@ class AwaitingWakeQuerySpec extends AnyWordSpec with Matchers {
 
     "respect its limit so one pass cannot become a full scan" in {
       val s = store()
-      (1 to 5).foreach(n => s.submit(request(s"x$n"), System.currentTimeMillis()))
+      (1 to 5).foreach(n => ready(s, s"x$n"))
 
-      s.listAwaitingWake(FarFuture, 2) should have size 2
+      val first = s.listAwaitingWake(FarFuture, 2)
+      first should have size 2
+      val second = s.listAwaitingWake(FarFuture, 2, first.lastOption.map(_.taskId))
+      second should have size 2
+      (first ++ second).map(_.taskId).distinct should have size 4
     }
 
     "reject a limit that would defeat the point of the query" in {
@@ -95,7 +110,8 @@ class AwaitingWakeQuerySpec extends AnyWordSpec with Matchers {
       val a = s.submit(request("a"), System.currentTimeMillis())
       s.submit(request("b"), System.currentTimeMillis())
 
-      s.tasksForSubscriptionIds(java.util.List.of(a.task.taskId)).map(_.table) shouldBe Vector("tbl_a")
+      s.updatePhase(a.task.taskId, "STREAMING", "HEALTHY", None, 20L, None, Some(0))
+      s.tasksForSubscriptionIds(Vector(a.task.taskId)).map(_.table) shouldBe Vector("tbl_a")
     }
 
     "cost nothing when nothing is pending, which is the steady state" in {
@@ -103,8 +119,8 @@ class AwaitingWakeQuerySpec extends AnyWordSpec with Matchers {
       // all rather than a full catalog pass.
       val s = store()
       s.submit(request("a"), System.currentTimeMillis())
-      s.tasksForSubscriptionIds(java.util.List.of()) shouldBe empty
-      s.tasksForSubscriptionIds(java.util.List.of("", "  ")) shouldBe empty
+      s.tasksForSubscriptionIds(Vector.empty) shouldBe empty
+      s.tasksForSubscriptionIds(Vector("", "  ")) shouldBe empty
     }
   }
 }
