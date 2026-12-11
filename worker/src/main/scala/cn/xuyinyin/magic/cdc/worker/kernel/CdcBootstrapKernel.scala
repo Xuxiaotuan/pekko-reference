@@ -16,7 +16,7 @@ import cn.xuyinyin.magic.cdc.model.{ExecutionFailure, MySQLCdcGroup}
 import cn.xuyinyin.magic.cdc.sharedlog.client.CaptureControlClient
 import cn.xuyinyin.magic.cdc.sharedlog.store.MySQLCaptureStore
 import cn.xuyinyin.magic.cdc.control.{CdcMetricsRegistry, CdcSourceCatalogDiscovery}
-import cn.xuyinyin.magic.cdc.worker.bootstrap.BootstrapTarget
+import cn.xuyinyin.magic.cdc.worker.bootstrap.{BootstrapTarget, HaltDiagnosis}
 import cn.xuyinyin.magic.cdc.worker.bootstrap.mysql.{BootstrapRowCodec, BootstrapSnapshot}
 import cn.xuyinyin.magic.cdc.worker.cluster.JournalGuardian
 import cn.xuyinyin.magic.cdc.worker.stream.{SnapshotChunkWorker, TableCdcGraph, TableCdcGraphRuntime}
@@ -191,6 +191,13 @@ final class CdcBootstrapKernel(
 
     awaitSchemaReady().flatMap { _ =>
       @volatile var lastErrorSummary: Option[String] = None
+      // The *first* error of this run, kept separately from the last one.
+      //
+      // They are not interchangeable. A retry ladder turns an informative first failure into a cascade: the real
+      // cause was `Table 'cdc_state.snapshot' doesn't exist`, and every retry after it reported `Circuit Breaker is
+      // open; calls are failing fast`. Persisting only the last one therefore stored the symptom and discarded the
+      // cause - the same shape as the budget code overwriting `capture_not_ready` on bench_k4_102433_r2.
+      @volatile var firstErrorSummary: Option[String] = None
       @volatile var lastRecoveryCause: Option[String] = None
       val sessionFut = tableSessionFactory.createAsync(
         task,
@@ -201,6 +208,7 @@ final class CdcBootstrapKernel(
           if (ev == "FAILURE") {
             payload.fields.get("error").collect { case JsString(err) => err }.foreach { err =>
               lastErrorSummary = Some(err)
+              if (firstErrorSummary.isEmpty) firstErrorSummary = Some(err)
             }
           }
           // `RECOVERY_EXHAUSTED` names the condition the budget ran out on. Without it the operator is told
@@ -233,13 +241,10 @@ final class CdcBootstrapKernel(
             Future.successful(Done)
           } else {
             val reason = current.failure.getOrElse(s"bootstrap ended in phase=${current.phase}")
-            val detail =
-              if (reason == ExecutionFailure.BudgetExhausted)
-                lastRecoveryCause.orElse(lastErrorSummary).getOrElse(reason)
-              else lastErrorSummary.getOrElse(reason)
-            val richCode =
-              if (reason == ExecutionFailure.Unclassified) ExecutionFailure.classifyMessage(detail)
-              else reason
+            // Both codes and messages are retained; see `HaltDiagnosis` for why a message must never lose to a code
+            // and why the first error of the run is kept alongside the last.
+            val detail = HaltDiagnosis.detail(reason, lastRecoveryCause, firstErrorSummary, lastErrorSummary)
+            val richCode = HaltDiagnosis.code(reason, detail)
             logger.warn(
               "Bootstrap halted taskId={} table={} phase={} code={} detail={}",
               taskId.take(12),
