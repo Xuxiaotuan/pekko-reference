@@ -364,6 +364,12 @@ final class MySQLCaptureStore(
   def bind(id: String, point: CapturePoint, resume: String, stop: Boolean): CaptureSubscription =
     tx(subscriptionStore.bind(_, id, point, resume, stop))
 
+  /** One transaction for a whole page of subscriptions: see CaptureSubscriptionStore.bindBatch. */
+  def bindBatch(
+      ids: Vector[(String, CapturePoint, String)],
+      stop: Boolean = false): Vector[(String, Option[Long])] =
+    tx(subscriptionStore.bindBatch(_, ids, stop))
+
   def route(table: String, p: CapturePoint): Option[CaptureSubscription] = connection { c =>
     val found = subscriptionStore.routes(c, table).filter(_.accepts(p))
     require(found.size <= 1, "overlapping routing intervals")

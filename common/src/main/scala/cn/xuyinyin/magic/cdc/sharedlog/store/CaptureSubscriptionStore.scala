@@ -370,6 +370,29 @@ final private[cdc] class CaptureSubscriptionStore(
     }
   }
 
+  /**
+   * Binds several subscriptions at one cursor point, inside the caller's transaction.
+   *
+   * Why: a page-wide `SUBSCRIBE_BATCH` marker has to give every subscription in the page the same lower boundary `B`.
+   * Doing that with individual `bind` calls would commit them one by one, so a failure in the middle would leave
+   * subscriptions whose marker is already consumed but which have no `B` - they can never reach `CAPTURE_READY` and
+   * there is no marker left to replay. One transaction, or none.
+   *
+   * Per-row semantics are exactly `bind`'s: an already-bound subscription keeps its persisted barrier (idempotent
+   * replay), and a schema change mid-flight cancels the pending row instead of binding it.
+   *
+   * The `B` frames are appended per subscription, so each still gets its own barrier sequence, which is what the ACK
+   * chain records as covered.
+   */
+  def bindBatch(
+      conn: Connection,
+      ids: Vector[(String, CapturePoint, String)],
+      stop: Boolean = false): Vector[(String, Option[Long])] =
+    ids.map { case (id, point, resume) =>
+      val bound = bind(conn, id, point, resume, stop)
+      id -> bound.bSequence
+    }
+
   def routes(conn: Connection, table: String): Vector[CaptureSubscription] = {
     val subscriptions = jdbc
       .query(

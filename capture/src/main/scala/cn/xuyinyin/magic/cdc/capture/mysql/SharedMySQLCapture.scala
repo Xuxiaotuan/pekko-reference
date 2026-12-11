@@ -12,6 +12,7 @@ import cn.xuyinyin.magic.cdc.model.{CdcCapturedBatch, ExecutionFailure, MySQLCdc
 import cn.xuyinyin.magic.cdc.sharedlog.ack.CaptureWake
 import cn.xuyinyin.magic.cdc.sharedlog.client.{CaptureControlClient, CaptureTableGraphAccess}
 import cn.xuyinyin.magic.cdc.sharedlog.store.{
+  BatchMarker,
   CaptureAdmissionException,
   CaptureFence,
   CaptureReleaseEvidence,
@@ -91,6 +92,16 @@ class SharedMySQLCapture(
   private val subscriptionStageLogger = org.slf4j.LoggerFactory.getLogger(classOf[SharedMySQLCapture])
   private val admissionStallReported = new AtomicBoolean(false)
   private val activeStallReported = new AtomicBoolean(false)
+
+  /**
+   * Page-wide `SUBSCRIBE_BATCH` markers. Default off on purpose: an old reader hits a hard `require` on an unknown
+   * control action, so the read-only half of the change has to be deployed and confirmed before this writes them.
+   */
+  private val batchMarkersEnabled: Boolean =
+    sys.props
+      .get("cdc.capture.subscribe-batch")
+      .orElse(sys.env.get("CDC_SUBSCRIBE_BATCH"))
+      .exists(_.equalsIgnoreCase("true"))
 
   // Resolved per call, not captured: a re-activation replaces the shared state, and every reader in this JVM must see
   // the same one (see CaptureStartupState.begin).
@@ -469,13 +480,35 @@ class SharedMySQLCapture(
             commandLock.synchronized {
               observe("SUBSCRIBE_ADMITTED", JsObject("requestId" -> JsString(id)))
               val sub = timed(3)(store.registerAnchored(id, table, generation, schema.id, checkpoint.value.get))
-              if (sub.status == "B_PENDING") timed(4)(writeMarker(sub, stop = false))
+              if (sub.status == "B_PENDING") {
+                if (batchMarkersEnabled && fresh.sizeIs > 1) {
+                  // Deferred: the page-wide marker is written once, after every anchor row exists.
+                  () 
+                } else timed(4)(writeMarker(sub, stop = false))
+              }
               reportSubscriptionStages()
               sub
             }
           }
         }
-      existing ++ admitted
+      val pageAdmitted =
+        if (batchMarkersEnabled && admitted.sizeIs > 1) {
+          // A page-wide marker may only be written after all anchor rows are committed: the reader resolves each item
+          // through `store.subscription`, and a marker that arrives first is "marker without intent".
+          val items = admitted.map(s => (s.requestId, s.table, s.generation))
+          val pending = admitted.filter(_.status == "B_PENDING")
+          if (pending.nonEmpty)
+            commandLock.synchronized {
+              timed(4)(
+                writeControl(
+                  BatchMarker.id(store.captureId, items),
+                  "SUBSCRIBE_BATCH",
+                  "_batch",
+                  BatchMarker.encode(items)))
+            }
+          admitted
+        } else admitted
+      existing ++ pageAdmitted
     }
 
   private def existingOrFail(id: String, table: String, generation: String): CaptureSubscription =

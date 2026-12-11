@@ -3,7 +3,7 @@ package cn.xuyinyin.magic.cdc.capture.mysql
 import cn.xuyinyin.magic.cdc.config.MySQLCdcSourceConfig
 import cn.xuyinyin.magic.cdc.model.{CdcMetrics, MySQLCdcGroup, PushedCaptureGroup}
 import cn.xuyinyin.magic.cdc.telemetry.WormholeHeartbeatDatamarker
-import cn.xuyinyin.magic.cdc.sharedlog.store.{CapturePoint, CaptureSubscription, MySQLCaptureStore}
+import cn.xuyinyin.magic.cdc.sharedlog.store.{BatchMarker, CapturePoint, CaptureSubscription, MySQLCaptureStore}
 import cn.xuyinyin.magic.cdc.telemetry.CdcTraceContext
 
 import org.apache.kafka.connect.data.Struct
@@ -236,8 +236,23 @@ final private[mysql] class SharedCaptureCallbackRouter(
       markers.remove(value.getString("id")).foreach { marker =>
         require(value.getInt64("event_count") == 1L, "control marker requires its own transaction")
         val isSubscriptionBarrier = marker.action == "SUBSCRIBE" || marker.action == "STOP"
+        val isBatchBarrier        = marker.action == "SUBSCRIBE_BATCH"
         val barrierSeqOpt =
-          if (isSubscriptionBarrier) {
+          if (isBatchBarrier) {
+            // All members of the page share this transaction's END, so they share `B`. One transaction, or none:
+            // a half-applied batch would leave subscriptions with a consumed marker and no boundary.
+            val bound = store.bindBatch(marker.items.map { case (id, _, _) =>
+              (id, marker.point, MySQLDebeziumConnector.cursorValue(record))
+            })
+            bound.flatMap(_._2).foreach(callback.references.add)
+            marker.items.foreach { case (_, table, _) => assemblers.remove(table).foreach(_.close()) }
+            bound.foreach { case (id, _) =>
+              observe(
+                "B_BOUND",
+                JsObject("requestId" -> JsString(id), "point" -> marker.point.json.parseJson))
+            }
+            None
+          } else if (isSubscriptionBarrier) {
             val sub =
               store.subscription(marker.id).getOrElse(throw new IllegalArgumentException("marker without intent"))
             require(sub.table == marker.table && sub.generation == marker.generation, "marker intent conflict")
@@ -260,7 +275,8 @@ final private[mysql] class SharedCaptureCallbackRouter(
         marker.done(barrierSeqOpt.getOrElse(0L))
 
         val eventName =
-          if (isSubscriptionBarrier && barrierSeqOpt.isEmpty) "MARKER_IGNORED_CANCELED"
+          if (isBatchBarrier) "B_BOUND"
+          else if (isSubscriptionBarrier && barrierSeqOpt.isEmpty) "MARKER_IGNORED_CANCELED"
           else if (isSubscriptionBarrier) { if (marker.action == "STOP") "K_BOUND" else "B_BOUND" }
           else marker.action + "_BOUND"
         observe(eventName, JsObject("requestId" -> JsString(marker.id), "point" -> marker.point.json.parseJson))
@@ -285,12 +301,36 @@ final private[mysql] class SharedCaptureCallbackRouter(
     val tableName   = afterStruct.getString("table_name")
     val generation  = afterStruct.getString("generation")
     require(
-      Set("SUBSCRIBE", "STOP", "LOW", "HIGH", "F", "WAKE", "HEARTBEAT", "V_BEGIN", "V_END").contains(action),
+      Set("SUBSCRIBE", "SUBSCRIBE_BATCH", "STOP", "LOW", "HIGH", "F", "WAKE", "HEARTBEAT", "V_BEGIN", "V_END")
+        .contains(action),
       "unknown control action")
 
     if (action == "WAKE") {
       require(store.validWake(operationId, tableName, generation), "invalid wake marker")
       markDone()
+    } else if (action == "SUBSCRIBE_BATCH") {
+      // One control row, one transaction, one `B` for every subscription in the page. Each item is validated against
+      // its anchor row here, so the END handler can bind them together without a second lookup per table.
+      val items = BatchMarker.decode(generation)
+      require(items.nonEmpty, "empty subscription batch")
+      items.foreach { case (id, table, gen) =>
+        val intent = store.subscription(id).getOrElse(throw new IllegalArgumentException("marker without intent"))
+        require(intent.table == table && intent.generation == gen, "marker intent conflict")
+      }
+      val txId = value.getStruct("transaction").getString("id")
+      require(!markers.contains(txId), "multiple markers in one transaction")
+      markers(txId) = Marker(
+        id = operationId,
+        table = tableName,
+        generation = generation,
+        action = action,
+        point = CapturePoint.from(envelope),
+        done = seq => {
+          if (seq > 0) callback.references += seq
+          markDone()
+        },
+        items = items
+      )
     } else if (action == "HEARTBEAT") {
       val decoded = WormholeHeartbeatDatamarker
         .decodeEpochMs(operationId, tableName, generation)
@@ -351,7 +391,8 @@ private[mysql] object SharedCaptureCallbackRouter {
       generation: String,
       action: String,
       point: CapturePoint,
-      done: Long => Unit)
+      done: Long => Unit,
+      items: Vector[(String, String, String)] = Vector.empty)
 
   def rememberSchemas(
       ddlStruct: Struct,
