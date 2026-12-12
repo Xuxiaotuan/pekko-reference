@@ -2,7 +2,7 @@ package cn.xuyinyin.magic.cdc.sharedlog.store
 
 import cn.xuyinyin.magic.cdc.jdbc.FencedJdbc
 
-import java.sql.Connection
+import java.sql.{Connection, SQLException}
 
 /**
  * DDL schema definitions and startup structural verification for the MySQL capture log (`L`).
@@ -68,7 +68,8 @@ private[cdc] object CaptureStoreSchema {
       |  observed_floor   BIGINT NOT NULL,
       |  journal_revision BIGINT NOT NULL,
       |  checkpoint_id    VARCHAR(128) NOT NULL,
-      |  PRIMARY KEY(capture_id, consumer_id)
+      |  PRIMARY KEY(capture_id, consumer_id),
+      |  INDEX consumer_route(capture_id, subscription_id, observed_floor)
       |)""".stripMargin,
     """CREATE TABLE IF NOT EXISTS pekko_capture_epochs_v1(
       |  capture_id VARCHAR(64) PRIMARY KEY,
@@ -118,6 +119,29 @@ private[cdc] object CaptureStoreSchema {
       |)""".stripMargin
   )
 
+  private def ensureIndex(
+      jdbc: FencedJdbc,
+      conn: Connection,
+      table: String,
+      name: String,
+      columns: String): Unit = {
+    def exists: Boolean = {
+      val rs    = conn.getMetaData.getIndexInfo(conn.getCatalog, null, table, false, false)
+      var found = false
+      try while (rs.next()) if (Option(rs.getString("INDEX_NAME")).exists(_.equalsIgnoreCase(name))) found = true
+      finally rs.close()
+      found
+    }
+    if (!exists) {
+      try jdbc.update(conn, s"CREATE INDEX $name ON $table($columns)")
+      catch {
+        // MySQL has no `CREATE INDEX IF NOT EXISTS`; a concurrent/losing creator is success if the
+        // index is visible now. Any other SQL failure still propagates.
+        case e: SQLException => if (!exists) throw e
+      }
+    }
+  }
+
   private val VerifyInnoDbSql: String =
     """SELECT COUNT(*) AS total
       |FROM information_schema.tables
@@ -144,6 +168,14 @@ private[cdc] object CaptureStoreSchema {
     val mySql  = CaptureLogPartitionManager.isMySql(conn)
     val suffix = if (mySql) TableEngineSuffix else ""
     DdlStatements.foreach(ddl => jdbc.update(conn, ddl + suffix))
+    // `CREATE TABLE IF NOT EXISTS` leaves existing deployments untouched, so the quota sweep's
+    // floor aggregation needs the index added explicitly. Without it every sweep scans all consumers.
+    ensureIndex(
+      jdbc,
+      conn,
+      "pekko_capture_consumers_v1",
+      "consumer_route",
+      "capture_id, subscription_id, observed_floor")
     if (mySql) {
       require(jdbc.query(conn, VerifyInnoDbSql).head("total") == "9", "capture state requires InnoDB")
       CaptureLogPartitionManager.ensureMySqlPartitioned(jdbc, conn, partitionStep)

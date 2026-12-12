@@ -418,29 +418,41 @@ final private[cdc] class CaptureSubscriptionStore(
     subscriptions
   }
 
+  /**
+   * Returns every `CAPTURE_READY` subscription whose retained `GROUP` backlog above its consumer
+   * floor exceeds `perTableMaxBytes`.
+   *
+   * The floor and the backlog are computed in one statement. The previous shape ran the backlog sum
+   * once per subscription, so a capture with 10k tables issued 10k round trips and the quota sweep
+   * timed out every minute. This is a set query: `deliveries(capture_id, subscription_id, seq)`
+   * serves the per-subscription range and `consumer_route(capture_id, subscription_id,
+   * observed_floor)` serves the floor aggregation, both without touching unrelated subscriptions.
+   */
   def overQuotaSubscriptions(conn: Connection, perTableMaxBytes: Long): Vector[(String, String, Long)] = {
-    val activeSql =
-      """SELECT s.request_id, s.table_name, COALESCE(MIN(con.observed_floor), 0) AS floor_seq
-        |FROM pekko_capture_subscriptions s
-        |LEFT JOIN pekko_capture_consumers_v1 con
-        |  ON con.capture_id = s.capture_id AND con.subscription_id = s.request_id
-        |WHERE s.capture_id = ? AND s.status = 'CAPTURE_READY'
-        |GROUP BY s.request_id, s.table_name""".stripMargin
-    val backlogSql =
-      """SELECT COALESCE(SUM(OCTET_LENGTH(payload) + OCTET_LENGTH(COALESCE(resume_json, '')) + 256), 0) AS bytes
-        |FROM pekko_capture_log
-        |WHERE capture_id = ? AND subscription_id = ? AND kind = 'GROUP' AND seq >= ?""".stripMargin
-
-    jdbc.query(conn, activeSql, captureId).flatMap { r =>
-      val subId    = r("request_id")
-      val tbl      = r("table_name")
-      val floorSeq = r("floor_seq").toLong
-      val backlogBytes = jdbc
-        .query(conn, backlogSql, captureId, subId, floorSeq)
-        .headOption
-        .map(_("bytes").toLong)
-        .getOrElse(0L)
-      if (backlogBytes > perTableMaxBytes) Some((subId, tbl, backlogBytes)) else None
+    val sql =
+      """SELECT q.request_id, q.table_name, q.bytes
+        |FROM (
+        |  SELECT f.request_id, f.table_name,
+        |         COALESCE(SUM(OCTET_LENGTH(l.payload) + OCTET_LENGTH(COALESCE(l.resume_json, '')) + 256), 0) AS bytes
+        |  FROM (
+        |    SELECT s.capture_id, s.request_id, s.table_name, COALESCE(MIN(con.observed_floor), 0) AS floor_seq
+        |    FROM pekko_capture_subscriptions s
+        |    LEFT JOIN pekko_capture_consumers_v1 con
+        |      ON con.capture_id = s.capture_id AND con.subscription_id = s.request_id
+        |    WHERE s.capture_id = ? AND s.status = 'CAPTURE_READY'
+        |    GROUP BY s.capture_id, s.request_id, s.table_name
+        |  ) f
+        |  LEFT JOIN pekko_capture_log l
+        |    ON l.capture_id = f.capture_id
+        |   AND l.subscription_id = f.request_id
+        |   AND l.kind = 'GROUP'
+        |   AND l.seq >= f.floor_seq
+        |  GROUP BY f.request_id, f.table_name
+        |) q
+        |WHERE q.bytes > ?
+        |ORDER BY q.request_id""".stripMargin
+    jdbc.query(conn, sql, captureId, perTableMaxBytes).map { r =>
+      (r("request_id"), r("table_name"), r("bytes").toLong)
     }
   }
 
