@@ -25,16 +25,28 @@ final class AdmittedSinkApplyEngine(
     connectionWeight: Int = 1)
     extends SinkApplyEngine {
 
-  private val weight = math.max(1, connectionWeight)
+  require(connectionWeight > 0 && connectionWeight <= admission.limit, "sink weight exceeds admission capacity")
+  private val weight = connectionWeight
 
   override def commit(
       subscriptionId: String,
       executionId: String,
       batch: CdcCapturedBatch
     )(implicit ec: ExecutionContext): Future[BatchCommitResult] =
+    commitWhile(subscriptionId, executionId, batch, () => true)
+
+  private[stream] def commitWhile(
+      subscriptionId: String,
+      executionId: String,
+      batch: CdcCapturedBatch,
+      active: () => Boolean
+    )(implicit ec: ExecutionContext): Future[BatchCommitResult] =
     admission.acquire(weight).flatMap { _ =>
       val started =
-        try underlying.commit(subscriptionId, executionId, batch)(ec)
+        try {
+          if (active()) underlying.commit(subscriptionId, executionId, batch)(ec)
+          else Future.failed(new IllegalStateException("stream epoch ended while awaiting admission"))
+        }
         catch { case NonFatal(error) => Future.failed(error) }
       started.transform { result =>
         admission.release(weight)

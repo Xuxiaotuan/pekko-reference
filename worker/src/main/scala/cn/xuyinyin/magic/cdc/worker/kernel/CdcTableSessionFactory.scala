@@ -33,7 +33,7 @@ import cn.xuyinyin.magic.cdc.worker.bootstrap.mysql.{
   OnlineDdlTableGraphEvolver
 }
 import cn.xuyinyin.magic.cdc.worker.cluster.JournalGuardian
-import cn.xuyinyin.magic.cdc.worker.sink.mysql.{BootstrapReplaySink, CdcTargetConfig}
+import cn.xuyinyin.magic.cdc.worker.sink.mysql.{BootstrapReplaySink, CdcTargetConfig, GroupLedgerStore}
 import cn.xuyinyin.magic.cdc.worker.sink.postgres.{PostgresSinkApplyEngine, PostgresSinkConfig}
 import cn.xuyinyin.magic.cdc.worker.stream.{
   AdmittedSinkApplyEngine,
@@ -206,12 +206,27 @@ final private[cdc] class CdcTableSessionFactory(
       require(!capture.settings.postgresCtidSnapshot || !hasSecUk,
         "PostgreSQL CTID cutover replay requires a target without secondary unique constraints")
       val requestedWrite = capture.settings.bootstrapLimits.writeStrategy
-      val effectiveWrite = IncrementalWriteStrategy.effective(requestedWrite, targetDialect, hasSecUk)
+      // Even a binary text collation can ignore trailing spaces. JSON equality cannot
+      // establish independence for those keys or for a secondary UNIQUE constraint.
+      val strictOrder = hasSecUk || !codec.integralPrimaryKey
+      val effectiveWrite =
+        if (strictOrder) IncrementalWriteStrategy.Serial
+        else IncrementalWriteStrategy.effective(requestedWrite, targetDialect, hasSecUk) match {
+          case IncrementalWriteStrategy.Bucketed(n) if n > streamApplyAdmission.limit =>
+            if (streamApplyAdmission.limit == 1) IncrementalWriteStrategy.Serial
+            else IncrementalWriteStrategy.Bucketed(streamApplyAdmission.limit)
+          case other => other
+        }
       val strategyLog = org.slf4j.LoggerFactory.getLogger(getClass)
       if (requestedWrite != effectiveWrite)
         strategyLog.warn(s"CDC write strategy constrained task=$id requested=${requestedWrite.mode} effective=${effectiveWrite.mode} dialect=$targetDialect secondaryUniqueKeys=$hasSecUk")
       strategyLog.info(s"CDC write strategy task=$id mode=${effectiveWrite.mode} parallelism=${effectiveWrite.parallelism} window=${effectiveWrite.pipelineWindow}")
       val subSpanK = effectiveWrite.lanes
+      val ledgerScope = if (targetDialect != "mysql") None else {
+        val scope = cn.xuyinyin.magic.cdc.model.MySQLCdcGroup.hash(
+          JsArray(Vector(task.targetTable, task.captureId, capture.store.lineage, id, task.generation).map(JsString(_))).compactPrint)
+        scala.util.Using.resource(openTargetConn())(c => GroupLedgerStore.registerScope(c, scope))
+      }
       val (rawReplaySink, rawGraphSink): (CdcReplaySink, SinkApplyEngine) =
         if (targetDialect == "postgres") {
           val pgReplayEngine = new PostgresSinkApplyEngine(
@@ -220,7 +235,8 @@ final private[cdc] class CdcTableSessionFactory(
               task.targetTable,
               projectedPkColumns,
               coalescePhase = CoalescePhase.Replaying,
-              preserveCrossKeyOrder = hasSecUk)
+              preserveCrossKeyOrder = strictOrder,
+              requireOwnership = true)
           )
           val pgStreamEngine = new PostgresSinkApplyEngine(
             openTargetConn,
@@ -228,7 +244,8 @@ final private[cdc] class CdcTableSessionFactory(
               task.targetTable,
               projectedPkColumns,
               coalescePhase = CoalescePhase.Streaming,
-              preserveCrossKeyOrder = hasSecUk)
+              preserveCrossKeyOrder = strictOrder,
+              requireOwnership = true)
           )
           val pgReplay = new CdcReplaySink {
             override def commitBatch(
@@ -246,7 +263,7 @@ final private[cdc] class CdcTableSessionFactory(
             case None     => CdcTargetConfig.forTarget(capture.settings, task.targetTable)
           }
           val mysqlTargetCfg =
-            baseCfg.copy(applyParallelism = effectiveWrite.buckets, preserveCrossKeyOrder = hasSecUk)
+            baseCfg.copy(applyParallelism = effectiveWrite.buckets, preserveCrossKeyOrder = strictOrder, ledgerScope = ledgerScope)
           val replayDelegate = new BootstrapReplaySink(_ => openTargetConn())
           val mysqlReplay    = replayDelegate.bind(mysqlTargetCfg.copy(coalescePhase = CoalescePhase.Replaying))
           val mysqlStream    = replayDelegate.bind(mysqlTargetCfg.copy(coalescePhase = CoalescePhase.Streaming))
@@ -349,6 +366,7 @@ final private[cdc] class CdcTableSessionFactory(
         mysqlDialect = targetDialect == "mysql",
         onEvolved = (from, to, audit) => {
           CdcMetricsRegistry.recordOnlineDdlEvolution()
+          target.discoverSecondaryUniqueKeys()
           target.recordSchemaEvolution(to.schemaId)
           val c = openTargetConn()
           try {
@@ -413,6 +431,11 @@ final private[cdc] class CdcTableSessionFactory(
           progressVerifier.foreach { verifier =>
             capture.store
               .projectBootstrapVerified(consumerId, id, task.generation, runner.state.definition, receipt, verifier)
+            ledgerScope.foreach { scope =>
+              scala.util.Using.resource(openTargetConn()) { c =>
+                GroupLedgerStore.publishFloor(c, scope, receipt.state.deltaAfter)
+              }
+            }
           })
       implicit val materializer: Materializer = SystemMaterializer(system).materializer
       val currentState                        = runner.state

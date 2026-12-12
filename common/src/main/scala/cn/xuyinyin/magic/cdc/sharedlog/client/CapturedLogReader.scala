@@ -65,6 +65,8 @@ final class CapturedLogReader(store: MySQLCaptureStore, database: String) {
       executionId: String,
       sequence: Long): CdcCapturedBatch = {
     require(pushed.nonEmpty, "pushed batch must be non-empty")
+    require(pushed.iterator.zip(pushed.iterator.drop(1)).forall { case (a, b) => a.sequence < b.sequence },
+      "pushed groups out of order")
     val (sub, protocol) = cachedSub(id)
     val batchSchemaId   = pushed.head.schemaId
     require(pushed.forall(_.schemaId == batchSchemaId), "mixed-schema pushed batch must be split at schema boundary")
@@ -84,6 +86,7 @@ final class CapturedLogReader(store: MySQLCaptureStore, database: String) {
           "version"        -> JsNumber(1),
           "captureId"      -> JsString(store.captureId),
           "subscriptionId" -> JsString(id),
+          "firstSequence"  -> JsNumber(pushed.head.sequence),
           "sequence"       -> JsNumber(pushed.last.sequence))),
       idJson)
     val part    = s"mysql-cdc:${store.captureId}"
@@ -142,6 +145,7 @@ final class CapturedLogReader(store: MySQLCaptureStore, database: String) {
             "version"        -> JsNumber(1),
             "captureId"      -> JsString(store.captureId),
             "subscriptionId" -> JsString(id),
+            "firstSequence"  -> JsNumber(entries.head.sequence),
             "sequence"       -> JsNumber(entries.last.sequence))),
         idJson)
       val part    = s"mysql-cdc:${store.captureId}"

@@ -532,7 +532,8 @@ final class CdcCaptureControlService(
               taskId, taskView.table, taskView.targetTable, newSource, openTgt, taskView.columnProjection,
               fenceId,
               () => { client.requestFence(fenceId, taskId, "V_END", "{}"); () },
-              () => log.verificationCut(fenceId, taskId),
+              () => log.verificationCut(fenceId, taskId, Some(
+                cn.xuyinyin.magic.cdc.sharedlog.ack.CaptureConsumerIdentity.bootstrap(capCfg.id, taskId, taskView.generation))),
               current
             ).map(_.toJson).getOrElse(incompleteVerification(taskView, "SAME_CUT_NOT_ESTABLISHED"))
           }

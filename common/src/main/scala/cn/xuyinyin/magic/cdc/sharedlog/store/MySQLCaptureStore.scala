@@ -436,7 +436,8 @@ final class MySQLCaptureStore(
     connection(subscriptionStore.fenceOn(_, id))
 
   /** A covered source marker and durable target progress for all retained groups before it. */
-  private[cdc] def verificationCut(id: String, subscriptionId: String): Option[Long] = connection { c =>
+  private[cdc] def verificationCut(
+      id: String, subscriptionId: String, consumerId: Option[String] = None): Option[Long] = connection { c =>
     subscriptionStore.fenceOn(c, id)
       .filter(f => f.subscriptionId == subscriptionId && f.action == "V_END" && f.covered)
       .flatMap(_.sequence)
@@ -451,8 +452,8 @@ final class MySQLCaptureStore(
             |    AND l.kind='GROUP' AND l.seq<=?), 0) <=
             |    COALESCE((SELECT MAX(p.observed_floor) FROM pekko_capture_consumers_v1 p
             |    WHERE p.capture_id=s.capture_id AND p.subscription_id=s.request_id
-            |    AND p.consumer_kind IN ('BOOTSTRAP','WORKFLOW')), 0)""".stripMargin,
-          captureId, subscriptionId, cut).nonEmpty
+            |    AND p.consumer_kind IN ('BOOTSTRAP','WORKFLOW') AND (?='' OR p.consumer_id=?)), -1)""".stripMargin,
+          captureId, subscriptionId, cut, consumerId.getOrElse(""), consumerId.getOrElse("")).nonEmpty
       }
   }
 
@@ -717,6 +718,9 @@ final class MySQLCaptureStore(
   def frontier: Option[String]                     = querySupport.frontier
   def routeDigest: String                          = querySupport.routeDigest
   def tableSetDigest: String                       = querySupport.tableSetDigest
+
+  def pendingStreamPage(after: String, limit: Int): (Set[String], Option[String]) =
+    querySupport.pendingPage(after, limit)
 
   def subscriptionsWithPendingStreamWork(): Set[String] = querySupport.subscriptionsWithPendingStreamWork()
 

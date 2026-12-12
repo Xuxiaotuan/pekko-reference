@@ -17,10 +17,15 @@ object BatchMarker {
 
   def validated(captureId: String, operationId: String, table: String, payload: String): Vector[(String, String, String)] = {
     require(table == "_batch", "invalid batch table")
-    require(payload.length <= MaxPayloadBytes, "subscription batch payload too large")
+    require(payload.length <= MaxPayloadBytes && payload.getBytes(java.nio.charset.StandardCharsets.UTF_8).length <= MaxPayloadBytes, "subscription batch payload too large")
     val items = decode(payload)
     require(items.nonEmpty && items.size <= MaxItems, "invalid subscription batch size")
     require(items.map(_._1).distinct.size == items.size, "duplicate batch request")
+    items.foreach { case (request, name, generation) =>
+      require(Vector(request, name, generation).forall(s =>
+        s.nonEmpty && s.length <= 128 && !s.exists(ch => ch == '|' || ch == '\n' || ch == '\r')),
+        "invalid subscription batch field")
+    }
     require(operationId == id(captureId, items), "batch operation mismatch")
     items
   }
@@ -52,6 +57,7 @@ object BatchMarker {
       case JsArray(values) =>
         values.map {
           case JsObject(fields) =>
+            require(fields.keySet == Set("id", "table", "generation"), "unexpected subscription batch fields")
             val id         = fields.get("id").collect { case JsString(v) => v }.getOrElse(throw invalid("id"))
             val table      = fields.get("table").collect { case JsString(v) => v }.getOrElse(throw invalid("table"))
             val generation = fields.get("generation").collect { case JsString(v) => v }.getOrElse(throw invalid("generation"))

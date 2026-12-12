@@ -76,6 +76,14 @@ class TableCdcGraphSpec extends AnyWordSpec with Matchers {
       Await.result(system.whenTerminated, 5.seconds)
     }
 
+    "flush a full pending batch while the source remains open and never double-ack on stop" in {
+      checkIdleGraph(failSecond = false)
+    }
+
+    "abort an idle source without acknowledging a failed timer checkpoint" in {
+      checkIdleGraph(failSecond = true)
+    }
+
     "release table ownership after stop so the graph can be materialized again" in {
       implicit val system: ActorSystem[Nothing] =
         ActorSystem[Nothing](Behaviors.empty, "table-actor-test", localConfig())
@@ -130,11 +138,54 @@ class TableCdcGraphSpec extends AnyWordSpec with Matchers {
     }
   }
 
-  final private class RecordingJournal(order: Option[scala.collection.mutable.ArrayBuffer[String]] = None)
+  private def checkIdleGraph(failSecond: Boolean): Unit = {
+    implicit val system: ActorSystem[Nothing] =
+      ActorSystem[Nothing](Behaviors.empty, "idle-graph-test", localConfig())
+    implicit val ec: ExecutionContext = system.executionContext
+    implicit val materializer = SystemMaterializer(system).materializer
+    try {
+      val ack = new AtomicInteger()
+      val batch = CdcCapturedBatch("s", "p", 0, "batch-1", CdcCaptureCursor("test", "{}", "{}"), Vector.fill(8)("x"))
+      val journal = new RecordingJournal(failSecond = failSecond)
+      val sink = new TableGraphSink {
+        override def commit(sub: String, execution: String, b: CdcCapturedBatch)(implicit ec: ExecutionContext) =
+          Future.successful(Committed(BatchCheckpoint(b.sourceNodeId, b.partitionId, b.batchSequence,
+            b.batchId, b.cursor.toSourceCursor, b.rows.size, b.rows.size)))
+      }
+      val graph = new TableCdcGraph(new FakeCapture(batch, ack, idle = true),
+        TableGraphSettings("sub", "s", "exec", "a" * 64, batchSize = 8, coalesceAckBatches = 8), sink, journal)
+      val run = graph.materialize()
+      if (failSecond) {
+        val failure = intercept[IllegalStateException](Await.result(run.completion, 5.seconds))
+        failure.getMessage shouldBe "timer persistence failed"
+        ack.get shouldBe 1
+        journal.latest.map(_.batchId) shouldBe Some("batch-1")
+      } else {
+        val deadline = 5.seconds.fromNow
+        while (ack.get < 2 && deadline.hasTimeLeft()) Thread.sleep(10)
+        ack.get shouldBe 2
+        journal.latest.map(_.batchId) shouldBe Some("batch-2")
+        run.completion.isCompleted shouldBe false
+        Await.result(run.stop(), 5.seconds)
+        ack.get shouldBe 2
+      }
+    } finally {
+      system.terminate()
+      Await.result(system.whenTerminated, 5.seconds)
+    }
+  }
+
+  final private class RecordingJournal(order: Option[scala.collection.mutable.ArrayBuffer[String]] = None,
+      failSecond: Boolean = false)
       extends TableGraphJournal {
     @volatile private var value: Option[BatchCheckpoint] = None
     override def persist(checkpoint: BatchCheckpoint)(implicit ec: ExecutionContext): Future[Long] = {
-      order.foreach(buffer => buffer.synchronized { buffer += "J" }); value = Some(checkpoint); Future.successful(1L)
+      if (failSecond && checkpoint.batchId == "batch-2") Future.failed(new IllegalStateException("timer persistence failed"))
+      else {
+        order.foreach(buffer => buffer.synchronized { buffer += "J" })
+        value = Some(checkpoint)
+        Future.successful(1L)
+      }
     }
     override def latest: Option[BatchCheckpoint] = value
   }
@@ -142,7 +193,8 @@ class TableCdcGraphSpec extends AnyWordSpec with Matchers {
   final private class FakeCapture(
       batch: CdcCapturedBatch,
       acknowledged: AtomicInteger,
-      order: Option[scala.collection.mutable.ArrayBuffer[String]] = None)
+      order: Option[scala.collection.mutable.ArrayBuffer[String]] = None,
+      idle: Boolean = false)
       extends SharedMySQLCapture(
         MySQLCdcSourceConfig("cap", "127.0.0.1", 3306, "db", "source_rows", "u", "p", 1, 1, 1),
         MySQLCdcStateConfig("jdbc:mysql://127.0.0.1/db", "u", "p", "offsets", "history", 0),
@@ -156,7 +208,9 @@ class TableCdcGraphSpec extends AnyWordSpec with Matchers {
         batchSize: Int,
         consumerId: String
       )(implicit ec: ExecutionContext): Source[CdcCapturedBatch, NotUsed] =
-      Source.single(batch)
+      if (idle) Source(Vector(batch, batch.copy(batchSequence = 1, batchId = "batch-2")))
+        .concat(Source.maybe[CdcCapturedBatch])
+      else Source.single(batch)
     override def acknowledgeTableBatch(
         subscriptionId: String,
         sourceNodeId: String,

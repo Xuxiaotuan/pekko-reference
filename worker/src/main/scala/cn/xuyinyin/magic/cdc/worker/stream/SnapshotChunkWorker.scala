@@ -176,19 +176,17 @@ object SnapshotChunkWorker {
 
         askFut
           .flatMap {
-            case ChunkSucceeded(_, wId, digest, rows, addr, elapsedMs) =>
+            case ChunkSucceeded(idx, wId, digest, rows, addr, elapsedMs)
+                if idx == range.index && wId == windowId && rows >= 0 && digest.nonEmpty =>
               Future.successful(ChunkSealResult(range, wId, digest, rows, elapsedMs) -> addr)
-            case ChunkFailed(_, wId, err) =>
+            case ChunkFailed(idx, wId, err) if idx == range.index && wId == windowId =>
               if (attempt < maxChunkRetries && !canceled()) {
                 after(1.second, system.classicSystem.scheduler)(executeRangeWithRetry(range, attempt + 1))(actorEc)
               } else {
                 Future.failed(new IllegalStateException(
                   s"distributed snapshot chunk failed window=$wId after ${attempt + 1} attempts: $err"))
               }
-          }(actorEc)
-          .recoverWith {
-            case NonFatal(_) if attempt < maxChunkRetries && !canceled() =>
-              after(1.second, system.classicSystem.scheduler)(executeRangeWithRetry(range, attempt + 1))(actorEc)
+            case _ => Future.failed(new IllegalStateException("snapshot reply identity mismatch"))
           }(actorEc)
       }
 

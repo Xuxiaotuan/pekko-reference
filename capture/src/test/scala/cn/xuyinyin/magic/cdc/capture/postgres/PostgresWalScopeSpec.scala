@@ -41,6 +41,23 @@ class PostgresWalScopeSpec extends AnyWordSpec with Matchers {
     events.collect { case r: PostgresWalEvent.RowChange => r }
 
   "wal2json decoding" should {
+    "keep transaction-local row identities stable across peek boundaries" in {
+      val a = v1("insert", "public", "orders")
+      val b = a.copy(_1 = "0/2000020", _2 = 23L)
+      def decode(raw: Vector[(String, Long, String)]) = PostgresSlotWalStreamSource.decodeSlotChanges(raw)
+      rowChanges(decode(Vector(a, b))).last shouldBe rowChanges(decode(Vector(b))).head
+      val begin = ("0/20", 24L, "BEGIN 24")
+      val row = ("0/21", 24L, "table public.orders: INSERT: id[integer]:7")
+      val commit = ("0/22", 24L, "COMMIT 24")
+      val tx = Vector(begin, row, row, commit)
+      rowChanges(decode(a +: tx)).takeRight(2) shouldBe rowChanges(decode(tx))
+      rowChanges(decode(tx)).map(_.rowOrdinal) shouldBe Vector(0, 1)
+      val hidden = row.copy(_3 = "table reporting.orders: INSERT: id[integer]:8")
+      val both = decode(Vector(begin, hidden, row, commit))
+      rowChanges(both).head.rowOrdinal shouldBe 1
+      both.last shouldBe PostgresWalEvent.TransactionCommit(34L, 24L, 2L)
+    }
+
 
     "keep a change in the public schema" in {
       val decoded = PostgresSlotWalStreamSource.decodeSlotChanges(Vector(v2("I", "public", "orders")))

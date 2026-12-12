@@ -29,12 +29,16 @@ final class LedgerRetentionSpec extends AnyWordSpec with Matchers {
         "committed_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP)")
     st.execute(
       "CREATE INDEX idx_group_ledger_committed_at ON pekko_sync_cdc_group_ledger(committed_at)")
+    st.execute("CREATE TABLE pekko_sync_cdc_ledger_floor(scope_id VARCHAR(64) PRIMARY KEY, applied_seq BIGINT NOT NULL)")
+    st.execute("CREATE TABLE pekko_sync_cdc_ledger_positions(group_id VARCHAR(64) PRIMARY KEY " +
+      "REFERENCES pekko_sync_cdc_group_ledger(group_id) ON DELETE CASCADE, scope_id VARCHAR(64), upper_seq BIGINT)")
+    st.execute("INSERT INTO pekko_sync_cdc_ledger_floor VALUES ('active', 10)")
     st.close()
     c.setAutoCommit(true)
     c
   }
 
-  private def insert(c: Connection, id: String, minutesAgo: Long): Unit = {
+  private def insert(c: Connection, id: String, minutesAgo: Long, position: Option[Long] = Some(10L)): Unit = {
     val ps = c.prepareStatement(
       "INSERT INTO pekko_sync_cdc_group_ledger(group_id, evidence, committed_at) " +
         "VALUES (?, 'x', DATEADD('MINUTE', ?, CURRENT_TIMESTAMP))")
@@ -43,6 +47,12 @@ final class LedgerRetentionSpec extends AnyWordSpec with Matchers {
       ps.setLong(2, -minutesAgo)
       ps.executeUpdate()
     } finally ps.close()
+    position.foreach { seq =>
+      c.setAutoCommit(false)
+      GroupLedgerStore.recordPositions(c, "active", seq, Vector(id))
+      c.commit()
+      c.setAutoCommit(true)
+    }
   }
 
   private def count(c: Connection): Int = {
@@ -55,6 +65,60 @@ final class LedgerRetentionSpec extends AnyWordSpec with Matchers {
   }
 
   "group-ledger retention" should {
+
+    "accept new drain batches but never retire their audit receipts" in {
+      val c = connection()
+      try {
+        def interval(first: Long, replay: Boolean) =
+          GroupLedgerStore.guardInterval(c, "active", "sub", cn.xuyinyin.magic.cdc.model.SourceCursor(
+            "log", s"""{"firstSequence":$first,"sequence":12,"subscriptionId":"sub"}""", "{}"), replay)
+        intercept[IllegalArgumentException](GroupLedgerStore.publishFloor(c, "missing", 1L))
+        c.setAutoCommit(false)
+        interval(11L, true) shouldBe None
+        interval(11L, false) shouldBe Some("active" -> 12L)
+        intercept[IllegalArgumentException](interval(10L, true))
+        intercept[IllegalArgumentException](interval(10L, false))
+        c.rollback()
+      } finally c.close()
+    }
+
+    "block partial migrations and skip retention on legacy targets" in {
+      val c = connection()
+      try {
+        insert(c, "old", 120, None)
+        val stmt = c.createStatement()
+        try {
+          stmt.execute("DROP TABLE pekko_sync_cdc_ledger_positions")
+          intercept[IllegalArgumentException](GroupLedgerStore.registerScope(c, "active"))
+          GroupLedgerStore.trimExpiredGroupLedger(c, 60, false).failed shouldBe true
+          stmt.execute("DROP TABLE pekko_sync_cdc_ledger_floor")
+          GroupLedgerStore.registerScope(c, "active") shouldBe None
+          val out = GroupLedgerStore.trimExpiredGroupLedger(c, 60, false)
+          out.failed shouldBe false
+          out.blockedReason shouldBe Some("target ledger migration required")
+          count(c) shouldBe 1
+        } finally stmt.close()
+      } finally c.close()
+    }
+
+    "keep both sides of a replayable pair and fence late requests after retirement" in {
+      val c = connection()
+      try {
+        insert(c, "u1", 61, Some(11L))
+        insert(c, "u2", 0, Some(12L))
+        insert(c, "legacy", 120, None)
+        GroupLedgerStore.trimExpiredGroupLedger(c, 60, true).deleted shouldBe 0L
+        count(c) shouldBe 3
+        GroupLedgerStore.publishFloor(c, "active", 12L)
+        GroupLedgerStore.publishFloor(c, "active", 9L)
+        GroupLedgerStore.trimExpiredGroupLedger(c, 60, true).deleted shouldBe 1L
+        count(c) shouldBe 2
+        c.setAutoCommit(false)
+        intercept[IllegalArgumentException](GroupLedgerStore.checkFloor(c, "active", 11L))
+        GroupLedgerStore.checkFloor(c, "active", 13L)
+        c.rollback()
+      } finally c.close()
+    }
 
     "delete nothing and report no error when the ledger has no expired rows" in {
       val c = connection()

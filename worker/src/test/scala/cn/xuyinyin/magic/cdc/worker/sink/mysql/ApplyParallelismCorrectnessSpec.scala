@@ -36,6 +36,7 @@ import spray.json._
  * is the property a user actually cares about.
  */
 class ApplyParallelismCorrectnessSpec extends AnyWordSpec with Matchers {
+  Class.forName("org.h2.Driver")
   private implicit val ec: ExecutionContext = ExecutionContext.global
 
   private val singleKeySchema =
@@ -195,28 +196,6 @@ class ApplyParallelismCorrectnessSpec extends AnyWordSpec with Matchers {
     sb.toString
   }
 
-  /**
-   * Waits until the ledger stops moving, then reports the row count.
-   *
-   * `Future.sequence` fails as soon as one bucket throws, but the other buckets are still committing at that instant.
-   * Reading the target immediately after the failure would therefore report a state that never existed as a final
-   * state - it is neither the failed attempt's result nor the retry's. Waiting for the ledger to settle measures the
-   * durable state, which is the thing under test.
-   */
-  private def awaitSettled(url: String, table: String, timeoutMs: Long = 10000L): (Int, Int) = {
-    val deadline = System.currentTimeMillis() + timeoutMs
-    var last     = (-1, -1)
-    var stable   = 0
-    while (System.currentTimeMillis() < deadline) {
-      val now = (countRows(url, table), ledgerRows(url))
-      if (now == last) stable += 1 else stable = 0
-      last = now
-      if (stable >= 3) return now
-      Thread.sleep(50)
-    }
-    last
-  }
-
   "sharded apply" should {
 
     "rewrite every row when the whole batch fails before any bucket writes" in {
@@ -299,10 +278,26 @@ class ApplyParallelismCorrectnessSpec extends AnyWordSpec with Matchers {
         }
         val b = batchOf(config.table, identity, groups)
 
-        sink.failWhen = call => call > 2
-        intercept[IllegalStateException](commit(sink, config, boot, b))
+        val blocked = scala.concurrent.Promise[Unit]()
+        val failed = scala.concurrent.Promise[Unit]()
+        val resume = scala.concurrent.Promise[Unit]()
+        sink.failWhen = call => {
+          if (call == 1) {
+            blocked.trySuccess(())
+            scala.concurrent.blocking(Await.result(resume.future, 15.seconds))
+          } else if (call > 2) failed.trySuccess(())
+          call > 2
+        }
+        val result = sink.commitBatchConfigured(config, boot, "exec", b, b.rows, _ => ())
+        try {
+          Await.result(blocked.future, 10.seconds)
+          Await.result(failed.future, 10.seconds)
+          intercept[java.util.concurrent.TimeoutException](Await.ready(result, 150.millis))
+        } finally resume.trySuccess(())
+        intercept[IllegalStateException](Await.result(result, 10.seconds))
 
-        val (partialRows, partialLedger) = awaitSettled(url, config.table)
+        val partialRows = countRows(url, config.table)
+        val partialLedger = ledgerRows(url)
         withClue("whatever committed must be exactly what the ledger recorded: ") {
           partialLedger shouldBe partialRows
         }

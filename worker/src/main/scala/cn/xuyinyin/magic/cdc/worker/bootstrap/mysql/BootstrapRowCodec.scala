@@ -67,6 +67,8 @@ final class BootstrapRowCodec(val schema: String) {
     },
     "bootstrap primary key columns must be integral, decimal, or character types")
 
+  def integralPrimaryKey: Boolean = primaryKeyColumns.forall(pk => integers(colTypeMap(pk)))
+
   private def isJsonColumn(colName: String, jdbcType: Int): Boolean =
     jdbcType == Types.OTHER && typeNamesByCol.get(colName).contains("JSON")
 

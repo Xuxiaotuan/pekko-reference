@@ -464,7 +464,10 @@ class SharedMySQLCapture(
         assertOwner()
         if (batchMarkersEnabled && pending.sizeIs > 1) {
           val items = pending.map(s => (s.requestId, s.table, s.generation))
-          writeControl(BatchMarker.id(store.captureId, items), "SUBSCRIBE_BATCH", "_batch", BatchMarker.encode(items))
+          val operation = BatchMarker.id(store.captureId, items)
+          val payload = BatchMarker.encode(items)
+          BatchMarker.validated(store.captureId, operation, "_batch", payload)
+          writeControl(operation, "SUBSCRIBE_BATCH", "_batch", payload)
         } else pending.foreach(s => writeMarker(s, stop = false))
       }
       reportSubscriptionStages(requests.size)

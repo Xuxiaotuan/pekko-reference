@@ -129,6 +129,29 @@ final class SubSpanBatchPipelineSpec extends AnyWordSpec with Matchers {
 
   "SubSpanBatchPipeline (P3 K=4 Sharded Lanes + Dual-Slot PK Barrier)" should {
 
+    "keep database-equivalent text keys in one ordered segment" in {
+      implicit val ec: ExecutionContext = ExecutionContext.global
+      val observed = new java.util.concurrent.ConcurrentLinkedQueue[Vector[String]]()
+      val sink = new SinkApplyEngine {
+        override def commit(sub: String, exec: String, b: CdcCapturedBatch)(implicit ec: ExecutionContext) = {
+          observed.add(b.rows)
+          Future.successful(cn.xuyinyin.magic.cdc.model.Committed(
+            BatchCheckpoint(b.sourceNodeId, b.partitionId, b.batchSequence, b.batchId, b.cursor.toSourceCursor, 2, 2)))
+        }
+      }
+      val groups = Vector("abc", "abc ").zipWithIndex.map { case (value, i) =>
+        val key = JsObject("id" -> JsString(value))
+        val src = CdcSourcePosition("capture", "db", "orders", false, Some("bin.1"), Some(i.toLong + 1), Some(0), None)
+        val e = if (i == 0) CdcEnvelope(1, CdcOperation.Delete, key, Some(key), None, src)
+          else CdcEnvelope(1, CdcOperation.Create, key, None, Some(key), src)
+        CdcGroup(CdcGroup.id(proto, e), Vector(("single." + e.op.code) -> e)).canonicalJson
+      }
+      val batch = CdcCapturedBatch("s", "p", 0, "b", CdcCaptureCursor("test", "{}", "{}"), groups)
+      Await.result(new SubSpanBatchPipeline(sink, 4).commit("sub", "exec", batch), 5.seconds)
+      observed.size() shouldBe 1
+      observed.peek() shouldBe groups
+    }
+
     "produce bit-for-bit identical target state and Journal cursor as serial execution under asymmetric delays & 08S01 retry" in {
       val protoJson = JsObject(
         "replicationId" -> JsString(proto.replicationId),

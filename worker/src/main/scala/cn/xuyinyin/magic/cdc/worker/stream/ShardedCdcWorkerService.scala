@@ -60,6 +60,10 @@ final class ShardedCdcWorkerService(
   })
   @volatile private var stopping            = false
 
+  // The singleton reconciler owns these cursors. Finish the unserved suffix before
+  // fetching the next page, otherwise a small wake budget can starve every page tail.
+  private var pendingCursors = Map.empty[String, String]
+  private var unservedStreamTasks = Set.empty[String]
   private val wakeWindow = new ShardedCdcWorkerService.WakeWindow(
     settings.limits.maxPendingOperations, settings.limits.candidatePage)
 
@@ -85,7 +89,7 @@ final class ShardedCdcWorkerService(
       lower: Option[String],
       upper: String,
       pageRows: Int): Future[(String, Int, Long)] = {
-    val _ = rangeIndex
+    require(windowId.endsWith(s"_${rangeIndex}_0"), "snapshot range/window mismatch")
     Future(scala.concurrent.blocking {
       store.getRecord(taskId).getOrElse(throw new CdcPlatformException("NOT_FOUND")).definition
     })(kernel.blockingEc).flatMap { definition =>
@@ -202,11 +206,24 @@ final class ShardedCdcWorkerService(
       if (wakeWindow.full) return
       val pageSize = ShardedCdcWorkerService.FallbackPageSize
       val fallback = store.listAwaitingWake(now - ShardedCdcWorkerService.StaleAfterMillis, pageSize, wakeWindow.cursor)
-      val pending = settings.captures.flatMap(c => kernel.subscriptionsWithPendingStreamWork(c.id)).toSet
+      val pending = if (unservedStreamTasks.nonEmpty) unservedStreamTasks else {
+        settings.captures.flatMap { capture =>
+          try {
+            val (page, next) = kernel.pendingStreamPage(capture.id, pendingCursors.getOrElse(capture.id, ""), pageSize)
+            pendingCursors = pendingCursors.updated(capture.id, next.getOrElse(""))
+            page
+          } catch {
+            case NonFatal(error) =>
+              log.warn(s"Pending stream scan failed for capture ${capture.id}; retaining cursor", error)
+              Set.empty[String]
+          }
+        }.toSet
+      }
       val streaming = store.tasksForSubscriptionIds(pending).filter(isEligibleToWake)
       val eligible = fallback.filter(isEligibleToWake) ++ streaming
       val byId = eligible.iterator.map(task => task.taskId -> task).toMap
       val batch = wakeWindow.reserve(fallback.map(_.taskId), streaming.map(_.taskId), pageSize)
+      unservedStreamTasks = streaming.iterator.map(_.taskId).toSet -- batch
       var routed = 0
       batch.foreach { taskId =>
         if (stopping || !byId.contains(taskId)) wakeWindow.complete(taskId)

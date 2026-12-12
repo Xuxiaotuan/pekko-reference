@@ -143,38 +143,55 @@ final private[store] class CaptureLogQuerySupport(
   }
 
   /**
-   * Returns `CAPTURE_READY` subscription IDs that either have not yet registered a `WORKFLOW` tail
-   * consumer or have unconsumed `GROUP` frames in `pekko_capture_log` beyond their consumer floor.
-   * Used by `ShardedTaskActivator` so zero-lag passivated cold tables stay at `0 B` heap.
+   * Page the directory before examining consumers and groups. A streaming table
+   * can still use its BOOTSTRAP consumer; only this generation can speak for it.
    */
-  def subscriptionsWithPendingStreamWork(): Set[String] = connection { c =>
-    val missingWorkflowSql =
-      """SELECT s.request_id AS sub_id
+  def pendingPage(after: String, limit: Int): (Set[String], Option[String]) = connection { c =>
+    require(limit > 0 && limit <= 1000, "invalid pending page size")
+    val sql =
+      """SELECT s.request_id,s.generation,
+        | COALESCE((SELECT MAX(l.seq) FROM pekko_capture_log l
+        |   WHERE l.capture_id=s.capture_id AND l.subscription_id=s.request_id AND l.kind='GROUP'),0) AS latest,
+        | COALESCE((SELECT MIN(GREATEST(w.observed_floor,w.journal_floor))
+        |   FROM pekko_capture_consumers_v1 w WHERE w.capture_id=s.capture_id
+        |   AND w.subscription_id=s.request_id AND w.consumer_kind='WORKFLOW'),-1) AS workflow_floor
         |FROM pekko_capture_subscriptions s
-        |WHERE s.capture_id = ? AND s.status = 'CAPTURE_READY'
-        |  AND NOT EXISTS (
-        |    SELECT 1 FROM pekko_capture_consumers_v1 w
-        |    WHERE w.capture_id = s.capture_id
-        |      AND w.subscription_id = s.request_id
-        |      AND w.consumer_kind = 'WORKFLOW'
-        |  )""".stripMargin
-    val missingWorkflow = jdbc.query(c, missingWorkflowSql, captureId).map(_("sub_id")).toSet
+        |WHERE s.capture_id=? AND s.status='CAPTURE_READY' AND s.request_id>?
+        |ORDER BY s.request_id LIMIT ?""".stripMargin
+    val rows = jdbc.query(c, sql, captureId, after, limit)
+    val consumers = rows.map { r =>
+      val id = r("request_id")
+      id -> cn.xuyinyin.magic.cdc.sharedlog.ack.CaptureConsumerIdentity.bootstrap(captureId, id, r("generation"))
+    }.toMap
+    val floors = if (consumers.isEmpty) Map.empty[String, Long] else {
+      val ids = consumers.values.toVector
+      val params = ids.map(_ => "?").mkString(",")
+      jdbc.query(c,
+        s"SELECT subscription_id,consumer_id,observed_floor FROM pekko_capture_consumers_v1 " +
+          s"WHERE capture_id=? AND consumer_kind='BOOTSTRAP' AND consumer_id IN ($params)",
+        (captureId +: ids): _*).iterator.collect {
+          case r if consumers.get(r("subscription_id")).contains(r("consumer_id")) =>
+            r("subscription_id") -> r("observed_floor").toLong
+        }.toMap
+    }
+    val pending = rows.iterator.filter { r =>
+      val workflow = r("workflow_floor").toLong
+      val latest = r("latest").toLong
+      val bootstrap = floors.get(r("request_id"))
+      (workflow < 0L && bootstrap.isEmpty) || (workflow >= 0L && workflow < latest) || bootstrap.exists(_ < latest)
+    }.map(_("request_id")).toSet
+    pending -> Option.when(rows.size == limit)(rows.last("request_id"))
+  }
 
-    val laggingGroupsSql =
-      """SELECT DISTINCT l.subscription_id AS sub_id
-        |FROM pekko_capture_log l
-        |LEFT JOIN (
-        |  SELECT subscription_id, MAX(GREATEST(observed_floor, journal_floor)) AS max_floor
-        |  FROM pekko_capture_consumers_v1
-        |  WHERE capture_id = ?
-        |  GROUP BY subscription_id
-        |) cf ON cf.subscription_id = l.subscription_id
-        |WHERE l.capture_id = ?
-        |  AND l.kind = 'GROUP'
-        |  AND l.subscription_id IS NOT NULL
-        |  AND l.seq > COALESCE(cf.max_floor, 0)""".stripMargin
-    val lagging = jdbc.query(c, laggingGroupsSql, captureId, captureId).map(_("sub_id")).toSet
-    missingWorkflow ++ lagging
+  def subscriptionsWithPendingStreamWork(): Set[String] = {
+    var next = Option("")
+    val ids = Set.newBuilder[String]
+    while (next.isDefined) {
+      val (page, cursor) = pendingPage(next.get, 200)
+      ids ++= page
+      next = cursor
+    }
+    ids.result()
   }
 
   def recoveryInventory: (Boolean, Boolean, Boolean, Boolean) = connection { c =>

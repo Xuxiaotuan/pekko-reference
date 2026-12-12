@@ -156,6 +156,9 @@ final class PostgresLogicalCaptureEngine(
       val profile = JsObject(
         "version"       -> JsNumber(1),
         "dialect"       -> JsString("postgres"),
+        // A v1 poll-relative ordinal must never be silently mixed with the new identity.
+        // rememberProfile rejects a conflicting lineage before any new WAL is consumed.
+        "rowOrdinal"    -> JsString("transaction-before-filter-v2"),
         "database"      -> JsString(source.database),
         "sourceLineage" -> JsString(store.lineage),
         "maxLogBytes"   -> JsNumber(store.maxBytes),

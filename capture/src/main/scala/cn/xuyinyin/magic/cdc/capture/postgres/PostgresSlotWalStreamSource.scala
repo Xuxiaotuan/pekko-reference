@@ -114,9 +114,13 @@ final class PostgresSlotWalStreamSource(
         if (fetched.isEmpty) {
           scheduleNextPoll(onBatch, math.max(25L, source.pollIntervalMillis.toLong))
         } else {
-          val maxLsnText = fetched.last._1
           val decoded = PostgresSlotWalStreamSource.decodeSlotChanges(
             fetched, tbl => resolvePrimaryKeys(conn, tbl), strictFullImages)
+          val maxLsnText = fetched.last._1
+          require(decoded.lastOption.exists {
+            case PostgresWalEvent.TransactionCommit(lsn, _, _) => lsn == PostgresSlotWalStreamSource.parseLsn(maxLsnText)
+            case _ => false
+          }, "logical decoding must end at a complete transaction before advancing the slot")
           onBatch(
             decoded,
             () => {
@@ -244,7 +248,13 @@ object PostgresSlotWalStreamSource {
       strictFullImages: Boolean = false): Vector[PostgresWalEvent] = {
     val out      = Vector.newBuilder[PostgresWalEvent]
     val txCounts = scala.collection.mutable.Map.empty[Long, Long].withDefaultValue(0L)
-    var ordinal  = 0
+    // Row identity must not depend on how many earlier transactions fit in a peek.
+    // Count the original mutations before filtering schemas, including marker siblings.
+    def nextOrdinal(xid: Long): Int = {
+      val value = Math.toIntExact(txCounts(xid))
+      txCounts(xid) = value.toLong + 1L
+      value
+    }
 
     rawRows.foreach { case (lsnStr, xid, data) =>
       val lsn     = parseLsn(lsnStr)
@@ -260,20 +270,23 @@ object PostgresSlotWalStreamSource {
             txCounts.remove(xid)
           case Some(act @ ("I" | "U" | "D")) =>
             val (tbl, inScope) = scopedTable(obj)
-            txCounts(xid) = txCounts(xid) + 1L
+            val ordinal = nextOrdinal(xid)
             if (inScope) out += parseWal2JsonV2Mutation(lsn, xid, ordinal, act, tbl, obj, primaryKeysByTable(tbl))
-            ordinal += 1
           case None if obj.contains("change") =>
             val arr = obj("change").asInstanceOf[JsArray].elements
-            arr.foreach { elem =>
+            arr.zipWithIndex.foreach { case (elem, ordinal) =>
               val ch          = elem.asJsObject.fields
               val knd         = ch("kind").asInstanceOf[JsString].value
               val (tbl, inScope) = scopedTable(ch)
-              if (inScope) out += parseWal2JsonV1Mutation(lsn, xid, ordinal, knd, tbl, ch, primaryKeysByTable(tbl))
-              ordinal += 1
+              if (inScope && knd == "truncate") out += PostgresWalEvent.Truncate(lsn, xid, ordinal, Vector(tbl))
+              else if (inScope) out += parseWal2JsonV1Mutation(lsn, xid, ordinal, knd, tbl, ch, primaryKeysByTable(tbl))
             }
             out += PostgresWalEvent.TransactionCommit(lsn, xid, arr.size.toLong)
-          case _ => ()
+          case Some("T") =>
+            val (tbl, inScope) = scopedTable(obj)
+            val ordinal = nextOrdinal(xid)
+            if (inScope) out += PostgresWalEvent.Truncate(lsn, xid, ordinal, Vector(tbl))
+          case _ => throw new IllegalArgumentException("unsupported wal2json change; refusing slot advance")
         }
       } else if (trimmed.startsWith("BEGIN")) {
         txCounts(xid) = 0L
@@ -281,11 +294,8 @@ object PostgresSlotWalStreamSource {
         out += PostgresWalEvent.TransactionCommit(lsn, xid, txCounts(xid))
         txCounts.remove(xid)
       } else if (trimmed.startsWith("table ")) {
-        parseTestDecodingLine(lsn, xid, ordinal, trimmed, primaryKeysByTable, strictFullImages).foreach { ev =>
-          txCounts(xid) = txCounts(xid) + 1L
-          out += ev
-          ordinal += 1
-        }
+        parseTestDecodingLine(lsn, xid, nextOrdinal(xid), trimmed, primaryKeysByTable, strictFullImages)
+          .foreach(out += _)
       }
     }
     out.result()
@@ -352,7 +362,7 @@ object PostgresSlotWalStreamSource {
       }
       val rest        = line.substring(firstColon + 2)
       val secondColon = rest.indexOf(": ")
-      if (secondColon <= 0) None
+      if (secondColon <= 0) throw new IllegalArgumentException("malformed logical change")
       else {
         val opStr   = rest.substring(0, secondColon).trim
         val payload = rest.substring(secondColon + 2)
@@ -410,8 +420,7 @@ object PostgresSlotWalStreamSource {
             // silently dropped.
             val tables = truncateTables(rawQualTable)
             if (tables.nonEmpty) Some(PostgresWalEvent.Truncate(lsn, xid, ordinal, tables)) else None
-          case _ =>
-            None
+          case _ => throw new IllegalArgumentException("unsupported logical change")
         }
       }
     }

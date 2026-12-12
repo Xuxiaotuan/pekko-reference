@@ -241,14 +241,29 @@ class MySQLCdcApplyEngine {
           (group, groupEvidenceCanonical(group.canonicalJson, canonicalIdentity, quotedTargetTable), events)
       }
 
+      def claim(c: Connection, entries: Vector[(MySQLCdcGroup, String, Vector[PlannedEvent])]) = {
+        // Segments and buckets retain the parent cursor. Its end is a conservative
+        // upper bound for every new receipt, never a per-group identity.
+        val position = config.ledgerScope.flatMap { scope =>
+          val replay = config.coalescePhase == cn.xuyinyin.magic.cdc.algebra.CoalescePhase.Replaying
+          GroupLedgerStore.guardInterval(c, scope, workflowId, batch.cursor, replay)
+        }
+        val fresh = GroupLedgerStore.claimNewGroups(c, entries)
+        position.foreach { case (scope, upper) =>
+          GroupLedgerStore.recordPositions(c, scope, upper, fresh.map(_._1.groupId))
+        }
+        fresh
+      }
+
       // Whether this batch may be sharded is decided **before** claiming, because in the sharded route the
       // claim has to happen inside each bucket's own transaction: de-duplication and business DML must commit
       // atomically together, or the ledger can end up ahead of the data.
       // SQL equality for text keys may differ from JVM equality (case, accents, or padding).
       // Until routing is collation-aware, use buckets only for integral primary keys.
+      val strictOrder = config.preserveCrossKeyOrder ||
+        !target.primaryKeys.forall(pk => Set(Types.TINYINT, Types.SMALLINT, Types.INTEGER, Types.BIGINT)(pk.jdbcType))
       val shardable =
-        config.applyParallelism > 1 && !config.preserveCrossKeyOrder &&
-          target.primaryKeys.forall(pk => Set(Types.TINYINT, Types.SMALLINT, Types.INTEGER, Types.BIGINT)(pk.jdbcType)) &&
+        config.applyParallelism > 1 && !strictOrder &&
           expectedByGroup.size >= 16 && expectedByGroup.forall(_._3.size == 1)
 
       /** Report what the batch actually covered. `appliedGroups` counts newly claimed groups only, so a replay
@@ -290,7 +305,7 @@ class MySQLCdcApplyEngine {
               // after the failure the ledger held 32 rows and the target table 0, and the clean retry returned
               // `AlreadyCommitted` with the table still at 0. Per-bucket atomicity is what makes the retry
               // rewrite exactly the buckets that did not commit.
-              val toApply = GroupLedgerStore.claimNewGroups(bucketConn, bucket)
+              val toApply = claim(bucketConn, bucket)
               using(new JdbcStatementScope(bucketConn)) { statements =>
                 val (foldedEnvs, stats) = CdcZSetBatchFolder.foldWithStats(
                   toApply.flatMap(_._1.members.map(_._2)),
@@ -311,8 +326,16 @@ class MySQLCdcApplyEngine {
           })(blockingEc)
         }
         Future
-          .sequence(bucketFutures)
-          .map(counts => completeApplied(counts.sum))(blockingEc)
+          .sequence(bucketFutures.map(_.transform(r => scala.util.Success(r))(ExecutionContext.parasitic)))
+          .map { results =>
+            // Do not return connection permits while a sibling is still inside its transaction.
+            val failures = results.collect { case scala.util.Failure(e) => e }
+            failures.headOption.foreach { first =>
+              failures.tail.filterNot(_ eq first).foreach(first.addSuppressed)
+              throw first
+            }
+            completeApplied(results.map(_.get).sum)
+          }(blockingEc)
           .recoverWith { case NonFatal(error) =>
             invalidateMetadataCache(cacheKey)
             Future.failed(
@@ -324,7 +347,7 @@ class MySQLCdcApplyEngine {
           }(blockingEc)
       } else {
         val claimStart = System.nanoTime()
-        val toApply    = GroupLedgerStore.claimNewGroups(connRef, expectedByGroup)
+        val toApply    = claim(connRef, expectedByGroup)
         BatchShapeDiagnostics.onSegment("ledgerClaim", (System.nanoTime() - claimStart) / 1000000L)
         if (toApply.isEmpty) {
           commitOrUnknown(connRef, batch.batchId, "target-commit")
@@ -335,10 +358,10 @@ class MySQLCdcApplyEngine {
           // The ledger rows were already inserted by `claimNewGroups`, so this branch only folds and applies.
           using(new JdbcStatementScope(connRef)) { statements =>
             val foldStart = System.nanoTime()
-            val (foldedEnvs, stats) = CdcZSetBatchFolder.foldWithStats(
-              toApply.flatMap(_._1.members.map(_._2)),
-              config.coalescePhase,
-              config.preserveCrossKeyOrder)
+            val original = toApply.flatMap(_._1.members.map(_._2))
+            val (foldedEnvs, stats) =
+              if (strictOrder) (original, CdcZSetBatchFolder.FoldStats(original.size, original.size, 0))
+              else CdcZSetBatchFolder.foldWithStats(original, config.coalescePhase)
             BatchShapeDiagnostics.onSegment("fold", (System.nanoTime() - foldStart) / 1000000L)
             CdcMetrics.recordZSetCoalesced(stats.coalescedSaved, stats.zeroAnnihilatedKeys)
             if (foldedEnvs.nonEmpty) {
