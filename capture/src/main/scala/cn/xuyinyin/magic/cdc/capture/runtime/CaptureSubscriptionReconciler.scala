@@ -3,7 +3,7 @@ package cn.xuyinyin.magic.cdc.capture.runtime
 import cn.xuyinyin.magic.cdc.capture.runtime.CdcCaptureRuntime.Entry
 import cn.xuyinyin.magic.cdc.config.CdcCaptureSettings
 import cn.xuyinyin.magic.cdc.model.SwallowedFailures
-import cn.xuyinyin.magic.cdc.sharedlog.store.CaptureSubscription
+import cn.xuyinyin.magic.cdc.sharedlog.store.{AdmissionRejected, CaptureSubscription}
 
 import org.slf4j.LoggerFactory
 
@@ -34,6 +34,37 @@ private[runtime] object CaptureSubscriptionReconciler {
     def shouldSubscribe: Boolean = desired == "RUNNING" && phase != "PAUSED" && phase != "CANCELED"
     def needsProjection(status: String): Boolean =
       ProjectableStatuses(status) && (status != phase || status != readiness)
+  }
+
+  // Only an explicitly identified row error may shrink and retry a page. All shared errors escape immediately.
+  private[runtime] def admitPage(page: Vector[Candidate], rejected: AdmissionRejected => Unit)(
+      submit: Vector[Candidate] => Unit): Unit = {
+    var remaining = page
+    while (remaining.nonEmpty) {
+      try {
+        submit(remaining)
+        return
+      } catch {
+        case e: AdmissionRejected if remaining.exists(_.requestId == e.requestId) =>
+          rejected(e)
+          remaining = remaining.filterNot(_.requestId == e.requestId)
+      }
+    }
+  }
+
+  private[runtime] final class PendingRetries {
+    private val deadlines = new ConcurrentHashMap[(String, String), Long]()
+    def due(capture: String, c: Candidate, status: Option[String], now: Long): Boolean = {
+      val key = capture -> c.requestId
+      if (!c.shouldSubscribe || !status.contains("B_PENDING")) {
+        deadlines.remove(key)
+        false
+      } else {
+        val next = now + 30000L
+        val deadline = deadlines.computeIfAbsent(key, _ => next)
+        now >= deadline && deadlines.replace(key, deadline, next)
+      }
+    }
   }
 
   // Keep the lower time bound fixed throughout a sweep. Rows inserted behind the cursor are
@@ -90,6 +121,8 @@ final private[runtime] class CaptureSubscriptionReconciler(
   import CaptureSubscriptionReconciler._
 
   private val logger            = LoggerFactory.getLogger(getClass)
+  private val pendingRetries = new PendingRetries
+  private val retryAfter = new ConcurrentHashMap[String, Long]()
   private val sweeps            = new ConcurrentHashMap[String, Sweep]()
   private val lastStopEmittedAt = new ConcurrentHashMap[String, Long]()
   private val startupWakeState  = new ConcurrentHashMap[String, (Long, Int, Long)]()
@@ -111,6 +144,7 @@ final private[runtime] class CaptureSubscriptionReconciler(
 
   def resetDomainWake(captureId: String): Unit = {
     startupWakeState.put(captureId, (System.currentTimeMillis(), 0, 0L))
+    retryAfter.remove(captureId)
     sweeps.remove(captureId)
   }
 
@@ -350,31 +384,33 @@ final private[runtime] class CaptureSubscriptionReconciler(
     try {
       val page     = readPage(connection, captureId, sweep.since, sweep.after)
       val statuses = entry.store.subscriptionStatuses(page.map(_.requestId))
-      // Admitting a page one call at a time cost a checkpoint read and a source connection per table; at 10,000
-      // tables that was the whole throughput. Candidates whose table has no live subscription are admitted in one
-      // call, and skipped in the per-candidate pass below so the conflict/pause logic runs exactly once for them.
+      val now = System.currentTimeMillis()
+      val paused = retryAfter.getOrDefault(captureId, 0L) > now
+      val active = if (paused) Set.empty[String] else entry.store.activeTables(page.collect {
+        case c if c.shouldSubscribe && !statuses.contains(c.requestId) => c.table
+      })
       val batchable = page.filter { c =>
-        c.shouldSubscribe && statuses.get(c.requestId).isEmpty && entry.store.activeSubscription(c.table).isEmpty
+        val status = statuses.get(c.requestId)
+        if (paused) c.shouldSubscribe && status.isEmpty
+        else pendingRetries.due(captureId, c, status, now) ||
+          (c.shouldSubscribe && status.isEmpty && !active(c.table))
       }
-      val batched =
-        if (batchable.isEmpty) Set.empty[String]
-        else
-          try {
-            entry.reader.subscribeBatch(batchable.map(c => (c.requestId, c.table, c.generation)))
-            batchable.map(_.requestId).toSet
-          } catch {
-            case NonFatal(error) =>
-              // Do not mark the page as batched. One rejected row used to discard every admission in the page: measured
-              // 2026-12-11, a 238-row page failed with `requirement failed: capture proof references a missing frame`
-              // and the catalog advanced at ~60/min with 6,079 subscriptions stuck in `QUEUED`. Falling through makes
-              // the per-candidate path admit the rest and isolate the rejected table.
-              logger.warn(
-                "CDC capture batch subscribe deferred capture={} size={} reason={}",
-                captureId,
-                Int.box(batchable.size),
-                error.toString)
-              Set.empty[String]
+      if (!paused && batchable.nonEmpty) {
+        try {
+          admitPage(batchable, e => logger.warn(
+            "CDC capture admission rejected capture={} request={} reason={}", captureId, e.requestId, e.toString)) { rows =>
+            entry.reader.subscribeBatch(rows.map(c => (c.requestId, c.table, c.generation)))
+            ()
           }
+          retryAfter.remove(captureId)
+        } catch {
+          case NonFatal(error) =>
+            retryAfter.put(captureId, System.currentTimeMillis() + 5000L)
+            logger.warn(s"CDC capture admission deferred capture=$captureId size=${batchable.size}", error)
+        }
+      }
+      // Deferred rows remain QUEUED or B_PENDING and are selected on wrap. Never fan out a shared failure.
+      val batched = batchable.iterator.map(_.requestId).toSet
       page.foreach { candidate =>
         if (!batched.contains(candidate.requestId)) {
           try reconcileCandidate(entry, connection, candidate, statuses.get(candidate.requestId))

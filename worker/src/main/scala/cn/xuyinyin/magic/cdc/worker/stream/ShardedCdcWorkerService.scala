@@ -60,11 +60,8 @@ final class ShardedCdcWorkerService(
   })
   @volatile private var stopping            = false
 
-  // Accessed by the single-flight reconciler only. A new singleton starts at the beginning.
-  private var wakeCursor: Option[String] = None
-
-  /** Rotation cursor for the bounded wake batch; independent of `wakeCursor`, which pages the fallback query. */
-  private var wakeRotation: Option[String] = None
+  private val wakeWindow = new ShardedCdcWorkerService.WakeWindow(
+    settings.limits.maxPendingOperations, settings.limits.candidatePage)
 
   def activeLocalEntityCount: Int = activeLocalEntities.get()
 
@@ -202,31 +199,30 @@ final class ShardedCdcWorkerService(
     if (stopping) return
     try {
       val now = System.currentTimeMillis()
-      val fallback = store.listAwaitingWake(
-        now - ShardedCdcWorkerService.StaleAfterMillis, ShardedCdcWorkerService.FallbackPageSize, wakeCursor)
-      wakeCursor = if (fallback.size < ShardedCdcWorkerService.FallbackPageSize) None else fallback.lastOption.map(_.taskId)
+      if (wakeWindow.full) return
+      val pageSize = ShardedCdcWorkerService.FallbackPageSize
+      val fallback = store.listAwaitingWake(now - ShardedCdcWorkerService.StaleAfterMillis, pageSize, wakeWindow.cursor)
       val pending = settings.captures.flatMap(c => kernel.subscriptionsWithPendingStreamWork(c.id)).toSet
-      val eligible = (fallback ++ store.tasksForSubscriptionIds(pending)).filter(isEligibleToWake)
-      // Waking every eligible task at once asks every TableActor on every pod to open a state connection in the
-      // same instant. The state pool is 12 connections per pod, so the burst only produced
-      // `SQLTransientConnectionException ... timed out after 15000ms` retry storms and the catalog stopped
-      // advancing. A bounded, rotated batch keeps the pipeline saturated without ever queueing on the pool.
-      val byId   = eligible.iterator.map(task => task.taskId -> task).toMap
-      val (batch, nextRotation) =
-        ShardedCdcWorkerService.WakeOrder.next(
-          byId.keys.toVector.sorted,
-          wakeRotation,
-          ShardedCdcWorkerService.WakeBudgetPerPass)
-      wakeRotation = nextRotation
+      val streaming = store.tasksForSubscriptionIds(pending).filter(isEligibleToWake)
+      val eligible = fallback.filter(isEligibleToWake) ++ streaming
+      val byId = eligible.iterator.map(task => task.taskId -> task).toMap
+      val batch = wakeWindow.reserve(fallback.map(_.taskId), streaming.map(_.taskId), pageSize)
       var routed = 0
-      batch.iterator.takeWhile(_ => !stopping).foreach { taskId =>
-        val task    = byId(taskId)
-        val ref     = TableCdcSharding.entityRef(system, task.taskId)
-        val replyTo = system.ignoreRef[TableActor.Reply]
-        if (ShardedCdcWorkerService.wakeWithRecovery(task.phase, task.initializationEvidence))
-          ref ! TableActor.StartRecovered(replyTo)
-        else ref ! TableActor.Start(replyTo)
-        routed += 1
+      batch.foreach { taskId =>
+        if (stopping || !byId.contains(taskId)) wakeWindow.complete(taskId)
+        else try {
+          val task = byId(taskId)
+          val ref = TableCdcSharding.entityRef(system, taskId)
+          val recovery = ShardedCdcWorkerService.wakeWithRecovery(task.phase, task.initializationEvidence)
+          ref.ask[TableActor.Reply] { replyTo =>
+            if (recovery) TableActor.StartRecovered(replyTo) else TableActor.Start(replyTo)
+          }.onComplete(_ => wakeWindow.complete(taskId))(ec)
+          routed += 1
+        } catch {
+          case NonFatal(e) =>
+            wakeWindow.complete(taskId)
+            log.warn(s"ShardedTaskActivator dispatch failed taskId=$taskId", e)
+        }
       }
       val stuck = fallback.filter(t => t.phase == "QUEUED" && now - t.observedAt >= 300000L)
       if (stuck.nonEmpty) {
@@ -463,15 +459,39 @@ private[worker] object ShardedCdcWorkerService {
   /** Upper bound on fallback rows per pass; a larger backlog is drained over several passes rather than one long one. */
   val FallbackPageSize: Int = 200
 
-  /**
-   * Upper bound on wake messages per pass.
-   *
-   * Measured at 10k tables: waking all ~3,000 outstanding tasks in one pass exhausted the per-pod state pool
-   * (12 connections) on every tick, so the tables spent their time in `transient_infrastructure` retries instead of
-   * bootstrapping - the sweep reported `routed=3025` while the catalog advanced by a handful of rows per minute.
-   * A batch sized to the pool keeps the same concurrency without the contention.
+  /** Bounds outstanding singleton sweep asks. A timeout frees a slot without cancelling the actor's own retries.
+   * BootstrapAdmission remains responsible for actual local sessions, including push and submit paths.
    */
-  val WakeBudgetPerPass: Int = 128
+  private[worker] final class WakeWindow(limit: Int, perPass: Int = Int.MaxValue) {
+    require(limit > 0 && perPass > 0)
+    private var outstanding = Set.empty[String]
+    private var after = Option.empty[String]
+    private var rotation = Option.empty[String]
+    private var preferFallback = true
+
+    def cursor: Option[String] = synchronized { after }
+    def full: Boolean = synchronized { outstanding.size >= limit }
+    def complete(id: String): Unit = synchronized { outstanding -= id }
+
+    // Only the sweep reserves. Ask callbacks can release slots concurrently.
+    def reserve(page: Vector[String], streams: Vector[String], pageSize: Int): Vector[String] = synchronized {
+      val free = math.min(perPass, limit - outstanding.size)
+      if (free == 0) return Vector.empty
+      val fallback = page.filterNot(outstanding)
+      val pending = streams.distinct.filterNot(outstanding ++ page).sorted
+      val share = free / 2 + (if (preferFallback) free % 2 else 0)
+      val selected = fallback.take(math.max(share, free - pending.size))
+      val (streamBatch, next) = WakeOrder.next(pending, rotation, free - selected.size)
+      rotation = next
+      if (free % 2 == 1 && fallback.nonEmpty && pending.nonEmpty) preferFallback = !preferFallback
+      // Advance in SQL order only through consumed rows. A short page can still have an unserved suffix.
+      if (selected.size == fallback.size) after = if (page.size < pageSize) None else page.lastOption
+      else if (selected.nonEmpty) after = selected.lastOption
+      val batch = selected ++ streamBatch
+      outstanding ++= batch
+      batch
+    }
+  }
 
   /** Rotates a bounded batch out of the eligible ids so no table is starved by a fixed prefix. */
   private[worker] object WakeOrder {

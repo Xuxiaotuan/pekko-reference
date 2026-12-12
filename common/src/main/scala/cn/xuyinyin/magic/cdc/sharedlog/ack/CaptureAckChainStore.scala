@@ -141,7 +141,10 @@ final private[cdc] class CaptureAckChainStore(
 
     val refJson = distinctRefs.map { n =>
       val digest =
-        refFrames.getOrElse(n, throw new IllegalArgumentException("capture proof references a missing frame"))
+        refFrames.getOrElse(
+          n,
+          throw new IllegalArgumentException(
+            s"${CaptureAckChainStore.MissingFrameMessage} phase=cover missingSeq=$n references=${distinctRefs.size}"))
       refJsonObj(n, digest)
     }
     val canonicalOffset = offsetKey(offset)
@@ -232,7 +235,17 @@ final private[cdc] class CaptureAckChainStore(
      *   - `seq < ckptSeq` with a readable, digest-matching anchor: checkpoint folding only seals an
      *     anchor after the whole prefix below it verified, so the anchor itself attests that region.
      */
-    def toleratedGap(seq: Long): Boolean = seq < floor || anchorAttests(seq)
+    def verifyGap(seq: Long, from: Long): Unit = {
+      // GC can commit after anchorCovers but before the frame lookup. Re-read once on a miss,
+      // keeping the original retention floor so a new hole cannot move its own acceptance boundary.
+      if (seq >= floor) {
+        ckptOpt = readCheckpointAnchor(conn)
+        require(
+          anchorAttests(seq),
+          s"${CaptureAckChainStore.MissingFrameMessage} phase=verifyChain head=$head from=$from missingSeq=$seq " +
+            s"floor=$floor checkpoint=${ckptOpt.map(_._1.toString).getOrElse("none")}")
+      }
+    }
 
     def anchorAttests(seq: Long): Boolean =
       ckptOpt.exists { case (ckptSeq, ckptDigest) =>
@@ -257,7 +270,7 @@ final private[cdc] class CaptureAckChainStore(
       val seq = next.get
       frameOrMiss(conn, seq) match {
         case None =>
-          require(toleratedGap(seq), "capture proof references a missing frame")
+          verifyGap(seq, seq)
           next = None
         case Some(current) =>
           require(current("kind") == "ACK", "invalid capture proof chain")
@@ -275,7 +288,7 @@ final private[cdc] class CaptureAckChainStore(
                 else
                   frameOrMiss(conn, parentSeq) match {
                     case None =>
-                      require(toleratedGap(parentSeq), "capture proof references a missing frame")
+                      verifyGap(parentSeq, seq)
                       None
                     case Some(parentFrame) =>
                       require(parentFrame("digest") == parent.asJsObject.fields.str("digest"), "capture proof digest conflict")

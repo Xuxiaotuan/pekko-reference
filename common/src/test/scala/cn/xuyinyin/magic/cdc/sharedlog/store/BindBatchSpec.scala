@@ -21,7 +21,9 @@ final class BindBatchSpec extends AnyWordSpec with Matchers {
 
   Class.forName("org.h2.Driver")
 
-  private def freshStore(): MySQLCaptureStore = {
+  private def freshStore(): MySQLCaptureStore = fixture()._1
+
+  private def fixture(): (MySQLCaptureStore, String) = {
     val name = "bind_batch_" + UUID.randomUUID().toString.replace("-", "")
     val url  = s"jdbc:h2:mem:$name;MODE=MySQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1"
     val store = new MySQLCaptureStore(
@@ -30,7 +32,7 @@ final class BindBatchSpec extends AnyWordSpec with Matchers {
       "uuid",
       100000)
     store.initialize()
-    store
+    store -> url
   }
 
   private def schemaFor(store: MySQLCaptureStore, table: String): CaptureSchema =
@@ -45,6 +47,70 @@ final class BindBatchSpec extends AnyWordSpec with Matchers {
     val s2 = schemaFor(store, "t2")
     store.register("r1", "t1", "g1", s1.id).status shouldBe "B_PENDING"
     store.register("r2", "t2", "g1", s2.id).status shouldBe "B_PENDING"
+  }
+
+  "page lookups" should {
+    "return checked intents and exclude inactive tables" in {
+      val store = freshStore()
+      twoPending(store)
+      store.cancelPending("r2")
+      store.activeTables(Vector("t1", "t2", "t3")) shouldBe Set("t1")
+      store.subscriptionsById(Vector("r1", "r2", "missing")).keySet shouldBe Set("r1", "r2")
+      store.activeTables(Vector.empty) shouldBe empty
+      store.subscriptionsById(Vector.empty) shouldBe empty
+    }
+  }
+
+  "catalog proof" should {
+    "validate pinned and live barriers and fail closed on corruption or orphaned subscriptions" in {
+      val (store, url) = fixture()
+      val offset = """{"file":"mysql-bin.000001","pos":120}"""
+      store.cover(offset)
+      twoPending(store)
+      store.bindBatch(Vector(("r1", point(100), "{}"), ("r2", point(100), "{}")))
+      store.bind("r1", point(110), "{}", stop = true)
+      scala.util.Using.resource(DriverManager.getConnection(url, "sa", "")) { c =>
+        scala.util.Using.resource(c.createStatement()) { st =>
+          val barrier = " WHERE kind='BARRIER' AND subscription_id='r1'"
+          st.executeUpdate("INSERT INTO pekko_capture_log_pinned SELECT * FROM pekko_capture_log" + barrier)
+          store.verifyOffset(offset)
+          st.executeUpdate("DELETE FROM pekko_capture_log" + barrier)
+          store.verifyOffset(offset)
+          st.executeUpdate("UPDATE pekko_capture_log_pinned SET digest='broken'" + barrier)
+          intercept[IllegalArgumentException](store.verifyOffset(offset)).getMessage should include("corrupted")
+          st.executeUpdate("DELETE FROM pekko_capture_subscriptions WHERE request_id='r2'")
+          intercept[IllegalArgumentException](store.verifyOffset(offset)).getMessage should include("registry")
+        }
+      }
+    }
+  }
+
+  "registerAnchoredBatch" should {
+    "roll back an earlier intent on a later conflict and allow a corrected replay" in {
+      val store = freshStore()
+      val a = schemaFor(store, "t1")
+      val b = schemaFor(store, "t2")
+      val offset = """{"file":"mysql-bin.000001","pos":110}"""
+      store.cover(offset)
+      val page = Vector(("r1", "t1", "g1", a.id), ("r2", "t2", "g1", b.id))
+      intercept[IllegalArgumentException] {
+        store.registerAnchoredBatch(page.updated(1, ("r2", "t2", "g1", "wrong")), offset)
+      }
+      store.subscription("r1") shouldBe None
+      store.subscription("r2") shouldBe None
+      val pending = store.registerAnchoredBatch(page, offset)
+      pending.map(_.status) shouldBe Vector("B_PENDING", "B_PENDING")
+      store.registerAnchoredBatch(page, offset) shouldBe pending
+    }
+
+    "reject the whole page without a durable proof" in {
+      val store = freshStore()
+      val s = schemaFor(store, "t1")
+      intercept[IllegalArgumentException] {
+        store.registerAnchoredBatch(Vector(("r1", "t1", "g1", s.id)), "{}")
+      }
+      store.subscription("r1") shouldBe None
+    }
   }
 
   "bindBatch" should {

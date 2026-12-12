@@ -77,7 +77,6 @@ final class MySQLCaptureStore(
     appendRaw = (c, key, kind, tbl, sub, schema, payload, pt, resume) =>
       appendRaw(c, key, kind, tbl, sub, schema, payload, pt, resume),
     protectGcAdmission = consumerStore.protectGcAdmission,
-    verifyChain = ackChainStore.verifyChain,
     ackAncestor = ackChainStore.ackAncestor, taskIsTerminal = CaptureSubscriptionStore.taskIsTerminalInControl
   )
 
@@ -89,6 +88,7 @@ final class MySQLCaptureStore(
     lockReaderLineage = lockReaderLineage,
     ackChainStore = ackChainStore,
     subscriptionStore = subscriptionStore,
+    checkedFrame = checkedFrame,
     findFence = fence
   )
 
@@ -168,6 +168,10 @@ final class MySQLCaptureStore(
     val raw = CaptureLogPartitionManager
       .lookupFrameRow(jdbc, c, captureId, sequence)
       .getOrElse(throw new IllegalArgumentException(CaptureAckChainStore.MissingFrameMessage))
+    checkedFrame(raw)
+  }
+
+  private def checkedFrame(raw: Map[String, String]): Map[String, String] = {
     val decoded = raw.updated("payload", CapturePayloadCodec.decodeStoredPayload(raw("payload")))
     val actual = frameDigest(
       decoded("kind"),
@@ -325,6 +329,30 @@ final class MySQLCaptureStore(
 
   private[cdc] def subscriptionStatuses(ids: Vector[String]): Map[String, String] =
     querySupport.subscriptionStatuses(ids)
+  private[cdc] def subscriptionsById(ids: Vector[String]): Map[String, CaptureSubscription] = {
+    require(ids.size <= BatchMarker.MaxItems, "admission page exceeds limit")
+    if (ids.isEmpty) Map.empty
+    else connection { c =>
+      val keys = ids.map(_ => "?").mkString(",")
+      val sql = s"SELECT * FROM pekko_capture_subscriptions WHERE capture_id = ? AND request_id IN ($keys)"
+      jdbc.query(c, sql, (captureId +: ids): _*).iterator.map { row =>
+        row("request_id") -> subscriptionStore.checked(c, row)
+      }.toMap
+    }
+  }
+
+  /** Screening only. Reconciliation rechecks conflicts and registration rechecks ownership in its transaction. */
+  private[cdc] def activeTables(tables: Vector[String]): Set[String] = {
+    require(tables.size <= BatchMarker.MaxItems, "admission page exceeds limit")
+    if (tables.isEmpty) Set.empty
+    else connection { c =>
+      val keys = tables.map(_ => "?").mkString(",")
+      val sql = s"""SELECT table_name FROM pekko_capture_subscriptions WHERE capture_id = ?
+                   |AND table_name IN ($keys) AND status IN ('B_PENDING','CAPTURE_READY')""".stripMargin
+      jdbc.query(c, sql, (captureId +: tables): _*).iterator.map(_("table_name")).toSet
+    }
+  }
+
   def subscription(id: String): Option[CaptureSubscription] = connection(subscriptionStore.find(_, id))
   def activeSubscription(table: String): Option[CaptureSubscription] = connection(
     subscriptionStore.activeSubscription(_, table))
@@ -356,10 +384,29 @@ final class MySQLCaptureStore(
       table: String,
       generation: String,
       schemaId: String,
-      offset: String,
-      checkRouting: Boolean = true): CaptureSubscription = {
-    val ack = verifiedOffsetSequence(offset, checkRouting)
-    tx(subscriptionStore.register(_, id, table, generation, schemaId, Some(ackChainStore.offsetKey(offset) -> ack)))
+      offset: String): CaptureSubscription =
+    registerAnchoredBatch(Vector((id, table, generation, schemaId)), offset).head
+
+  /** Validate one checkpoint under the lineage lock. A failed page cannot leave a prefix of intents. */
+  def registerAnchoredBatch(
+      requests: Vector[(String, String, String, String)],
+      offset: String): Vector[CaptureSubscription] = {
+    require(requests.size <= BatchMarker.MaxItems, "admission page exceeds limit")
+    require(requests.map(_._1).distinct.size == requests.size, "duplicate batch request")
+    if (requests.isEmpty) Vector.empty
+    else {
+      querySupport.verifyRouteTable()
+      tx { c =>
+        val sequence = querySupport.verifiedAckOn(c, offset)
+        val key = ackChainStore.offsetKey(offset)
+        val ack = frame(c, sequence)
+        require(ack("kind") == "ACK" && ack("table_name") == MySQLCdcGroup.hash(key), "anchor ACK changed")
+        val anchor = Some((key, sequence, ack("digest")))
+        requests.map { case (id, table, generation, schemaId) =>
+          subscriptionStore.register(c, id, table, generation, schemaId, anchor)
+        }
+      }
+    }
   }
 
   def bind(id: String, point: CapturePoint, resume: String, stop: Boolean): CaptureSubscription =
@@ -666,11 +713,6 @@ final class MySQLCaptureStore(
 
   def verifyOffset(offset: String): Unit           = { verifiedOffsetSequence(offset); () }
   def verifiedOffsetSequence(offset: String): Long = querySupport.verifiedOffsetSequence(offset)
-  def verifiedOffsetSequence(offset: String, checkRouting: Boolean): Long =
-    querySupport.verifiedOffsetSequence(offset, checkRouting)
-
-  /** Routing consistency check for a whole page of admissions; see `registerAnchored(checkRouting = false)`. */
-  def verifyRouteTable(): Unit = querySupport.verifyRouteTable()
   def lastAckSequence: Long                        = querySupport.lastAckSequence
   def frontier: Option[String]                     = querySupport.frontier
   def routeDigest: String                          = querySupport.routeDigest

@@ -29,8 +29,7 @@ import scala.util.control.NonFatal
  *   - **Cross-Callback PK Update Pairing**: `MySQLCdcGroupAssembler` pairs split `DELETE(oldPk) + CREATE(newPk)`
  *     events into an atomic `pk.d + pk.c` group even when Debezium splits them across adjacent callbacks;
  *     `callback.remaining` is decremented only when the completed group is durably appended to `L`.
- *   - **Dedicated Control Transactions**: Control markers (`SUBSCRIBE / STOP / LOW / HIGH / F`) require
- *     `event_count == 1` on transaction `END`, preventing user DML from mixing with fence boundaries.
+ *   - **Control Transactions**: Markers are queued by transaction id and bound only on their matching `END`.
  */
 final private[mysql] class SharedCaptureCallbackRouter(
     source: MySQLCdcSourceConfig,
@@ -239,51 +238,46 @@ final private[mysql] class SharedCaptureCallbackRouter(
         // every table), and a replayed transaction could take the engine down permanently. Each marker still seals its
         // own boundary at this transaction's END.
         pending.foreach { marker =>
-          val isSubscriptionBarrier = marker.action == "SUBSCRIBE" || marker.action == "STOP"
-        val isBatchBarrier        = marker.action == "SUBSCRIBE_BATCH"
-        val barrierSeqOpt =
-          if (isBatchBarrier) {
-            // All members of the page share this transaction's END, so they share `B`. One transaction, or none:
-            // a half-applied batch would leave subscriptions with a consumed marker and no boundary.
-            val bound = store.bindBatch(marker.items.map { case (id, _, _) =>
-              (id, marker.point, MySQLDebeziumConnector.cursorValue(record))
-            })
-            bound.flatMap(_._2).foreach(callback.references.add)
+          if (marker.action == "SUBSCRIBE_BATCH") {
+            val bound = SharedCaptureCallbackRouter.finishBatch(
+              marker, MySQLDebeziumConnector.cursorValue(record), callback.references, rows => store.bindBatch(rows))
             marker.items.foreach { case (_, table, _) => assemblers.remove(table).foreach(_.close()) }
-            bound.foreach { case (id, _) =>
+            bound.foreach { case (id, sequence) =>
               observe(
-                "B_BOUND",
+                if (sequence.isDefined) "B_BOUND" else "MARKER_IGNORED_CANCELED",
                 JsObject("requestId" -> JsString(id), "point" -> marker.point.json.parseJson))
             }
-            None
-          } else if (isSubscriptionBarrier) {
-            val sub =
-              store.subscription(marker.id).getOrElse(throw new IllegalArgumentException("marker without intent"))
-            require(sub.table == marker.table && sub.generation == marker.generation, "marker intent conflict")
-            // A single marker anomaly must never escalate into a capture-wide fatal exit: the shared
-            // binlog connection serves every table on this instance.
-            try store.bind(marker.id, marker.point, MySQLDebeziumConnector.cursorValue(record), marker.action == "STOP")
-            catch {
-              case e: IllegalArgumentException if Option(e.getMessage).exists(_.contains("barrier changed")) =>
-                observe(
-                  "MARKER_REPLAY_IGNORED",
-                  JsObject("requestId" -> JsString(marker.id), "detail" -> JsString(e.getMessage)))
-            }
-            assemblers.remove(marker.table).foreach(_.close())
-            store.barrierSequence(marker.id, marker.action == "STOP")
           } else {
-            Some(store.bindFence(marker.id, marker.point, MySQLDebeziumConnector.cursorValue(record)))
+            val isSubscriptionBarrier = marker.action == "SUBSCRIBE" || marker.action == "STOP"
+            val barrierSeqOpt =
+              if (isSubscriptionBarrier) {
+                val sub =
+                  store.subscription(marker.id).getOrElse(throw new IllegalArgumentException("marker without intent"))
+                require(sub.table == marker.table && sub.generation == marker.generation, "marker intent conflict")
+                // A single marker anomaly must never escalate into a capture-wide fatal exit: the shared
+                // binlog connection serves every table on this instance.
+                try store.bind(marker.id, marker.point, MySQLDebeziumConnector.cursorValue(record), marker.action == "STOP")
+                catch {
+                  case e: IllegalArgumentException if Option(e.getMessage).exists(_.contains("barrier changed")) =>
+                    observe(
+                      "MARKER_REPLAY_IGNORED",
+                      JsObject("requestId" -> JsString(marker.id), "detail" -> JsString(e.getMessage)))
+                }
+                assemblers.remove(marker.table).foreach(_.close())
+                store.barrierSequence(marker.id, marker.action == "STOP")
+              } else {
+                Some(store.bindFence(marker.id, marker.point, MySQLDebeziumConnector.cursorValue(record)))
+              }
+
+            barrierSeqOpt.foreach(callback.references.add)
+            marker.done(barrierSeqOpt.getOrElse(0L))
+
+            val eventName =
+              if (isSubscriptionBarrier && barrierSeqOpt.isEmpty) "MARKER_IGNORED_CANCELED"
+              else if (isSubscriptionBarrier) { if (marker.action == "STOP") "K_BOUND" else "B_BOUND" }
+              else marker.action + "_BOUND"
+            observe(eventName, JsObject("requestId" -> JsString(marker.id), "point" -> marker.point.json.parseJson))
           }
-
-        barrierSeqOpt.foreach(callback.references.add)
-        marker.done(barrierSeqOpt.getOrElse(0L))
-
-        val eventName =
-          if (isBatchBarrier) "B_BOUND"
-          else if (isSubscriptionBarrier && barrierSeqOpt.isEmpty) "MARKER_IGNORED_CANCELED"
-          else if (isSubscriptionBarrier) { if (marker.action == "STOP") "K_BOUND" else "B_BOUND" }
-          else marker.action + "_BOUND"
-        observe(eventName, JsObject("requestId" -> JsString(marker.id), "point" -> marker.point.json.parseJson))
         }
       }
     }
@@ -316,12 +310,8 @@ final private[mysql] class SharedCaptureCallbackRouter(
     } else if (action == "SUBSCRIBE_BATCH") {
       // One control row, one transaction, one `B` for every subscription in the page. Each item is validated against
       // its anchor row here, so the END handler can bind them together without a second lookup per table.
-      val items = BatchMarker.decode(generation)
-      require(items.nonEmpty, "empty subscription batch")
-      items.foreach { case (id, table, gen) =>
-        val intent = store.subscription(id).getOrElse(throw new IllegalArgumentException("marker without intent"))
-        require(intent.table == table && intent.generation == gen, "marker intent conflict")
-      }
+      val items = SharedCaptureCallbackRouter.readBatch(
+        store.captureId, operationId, tableName, generation, store.subscriptionsById)
       val txId = value.getStruct("transaction").getString("id")
       markers.getOrElseUpdate(txId, mutable.ArrayBuffer.empty) += Marker(
         id = operationId,
@@ -333,7 +323,8 @@ final private[mysql] class SharedCaptureCallbackRouter(
           if (seq > 0) callback.references += seq
           markDone()
         },
-        items = items
+        items = items,
+        rowReferences = callback.references
       )
     } else if (action == "HEARTBEAT") {
       val decoded = WormholeHeartbeatDatamarker
@@ -395,7 +386,37 @@ private[mysql] object SharedCaptureCallbackRouter {
       action: String,
       point: CapturePoint,
       done: Long => Unit,
-      items: Vector[(String, String, String)] = Vector.empty)
+      items: Vector[(String, String, String)] = Vector.empty,
+      rowReferences: mutable.Set[Long] = mutable.Set.empty[Long])
+
+  def readBatch(
+      captureId: String,
+      operationId: String,
+      tableName: String,
+      payload: String,
+      lookup: Vector[String] => Map[String, CaptureSubscription]): Vector[(String, String, String)] = {
+    val items = BatchMarker.validated(captureId, operationId, tableName, payload)
+    val intents = lookup(items.map(_._1))
+    items.foreach { case (id, table, gen) =>
+      val intent = intents.getOrElse(id, throw new IllegalArgumentException("marker without intent"))
+      require(intent.requestId == id && intent.table == table && intent.generation == gen, "marker intent conflict")
+    }
+    items
+  }
+
+  def finishBatch(
+      marker: Marker,
+      cursor: String,
+      endReferences: mutable.Set[Long],
+      bind: Vector[(String, CapturePoint, String)] => Vector[(String, Option[Long])]): Vector[(String, Option[Long])] = {
+    val bound = bind(marker.items.map { case (id, _, _) => (id, marker.point, cursor) })
+    // Debezium may split the control row and END across two independently covered callbacks.
+    val sequences = bound.flatMap(_._2)
+    marker.rowReferences ++= sequences
+    endReferences ++= sequences
+    marker.done(0L)
+    bound
+  }
 
   def rememberSchemas(
       ddlStruct: Struct,

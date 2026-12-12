@@ -6,12 +6,23 @@ import spray.json._
 /**
  * Payload of a `SUBSCRIBE_BATCH` control marker: the whole page of subscriptions, carried in one control row.
  *
- * Why one row: the reader requires a control marker to be its own transaction with exactly one row event
- * (`event_count == 1`), and it seals each subscription's lower boundary `B` at that transaction's `END`. A multi-row
- * insert would produce several events and violate that; a single row carrying the page keeps one event, one `END`,
- * and therefore one shared `B`. The alternative - one marker per table - is what capped admission at tens per minute.
+ * A page occupies one control row. The reader binds its subscriptions at the transaction's END using the same
+ * source point and resume cursor, so a page requires only one source insert.
  */
 object BatchMarker {
+
+  val MaxItems = 256
+  // Three VARCHAR(128) fields, six bytes per JSON escape, plus object keys, separators and array brackets.
+  val MaxPayloadBytes: Int = MaxItems * (3 * 128 * 6 + 64) + 2
+
+  def validated(captureId: String, operationId: String, table: String, payload: String): Vector[(String, String, String)] = {
+    require(table == "_batch", "invalid batch table")
+    val items = decode(payload)
+    require(items.nonEmpty && items.size <= MaxItems, "invalid subscription batch size")
+    require(items.map(_._1).distinct.size == items.size, "duplicate batch request")
+    require(operationId == id(captureId, items), "batch operation mismatch")
+    items
+  }
 
   /** Stable id for one page, so a retried write is the same marker rather than a second one. */
   def id(captureId: String, items: Vector[(String, String, String)]): String = {

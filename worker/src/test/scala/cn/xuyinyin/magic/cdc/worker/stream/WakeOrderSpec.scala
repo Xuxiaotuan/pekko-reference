@@ -15,6 +15,46 @@ class WakeOrderSpec extends AnyWordSpec with Matchers {
 
   import ShardedCdcWorkerService.WakeOrder
 
+  import ShardedCdcWorkerService.WakeWindow
+
+  "the activator window" should {
+    "drain multiple SQL pages alongside a continuously busy streaming backlog" in {
+      val window = new WakeWindow(12)
+      val catalog = (1 to 417).map(i => f"t$i%04d").toVector
+      val pending = (1 to 100).map(i => f"s$i%04d").toVector
+      var seen = Set.empty[String]
+      for (_ <- 1 to 70) {
+        val page = catalog.dropWhile(id => window.cursor.exists(c => id <= c)).take(200)
+        val batch = window.reserve(page, pending, 200)
+        batch.size should be <= 12
+        seen ++= batch
+        batch.foreach(window.complete)
+      }
+      seen shouldBe (catalog ++ pending).toSet
+    }
+
+    "cap each burst independently of the cross-tick limit" in {
+      val window = new WakeWindow(3, 2)
+      window.reserve(ids, Vector.empty, 5) shouldBe Vector("a", "b")
+      window.reserve(ids.drop(2), Vector.empty, 5) shouldBe Vector("c")
+      window.full shouldBe true
+      window.complete("b")
+      window.reserve(ids.drop(3), Vector.empty, 5) shouldBe Vector("d")
+    }
+
+    "respect outstanding asks and alternate sources even with one free slot" in {
+      val window = new WakeWindow(1)
+      window.reserve(Vector("a", "b"), Vector("s"), 2) shouldBe Vector("a")
+      window.reserve(Vector("b"), Vector("s"), 2) shouldBe empty
+      window.cursor shouldBe Some("a")
+      window.complete("a")
+      window.reserve(Vector("b"), Vector("s"), 2) shouldBe Vector("s")
+      window.complete("s")
+      window.reserve(Vector("b"), Vector("s"), 2) shouldBe Vector("b")
+      window.cursor shouldBe None
+    }
+  }
+
   private val ids = Vector("a", "b", "c", "d", "e")
 
   "the bounded wake order" should {

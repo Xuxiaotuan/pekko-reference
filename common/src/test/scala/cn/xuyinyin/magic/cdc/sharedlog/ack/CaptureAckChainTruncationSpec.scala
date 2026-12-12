@@ -1,5 +1,6 @@
 package cn.xuyinyin.magic.cdc.sharedlog.ack
 
+import cn.xuyinyin.magic.cdc.jdbc.FencedJdbc
 import cn.xuyinyin.magic.cdc.model.{
   CdcOperation,
   MySQLCdcEnvelope,
@@ -88,6 +89,30 @@ class CaptureAckChainTruncationSpec extends STSpec {
 
   "ACK chain verification across reclaimed ranges" should {
 
+    "refresh the checkpoint when GC commits between the parent check and read" in {
+      val open  = newH2MySqlModeDb()
+      val store = new MySQLCaptureStore(open, "cap-1", "uuid-1", maxBytes = 64L * 1024 * 1024, partitionStep = 32L)
+      store.initialize()
+      val acks = (1 to 40).map(i => store.coverSequence(offsetFor(i.toLong)))
+      val jdbc = new FencedJdbc(open)
+      var reclaimed = false
+      val chain = new CaptureAckChainStore(
+        "cap-1",
+        jdbc,
+        (conn, seq) => {
+          if (seq == acks(7) && !reclaimed) {
+            store.checkpointAndReclaimHistoricalAcks(retainRecentAcks = 32)._1 shouldBe 8
+            reclaimed = true
+          }
+          jdbc.query(conn, "SELECT * FROM pekko_capture_log WHERE capture_id = ? AND seq = ?", "cap-1", seq)
+            .headOption.getOrElse(throw new IllegalArgumentException(CaptureAckChainStore.MissingFrameMessage))
+        },
+        (_, _, _, _, _, _, _, _, _) => fail("unexpected append"),
+        (_, _, _, _, _, _) => fail("unexpected reference"))
+      jdbc.connection(conn => chain.verifyChain(conn, acks.last))
+      reclaimed shouldBe true
+    }
+
     "accept a chain truncated by retention instead of failing the whole capture" in {
       val open  = newH2MySqlModeDb()
       val store = new MySQLCaptureStore(open, "cap-1", "uuid-1", maxBytes = 64L * 1024 * 1024, partitionStep = 32L)
@@ -141,6 +166,10 @@ class CaptureAckChainTruncationSpec extends STSpec {
         store.verifyOffset(lastOffset)
       }
       error.getMessage should include("capture proof references a missing frame")
+      error.getMessage should include(s"missingSeq=$victim")
+      error.getMessage should include(s"head=${surviving.last}")
+      error.getMessage should include(s"checkpoint=${surviving.head}")
+      error.getMessage should not include "mysql-bin"
     }
   }
 }

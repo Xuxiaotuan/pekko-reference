@@ -9,6 +9,42 @@ import org.scalatest.wordspec.AnyWordSpec
 class ReconcileBatchBoundSpec extends AnyWordSpec with Matchers {
   import CaptureSubscriptionReconciler.readPage
 
+  "page admission" should {
+    import CaptureSubscriptionReconciler._
+    import cn.xuyinyin.magic.cdc.sharedlog.store.AdmissionRejected
+    val page = Vector.tabulate(256)(i => Candidate(i.toString, s"t$i", "g", "RUNNING", "QUEUED", ""))
+    "stop immediately on a shared failure without replaying each candidate" in {
+      var calls = 0
+      intercept[java.sql.SQLException] {
+        admitPage(page, _ => ()) { _ =>
+          calls += 1
+          throw new java.sql.SQLException("pool unavailable")
+        }
+      }
+      calls shouldBe 1
+    }
+    "exclude only the rejected request on retry" in {
+      var calls = 0
+      var admitted = Vector.empty[Candidate]
+      admitPage(page, _ => ()) { rows =>
+        calls += 1
+        if (rows.contains(page(50))) throw new AdmissionRejected("50", new IllegalArgumentException("schema"))
+        admitted = rows
+      }
+      calls shouldBe 2
+      admitted shouldBe page.filterNot(_ == page(50))
+    }
+    "retry pending intents only while running and after the grace period" in {
+      val retries = new PendingRetries
+      val c = page.head
+      retries.due("cap", c, Some("B_PENDING"), 0L) shouldBe false
+      retries.due("cap", c, Some("B_PENDING"), 31000L) shouldBe true
+      retries.due("cap", c, Some("B_PENDING"), 31001L) shouldBe false
+      retries.due("cap", c.copy(desired = "CANCELED"), Some("B_PENDING"), 70000L) shouldBe false
+      retries.due("cap", c, Some("CAPTURE_READY"), 80000L) shouldBe false
+    }
+  }
+
   private def withCatalog(f: Connection => Unit): Unit = {
     val connection =
       new org.h2.Driver().connect("jdbc:h2:mem:reconcile_" + java.util.UUID.randomUUID(), new Properties())

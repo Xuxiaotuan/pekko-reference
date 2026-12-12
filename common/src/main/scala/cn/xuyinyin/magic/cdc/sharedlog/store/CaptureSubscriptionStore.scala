@@ -52,7 +52,6 @@ final private[cdc] class CaptureSubscriptionStore(
     readFrame: (Connection, Long) => Map[String, String],
     appendRaw: (Connection, String, String, String, String, String, String, Option[CapturePoint], String) => Long,
     protectGcAdmission: (Connection, String, String) => Unit,
-    verifyChain: (Connection, Long) => Unit,
     ackAncestor: (Connection, Long, Long) => Boolean,
     taskIsTerminal: (Connection, String) => Boolean = (_, _) => false) {
 
@@ -77,16 +76,21 @@ final private[cdc] class CaptureSubscriptionStore(
       Option(r("k_point")).map(CapturePoint.parse),
       Option(r("b_seq")).map(_.toLong))
 
-  def checked(conn: Connection, r: Map[String, String]): CaptureSubscription = {
+  def checked(conn: Connection, r: Map[String, String]): CaptureSubscription =
+    checkedWith(r) { key =>
+      val (seq, _) = CaptureLogPartitionManager.lookupBySourceKey(jdbc, conn, captureId, key)
+        .getOrElse(throw new IllegalArgumentException("subscription barrier missing"))
+      seq -> readFrame(conn, seq)
+    }
+
+  private[store] def checkedWith(r: Map[String, String])(
+      barrier: String => (Long, Map[String, String])): CaptureSubscription = {
     val s = decode(r)
     require(ValidStatuses.contains(s.status), "invalid capture subscription status")
 
     def verifyBarrier(stop: Boolean, point: CapturePoint): Unit = {
       val key = MySQLCdcGroup.hash((if (stop) "K:" else "B:") + s.requestId)
-      val (seq, _) = CaptureLogPartitionManager
-        .lookupBySourceKey(jdbc, conn, captureId, key)
-        .getOrElse(throw new IllegalArgumentException("subscription barrier missing"))
-      val f = readFrame(conn, seq)
+      val (seq, f) = barrier(key)
       val expected = MySQLCdcGroup.canonical(
         JsObject(
           "requestId"  -> JsString(s.requestId),
@@ -238,7 +242,7 @@ final private[cdc] class CaptureSubscriptionStore(
       table: String,
       generation: String,
       schemaId: String,
-      anchor: Option[(String, Long)]): CaptureSubscription = {
+      anchor: Option[(String, Long, String)]): CaptureSubscription = {
     require(
       id.matches("[A-Za-z0-9_-]{1,128}") &&
         table.matches("[A-Za-z_][A-Za-z0-9_]{0,127}") &&
@@ -256,7 +260,7 @@ final private[cdc] class CaptureSubscriptionStore(
           captureId,
           table,
           generation)
-        require(genUsed.isEmpty, "subscription generation already used")
+        if (genUsed.nonEmpty) throw new AdmissionRejected(id, new IllegalArgumentException("subscription generation already used"))
 
         val reclaimed = reclaimDeadRegistrations(conn, table)
         if (reclaimed > 0) {
@@ -271,7 +275,7 @@ final private[cdc] class CaptureSubscriptionStore(
           "SELECT request_id FROM pekko_capture_subscriptions WHERE capture_id = ? AND table_name = ? AND status IN ('B_PENDING', 'CAPTURE_READY')",
           captureId,
           table)
-        require(stillActive.isEmpty, "table already subscribed")
+        if (stillActive.nonEmpty) throw new AdmissionRejected(id, new IllegalArgumentException("table already subscribed"))
 
         val schemaReady = jdbc
           .query(
@@ -281,7 +285,7 @@ final private[cdc] class CaptureSubscriptionStore(
             table)
           .headOption
           .exists(_("schema_id") == schemaId)
-        require(schemaReady, "schema not ready")
+        if (!schemaReady) throw new AdmissionRejected(id, new IllegalArgumentException("schema not ready"))
 
         val insertSql =
           """INSERT INTO pekko_capture_subscriptions(capture_id, request_id, table_name, generation, status, schema_id)
@@ -289,10 +293,7 @@ final private[cdc] class CaptureSubscriptionStore(
         jdbc.update(conn, insertSql, captureId, id, table, generation, schemaId)
         protectGcAdmission(conn, "subscription:" + id, "RECOVERY")
 
-        anchor.foreach { case (offset, sequence) =>
-          val ack = readFrame(conn, sequence)
-          require(ack("kind") == "ACK" && ack("table_name") == MySQLCdcGroup.hash(offset), "anchor ACK changed")
-          verifyChain(conn, sequence)
+        anchor.foreach { case (offset, sequence, digest) =>
           val payload = MySQLCdcGroup.canonical(
             JsObject(
               "version"    -> JsNumber(1),
@@ -300,7 +301,7 @@ final private[cdc] class CaptureSubscriptionStore(
               "generation" -> JsString(generation),
               "offset"     -> offset.parseJson,
               "ack"        -> JsNumber(sequence),
-              "digest"     -> JsString(ack("digest"))))
+              "digest"     -> JsString(digest)))
           appendRaw(conn, "B_INTENT:" + id, "B_INTENT", table, id, schemaId, payload, None, "")
         }
         find(conn, id).get

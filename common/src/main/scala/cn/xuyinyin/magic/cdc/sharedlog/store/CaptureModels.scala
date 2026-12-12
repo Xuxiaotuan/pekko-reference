@@ -56,6 +56,9 @@ final case class CaptureFence(
     covered: Boolean,
     obsolete: Boolean = false)
 
+final class AdmissionRejected(val requestId: String, cause: IllegalArgumentException)
+    extends IllegalArgumentException(cause.getMessage, cause)
+
 final class CaptureAdmissionException(val code: String, cause: Throwable = null)
     extends IllegalStateException(code, cause)
 

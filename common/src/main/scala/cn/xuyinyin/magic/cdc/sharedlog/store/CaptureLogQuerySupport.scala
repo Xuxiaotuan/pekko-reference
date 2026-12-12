@@ -22,6 +22,7 @@ final private[store] class CaptureLogQuerySupport(
     lockReaderLineage: Connection => Unit,
     ackChainStore: CaptureAckChainStore,
     subscriptionStore: => CaptureSubscriptionStore,
+    checkedFrame: Map[String, String] => Map[String, String],
     findFence: String => Option[CaptureFence]) {
 
   private def connection[A](f: Connection => A): A = jdbc.connection(f)
@@ -44,38 +45,47 @@ final private[store] class CaptureLogQuerySupport(
     next
   }
 
-  /**
-   * Routing-table consistency check: one UNION over every routing source, then `routes` per table.
-   *
-   * It is `O(catalog)` queries, so it must not run once per admitted table. At 10,000 tables a page of 256 paid it
-   * 256 times - measured: the reconcile pass had been inside `registerAnchored` for 264 s and the capture thread had
-   * burned 62 s of CPU just encoding bind parameters, while every subscription stayed `QUEUED`.
-   */
+  /** Check the catalog once per admission page, outside the reader lineage lock. */
   def verifyRouteTable(): Unit = connection(c => verifyRouteTableOn(c))
 
-  private[store] def verifyRouteTableOn(c: Connection): Unit = {
-    val unionSql =
-      """SELECT table_name FROM pekko_capture_subscriptions WHERE capture_id = ?
-        |UNION
-        |SELECT table_name FROM pekko_capture_log WHERE capture_id = ? AND kind = 'BARRIER'
-        |UNION
-        |SELECT table_name FROM pekko_capture_log_pinned WHERE capture_id = ? AND kind = 'BARRIER'""".stripMargin
-    jdbc
-      .query(c, unionSql, captureId, captureId, captureId)
-      .map(_("table_name"))
-      .foreach(subscriptionStore.routes(c, _))
+  private def verifyRouteTableOn(c: Connection): Unit = {
+    // One statement sees a single catalog snapshot, including a partition being copied into pinned storage.
+    // Reuse the point-lookup validators for digest, binding, B/K ordering and sequence checks.
+    val sql =
+      """SELECT request_id, table_name, schema_id, generation, status, b_point, k_point, b_seq,
+        |       NULL AS seq, NULL AS source_key, NULL AS kind, NULL AS payload, NULL AS digest, NULL AS point_json
+        |FROM pekko_capture_subscriptions WHERE capture_id = ?
+        |UNION ALL
+        |SELECT subscription_id, table_name, schema_id, NULL, NULL, NULL, NULL, NULL,
+        |       seq, source_key, kind, payload, digest, point_json
+        |FROM pekko_capture_log WHERE capture_id = ? AND kind = 'BARRIER'
+        |UNION ALL
+        |SELECT subscription_id, table_name, schema_id, NULL, NULL, NULL, NULL, NULL,
+        |       seq, source_key, kind, payload, digest, point_json
+        |FROM pekko_capture_log_pinned WHERE capture_id = ? AND kind = 'BARRIER'""".stripMargin
+    val (subs, barriers) = jdbc.query(c, sql, captureId, captureId, captureId).partition(_("kind") == null)
+    val registry = subs.iterator.map(r => r("request_id") -> r("table_name")).toMap
+    require(barriers.forall(r => registry.get(r("request_id")).contains(r("table_name"))),
+      "durable barrier lost its subscription registry")
+    val frames = scala.collection.mutable.Map.empty[String, Map[String, String]]
+    barriers.foreach { row =>
+      val key = row("source_key")
+      require(frames.put(key, row).forall(_ == row), "conflicting subscription barriers")
+    }
+    subs.foreach { sub =>
+      subscriptionStore.checkedWith(sub) { key =>
+        val row = frames.getOrElse(key, throw new IllegalArgumentException("subscription barrier missing"))
+        row("seq").toLong -> checkedFrame(row.updated("subscription_id", row("request_id")))
+      }
+    }
   }
 
   def verifiedOffsetSequence(offset: String): Long = connection { c =>
-    verifiedOffsetSequenceOn(c, offset, checkRouting = true)
+    verifyRouteTableOn(c)
+    verifiedAckOn(c, offset)
   }
 
-  def verifiedOffsetSequence(offset: String, checkRouting: Boolean): Long = connection { c =>
-    verifiedOffsetSequenceOn(c, offset, checkRouting)
-  }
-
-  private[store] def verifiedOffsetSequenceOn(c: Connection, offset: String, checkRouting: Boolean): Long = {
-    if (checkRouting) verifyRouteTableOn(c)
+  private[store] def verifiedAckOn(c: Connection, offset: String): Long = {
     val offsetHash = MySQLCdcGroup.hash(ackChainStore.offsetKey(offset))
     val ackSql =
       """SELECT seq FROM (

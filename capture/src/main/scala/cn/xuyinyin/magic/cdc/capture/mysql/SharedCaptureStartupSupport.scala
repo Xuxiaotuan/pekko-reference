@@ -14,6 +14,7 @@ import cn.xuyinyin.magic.cdc.capture.guard.{
 import cn.xuyinyin.magic.cdc.config.{MySQLCdcSourceConfig, MySQLCdcStateConfig}
 import cn.xuyinyin.magic.cdc.model.{CdcExecutionException, ExecutionFailure}
 import cn.xuyinyin.magic.cdc.sharedlog.store.{
+  BatchMarker,
   CaptureAdmissionException,
   CaptureReleaseEvidence,
   CaptureStartupEvidence,
@@ -128,9 +129,19 @@ private[mysql] object SharedCaptureStartupSupport {
         |  operation_id VARCHAR(128) PRIMARY KEY,
         |  action       VARCHAR(32) NOT NULL,
         |  table_name   VARCHAR(128) NOT NULL,
-        |  generation   VARCHAR(128) NOT NULL
+        |  generation   MEDIUMTEXT NOT NULL
         |)""".stripMargin
     update(conn, ddl)
+  }
+
+  def supportsBatchMarkers(conn: Connection): Boolean = {
+    val st = conn.createStatement()
+    try {
+      st.setQueryTimeout(5)
+      val rs = st.executeQuery("SELECT generation FROM pekko_capture_control WHERE 1 = 0")
+      try rs.getMetaData.getPrecision(1) >= BatchMarker.MaxPayloadBytes
+      finally rs.close()
+    } finally st.close()
   }
 
   def readCheckpoint(
@@ -159,11 +170,40 @@ private[mysql] object SharedCaptureStartupSupport {
     }
   }
 
-  def validateRetainedControls(conn: Connection, store: MySQLCaptureStore): Unit = {
+  private def retainedBatches(conn: Connection, captureId: String): Set[(String, String, String)] = {
+    val st = conn.createStatement()
+    try {
+      st.setQueryTimeout(5)
+      val rs = st.executeQuery(
+        "SELECT operation_id, table_name, generation, action FROM pekko_capture_control WHERE action = 'SUBSCRIBE_BATCH'")
+      val members = Set.newBuilder[(String, String, String)]
+      try {
+        while (rs.next()) {
+          // Another capture may share this control table. Only authenticated pages for this capture are evidence.
+          if (rs.getString(4) == "SUBSCRIBE_BATCH") {
+            val id = rs.getString(1)
+            val table = rs.getString(2)
+            val payload = rs.getString(3)
+            scala.util.Try(BatchMarker.validated(captureId, id, table, payload)).foreach(items => members ++= items)
+          }
+        }
+        members.result()
+      } finally rs.close()
+    } finally st.close()
+  }
+
+  def validateRetainedControls(conn: Connection, store: MySQLCaptureStore): Unit =
+    validateRetainedControls(conn, store.captureId, after => store.requiredControls(after, 128))
+
+  def validateRetainedControls(
+      conn: Connection,
+      captureId: String,
+      required: String => Vector[(String, String, String, String, String)]): Unit = {
+    lazy val batches = retainedBatches(conn, captureId)
     var after = ""
     var more  = true
     while (more) {
-      val page = store.requiredControls(after, 128)
+      val page = required(after)
       more = page.nonEmpty
       page.foreach { case (cursor, operation, action, table, generation) =>
         val ps = conn.prepareStatement(
@@ -174,7 +214,8 @@ private[mysql] object SharedCaptureStartupSupport {
           val rs = ps.executeQuery()
           try {
             val matches =
-              rs.next() && rs.getString(1) == action && rs.getString(2) == table && rs.getString(3) == generation
+              if (rs.next()) rs.getString(1) == action && rs.getString(2) == table && rs.getString(3) == generation
+              else action == "SUBSCRIBE" && cursor.startsWith("B:") && batches.contains((cursor.drop(2), table, generation))
             if (!matches) throw new CaptureAdmissionException("CONTROL_ROW_MISSING_OR_CHANGED")
           } finally rs.close()
         } finally ps.close()

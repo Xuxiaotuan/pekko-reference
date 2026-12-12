@@ -52,8 +52,7 @@ final private[cdc] class CdcJdbcConnections(
       ensureUtcSession(capture.controlState.jdbcUrl),
       capture.controlState.username,
       capture.controlState.password,
-      // 12, not 6: the state connection is what a waking TableActor needs first, and at 10k tables a burst of
-      // wakes spent its whole budget queueing for 6 connections (`timed out after 15000ms`).
+      // Per-pod ceiling. A lower configured pool limit still applies.
       maxPoolSize = math.min(poolSettings.maxPoolSize, 12))
 
   def material(capture: CdcCaptureSettings): Connection = capture.materialState match {

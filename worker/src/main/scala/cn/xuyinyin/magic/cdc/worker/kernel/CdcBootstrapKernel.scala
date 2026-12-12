@@ -33,7 +33,7 @@ import scala.concurrent.duration._
 /**
  * Kernel factory assembling per-table `TableCdcGraph` sessions and capture log access.
  *
- * Isolates blocking JDBC snapshot/sink IO onto a dedicated daemon thread pool (`cdc-graph-blocking`)
+ * Isolates blocking JDBC snapshot/sink IO onto a dedicated blocking executor (`cdc-graph-blocking`)
  * so a slow table cannot starve Pekko's actor or stream dispatchers.
  */
 final class CdcBootstrapKernel(
@@ -47,11 +47,7 @@ final class CdcBootstrapKernel(
 
   private val graphBlockingPool = CdcBlockingExecutors.create(
     namePrefix = "cdc-graph-blocking",
-    // Three threads per admitted step, not one. Measured 2026-12-11 with `snapshotSteps + tailSteps = 32`: an empty
-    // table took 18.2 s from `Bootstrap starting` to `REGISTERED`, while the actual work in that window (`mark`,
-    // `registerRetention`, `spool.initialize`, `validateSource`, `target.claim`) is sub-100 ms - the rest was
-    // queueing behind other bootstraps' blocking steps, because a step chain hops this pool once per stage and a
-    // bootstrap can nest (snapshot chunk fan-out uses the same pool).
+    // Virtual threads are preferred when supported. Only the fixed pool fallback uses three threads per step.
     fallbackThreads = math.max(8, (settings.limits.snapshotSteps + settings.limits.tailSteps) * 3))
   private val graphBlockingExecutor             = graphBlockingPool.executor
   private val graphBlockingEc: ExecutionContext = graphBlockingPool.ec

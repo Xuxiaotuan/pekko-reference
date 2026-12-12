@@ -48,7 +48,6 @@ final class CaptureRegistrationResidueSpec extends AnyWordSpec with Matchers {
       readFrame = (_, _) => Map.empty,
       protectGcAdmission = (_, _, _) => (),
       appendRaw = (_, _, _, _, _, _, _, _, _) => 0L,
-      verifyChain = (_, _) => (),
       ackAncestor = (_, _, _) => true,
       taskIsTerminal = CaptureSubscriptionStore.taskIsTerminalInControl
     )

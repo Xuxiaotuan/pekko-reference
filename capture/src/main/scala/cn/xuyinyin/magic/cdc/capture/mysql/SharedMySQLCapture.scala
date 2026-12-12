@@ -12,6 +12,7 @@ import cn.xuyinyin.magic.cdc.model.{CdcCapturedBatch, ExecutionFailure, MySQLCdc
 import cn.xuyinyin.magic.cdc.sharedlog.ack.CaptureWake
 import cn.xuyinyin.magic.cdc.sharedlog.client.{CaptureControlClient, CaptureTableGraphAccess}
 import cn.xuyinyin.magic.cdc.sharedlog.store.{
+  AdmissionRejected,
   BatchMarker,
   CaptureAdmissionException,
   CaptureFence,
@@ -29,7 +30,6 @@ import spray.json._
 
 import java.nio.charset.StandardCharsets.UTF_8
 import java.sql.{Connection, DriverManager}
-import java.util.UUID
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
 import scala.collection.mutable
 import scala.concurrent.duration.Duration
@@ -75,16 +75,7 @@ class SharedMySQLCapture(
 
   private val captureOwnerLock      = ownerLockName.getOrElse("pekko_capture_" + store.captureId)
 
-  /**
-   * Per-stage timings for subscription admission.
-   *
-   * Why this exists: at 10,000 tables the reconciler advanced about 30 subscriptions per minute, and "one page of
-   * 256 takes three minutes" says nothing about *which* step owns the time. Every candidate opens its own state and
-   * source connections, so the suspects were connection setup, source schema verification, checkpoint read,
-   * anchor registration and the control marker write. Guessing between those five costs more than measuring them.
-   * Aggregated per [[SubscriptionStageReportEvery]] admissions and logged at INFO, so the cost of a run is visible
-   * without a profiler and without one line per table.
-   */
+  // Cumulative page costs amortized over the number of successful requests.
   private val subscriptionStages = Array.fill(5)(new java.util.concurrent.atomic.AtomicLong(0L))
   private val subscriptionAdmissions = new java.util.concurrent.atomic.AtomicInteger(0)
   private val SubscriptionStageNames = Vector("schema", "source-verify", "checkpoint", "register", "marker")
@@ -97,7 +88,8 @@ class SharedMySQLCapture(
    * Page-wide `SUBSCRIBE_BATCH` markers. Default off on purpose: an old reader hits a hard `require` on an unknown
    * control action, so the read-only half of the change has to be deployed and confirmed before this writes them.
    */
-  private val batchMarkersEnabled: Boolean =
+  @volatile private var batchMarkersEnabled = false
+  private val batchMarkersRequested: Boolean =
     sys.props
       .get("cdc.capture.subscribe-batch")
       .orElse(sys.env.get("CDC_SUBSCRIBE_BATCH"))
@@ -240,6 +232,9 @@ class SharedMySQLCapture(
 
       val pendingRecovery = evaluateStartupAdmission(controlPresent)
       if (!controlPresent) ensureSourceControlTable()
+      batchMarkersEnabled = batchMarkersRequested && withSourceConnection(SharedCaptureStartupSupport.supportsBatchMarkers)
+      if (batchMarkersRequested && !batchMarkersEnabled)
+        org.slf4j.LoggerFactory.getLogger(getClass).warn("Control generation column too small for batch markers, using SUBSCRIBE")
 
       snapshots.beforeStart()
       profileSequence = recordCaptureProfile(sourceUuid)
@@ -411,20 +406,7 @@ class SharedMySQLCapture(
   def subscribe(id: String, table: String, generation: String): CaptureSubscription =
     subscribeBatch(Vector((id, table, generation))).head
 
-  /**
-   * Admits several subscriptions sharing the fixed costs: one owner check, one checkpoint read, one source connection.
-   *
-   * Why this exists: at 10,000 tables the reconciler admitted ~65 per minute at steady state, and every candidate paid
-   * the same fixed costs - a new state-database connection for `readCheckpoint`, a new source connection for the
-   * metadata check. Measured 2026-12-11: one page of 256 took about four minutes.
-   *
-   * Why the lock is taken per table and not around the page: `commandLock` is the same lock the reader's callback
-   * pipeline takes, and it is what binds a `SUBSCRIBE` marker's transaction `END` to the subscription's lower boundary
-   * `B`. Holding it for a whole page starved the reader for minutes - measured: 2,403 tasks streaming with 190
-   * registrations queued behind a page that never yielded, so nothing could become `CAPTURE_READY` until the page
-   * finished. Only the anchor row and the marker need the lock; the schema lookups, the metadata checks and the
-   * checkpoint read do not.
-   */
+  /** The store commits all intents under one lineage lock before any source marker can be observed. */
   override def subscribeBatch(requests: Vector[(String, String, String)]): Vector[CaptureSubscription] =
     if (requests.isEmpty) Vector.empty
     else if (sharedLogOnly.get())
@@ -436,20 +418,18 @@ class SharedMySQLCapture(
       }
       require(requests.forall { case (_, table, _) => !ignoreInternalSchema(table) },
         "internal source control table cannot be subscribed")
-      val (known, fresh) = requests.partition { case (id, table, generation) =>
-        store.subscription(id) match {
-          case Some(existing) =>
-            require(existing.table == table && existing.generation == generation, "subscription request conflict")
-            true
-          case None => false
-        }
+      require(requests.size <= BatchMarker.MaxItems, "admission page exceeds limit")
+      val ids = requests.map(_._1)
+      require(ids.distinct.size == ids.size, "duplicate batch request")
+      val subscriptions = store.subscriptionsById(ids)
+      val lookedUp = requests.map { case request @ (id, table, generation) =>
+        val saved = subscriptions.get(id)
+        if (saved.exists(s => s.table != table || s.generation != generation))
+          throw new AdmissionRejected(id, new IllegalArgumentException("subscription request conflict"))
+        request -> saved
       }
-      val existing = known.map { case (id, table, generation) =>
-        store.subscription(id).map { s =>
-          require(s.table == table && s.generation == generation, "subscription request conflict")
-          s
-        }.getOrElse(throw new CaptureAdmissionException("CAPTURE_SUBSCRIPTION_NOT_READY"))
-      }
+      val fresh = lookedUp.collect { case (request, None) => request }
+      val existing = lookedUp.flatMap(_._2)
       val admitted =
         if (fresh.isEmpty) Vector.empty
         else {
@@ -459,61 +439,32 @@ class SharedMySQLCapture(
             checkpoint.status == "COMPLETE" && checkpoint.value.nonEmpty,
             "completed checkpoint required for marker intent")
           // One source session for the whole page: verification is a read of the upstream catalog, not a mutation.
-          val schemas = timed(1) {
-            withSourceConnection { conn =>
-              fresh.map { case (_, table, _) =>
-                val schema = timed(0)(store
-                  .schema(table)
-                  .getOrElse(throw new IllegalArgumentException("BLOCKED_SCHEMA: Reader schema not ready")))
-                SourceMetadataValidator.verifyJdbcMatchesCapturedSchema(
-                  conn,
-                  source.database,
-                  table,
-                  schema.definition)
-                table -> schema
-              }.toMap
+          val registrations = withSourceConnection { conn =>
+            fresh.map { case (id, table, generation) =>
+              val schema = timed(0)(store.schema(table).getOrElse(throw new AdmissionRejected(
+                id, new IllegalArgumentException("BLOCKED_SCHEMA: Reader schema not ready"))))
+              try timed(1) {
+                SourceMetadataValidator.verifyJdbcMatchesCapturedSchema(conn, source.database, table, schema.definition)
+              } catch { case e: IllegalArgumentException => throw new AdmissionRejected(id, e) }
+              (id, table, generation, schema.id)
             }
           }
-          // One routing-table check for the whole page. It is `O(catalog)` queries, so paying it per admitted table
-          // made a 256-table page quadratic - measured 2026-12-11: the pass sat here for 264 s with no admission.
-          // Untimed on purpose: it must not be folded into the per-table `register` stage.
-          store.verifyRouteTable()
-          fresh.map { case (id, table, generation) =>
-            val schema = schemas(table)
-            // No commandLock here. It is the same lock the binlog reader takes to append frames and seal `B`, and the
-            // anchor write is a transaction - holding the lock across it serialised every subscription behind the
-            // reader and serialised the reader behind every subscription. Measured 2026-12-11 at n=600 admissions:
-            // register=2169 ms of a 2238 ms candidate, while schema/verify/marker stayed at 1/36/31 ms. Nothing in
-            // this block touches the reader's in-memory maps, so the lock bought nothing and cost everything.
-            observe("SUBSCRIBE_ADMITTED", JsObject("requestId" -> JsString(id)))
-            val sub = timed(3)(
-              store.registerAnchored(id, table, generation, schema.id, checkpoint.value.get, checkRouting = false))
-            if (sub.status == "B_PENDING") {
-              if (batchMarkersEnabled && fresh.sizeIs > 1) {
-                // Deferred: the page-wide marker is written once, after every anchor row exists.
-                ()
-              } else timed(4)(writeMarker(sub, stop = false))
-            }
-            reportSubscriptionStages()
-            sub
-          }
+          val registered = timed(3)(store.registerAnchoredBatch(registrations, checkpoint.value.get))
+          registered.foreach(s => observe("SUBSCRIBE_ADMITTED", JsObject("requestId" -> JsString(s.requestId))))
+          registered
         }
-      val pageAdmitted =
-        if (batchMarkersEnabled && admitted.sizeIs > 1) {
-          // A page-wide marker may only be written after all anchor rows are committed: the reader resolves each item
-          // through `store.subscription`, and a marker that arrives first is "marker without intent".
-          val items = admitted.map(s => (s.requestId, s.table, s.generation))
-          val pending = admitted.filter(_.status == "B_PENDING")
-          if (pending.nonEmpty)
-            timed(4)(
-              writeControl(
-                BatchMarker.id(store.captureId, items),
-                "SUBSCRIBE_BATCH",
-                "_batch",
-                BatchMarker.encode(items)))
-          admitted
-        } else admitted
-      existing ++ pageAdmitted
+      // A previous source commit may have failed after the state transaction. Replay only pending intents.
+      val pending = (existing ++ admitted).filter(_.status == "B_PENDING")
+      if (pending.nonEmpty) timed(4) {
+        active()
+        assertOwner()
+        if (batchMarkersEnabled && pending.sizeIs > 1) {
+          val items = pending.map(s => (s.requestId, s.table, s.generation))
+          writeControl(BatchMarker.id(store.captureId, items), "SUBSCRIBE_BATCH", "_batch", BatchMarker.encode(items))
+        } else pending.foreach(s => writeMarker(s, stop = false))
+      }
+      reportSubscriptionStages(requests.size)
+      existing ++ admitted
     }
 
   private def existingOrFail(id: String, table: String, generation: String): CaptureSubscription =
@@ -531,9 +482,9 @@ class SharedMySQLCapture(
     finally subscriptionStages(stage).addAndGet(System.nanoTime() - startedAt)
   }
 
-  private def reportSubscriptionStages(): Unit = {
-    val done = subscriptionAdmissions.incrementAndGet()
-    if (done % SubscriptionStageReportEvery == 0) {
+  private def reportSubscriptionStages(count: Int): Unit = {
+    val done = subscriptionAdmissions.addAndGet(count)
+    if (done / SubscriptionStageReportEvery > (done - count) / SubscriptionStageReportEvery) {
       val perForm = SubscriptionStageNames.indices
         .map(i => f"${SubscriptionStageNames(i)}=${subscriptionStages(i).get() / 1e6 / done}%.1fms")
         .mkString(" ")
