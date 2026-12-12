@@ -74,6 +74,24 @@ class BatchMarkerReaderSpec extends STSpec {
       assert(rowRefs == Set(11L, 12L) && endRefs == rowRefs)
     }
 
+    "notify only committed B sequences and tolerate rejected hints" in {
+      val marker = SharedCaptureCallbackRouter.Marker(
+        operation, "_batch", BatchMarker.encode(items), "SUBSCRIBE_BATCH", point, _ => (), items)
+      var notified = Vector.empty[(String, Long)]
+      def finish(fail: Boolean) = SharedCaptureCallbackRouter.finishBatch(
+        marker, "cursor", mutable.Set.empty[Long], _ => intents, _ => {
+          if (fail) throw new java.sql.SQLException("rollback")
+          Vector("a" -> Some(11L), "b" -> None)
+        }, (id, seq) => {
+          notified :+= (id -> seq)
+          throw new java.util.concurrent.RejectedExecutionException()
+        })
+      intercept[java.sql.SQLException](finish(true))
+      notified shouldBe empty
+      finish(false)
+      notified shouldBe Vector("a" -> 11L)
+    }
+
     "reject an intent replaced between the control row and END before binding" in {
       val lookup: Vector[String] => Map[String, CaptureSubscription] =
         ids => intents.filter { case (id, _) => ids.contains(id) }

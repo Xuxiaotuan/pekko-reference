@@ -496,12 +496,17 @@ final class CdcCaptureRuntime(
               }(domainBlockingEc)
             }
           }
+          // Never take the runtime monitor on the binlog thread. Resolve ownership on the IO worker.
+          val projections = new BoundSubscriptionProjections(
+            current = () => synchronized(entries.get(config.id).filter(e => e.store eq store)),
+            publish = reconciler.publishSubscription)(domainBlockingEc)
           val reader = SourceCaptureEngineFactory.create(
             config = config,
             store = store,
             ownerAttempt = lease.ownerAttempt,
             onGroupsAppended = onGroupsAppended,
             onSubscriptionDecodeError = Some(isolateDecodeError),
+            onBound = projections.offer,
             onSchemaDiscovered = onSchemaDiscovered)
           val readerStart = System.nanoTime()
           startedReaderOpt = Some(reader)

@@ -40,7 +40,8 @@ object SourceCaptureEngineFactory {
       ownerAttempt: String,
       onGroupsAppended: Vector[PushedCaptureGroup] => Unit,
       onSubscriptionDecodeError: Option[(String, String, String) => Unit] = None,
-      onSchemaDiscovered: (String, String) => Unit = (_, _) => ()): SourceCaptureEngine =
+      onSchemaDiscovered: (String, String) => Unit = (_, _) => (),
+      onBound: (String, Long) => Unit = (_, _) => ()): SourceCaptureEngine =
     config.sourceDialect match {
       case "mysql" =>
         new SharedMySQLCapture(
@@ -51,6 +52,7 @@ object SourceCaptureEngineFactory {
           ownerLockName = Some(ownerLockName(config.sourceDialect, config.id, ownerAttempt)),
           onGroupsAppended = onGroupsAppended,
           onSubscriptionDecodeError = onSubscriptionDecodeError,
+          onBound = onBound,
           onSchemaDiscovered = onSchemaDiscovered
         )
       case "postgres" =>

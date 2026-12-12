@@ -38,7 +38,8 @@ final private[mysql] class SharedCaptureCallbackRouter(
     observe: (String, JsObject) => Unit,
     onGroupsAppended: Vector[PushedCaptureGroup] => Unit,
     onSubscriptionDecodeError: Option[(String, String, String) => Unit] = None,
-    onSchemaDiscovered: (String, String) => Unit = (_, _) => ()) {
+    onSchemaDiscovered: (String, String) => Unit = (_, _) => (),
+    onBound: (String, Long) => Unit = (_, _) => ()) {
 
   import SharedCaptureCallbackRouter.{Marker, Pending, StagedGroup}
 
@@ -244,7 +245,8 @@ final private[mysql] class SharedCaptureCallbackRouter(
               MySQLDebeziumConnector.cursorValue(record),
               callback.references,
               store.subscriptionsById,
-              rows => store.bindBatch(rows))
+              rows => store.bindBatch(rows),
+              onBound)
             marker.items.foreach { case (_, table, _) => assemblers.remove(table).foreach(_.close()) }
             bound.foreach { case (id, sequence) =>
               observe(
@@ -276,6 +278,8 @@ final private[mysql] class SharedCaptureCallbackRouter(
             barrierSeqOpt.foreach(callback.references.add)
             marker.done(barrierSeqOpt.getOrElse(0L))
 
+            if (marker.action == "SUBSCRIBE")
+              barrierSeqOpt.foreach(seq => SharedCaptureCallbackRouter.notifyBound(marker.id, seq, onBound))
             val eventName =
               if (isSubscriptionBarrier && barrierSeqOpt.isEmpty) "MARKER_IGNORED_CANCELED"
               else if (isSubscriptionBarrier) { if (marker.action == "STOP") "K_BOUND" else "B_BOUND" }
@@ -408,12 +412,17 @@ private[mysql] object SharedCaptureCallbackRouter {
     items
   }
 
+  private def notifyBound(id: String, seq: Long, onBound: (String, Long) => Unit): Unit =
+    try onBound(id, seq)
+    catch { case NonFatal(_) => () } // swallowed: the periodic sweep repairs missed projections
+
   def finishBatch(
       marker: Marker,
       cursor: String,
       endReferences: mutable.Set[Long],
       lookup: Vector[String] => Map[String, CaptureSubscription],
-      bind: Vector[(String, CapturePoint, String)] => Vector[(String, Option[Long])]): Vector[(String, Option[Long])] = {
+      bind: Vector[(String, CapturePoint, String)] => Vector[(String, Option[Long])],
+      onBound: (String, Long) => Unit = (_, _) => ()): Vector[(String, Option[Long])] = {
     // The page was validated when the control row arrived; the intent may have been replaced before END.
     val found = lookup(marker.items.map(_._1))
     marker.items.foreach { case (id, table, gen) =>
@@ -426,6 +435,7 @@ private[mysql] object SharedCaptureCallbackRouter {
     marker.rowReferences ++= sequences
     endReferences ++= sequences
     marker.done(0L)
+    bound.foreach { case (id, sequence) => sequence.foreach(seq => notifyBound(id, seq, onBound)) }
     bound
   }
 

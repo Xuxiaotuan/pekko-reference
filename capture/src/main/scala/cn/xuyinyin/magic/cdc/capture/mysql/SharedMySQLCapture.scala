@@ -61,7 +61,8 @@ class SharedMySQLCapture(
     ownerLockName: Option[String] = None,
     onGroupsAppended: Vector[PushedCaptureGroup] => Unit = _ => (),
     onSubscriptionDecodeError: Option[(String, String, String) => Unit] = None,
-    onSchemaDiscovered: (String, String) => Unit = (_, _) => ())
+    onSchemaDiscovered: (String, String) => Unit = (_, _) => (),
+    onBound: (String, Long) => Unit = (_, _) => ())
     extends CaptureControlClient with SourceCaptureEngine {
 
   require(source.connectorId == store.captureId, "capture namespace mismatch")
@@ -106,6 +107,7 @@ class SharedMySQLCapture(
     observe = observe,
     onGroupsAppended = onGroupsAppended,
     onSubscriptionDecodeError = onSubscriptionDecodeError,
+    onBound = onBound,
     onSchemaDiscovered = onSchemaDiscovered
   )
 
