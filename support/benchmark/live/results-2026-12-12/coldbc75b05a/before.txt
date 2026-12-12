@@ -1,0 +1,9 @@
+2026-12-12 07:59:45
+STREAMING	NULL	4996
+QUEUED	transient_infrastructure	3432
+QUEUED	NULL	1543
+PAUSED	automatic_recovery_exhausted	29
+CAPTURE_READY	10000
+DRAINING	35	0	NULL
+NAME               REFERENCE                     TARGETS   MINPODS   MAXPODS   REPLICAS   AGE
+pekko-cdc-worker   Deployment/pekko-cdc-worker   60%/70%   5         8         5          21d

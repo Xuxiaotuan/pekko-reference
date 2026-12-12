@@ -1,0 +1,14 @@
+{
+  "start": 1797062500.56285,
+  "finish": 1797062505.5878193,
+  "tables": 10000,
+  "source": 100,
+  "target": 100,
+  "source_sha": "a6ba93ac11c458152940382aa724d8a7d6c8ffecfadd78f6fe37c718bdd17b08",
+  "target_sha": "a6ba93ac11c458152940382aa724d8a7d6c8ffecfadd78f6fe37c718bdd17b08",
+  "missing": 0,
+  "extra": 0,
+  "wrong": 0,
+  "exact": true,
+  "expected_marker": true
+}

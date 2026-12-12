@@ -1,0 +1,4 @@
+     47 SQLTransientConnectionException
+     47 Connection is not available
+      3 automatic_recovery_exhausted
+      1 CdcExecutionException

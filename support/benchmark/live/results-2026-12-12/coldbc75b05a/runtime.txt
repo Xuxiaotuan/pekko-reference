@@ -1,0 +1,10 @@
+NAME                                 NODE   IMAGE                       ID                                                                                 RESTARTS   LIMITS
+capture-chvdf   node-A    pekko-cdc-capture:6fe4c32   docker://sha256:94fa63a885bc02093b0bd8bbf7ba9ff0648eac7ff38e668a39a567e04bdc869c   0          map[cpu:1 memory:1Gi]
+worker-5pdsp    node-A    pekko-cdc-worker:6fe4c32    docker://sha256:62aabed5882f9a559dcc9ae103eea04f75430fbc4aaf7f4f5a090b7c565e2574   0          map[cpu:2 memory:2Gi]
+worker-8x2jm    node-A    pekko-cdc-worker:6fe4c32    docker://sha256:62aabed5882f9a559dcc9ae103eea04f75430fbc4aaf7f4f5a090b7c565e2574   0          map[cpu:2 memory:2Gi]
+worker-fw9wb    node-A    pekko-cdc-worker:6fe4c32    docker://sha256:62aabed5882f9a559dcc9ae103eea04f75430fbc4aaf7f4f5a090b7c565e2574   0          map[cpu:2 memory:2Gi]
+worker-q7vmk    node-A    pekko-cdc-worker:6fe4c32    docker://sha256:62aabed5882f9a559dcc9ae103eea04f75430fbc4aaf7f4f5a090b7c565e2574   0          map[cpu:2 memory:2Gi]
+worker-xvb24    node-A    pekko-cdc-worker:6fe4c32    docker://sha256:62aabed5882f9a559dcc9ae103eea04f75430fbc4aaf7f4f5a090b7c565e2574   0          map[cpu:2 memory:2Gi]
+NAME               REFERENCE                     TARGETS   MINPODS   MAXPODS   REPLICAS   AGE
+pekko-cdc-worker   Deployment/pekko-cdc-worker   61%/70%   5         8         5          21d
+2026年 12月 12日 星期六 15:52:33 CST

@@ -1,0 +1,612 @@
+[info] BootstrapJournalWriteRejectionsSpec:
+[info] - should name a revision race as a revision mismatch
+[info] - should not confuse a revision race with a phase problem
+[info] - should name an illegal transition when the revision is correct
+[info] - should name a stale execution id
+[info] - should name a recovery receipt change
+[info] - should name a recovery budget overflow
+[info] - should accept an attempt count the journal allows
+[info] - should count per reason and clear on reset
+[info] - should warn once per reason, not once per rejection
+[info] CdcSchemaEvolutionSpec:
+[info] - should plan safe additive and widening online MySQL DDL
+[info] - should fail closed on unsafe schema changes (PK change, narrowing, NOT NULL without default, DROP by default)
+[info] - should apply DDL idempotently on H2 and persist an audit record
+[info] - should plan and idempotently execute explicit column renames with simultaneous type widening
+[info] - should rewrite renamed, dropped, and default columns while protecting primary keys and groupId
+[info] ClusterDiscoverySymmetrySpec:
+[info] - should use one shared Service name for every role
+[info] - should point that name at a headless Service that selects both roles
+[info] - should label every role's pods with the selector of that Service
+[info] SourceFenceMarkerWriterMySqlSpec:
+[info] InFlightAdmissionSpec:
+[info] - should reject the borrower above the limit with a retryable AdmissionBusy failure
+[info] - should be reusable after every permit is returned
+[info] - should queue waiters FIFO and wake only the head
+[info] - should account for weighted connection reservations
+[info] - should never grant more than the configured limit
+[info] - should fail queued waiters when the owning kernel closes
+[info] - should release its permit when graph construction throws
+[info] - should report a retryable AdmissionBusy instead of waiting when the pool is full
+[info] IcebergParquetApplyEngineSpec:
+[info] - should replay a batch after its files were written but the snapshot pointer could not be published
+[info] - should retain a legacy snapshot's receipts when publishing the first versioned ledger
+[info] - should write spec-valid PAR1 Parquet Data & Equality-Delete files, annihilate 0_Z cycles, and deduplicate crash replays via Iceberg v2 Snapshot Summary
+[info] Suites: completed 1, aborted 0
+[info] Tests: succeeded 3, failed 0, canceled 0, ignored 0, pending 0
+[info] ReconcileBatchBoundSpec:
+[info] - should stop immediately on a shared failure without replaying each candidate
+[info] - should exclude only the rejected request on retry
+[info] - should retry pending intents only while running and after the grace period
+[info] - should reach pending rows beyond the old rotation ceiling while bounding every page
+[info] - should advance by the last key even when earlier candidates disappear
+[info] EmptyDomainAdmissionSpec:
+[info] - should admit a fresh domain once the grace window has elapsed
+[info] - should still refuse a domain that has history but no consumer confirmation
+[info] - should admit a domain with history once the durable chain moves past the floor
+[info] - should not admit an empty domain before the grace window elapses
+[info] - should admit on the strict path when snapshot and checkpoint are complete and the chain advanced
+[info] CaptureConnectionHealthSpec:
+[info] - should separate a missing, connected and disconnected streaming MBean
+[info] CaptureStartupGuardSpec:
+[info] - should allow a new domain while rejecting an uncertain legacy marker
+[info] - should pause an existing B with INITIAL before any SDK restart
+[info] - should never rebuild an old missing control table or silently replace missing D
+[info] - should require history and L coverage for a completed checkpoint
+[info] - should allow an incomplete schema-only start without an accepted boundary
+[info] - should reject ambiguous keys, wrong partitions and unknown snapshot states
+[info] - should require the current ACK, actual D, completed lifecycle and matching attempt
+[info] - should never turn a stopping attempt back into ready
+[info] - should admit on the durable ACK chain after the grace window when no consumer confirmed
+[info] - should stay unpromoted inside the grace window and never admit below the entry floor
+[info] - should admit when the verified chain sits exactly on the entry floor
+[info] - should recover from a start-up verdict that only said 'not ready yet'
+[info] - should keep a coverage failure pinned even though the clock moved
+[info] - should keep admission once granted instead of re-deciding it on every heartbeat
+[info] - should still revoke admission when the domain is explicitly paused
+[info] MultiBitColumnSpec:
+[info] - should keep its exact value through the snapshot codec, not collapse to a boolean
+[info] - should round-trip through bind without collapsing the value
+[info] CaptureAckChainTruncationSpec:
+[info] - should refresh the checkpoint when GC commits between the parent check and read
+[info] - should accept a chain truncated by retention instead of failing the whole capture
+[info] - should still fail closed when a link above the anchor is missing
+[info] CdcProbeGateSpec:
+[info] - should match equal text from stdin and take it exactly once
+[info] AwaitingWakeQuerySpec:
+[info] - should return a newly queued task once it is stale, and nothing before that
+[info] - should exclude tasks that are not supposed to move
+[info] - should exclude a task that has already reached STREAMING
+[info] - should respect its limit so one pass cannot become a full scan
+[info] - should reject a limit that would defeat the point of the query
+[info] - should fetch exactly the named tasks and nothing else
+[info] - should cost nothing when nothing is pending, which is the steady state
+[info] DebeziumDependencySpec:
+[info] - should preserve safe transient classification through the real completion adapter
+[info] - should load the embedded engine, MySQL connector, and JDBC stores
+[info] CdcControlExecutorSpec:
+[info] - should fail fast when its worker and waiting slot are occupied
+[info] CaptureLogPartitionAndFastCodecSpec:
+[info] - should require resync for an active workflow after K and preserve retained groups for bootstrap drain
+[info] - should produce byte-for-byte identical canonical JSON and SHA-256 digests against spray-json reference
+[info] - should render valid MySQL REORGANIZE PARTITION and DROP PARTITION DDL statements
+[info] - should preserve SCHEMA, BARRIER, PROFILE, and ACK proofs in pekko_capture_log_pinned after historical partitions drop
+[info] CdcFailureTaxonomySpec:
+[info] - should derive every code from a case, so a restated literal cannot drift
+[info] - should compute Retryable from the cases instead of maintaining a second list
+[info] - should classify the five historical incidents, none of which used to reach a named code
+[info] - should retry an unrecognised failure, but only within the actor's own budget
+[info] - should keep genuinely terminal conditions terminal
+[info] - should own every code that the production sources emit
+[info] CdcConnectionPoolSpec:
+[info] - should reuse physical connections within the same role and account
+[info] - should isolate pools across distinct roles even on the same JDBC URL
+[info] - should reject new borrows after close
+[info] CaptureProtocolSpec:
+[info] - should order binlog rotation numerically and retain row identity
+[info] - should reject incomparable namespaces rather than guessing a resume order
+[info] - should round trip a durable B without runtime callback identity
+[info] BootstrapSchemaCompatibilitySpec:
+[info] - should accept MySQL TEXT when Debezium sealed it as a string JDBC type
+[info] - should keep binary and text JDBC families distinct
+[info] ManagedBootstrapJournalRecoverySpec:
+[info] BootstrapFenceSpec:
+[info] CdcTaskStoreProjectionSpec:
+[info] - should preserve order, idempotency and definition conflicts across pages
+[info] - should project every task across batch boundaries, copying the capture-owned fields
+[info] - should re-project an existing row without duplicating it
+[info] - should route implicit and explicit claims without deleting matching control rows
+[info] VersionLockProbeSpec:
+[info] CaptureAckProofSpec:
+[info] - should distinguish attempts and captures while rejecting tampered markers
+[info] - should reject a chain beyond the proof budget instead of accepting a partial proof
+[info] - should verify parent and reference digests and distinguish covered from replayable
+[info] BootstrapJdbcReleaseSpec:
+[info] - should retain unknown classification on subsequent use without opening another connection
+[info] - should keep a primary failure reachable when closing is also unknown
+[info] CaptureQuotaQuerySpec:
+[info] - should advance across empty matches without hiding a slower workflow
+[info] - should return the same rows as the per-subscription sweep in a single statement
+[info] - should keep the strict greater-than boundary
+[info] - should be backed by the floor and delivery range indexes, including pre-existing tables
+[info] CdcPlatformSettingsSpec:
+[info] - should select exactly one incremental write strategy and preserve legacy effective defaults
+[info] - should reject ambiguous, out-of-range and mixed write configurations
+[info] - should stay disabled unless explicitly enabled
+[info] - should accept the capture-only runtime role
+[info] - should reject configuration that reuses the control account as the exclusive SDK account
+[info] - should reject two capture domains that reuse an exclusive source or state account
+[info] - should reject an empty SDK password and a half-specified observer identity
+[info] - should reject incomplete or reused material accounts instead of silently ignoring them
+[info] - should bind a configured material account to the existing state endpoint and redact it from settings
+[info] - should refuse a target that resolves to the state instance's host and port
+[info] - should accept a target on a different port, and drop one whose url was never supplied
+[info] CaptureRegistrationResidueSpec:
+[info] - should reclaim an unbound B_PENDING row whose task was cancelled, so the table can be subscribed again
+[info] - should reclaim an unbound B_PENDING row whose task row no longer exists at all
+[info] - should keep the strict guard when the predecessor task is still live
+[info] - should never reclaim a row that owns a B interval
+[info] CdcAsyncTaskBatchSpec:
+[info] - should roll back tasks and batch progress together when applying a slice fails
+[info] - should resume a frozen job after lease expiry and reject writes from the previous claimant
+[info] - should accept without waiting for discovery, identify retries, and page durable results after restart
+[info] BoundSubscriptionProjectionsSpec:
+[info] - should defer IO, cap the backlog and wake only once for a matching durable B under the active owner
+[info] CdcQosRateLimiterSpec:
+[info] - should reserve lock-free smooth tickets accurately across concurrent threads and bound idle burst credit
+[info] - should compose task, capture, and global limits and react immediately to hot rate updates & removals
+[info] - should persist QoS policies in CdcQosStore and throttle Pekko Streams non-blockingly via pattern.after
+[info] ReconcileGateSpec:
+[info] - should admit the first tick
+[info] - should coalesce a tick that arrives while a healthy one is running
+[info] - should report a tick past the deadline as stuck rather than admitting a second one
+[info] - should keep reporting stuck on every later tick, so a wedge cannot become quiet again
+[info] - should release the slot when the tick finishes, so the next heartbeat runs
+[info] - should keep captures independent, because one wedged capture must not wedge the other
+[info] - should report nothing running once released, even if it had been reported stuck
+[info] SharedCaptureStoreSpec:
+[info] CaptureReleaseInspectionSpec:
+[info] - should isolate a closing side reader from the replacement owner
+[info] - should read cached evidence without stopping a capture or opening JDBC
+[info] CdcSinkPhaseMetricsSpec:
+[info] - should expose per-phase quantiles and sample counts through the Prometheus renderer
+[info] - should keep the newest samples only, so a long run cannot grow memory
+[info] - should isolate phases from each other
+[info] CdcMetadataDiskSizeSpec:
+[info] - should retry a rotated redo path with a new complete scan
+[info] - should fail rather than report zero after persistent rotation or an unrelated IO error
+[info] CdcSourceCatalogDiscoverySpec:
+[info] - should select primary keys without reading row estimates for batch submission
+[info] - should preserve composite key order, exclude internal tables and distinguish unique keys
+[info] P6HeartbeatAndP7LiveVerifierSpec:
+[info] - should pulse immutable HEARTBEAT datamarkers into pekko_capture_control and export cdc_replication_freshness_lag_ms
+[info] - should diagnose missing, extra and changed composite keys without returning row contents
+[info] - should preserve distinct text values and report discrepancies at a proven cut
+[info] - should report matching independent scans as incomplete evidence
+[info] - should compute the expected digest over a fixture with a known snapshot and retained log interval
+[info] CaptureStoreReleaseSpec:
+[info] - should retain the resource reservation after a successful query with unconfirmed close
+[info] - should preserve the primary query failure while prioritizing the unknown release
+[info] CdcJdbcSpec:
+[info] - should bound missing or zero timeouts while preserving positive values and TLS options
+[info] - should reject ambiguous or malformed timeout parameters
+[info] BootstrapProtocolSpec:
+[info] - should project old and new PK members independently without claiming source group identity
+[info] - should bound retained logical bytes and reject incomplete row images
+[info] - should separate unfinished views, sealed inputs, replay and activation
+[info] TableCdcGraphSpec:
+[info] - should materialize source, sink, journal and ACK as one independently stoppable stream
+[info] - should flush a full pending batch while the source remains open and never double-ack on stop
+[info] - should abort an idle source without acknowledging a failed timer checkpoint
+[info] - should release table ownership after stop so the graph can be materialized again
+[info] IncrementalBitBindingSpec:
+[info] - should accept the base64 bitmap the capture produces for BIT(8)
+[info] - should keep values that only differ above the first bit distinguishable
+[info] - should accept a whole number and lay it out big-endian at the declared width
+[info] - should refuse a value wider than the declared column instead of masking it
+[info] - should still treat BIT(1) as the boolean the capture sends
+[info] - should reject a non-boolean for BIT(1) rather than inventing a value
+[info] - should round-trip on real MySQL, including a value the boolean path would have flattened
+[info] EndToEndLifecycleAuditFixesSpec:
+[info] - should decode Debezium Enum, EnumSet, Year, and Bits logical schemas without crashing
+[info] - should pair composite primary-key DELETE + CREATE updates across callbacks without throwing (#9)
+[info] - should extract composite and non-leading primary keys in test_decoding and wal2json v1 (#20)
+[info] - should decode Base64 BYTEA payloads into raw bytes, coalesce same-PK batch updates, and parse space timestamps (#2, #24)
+[info] - should atomically transfer target ownership and wipe stale rows during resync (#23) and release external target on cancel (#19)
+[info] - should compute exact chunk upper bounds via LIMIT 1 OFFSET and arithmetic fast-path (#5)
+[info] EntityHotnessSpec:
+[info] - should count a table once while two owners hold it
+[info] - should keep the table hot when bootstrap releases while the graph still holds it
+[info] - should drop the table once every owner has released it
+[info] - should never go negative on a stray release
+[info] - should track several tables independently
+[info] BootstrapTargetTamperMySqlSpec:
+[info] AdmissionBusyClassificationSpec:
+[info] - should classify as AdmissionBusy and be retryable
+[info] - should be classified through the throwable path too, which is what the kernel actually uses
+[info] - should not be confused with a capture that is not ready
+[info] - should leave genuine terminal problems alone
+[info] - should cover every permit pool's message, because covering one at a time is what broke twice
+[info] - should throw a typed capacity failure from a permit pool instead of a bare IllegalArgumentException
+[info] - should throw the same typed failure when the runner budget is full
+[info] - should classify a budget halt as the halt, even when it names the reason that exhausted the budget
+[info] - should still recognise a plain capture wait, which is the condition the budget was spent on
+[info] - should treat SCHEMA_NOT_READY as a transient 'not yet', not as an incompatible schema
+[info] - should report a value the target cannot hold as a schema incompatibility, not as an unknown fault
+[info] - should keep the upper-case transient fragments working after the change
+[info] CaptureConsumerLeftoverSpec:
+[info] - should release an orphaned leftover row and re-admit instead of deferring forever
+[info] - should keep failing closed when the floor belongs to a live streaming subscription
+[info] SourceVersionProbeSpec:
+[info] DebeziumTerminationEvidenceSpec:
+[info] - should keep a managed close pending while task startup remains active
+[info] - should remain false after an early completion until the actual runner and executor end
+[info] - should close the engine when its completion callback arrives before the runner finishes
+[info] MySQLCdcGroupAssemblerSpec:
+[info] - should cover ordinary prefixes and PK chains while acknowledging raw callbacks in order
+[info] - should reject orphan components and mismatched restart offsets without confirming either callback
+[info] - should fail a retained-byte overflow before delivery or SDK acknowledgement
+[info] - should cancel a blocked delivery without invoking retained SDK handles
+[info] - should reject an unexpected source partition before it can acquire coverage
+[info] CdcAutoRouteOnboardingSpec:
+[info] - should auto-provision projected MySQL and PostgreSQL target tables and onboard tasks on CREATE TABLE
+[info] CaptureOwnershipReleaseSpec:
+[info] - should delete only the canceled task on its resolved target
+[info] CdcStandaloneRoutesSpec:
+[info] - should require an explicit loopback management endpoint in standalone mode
+[info] - should expose CDC operations, cluster summary (/api/v1/cdc-cluster), and Master runtime Web UI (/ui)
+[info] BatchMarkerReaderSpec:
+[info] - should reject a mismatched id, table, payload or subscription before binding
+[info] - should resolve the whole page with one lookup and bind it once per END
+[info] - should notify only committed B sequences and tolerate rejected hints
+[info] - should reject an intent replaced between the control row and END before binding
+[info] HandoffRetryPolicySpec:
+[info] - should retry fast for the whole handoff window
+[info] - should cover a normal pod termination inside the fast window
+[info] - should fall back to the steady cadence instead of polling forever
+[info] - should never retry a failure faster than steady state
+[info] PostgresWalScopeSpec:
+[info] - should keep transaction-local row identities stable across peek boundaries
+[info] - should keep a change in the public schema
+[info] - should ignore a same-named table in another schema, whatever the decode mode
+[info] - should decode TRUNCATE in the plain test_decoding mode, not only under strict CTID
+[info] - should not let a non-public TRUNCATE advance the slot as if it were handled
+[info] - should still decode a public table insert in plain test_decoding
+[info] - should drop a plain test_decoding change for a non-public schema instead of mis-routing it
+[info] CaptureOwnershipClassifierSpec:
+[info] - should keep the domain on the pod that already runs it
+[info] - should claim a capture that has never been owned
+[info] - should claim a capture whose owner released it, without touching the source
+[info] - should claim a capture whose lease has expired (owner stopped heartbeating)
+[info] - should claim a SIGKILLed owner the moment its source session is gone
+[info] - should leave a live owner alone
+[info] - should wait for a peer that is inside startDomain rather than stealing its bootstrap
+[info] - should take over from a peer that died mid-bootstrap once the grace window has passed
+[info] - should keep waiting for a peer that died mid-bootstrap but whose session is somehow still open
+[info] - should treat an unknown release state like a live owner until the lock is gone
+[info] - should never re-acquire while the pod itself is handing the capture over
+[info] - should treat DRAINING differently depending on whether it carries a deadline
+[info] - should ask the server that actually holds the lock
+[info] - should build exactly the names the engines take
+[info] CdcClusterTelemetrySpec:
+[info] - should show streaming tasks as waiting when their capture owner lease expires
+[info] - should return an incomplete checksum verdict over the HTTP route when independent scans match
+[info] - should aggregate heartbeats across Capture Masters and Worker TaskManagers, expire stale pods, and surface L ledgers
+[info] CdcTaskRoutesSpec:
+[info] - should report an unconfigured platform as unavailable instead of returning demo tasks
+[info] - should accept the durable command without claiming capture or initialization readiness
+[info] - should reject incomplete definitions, extra credential fields and invalid pages before calling the service
+[info] - should preserve keyset pagination and actual detail without exposing connection configuration
+[info] - should distinguish accepted cancellation from completion and reject unsupported paused operations
+[info] - should accept and round-trip declarative columnProjection rules while rejecting malformed projections
+[info] PostgresLogicalCaptureEngineSpec:
+[info] - should bind B/F control markers, encode single & PK-change WAL groups into L, push over Artery, and advance slot LSN after ACK
+[info] - should restore unchanged TOAST values from the old tuple and decode all TRUNCATE tables
+[info] - should parse/format LSNs, decode wal2json v1/v2 & control markers, and auto-discover catalog schemas
+[info] BatchMarkerStartupSpec:
+[info] - should fit the maximum page on new tables and leave legacy columns unchanged
+[info] - should treat a missing table as unsupported instead of failing startup
+[info] - should accept matching retained page members only when the single operation is absent
+[info] CaptureReleaseGuardSpec:
+[info] - should bound a blocked synchronous close and retain one tracked operation
+[info] - should not accept completion while runner or callbacks are still alive
+[info] - should keep the owner while real server release remains unknown
+[info] - should space unknown server observations while keeping one close operation
+[info] - should treat an observer failure as unknown rather than zero sessions
+[info] - should reject a late release reply for another runtime attempt
+[info] - should retry the same legacy close operation after global close-worker admission was rejected
+[info] MySQLCdcEnvelopeSpec:
+[info] - should map r to Read and require the after image
+[info] - should treat Debezium's first snapshot marker as a snapshot record
+[info] - should map c to Create and preserve a null column as JSON null
+[info] - should map u to Update rather than Create and retain both row images
+[info] - should map d to Delete and retain the key and before image
+[info] - should preserve decimal scale and precision as a plain JSON string
+[info] - should convert every supported primitive without stringifying integral or floating values
+[info] - should format actual Debezium logical date time and timestamp schemas deterministically
+[info] - should format Kafka Connect logical temporals identically under different JVM default time zones
+[info] - should reject a Kafka Connect Date that is not UTC midnight instead of truncating its time
+[info] - should reject a negative Kafka Connect Time instead of wrapping it into the previous day
+[info] - should reject a Kafka Connect Time at the next-day boundary instead of wrapping it to midnight
+[info] - should reject an invalid Debezium ZonedTime string instead of passing it through
+[info] - should reject an invalid Debezium ZonedTimestamp string instead of passing it through
+[info] - should sort every object level in canonical JSON instead of retaining schema field order
+[info] - should filter a tombstone instead of leaking it into the mutation stream
+[info] - should filter a heartbeat instead of treating its Struct as a malformed data event
+[info] - should filter a schema-change record instead of treating it as a row mutation
+[info] - should decode a valid row on a topic ending in heartbeat instead of applying a broad suffix filter
+[info] - should decode a valid row on a topic containing schema-changes instead of applying a broad substring filter
+[info] - should reject truncate instead of accepting a mutation with no row images
+[info] - should reject an unknown operation instead of falling through to a default mapping
+[info] - should reject each operation when its required image is absent
+[info] - should encode raw bytes and ByteBuffer payloads losslessly as canonical Base64 strings
+[info] - should reject an unsupported Connect ARRAY schema instead of using an unknown toString fallback
+[info] - should reject a Debezium spatial schema instead of flattening its Struct
+[info] - should reject a non-Struct value instead of trusting an unrelated schema
+[info] - should reject a SourceRecord value schema that differs from its runtime Struct schema
+[info] - should reject a nested source Struct whose schema differs from the envelope source field schema
+[info] - should reject null in a required Connect row field instead of converting it to JSON null
+[info] - should reject a null required primary-key value instead of accepting a non-actionable key
+[info] - should parse a hand-written authoritative canonical envelope literal
+[info] - should reject a null key value because parsed JSON has no Connect schema to prove it optional
+[info] - should round-trip the canonical boundary and reject an unsupported version
+[info] Suites: completed 26, aborted 0
+[info] Tests: succeeded 146, failed 0, canceled 0, ignored 0, pending 0
+[info] PostgresCtidWalReplaySpec:
+[info] - should scan through the real Runner and replay WAL through a covered F with exact target contents
+[info] BootstrapActivationFenceMySqlSpec:
+[info] CdcMultiWaveChaosSoakSpec:
+[info] - should preserve zero data loss/duplication, column projection, cold-actor auto-wake, and W3C traceparent spans across Artery drops and Sink 08S01 faults
+[info] JdbcStatementScopeSpec:
+[info] - should close every statement even when more than one close fails
+[info] WakeOrderSpec:
+[info] - should drain multiple SQL pages alongside a continuously busy streaming backlog
+[info] - should cap each burst independently of the cross-tick limit
+[info] - should respect outstanding asks and alternate sources even with one free slot
+[info] - should never exceed the budget and never repeat inside one batch
+[info] - should never repeat inside one batch even when the budget exceeds the candidate count
+[info] - should resume after the cursor so the next pass wakes different tables
+[info] - should restart from the beginning once the cursor passes the end
+[info] - should drain a catalog in ceil(n / budget) passes without starving any id
+[info] - should return nothing for an empty catalog or zero budget
+[info] LedgerRetentionSpec:
+[info] - should accept new drain batches but never retire their audit receipts
+[info] - should block partial migrations and skip retention on legacy targets
+[info] - should keep both sides of a replayable pair and fence late requests after retirement
+[info] - should delete nothing and report no error when the ledger has no expired rows
+[info] - should delete expired rows and stop early once the queue is drained
+[info] - should drain a backlog spanning several batches inside a single pass
+[info] - should surface a refused DELETE as a blocked reason instead of an empty queue
+[info] BootstrapMaterialAppendOnlyMySqlSpec:
+[info] ApplyParallelismCorrectnessSpec:
+[info] - should rewrite every row when the whole batch fails before any bucket writes
+[info] - should rewrite only the buckets that did not commit when part of the batch succeeded
+[info] - should route an insert and a delete of the same key to one bucket
+[info] - should keep the same guarantee for a composite primary key
+[info] - should produce the same target state at parallelism 1 and 4 for the same mixed input
+[info] CdcPaperAblationAndCeilingSpec:
+[info] - should quantify 5-variant single-variable ablation across throughput, P50/P95/P99 latency, and State DB IOPS
+[info] - should quantify Shared-Log L scalability ceiling across M = 1, 2, 4, 8, 16 concurrent capture domains
+[info] - should verify O(1) 10M-row even-integer chunk planning and constant-heap 100,000-row parallel snapshot scan
+[info] RecoveryExhaustionReasonSpec:
+[info] - should carry the real cause forward
+[info] - should never repeat the budget code
+[info] - should admit ignorance when there is no cause, instead of claiming the budget was the cause
+[info] - should stay correct when called twice, which is what the retry did
+[info] - should keep the cause readable through the persisted message format
+[info] BootstrapAuditTamperMySqlSpec:
+[info] CdcThroughputBenchmarkSpec:
+[info] - should outperform raw DriverManager connections on repeated control-plane queries
+[info] - should sustain high-throughput ordered batch commits across Source -> Sink -> Journal -> ACK
+[info] - should enforce fail-closed GC gating, cooldown, and audit compaction results
+[info] CaptureNotReadyRecoveryBudgetSpec:
+[info] - should start fast so a sub-second transient costs about a second
+[info] - should still cover a reconcile tick in total before pausing
+[info] - should never shrink back to zero, and cap the step
+[info] - should never configure a budget the journal will refuse
+[info] - should leave every other reason on the immediate three-attempt budget
+[info] PostgresCtidSplitStrategySpec:
+[info] - should plan an unbounded last range even for an empty heap and reject invalid sizes
+[info] - should use the same read view across ranges while concurrent DML moves rows and fence against a heap rewrite
+[info] SubSpanBatchPipelineSpec:
+[info] - should advance resolvedBatchSequence strictly along the contiguous hole-free prefix under out-of-order completions
+[info] - should keep database-equivalent text keys in one ordered segment
+[info] - should produce bit-for-bit identical target state and Journal cursor as serial execution under asymmetric delays & 08S01 retry
+[info] QueuedDispatchRetrySpec:
+[info] - should poll every second while the task is likely to become eligible shortly
+[info] - should back off after the first minute instead of stopping
+[info] - should stay bounded for an arbitrarily long wait, and never become terminal
+[info] - should never exceed five seconds, so a rescued task still starts promptly
+[info] - should accept a queued task whose stored readiness is already ready
+[info] - should wait for a per-task B even if the capture domain itself has started
+[info] - should never gate a task that is already past queueing
+[info] BootstrapSnapshotSpec:
+[info] PekkoCdcE2EComparisonSpec:
+[info] - should accelerate multi-chunk snapshot while producing a byte-identical Merkle root
+[info] - should evolve target DDL mid-stream and fail closed on unsafe DDL
+[info] - should isolate 10 active streaming tables with minimal latency jitter
+[info] TableActorAsyncMaterializeSpec:
+[info] - should reply Failed and return to idle when asynchronous materialization throws
+[info] - should acknowledge Stop issued while the graph is still being built
+[info] BootstrapJournalSpec:
+[info] - should persist a validated receipt binding and stop issuing evidence after cancellation
+[info] - should persist the exact accepted permit and validate replacement permits before rebinding
+[info] - should resume only a matching, uninitialized unknown-B state
+[info] - should reject illegal activation without spending recovery budget and keep cancellation sticky
+[info] - should allow a slow durable validation to finish within the recovery ask budget
+[info] CdcZSetBatchFolderSpec:
+[info] - should telescope 50 consecutive updates on a hot primary key into a single Update(initialBefore -> finalAfter)
+[info] - should annihilate Create -> Update -> Delete to 0_Z in STREAMING phase while preserving 1 Delete in REPLAYING phase (Theorem 1)
+[info] - should order all folded Deletions ahead of Upserts and preserve cross-key order when preserveCrossKeyOrder = true
+[info] SwallowedFailuresSpec:
+[info] - should count a failure that is being ignored
+[info] - should count every occurrence, not just the first
+[info] - should report success and count nothing when the body succeeds
+[info] - should keep running the following work, because this helper must not change control flow
+[info] - should record the consequence so the log says what is now untrue, not only where it happened
+[info] - should appear in the aggregate snapshot used by metrics export
+[info] - should an equivalent hand-written catch leaves no trace, which is the defect
+[info] BindBatchSpec:
+[info] - should return checked intents and exclude inactive tables
+[info] - should validate pinned and live barriers and fail closed on corruption or orphaned subscriptions
+[info] - should roll back an earlier intent on a later conflict and allow a corrected replay
+[info] - should reject the whole page without a durable proof
+[info] - should bind a whole page to the same point, each with its own barrier sequence
+[info] - should be idempotent on replay: the persisted barrier stays authoritative
+[info] - should leave nothing bound when one row in the batch is invalid
+[info] MySQLCommitResponseProxySpec:
+[info] - should read an entire frame when TCP fragments every read
+[info] - should reject a truncated packet rather than forward a false successful response
+[info] - should recognize only a sequence-zero COM_QUERY whose full SQL is COMMIT
+[info] - should never classify an ERR packet or resultset header as a successful COMMIT
+[info] Suites: completed 37, aborted 0
+[info] Tests: succeeded 129, failed 0, canceled 0, ignored 0, pending 0
+[info] CdcBatchAndLifecycleSpec:
+[info] - should reject disabled Worker runtime configurations before opening resources
+[info] - should discover upstream tables, batch-onboard PK tables idempotently, and skip non-PK tables
+[info] - should drive pause -> resume -> resync transitions deterministically across store and Master REST routes
+[info] - should drive TableActor via remote Master sharding wire commands (WakeStart / RemotePause / RemoteResume / RemoteStop)
+[info] BootstrapTargetSpec:
+[info] ActivatorSweepGateSpec:
+[info] - should drop ticks while queued and while running, without preventing a later pass
+[info] - should release the permit on task failure and on executor rejection
+[info] - should expose liveness counters on the node metrics endpoint
+[info] MultiDialectTargetAndMetricsSpec:
+[info] - should parse named mysql and postgres target endpoints and preserve backward-compatible task fingerprints
+[info] - should drive BootstrapTarget(dialect=postgres) snapshot pages, PostgresSinkApplyEngine replay, and verifyGroup proof
+[info] - should expose Prometheus sink commit latency histogram and active entity gauges
+[info] CdcPlatformMetadataSpec:
+[info] PekkoNativeCdcSpec:
+[info] - should transition cleanly through Idle -> Initializing -> CatchingUp -> Streaming -> Paused -> Idle without locks or Await
+[info] - should execute multi-batch replay & live tail with online DDL and strict T->J->ACK order
+[info] - should activate table entities on demand, auto-passivate idle tables, and transparently re-activate
+[info] - should replicate node telemetry via LWWMap and route snapshot chunks via Receptionist group router + PNCounter
+[info] - should stash Artery push batches arriving during async recovery and unstash into streaming
+[info] - should auto-recover passivated cold TableActor on Artery push without resetting idle timer on status probes
+[info] - should reply ChunkFailed immediately when SnapshotChunkWorker executeLocal throws synchronously
+[info] LiveChaosHardeningSpec:
+[info] - should bind BIGINT UNSIGNED across full [0, 2^64 - 1] range and reject negative or 2^64 overflow
+[info] - should bind BLOB and VARBINARY Base64 payloads losslessly and enforce VARBINARY length
+[info] - should seal dropped or truncated active tables to CAPTURE_STOPPED without disturbing healthy sibling subscriptions
+[info] - should reconcile Debezium vs MySQL Connector/J JDBC type codes for TIMESTAMP, JSON, and BLOB
+[info] - should preserve JsString primaryKey wire format in CdcColumnProjection.rewriteBatch and parse Debezium defaultValueExpression
+[info] - should classify bootstrap contention and admission lock waits as retryable transient failures
+[info] - should reconcile unbound F fences on active subscriptions and survive ACK checkpoint GC advancing past older offsets
+[info] BootstrapStepAdmissionSpec:
+[info] - should group cohesive domain records without redundant positional parameter sprawl while retaining CdcReplaySink
+[info] - should bind the covered F marker to the subscription, generation, schema and B boundary
+[info] - should yield repeated not-ready attempts without opening JDBC or spending a recovery budget
+[info] - should treat maintenance stop as yield without requesting capture readiness or cancellation
+[info] - should return a durable paused state without claiming it can resume
+[info] - should leave RECOVERY_PENDING untouched without source or sink work
+[info] P5CtidAndCausalitySlotSpec:
+[info] - should plan O(1) disjoint ctid page intervals with a right-open final tail range
+[info] - should discover secondary UNIQUE constraints and prevent unique_violation under concurrent DELETE(id=1, email='a') -> INSERT(id=2, email='a')
+[info] AdmittedSinkApplyEngineSpec:
+[info] - should bound concurrent commits to the per-pod admission limit
+[info] - should reserve one connection-equivalent per bucketed target connection
+[info] - should release the reservation when the delegate future fails
+[info] - should release the reservation when the delegate throws synchronously
+[info] AdmissionRetryPolicySpec:
+[info] - should retry a full pool after the ordinary budget without counting or persisting the wait
+[info] - should park on uncertain release even when the failure carries an admission code
+[info] V4ProductionHardeningSpec:
+[info] - should classify transient infrastructure errors and sanitize credentials
+[info] - should classify schema incompatibility and target ownership conflicts distinctly from unclassified
+[info] - should support UNSIGNED integers, VARCHAR PK, composite PKs, DATE, JSON, and BLOB columns
+[info] - should expose /metrics, /api/v1/cdc-metrics, and /resume
+[info] - should produce byte-for-byte identical canonical JSON and SHA-256 digests without per-row AST roundtrips
+[info] - should track unconfirmed closes via ConnectionCloseTracker without dynamic Proxy reflection
+[info] - should invoke TableCdcGraph onClosed callback exactly once when stream completes or stops
+[info] BootstrapTargetOwnershipReleaseSpec:
+[info] - should be released by the attempt that owns it, so the table can be subscribed again
+[info] - should never delete a row that a different initialization now owns
+[info] - should tolerate a second release
+[info] - should reject stale direct writers after a reset, completion or ownership transfer
+[info] - should propagate metadata failures instead of assuming an unconstrained target
+[info] - should do nothing when the attempt never claimed the table
+[info] - should take over a claim left by a cancelled attempt while the target is still empty
+[info] - should refuse to take over a claim when the target already holds rows
+[info] - should keep the claim of a populated target on release
+[info] LedgerRetentionTickSpec:
+[info] - should do nothing when retention is disabled
+[info] - should swallow an unreachable target instead of failing the reconciler
+[info] BootstrapStoreSpec:
+[info] HaltDiagnosisSpec:
+[info] - should keep the real cause when the budget code would have overwritten it
+[info] - should prefer a message over a code that carries no information
+[info] - should keep the first error when the last is only the cascade it caused
+[info] - should not repeat the same message twice
+[info] - should fall back to the code only when nothing else exists
+[info] - should use the exception for a terminal stop that was already classified
+[info] - should stay bounded so a pathological stack-bearing message cannot fill the column
+[info] - should differ from the inline selection it replaced, on the exact inputs that produced both bad strings
+[info] - should leave the budget code alone, but upgrade a bare unclassified stop
+[info] BootstrapStepSpec:
+[info] - should accept the exact Journal state without spending another recovery attempt
+[info] - should allow only the Journal's sticky cancel transition after a clean step
+[info] - should reject a changed execution, definition, accepted page or late checkpoint
+[info] - should accept monotonic Journal progress made by the materialized streaming graph
+[info] - should discard an unsealed read view even when the scheduling grant was clean
+[info] - should reject a missing seal once the Journal accepted its manifest or target pages
+[info] - should keep no-work tail distinct from terminal and unknown release
+[info] - should reset even when earlier windows were already completed
+[info] - should keep a durable streaming state on its existing L cursor
+[info] - should preserve the accepted F and replay cursor for a replacement runner after the baseline was sealed
+[info] - should allow a baseline reset in SCANNING and reject it after the accepted F
+[info] SnapshotTimelineSpec:
+[info] - should report deltas between consecutive marked phases in declaration order
+[info] - should skip a phase that was never reached instead of inventing a delta
+[info] - should keep the first timestamp when a phase is marked twice
+[info] - should identify the slowest phase
+[info] - should drop the registry entry once the timeline has been emitted
+[info] - should serialise to the JSON shape the event carries
+[info] WakeDecisionSpec:
+[info] - should recover rather than re-bootstrap once a table has been initialised
+[info] - should bootstrap the first time, when there is no evidence yet
+[info] - should still recover a streaming table with no evidence row, for rows written before the column existed
+[info] BootstrapSnapshotChunkAlignmentSpec:
+[info] - should reject missing and substituted ranges even when their indexes look valid
+[info] - should cover every row exactly once, ending at the frozen upper bound
+[info] - should fold a partial trailing wave into the preceding chunks
+[info] - should keep the unaligned plan when the width is one
+[info] - should never collapse to a single chunk because of alignment
+[info] - should leave a span smaller than one chunk as a single chunk
+[info] - should be a no-op for degenerate inputs
+[info] - should shrink the wave count rather than grow it
+[info] FenceResendOnUncoveredSpec:
+[info] - should accept a repeated request instead of failing on the idempotency guard
+[info] - should re-deliver the control frame when the previous one is gone
+[info] - should not duplicate the control frame while the first one is still pending
+[info] - should keep the canonical context so a resend cannot silently change the fence
+[info] - should be bounded below and above
+[info] - should be due after the interval and not before
+[info] PostgresSinkApplyEngineSpec:
+[info] - should render idiomatic PostgreSQL ON CONFLICT DO UPDATE and DO NOTHING statements
+[info] - should apply upserts, primary-key updates, and deletes idempotently and reject tampered replays
+[info] - should plug directly into TableCdcGraph without MySQL sink coupling
+[info] PekkoVsFlinkNicheBenchmarkSpec:
+[info] - should handle a 10,000 cold-table catalog with O(active) sharded Actors and automatic Passivation
+[info] - should isolate unsafe-DDL failure on 1 bad table with 0% blast radius on 20 healthy streaming tables
+[info] GroupLedgerClaimSpec:
+[info] - should claim every fresh group in one insert without a de-duplication read
+[info] - should claim nothing on a replay whose evidence is identical
+[info] - should claim only the groups that are actually new inside a partially replayed batch
+[info] - should fail closed when a replay carries different evidence for the same group
+[info] - should accept a pre-digest ledger row whose verbatim payload hashes to the expected digest
+[info] BootstrapReplayClaimMySqlSpec:
+[info] LeasedConnectionSpec:
+[info] - should track concurrent leases through the real Hikari pool
+[info] - should release the state permit exactly once when the borrower closes the connection
+[info] - should propagate a failing close but still release the permit
+[info] - should keep identity equality and expose the delegate through unwrap
+[info] ChaosAndParetoResilienceSpec:
+[info] - should heal dropped Artery push packets via durable pekko_capture_log without losing or duplicating rows
+[info] - should deduplicate pre-crash committed T batches during shard failover and passivate idle cold TableActors
+[info] BootstrapClaimAdoptionSpec:
+[info] - should commit when the claim is present
+[info] - should re-adopt an absent claim instead of pausing the table forever
+[info] - should keep refusing an absent claim while bootstrap replay is still in progress
+[info] - should still reject a claim that belongs to another initialization
+[info] Suites: completed 54, aborted 0
+[info] Tests: succeeded 208, failed 0, canceled 0, ignored 0, pending 0

@@ -1,0 +1,7 @@
+IMG                         ID                                                                                 READY   RESTARTS
+pekko-cdc-capture:998d920   docker://sha256:d19cc381359ec627c37608430ced79d5f1a4bbad9dc2f2f820b2110743aefc65   true    0
+pekko-cdc-worker:998d920    docker://sha256:0f0c31ac2e924ec300c918cefc1620e0b550f2966b4e1a2b74daa8fe25f78f74   true    0
+pekko-cdc-worker:998d920    docker://sha256:0f0c31ac2e924ec300c918cefc1620e0b550f2966b4e1a2b74daa8fe25f78f74   true    0
+pekko-cdc-worker:998d920    docker://sha256:0f0c31ac2e924ec300c918cefc1620e0b550f2966b4e1a2b74daa8fe25f78f74   true    0
+pekko-cdc-worker:998d920    docker://sha256:0f0c31ac2e924ec300c918cefc1620e0b550f2966b4e1a2b74daa8fe25f78f74   true    0
+pekko-cdc-worker:998d920    docker://sha256:0f0c31ac2e924ec300c918cefc1620e0b550f2966b4e1a2b74daa8fe25f78f74   true    0

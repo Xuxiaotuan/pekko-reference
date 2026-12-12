@@ -1,0 +1,781 @@
+{"unix": 1797059024.2450612, "prefix": "coldbc75b05a", "event": "prepare"}
+{"unix": 1797059024.2458735, "event": "submit"}
+{"unix": 1797059024.2471454, "elapsed_s": 0.001, "phases": {}, "capture": []}
+{"unix": 1797059027.1758978, "api_elapsed_s": 2.93, "accepted": 10000, "created": 10000}
+{"unix": 1797059029.2537222, "elapsed_s": 5.008, "phases": {"QUEUED": 10000}, "capture": []}
+{"unix": 1797059034.2600346, "elapsed_s": 10.014, "phases": {"QUEUED": 10000}, "capture": ["CAPTURE_READY\t200"]}
+{"unix": 1797059039.2654023, "elapsed_s": 15.02, "phases": {"QUEUED": 9994, "STREAMING": 6}, "capture": ["CAPTURE_READY\t450"]}
+{"unix": 1797059044.2712135, "elapsed_s": 20.025, "phases": {"QUEUED": 9994, "STREAMING": 6}, "capture": ["CAPTURE_READY\t698"]}
+{"unix": 1797059049.2785413, "elapsed_s": 25.033, "phases": {"QUEUED": 9986, "STREAMING": 14}, "capture": ["CAPTURE_READY\t698"]}
+{"unix": 1797059054.2848053, "elapsed_s": 30.039, "phases": {"QUEUED": 9984, "STREAMING": 16}, "capture": ["CAPTURE_READY\t952"]}
+{"unix": 1797059059.289997, "elapsed_s": 35.044, "phases": {"QUEUED": 9981, "STREAMING": 19}, "capture": ["CAPTURE_READY\t1205"]}
+{"unix": 1797059064.2958272, "elapsed_s": 40.05, "phases": {"QUEUED": 9981, "STREAMING": 19}, "capture": ["CAPTURE_READY\t1455"]}
+{"unix": 1797059069.3013022, "elapsed_s": 45.055, "phases": {"QUEUED": 9975, "STREAMING": 25}, "capture": ["CAPTURE_READY\t1455"]}
+{"unix": 1797059074.3075926, "elapsed_s": 50.062, "phases": {"QUEUED": 9973, "STREAMING": 27}, "capture": ["CAPTURE_READY\t1709"]}
+{"unix": 1797059079.3139842, "elapsed_s": 55.068, "phases": {"QUEUED": 9971, "STREAMING": 29}, "capture": ["CAPTURE_READY\t1963"]}
+{"unix": 1797059084.3200693, "elapsed_s": 60.074, "phases": {"QUEUED": 9971, "STREAMING": 29}, "capture": ["CAPTURE_READY\t2217"]}
+{"unix": 1797059089.3259919, "elapsed_s": 65.08, "phases": {"QUEUED": 9969, "STREAMING": 31}, "capture": ["CAPTURE_READY\t2217", "B_PENDING\t251"]}
+{"unix": 1797059094.3315744, "elapsed_s": 70.086, "phases": {"QUEUED": 9964, "STREAMING": 36}, "capture": ["CAPTURE_READY\t2468"]}
+{"unix": 1797059099.3408992, "elapsed_s": 75.095, "phases": {"QUEUED": 9959, "STREAMING": 41}, "capture": ["CAPTURE_READY\t2719"]}
+{"unix": 1797059104.3470883, "elapsed_s": 80.101, "phases": {"QUEUED": 9959, "STREAMING": 41}, "capture": ["CAPTURE_READY\t2970"]}
+{"unix": 1797059109.3530893, "elapsed_s": 85.107, "phases": {"QUEUED": 9954, "STREAMING": 46}, "capture": ["CAPTURE_READY\t2970"]}
+{"unix": 1797059114.3605094, "elapsed_s": 90.115, "phases": {"QUEUED": 9946, "STREAMING": 54}, "capture": ["CAPTURE_READY\t3218"]}
+{"unix": 1797059119.3695662, "elapsed_s": 95.124, "phases": {"QUEUED": 9946, "STREAMING": 54}, "capture": ["CAPTURE_READY\t3470"]}
+{"unix": 1797059124.3763187, "elapsed_s": 100.13, "phases": {"QUEUED": 9942, "STREAMING": 58}, "capture": ["CAPTURE_READY\t3470", "B_PENDING\t255"]}
+{"unix": 1797059129.3827083, "elapsed_s": 105.137, "phases": {"QUEUED": 9941, "STREAMING": 59}, "capture": ["CAPTURE_READY\t3725"]}
+{"unix": 1797059134.3914053, "elapsed_s": 110.146, "phases": {"QUEUED": 9934, "STREAMING": 66}, "capture": ["CAPTURE_READY\t3974"]}
+{"unix": 1797059139.399421, "elapsed_s": 115.154, "phases": {"QUEUED": 9934, "STREAMING": 66}, "capture": ["CAPTURE_READY\t4226"]}
+{"unix": 1797059144.4054036, "elapsed_s": 120.16, "phases": {"QUEUED": 9930, "STREAMING": 70}, "capture": ["CAPTURE_READY\t4226"]}
+{"unix": 1797059149.4131513, "elapsed_s": 125.167, "phases": {"QUEUED": 9925, "STREAMING": 75}, "capture": ["CAPTURE_READY\t4477"]}
+{"unix": 1797059154.420327, "elapsed_s": 130.174, "phases": {"QUEUED": 9925, "STREAMING": 75}, "capture": ["CAPTURE_READY\t4477", "B_PENDING\t251"]}
+{"unix": 1797059159.427538, "elapsed_s": 135.182, "phases": {"QUEUED": 9920, "STREAMING": 80}, "capture": ["CAPTURE_READY\t4728"]}
+{"unix": 1797059164.4338841, "elapsed_s": 140.188, "phases": {"QUEUED": 9920, "STREAMING": 80}, "capture": ["CAPTURE_READY\t4975"]}
+{"unix": 1797059169.4403732, "elapsed_s": 145.194, "phases": {"QUEUED": 9911, "STREAMING": 89}, "capture": ["CAPTURE_READY\t4975", "B_PENDING\t248"]}
+{"unix": 1797059174.4490857, "elapsed_s": 150.203, "phases": {"QUEUED": 9903, "STREAMING": 97}, "capture": ["CAPTURE_READY\t5223"]}
+{"unix": 1797059179.4557922, "elapsed_s": 155.21, "phases": {"QUEUED": 9903, "STREAMING": 97}, "capture": ["CAPTURE_READY\t5223", "B_PENDING\t252"]}
+{"unix": 1797059184.493037, "elapsed_s": 160.247, "phases": {"QUEUED": 9899, "STREAMING": 101}, "capture": ["CAPTURE_READY\t5475"]}
+{"unix": 1797059189.5011206, "elapsed_s": 165.255, "phases": {"QUEUED": 9899, "STREAMING": 101}, "capture": ["CAPTURE_READY\t5475", "B_PENDING\t250"]}
+{"unix": 1797059194.5080051, "elapsed_s": 170.262, "phases": {"QUEUED": 9893, "STREAMING": 107}, "capture": ["CAPTURE_READY\t5725"]}
+{"unix": 1797059199.5217981, "elapsed_s": 175.276, "phases": {"QUEUED": 9893, "STREAMING": 107}, "capture": ["CAPTURE_READY\t5725", "B_PENDING\t252"]}
+{"unix": 1797059204.5569487, "elapsed_s": 180.311, "phases": {"QUEUED": 9893, "STREAMING": 107}, "capture": ["CAPTURE_READY\t5977"]}
+{"unix": 1797059209.5640173, "elapsed_s": 185.318, "phases": {"QUEUED": 9889, "STREAMING": 111}, "capture": ["CAPTURE_READY\t5977"]}
+{"unix": 1797059214.6023014, "elapsed_s": 190.356, "phases": {"QUEUED": 9889, "STREAMING": 111}, "capture": ["CAPTURE_READY\t6227"]}
+{"unix": 1797059219.611649, "elapsed_s": 195.366, "phases": {"QUEUED": 9883, "STREAMING": 117}, "capture": ["CAPTURE_READY\t6227"]}
+{"unix": 1797059224.6179361, "elapsed_s": 200.372, "phases": {"QUEUED": 9883, "STREAMING": 117}, "capture": ["CAPTURE_READY\t6227"]}
+{"unix": 1797059229.6938295, "elapsed_s": 205.448, "phases": {"QUEUED": 9883, "STREAMING": 117}, "capture": ["CAPTURE_READY\t6477"]}
+{"unix": 1797059234.7043915, "elapsed_s": 210.459, "phases": {"QUEUED": 9883, "STREAMING": 117}, "capture": ["CAPTURE_READY\t6477"]}
+{"unix": 1797059239.7498078, "elapsed_s": 215.504, "phases": {"QUEUED": 9877, "STREAMING": 123}, "capture": ["CAPTURE_READY\t6477"]}
+{"unix": 1797059244.7568157, "elapsed_s": 220.511, "phases": {"QUEUED": 9877, "STREAMING": 123}, "capture": ["CAPTURE_READY\t6477"]}
+{"unix": 1797059249.8009083, "elapsed_s": 225.555, "phases": {"QUEUED": 9877, "STREAMING": 123}, "capture": ["CAPTURE_READY\t6728"]}
+{"unix": 1797059254.8925223, "elapsed_s": 230.647, "phases": {"QUEUED": 9872, "STREAMING": 128}, "capture": ["CAPTURE_READY\t6728"]}
+{"unix": 1797059259.903976, "elapsed_s": 235.658, "phases": {"QUEUED": 9872, "STREAMING": 128}, "capture": ["CAPTURE_READY\t6978"]}
+{"unix": 1797059264.9950604, "elapsed_s": 240.749, "phases": {"QUEUED": 9872, "STREAMING": 128}, "capture": ["CAPTURE_READY\t6978"]}
+{"unix": 1797059270.0495534, "elapsed_s": 245.804, "phases": {"QUEUED": 9872, "STREAMING": 128}, "capture": ["CAPTURE_READY\t6978"]}
+{"unix": 1797059275.0883198, "elapsed_s": 250.842, "phases": {"QUEUED": 9866, "STREAMING": 134}, "capture": ["CAPTURE_READY\t6978"]}
+{"unix": 1797059280.0972595, "elapsed_s": 255.851, "phases": {"QUEUED": 9866, "STREAMING": 134}, "capture": ["CAPTURE_READY\t7227"]}
+{"unix": 1797059285.1607382, "elapsed_s": 260.915, "phases": {"QUEUED": 9866, "STREAMING": 134}, "capture": ["CAPTURE_READY\t7227"]}
+{"unix": 1797059290.2020047, "elapsed_s": 265.956, "phases": {"QUEUED": 9862, "STREAMING": 138}, "capture": ["CAPTURE_READY\t7227"]}
+{"unix": 1797059295.2574933, "elapsed_s": 271.012, "phases": {"QUEUED": 9859, "STREAMING": 141}, "capture": ["CAPTURE_READY\t7227"]}
+{"unix": 1797059300.2968569, "elapsed_s": 276.051, "phases": {"QUEUED": 9859, "STREAMING": 141}, "capture": ["CAPTURE_READY\t7475"]}
+{"unix": 1797059305.3997695, "elapsed_s": 281.154, "phases": {"QUEUED": 9859, "STREAMING": 141}, "capture": ["CAPTURE_READY\t7475"]}
+{"unix": 1797059310.488848, "elapsed_s": 286.243, "phases": {"QUEUED": 9859, "STREAMING": 141}, "capture": ["CAPTURE_READY\t7475"]}
+{"unix": 1797059315.4989727, "elapsed_s": 291.253, "phases": {"QUEUED": 9851, "STREAMING": 149}, "capture": ["CAPTURE_READY\t7475"]}
+{"unix": 1797059320.5063078, "elapsed_s": 296.26, "phases": {"QUEUED": 9851, "STREAMING": 149}, "capture": ["CAPTURE_READY\t7475"]}
+{"unix": 1797059325.5131905, "elapsed_s": 301.267, "phases": {"QUEUED": 9851, "STREAMING": 149}, "capture": ["CAPTURE_READY\t7731"]}
+{"unix": 1797059330.5596838, "elapsed_s": 306.314, "phases": {"QUEUED": 9851, "STREAMING": 149}, "capture": ["CAPTURE_READY\t7731"]}
+{"unix": 1797059335.56754, "elapsed_s": 311.322, "phases": {"QUEUED": 9851, "STREAMING": 149}, "capture": ["CAPTURE_READY\t7731"]}
+{"unix": 1797059340.6065927, "elapsed_s": 316.361, "phases": {"QUEUED": 9851, "STREAMING": 149}, "capture": ["CAPTURE_READY\t7982"]}
+{"unix": 1797059345.6916459, "elapsed_s": 321.446, "phases": {"QUEUED": 9851, "STREAMING": 149}, "capture": ["CAPTURE_READY\t7982"]}
+{"unix": 1797059350.7019913, "elapsed_s": 326.456, "phases": {"QUEUED": 9851, "STREAMING": 149}, "capture": ["CAPTURE_READY\t7982"]}
+{"unix": 1797059355.7567055, "elapsed_s": 331.511, "phases": {"QUEUED": 9846, "STREAMING": 154}, "capture": ["CAPTURE_READY\t7982"]}
+{"unix": 1797059360.765185, "elapsed_s": 336.519, "phases": {"QUEUED": 9846, "STREAMING": 154}, "capture": ["CAPTURE_READY\t7982"]}
+{"unix": 1797059365.8052936, "elapsed_s": 341.559, "phases": {"QUEUED": 9846, "STREAMING": 154}, "capture": ["CAPTURE_READY\t8234"]}
+{"unix": 1797059370.8547127, "elapsed_s": 346.609, "phases": {"QUEUED": 9846, "STREAMING": 154}, "capture": ["CAPTURE_READY\t8234"]}
+{"unix": 1797059375.9036045, "elapsed_s": 351.658, "phases": {"QUEUED": 9846, "STREAMING": 154}, "capture": ["CAPTURE_READY\t8234"]}
+{"unix": 1797059380.9142773, "elapsed_s": 356.668, "phases": {"QUEUED": 9842, "STREAMING": 158}, "capture": ["CAPTURE_READY\t8234"]}
+{"unix": 1797059385.948736, "elapsed_s": 361.703, "phases": {"QUEUED": 9842, "STREAMING": 158}, "capture": ["CAPTURE_READY\t8486"]}
+{"unix": 1797059390.9897428, "elapsed_s": 366.744, "phases": {"QUEUED": 9842, "STREAMING": 158}, "capture": ["CAPTURE_READY\t8486"]}
+{"unix": 1797059396.045636, "elapsed_s": 371.8, "phases": {"QUEUED": 9842, "STREAMING": 158}, "capture": ["CAPTURE_READY\t8486"]}
+{"unix": 1797059401.053829, "elapsed_s": 376.808, "phases": {"QUEUED": 9842, "STREAMING": 158}, "capture": ["CAPTURE_READY\t8486"]}
+{"unix": 1797059406.0632632, "elapsed_s": 381.817, "phases": {"QUEUED": 9838, "STREAMING": 162}, "capture": ["CAPTURE_READY\t8486"]}
+{"unix": 1797059411.098955, "elapsed_s": 386.853, "phases": {"QUEUED": 9838, "STREAMING": 162}, "capture": ["CAPTURE_READY\t8734"]}
+{"unix": 1797059416.153085, "elapsed_s": 391.907, "phases": {"QUEUED": 9838, "STREAMING": 162}, "capture": ["CAPTURE_READY\t8734"]}
+{"unix": 1797059421.2035115, "elapsed_s": 396.958, "phases": {"QUEUED": 9838, "STREAMING": 162}, "capture": ["CAPTURE_READY\t8734"]}
+{"unix": 1797059426.2982879, "elapsed_s": 402.052, "phases": {"QUEUED": 9830, "STREAMING": 170}, "capture": ["CAPTURE_READY\t8734"]}
+{"unix": 1797059431.3066633, "elapsed_s": 407.061, "phases": {"QUEUED": 9830, "STREAMING": 170}, "capture": ["CAPTURE_READY\t8734"]}
+{"unix": 1797059436.3476079, "elapsed_s": 412.102, "phases": {"QUEUED": 9830, "STREAMING": 170}, "capture": ["CAPTURE_READY\t8985"]}
+{"unix": 1797059441.4047184, "elapsed_s": 417.159, "phases": {"QUEUED": 9830, "STREAMING": 170}, "capture": ["CAPTURE_READY\t8985"]}
+{"unix": 1797059446.4488091, "elapsed_s": 422.203, "phases": {"QUEUED": 9830, "STREAMING": 170}, "capture": ["CAPTURE_READY\t8985"]}
+{"unix": 1797059451.461911, "elapsed_s": 427.216, "phases": {"QUEUED": 9825, "STREAMING": 175}, "capture": ["CAPTURE_READY\t8985"]}
+{"unix": 1797059456.497804, "elapsed_s": 432.252, "phases": {"QUEUED": 9825, "STREAMING": 175}, "capture": ["CAPTURE_READY\t8985", "B_PENDING\t249"]}
+{"unix": 1797059461.5509386, "elapsed_s": 437.305, "phases": {"QUEUED": 9825, "STREAMING": 175}, "capture": ["CAPTURE_READY\t9234"]}
+{"unix": 1797059466.592785, "elapsed_s": 442.347, "phases": {"QUEUED": 9825, "STREAMING": 175}, "capture": ["CAPTURE_READY\t9234"]}
+{"unix": 1797059471.6493955, "elapsed_s": 447.404, "phases": {"QUEUED": 9825, "STREAMING": 175}, "capture": ["CAPTURE_READY\t9234"]}
+{"unix": 1797059476.690777, "elapsed_s": 452.445, "phases": {"QUEUED": 9818, "STREAMING": 182}, "capture": ["CAPTURE_READY\t9234"]}
+{"unix": 1797059481.7017527, "elapsed_s": 457.456, "phases": {"QUEUED": 9818, "STREAMING": 182}, "capture": ["CAPTURE_READY\t9234"]}
+{"unix": 1797059486.7522306, "elapsed_s": 462.506, "phases": {"QUEUED": 9818, "STREAMING": 182}, "capture": ["CAPTURE_READY\t9486"]}
+{"unix": 1797059491.807287, "elapsed_s": 467.561, "phases": {"QUEUED": 9818, "STREAMING": 182}, "capture": ["CAPTURE_READY\t9486"]}
+{"unix": 1797059496.8448966, "elapsed_s": 472.599, "phases": {"QUEUED": 9818, "STREAMING": 182}, "capture": ["CAPTURE_READY\t9486"]}
+{"unix": 1797059501.8553898, "elapsed_s": 477.61, "phases": {"QUEUED": 9814, "STREAMING": 186}, "capture": ["CAPTURE_READY\t9486"]}
+{"unix": 1797059506.8974628, "elapsed_s": 482.652, "phases": {"QUEUED": 9814, "STREAMING": 186}, "capture": ["CAPTURE_READY\t9737"]}
+{"unix": 1797059511.9451272, "elapsed_s": 487.699, "phases": {"QUEUED": 9814, "STREAMING": 186}, "capture": ["CAPTURE_READY\t9737"]}
+{"unix": 1797059517.0007296, "elapsed_s": 492.755, "phases": {"QUEUED": 9814, "STREAMING": 186}, "capture": ["CAPTURE_READY\t9737"]}
+{"unix": 1797059522.0489032, "elapsed_s": 497.803, "phases": {"QUEUED": 9809, "STREAMING": 191}, "capture": ["CAPTURE_READY\t9737"]}
+{"unix": 1797059527.0576673, "elapsed_s": 502.812, "phases": {"QUEUED": 9809, "STREAMING": 191}, "capture": ["CAPTURE_READY\t9737", "B_PENDING\t247"]}
+{"unix": 1797059532.0893292, "elapsed_s": 507.843, "phases": {"QUEUED": 9809, "STREAMING": 191}, "capture": ["CAPTURE_READY\t9984"]}
+{"unix": 1797059537.150257, "elapsed_s": 512.904, "phases": {"QUEUED": 9809, "STREAMING": 191}, "capture": ["CAPTURE_READY\t9984"]}
+{"unix": 1797059542.1622913, "elapsed_s": 517.916, "phases": {"QUEUED": 9800, "STREAMING": 200}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059547.1710243, "elapsed_s": 522.925, "phases": {"STREAMING": 208, "QUEUED": 9792}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059552.2510612, "elapsed_s": 528.005, "phases": {"STREAMING": 223, "QUEUED": 9777}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059557.298961, "elapsed_s": 533.053, "phases": {"STREAMING": 224, "QUEUED": 9776}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059562.3087382, "elapsed_s": 538.063, "phases": {"STREAMING": 228, "QUEUED": 9772}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059567.3953106, "elapsed_s": 543.149, "phases": {"STREAMING": 228, "QUEUED": 9772}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059572.4074996, "elapsed_s": 548.162, "phases": {"STREAMING": 233, "QUEUED": 9767}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059577.421359, "elapsed_s": 553.175, "phases": {"STREAMING": 238, "QUEUED": 9762}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059582.4587579, "elapsed_s": 558.213, "phases": {"STREAMING": 244, "QUEUED": 9756}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059587.4702554, "elapsed_s": 563.224, "phases": {"STREAMING": 247, "QUEUED": 9753}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059592.4826322, "elapsed_s": 568.237, "phases": {"STREAMING": 253, "QUEUED": 9747}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059597.4941518, "elapsed_s": 573.248, "phases": {"STREAMING": 254, "QUEUED": 9746}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059602.507522, "elapsed_s": 578.262, "phases": {"STREAMING": 261, "QUEUED": 9739}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059607.558964, "elapsed_s": 583.313, "phases": {"STREAMING": 271, "QUEUED": 9729}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059612.6035256, "elapsed_s": 588.358, "phases": {"STREAMING": 288, "QUEUED": 9712}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059617.7022216, "elapsed_s": 593.456, "phases": {"STREAMING": 293, "QUEUED": 9707}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059622.7108197, "elapsed_s": 598.465, "phases": {"STREAMING": 297, "QUEUED": 9703}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059627.767391, "elapsed_s": 603.522, "phases": {"STREAMING": 305, "QUEUED": 9695}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059632.7769222, "elapsed_s": 608.531, "phases": {"STREAMING": 313, "QUEUED": 9687}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059637.8028777, "elapsed_s": 613.557, "phases": {"STREAMING": 319, "QUEUED": 9681}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059642.8164477, "elapsed_s": 618.571, "phases": {"STREAMING": 323, "QUEUED": 9677}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059647.8484251, "elapsed_s": 623.603, "phases": {"STREAMING": 329, "QUEUED": 9671}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059652.8935418, "elapsed_s": 628.648, "phases": {"STREAMING": 339, "QUEUED": 9661}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059657.9108596, "elapsed_s": 633.665, "phases": {"STREAMING": 348, "QUEUED": 9652}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059662.950248, "elapsed_s": 638.704, "phases": {"STREAMING": 355, "QUEUED": 9645}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059667.9641373, "elapsed_s": 643.718, "phases": {"STREAMING": 364, "QUEUED": 9636}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059672.979013, "elapsed_s": 648.733, "phases": {"STREAMING": 373, "QUEUED": 9627}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059677.9880402, "elapsed_s": 653.742, "phases": {"STREAMING": 378, "QUEUED": 9622}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059682.997102, "elapsed_s": 658.751, "phases": {"STREAMING": 382, "QUEUED": 9618}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059688.011589, "elapsed_s": 663.766, "phases": {"STREAMING": 382, "QUEUED": 9618}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059693.0914896, "elapsed_s": 668.846, "phases": {"STREAMING": 394, "QUEUED": 9606}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059698.1510894, "elapsed_s": 673.905, "phases": {"STREAMING": 402, "QUEUED": 9598}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059703.162928, "elapsed_s": 678.917, "phases": {"STREAMING": 413, "QUEUED": 9587}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059708.2055728, "elapsed_s": 683.96, "phases": {"STREAMING": 421, "QUEUED": 9579}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059713.251227, "elapsed_s": 689.005, "phases": {"STREAMING": 431, "QUEUED": 9569}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059718.2629309, "elapsed_s": 694.017, "phases": {"STREAMING": 439, "QUEUED": 9561}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059723.2966418, "elapsed_s": 699.051, "phases": {"STREAMING": 452, "QUEUED": 9548}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059728.3044014, "elapsed_s": 704.059, "phases": {"STREAMING": 459, "QUEUED": 9541}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059733.352788, "elapsed_s": 709.107, "phases": {"STREAMING": 469, "QUEUED": 9531}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059738.3939779, "elapsed_s": 714.148, "phases": {"STREAMING": 479, "QUEUED": 9521}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059743.4049911, "elapsed_s": 719.159, "phases": {"STREAMING": 485, "QUEUED": 9515}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059748.4903324, "elapsed_s": 724.244, "phases": {"STREAMING": 494, "QUEUED": 9506}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059753.5004401, "elapsed_s": 729.255, "phases": {"STREAMING": 504, "QUEUED": 9496}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059758.5570817, "elapsed_s": 734.311, "phases": {"STREAMING": 509, "QUEUED": 9491}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059763.5666232, "elapsed_s": 739.321, "phases": {"STREAMING": 511, "QUEUED": 9489}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059768.6508715, "elapsed_s": 744.405, "phases": {"STREAMING": 511, "QUEUED": 9489}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059773.6910503, "elapsed_s": 749.445, "phases": {"STREAMING": 519, "QUEUED": 9481}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059778.7161367, "elapsed_s": 754.47, "phases": {"STREAMING": 524, "QUEUED": 9476}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059783.762637, "elapsed_s": 759.517, "phases": {"STREAMING": 532, "QUEUED": 9468}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059788.8000042, "elapsed_s": 764.554, "phases": {"STREAMING": 540, "QUEUED": 9460}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059793.8449504, "elapsed_s": 769.599, "phases": {"STREAMING": 550, "QUEUED": 9450}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059798.866989, "elapsed_s": 774.621, "phases": {"STREAMING": 550, "QUEUED": 9450}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059803.9027867, "elapsed_s": 779.657, "phases": {"STREAMING": 553, "QUEUED": 9447}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059808.9512498, "elapsed_s": 784.705, "phases": {"STREAMING": 562, "QUEUED": 9438}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059814.000396, "elapsed_s": 789.755, "phases": {"STREAMING": 568, "QUEUED": 9432}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059819.0134928, "elapsed_s": 794.768, "phases": {"STREAMING": 572, "QUEUED": 9428}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059824.0533438, "elapsed_s": 799.807, "phases": {"STREAMING": 574, "QUEUED": 9426}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059829.089736, "elapsed_s": 804.844, "phases": {"STREAMING": 574, "QUEUED": 9426}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059834.1061997, "elapsed_s": 809.86, "phases": {"STREAMING": 579, "QUEUED": 9421}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059839.1522179, "elapsed_s": 814.906, "phases": {"STREAMING": 584, "QUEUED": 9416}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059844.1930225, "elapsed_s": 819.947, "phases": {"STREAMING": 587, "QUEUED": 9413}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059849.2064536, "elapsed_s": 824.961, "phases": {"STREAMING": 589, "QUEUED": 9411}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059854.2178202, "elapsed_s": 829.972, "phases": {"STREAMING": 591, "QUEUED": 9409}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059859.2541897, "elapsed_s": 835.008, "phases": {"STREAMING": 595, "QUEUED": 9405}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059864.2972548, "elapsed_s": 840.051, "phases": {"STREAMING": 603, "QUEUED": 9397}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059869.3522923, "elapsed_s": 845.106, "phases": {"STREAMING": 608, "QUEUED": 9392}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059874.3634193, "elapsed_s": 850.118, "phases": {"STREAMING": 613, "QUEUED": 9387}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059879.3727303, "elapsed_s": 855.127, "phases": {"STREAMING": 616, "QUEUED": 9384}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059884.3816283, "elapsed_s": 860.136, "phases": {"STREAMING": 616, "QUEUED": 9384}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059889.4076626, "elapsed_s": 865.162, "phases": {"STREAMING": 620, "QUEUED": 9380}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059894.455429, "elapsed_s": 870.21, "phases": {"STREAMING": 622, "QUEUED": 9378}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059899.5023012, "elapsed_s": 875.256, "phases": {"STREAMING": 625, "QUEUED": 9375}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059904.5131152, "elapsed_s": 880.267, "phases": {"STREAMING": 631, "QUEUED": 9369}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059909.600229, "elapsed_s": 885.354, "phases": {"STREAMING": 638, "QUEUED": 9362}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059914.6146398, "elapsed_s": 890.369, "phases": {"STREAMING": 642, "QUEUED": 9358}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059919.6513035, "elapsed_s": 895.405, "phases": {"STREAMING": 645, "QUEUED": 9355}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059924.6632361, "elapsed_s": 900.417, "phases": {"STREAMING": 652, "QUEUED": 9348}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059929.6963363, "elapsed_s": 905.45, "phases": {"STREAMING": 654, "QUEUED": 9346}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059934.7073123, "elapsed_s": 910.461, "phases": {"STREAMING": 662, "QUEUED": 9338}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059939.7496867, "elapsed_s": 915.504, "phases": {"STREAMING": 671, "QUEUED": 9329}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059944.7987442, "elapsed_s": 920.553, "phases": {"STREAMING": 673, "QUEUED": 9327}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059949.8499796, "elapsed_s": 925.604, "phases": {"STREAMING": 676, "QUEUED": 9324}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059954.9039056, "elapsed_s": 930.658, "phases": {"STREAMING": 680, "QUEUED": 9320}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059959.9915807, "elapsed_s": 935.746, "phases": {"STREAMING": 682, "QUEUED": 9318}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059965.0002906, "elapsed_s": 940.754, "phases": {"STREAMING": 689, "QUEUED": 9311}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059970.0569894, "elapsed_s": 945.811, "phases": {"STREAMING": 690, "QUEUED": 9310}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059975.103371, "elapsed_s": 950.857, "phases": {"STREAMING": 692, "QUEUED": 9308}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059980.15181, "elapsed_s": 955.906, "phases": {"STREAMING": 696, "QUEUED": 9304}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059985.1966164, "elapsed_s": 960.951, "phases": {"STREAMING": 702, "QUEUED": 9298}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059990.244536, "elapsed_s": 965.999, "phases": {"STREAMING": 706, "QUEUED": 9294}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797059995.2561994, "elapsed_s": 971.01, "phases": {"STREAMING": 714, "QUEUED": 9286}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060000.3079574, "elapsed_s": 976.062, "phases": {"STREAMING": 721, "QUEUED": 9279}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060005.3557296, "elapsed_s": 981.11, "phases": {"STREAMING": 730, "QUEUED": 9270}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060010.4507236, "elapsed_s": 986.205, "phases": {"STREAMING": 732, "QUEUED": 9268}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060015.4635031, "elapsed_s": 991.218, "phases": {"STREAMING": 744, "QUEUED": 9256}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060020.490556, "elapsed_s": 996.245, "phases": {"STREAMING": 751, "QUEUED": 9249}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060025.5449026, "elapsed_s": 1001.299, "phases": {"STREAMING": 758, "QUEUED": 9242}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060030.6059566, "elapsed_s": 1006.36, "phases": {"STREAMING": 763, "QUEUED": 9237}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060035.6153429, "elapsed_s": 1011.369, "phases": {"STREAMING": 773, "QUEUED": 9227}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060040.6231287, "elapsed_s": 1016.377, "phases": {"STREAMING": 783, "QUEUED": 9217}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060045.6925979, "elapsed_s": 1021.447, "phases": {"STREAMING": 788, "QUEUED": 9212}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060050.7008169, "elapsed_s": 1026.455, "phases": {"STREAMING": 805, "QUEUED": 9195}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060055.7460186, "elapsed_s": 1031.5, "phases": {"STREAMING": 818, "QUEUED": 9182}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060060.8114161, "elapsed_s": 1036.566, "phases": {"STREAMING": 825, "QUEUED": 9175}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060065.8225064, "elapsed_s": 1041.577, "phases": {"STREAMING": 827, "QUEUED": 9173}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060070.9312513, "elapsed_s": 1046.685, "phases": {"STREAMING": 834, "QUEUED": 9166}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060075.9914286, "elapsed_s": 1051.746, "phases": {"STREAMING": 843, "QUEUED": 9157}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060081.0490043, "elapsed_s": 1056.803, "phases": {"STREAMING": 850, "QUEUED": 9150}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060086.1888583, "elapsed_s": 1061.943, "phases": {"STREAMING": 865, "QUEUED": 9135}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060091.2070367, "elapsed_s": 1066.961, "phases": {"STREAMING": 877, "QUEUED": 9123}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060096.2543793, "elapsed_s": 1072.008, "phases": {"STREAMING": 882, "QUEUED": 9118}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060101.356495, "elapsed_s": 1077.111, "phases": {"STREAMING": 893, "QUEUED": 9107}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060106.398727, "elapsed_s": 1082.153, "phases": {"STREAMING": 907, "QUEUED": 9093}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060111.41128, "elapsed_s": 1087.165, "phases": {"STREAMING": 914, "QUEUED": 9086}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060116.4566293, "elapsed_s": 1092.211, "phases": {"STREAMING": 929, "QUEUED": 9071}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060121.494644, "elapsed_s": 1097.249, "phases": {"STREAMING": 938, "QUEUED": 9062}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060126.506363, "elapsed_s": 1102.26, "phases": {"STREAMING": 948, "QUEUED": 9052}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060131.5513134, "elapsed_s": 1107.305, "phases": {"STREAMING": 965, "QUEUED": 9035}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060136.595851, "elapsed_s": 1112.35, "phases": {"STREAMING": 977, "QUEUED": 9023}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060141.6588235, "elapsed_s": 1117.413, "phases": {"STREAMING": 986, "QUEUED": 9014}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060146.7446005, "elapsed_s": 1122.499, "phases": {"STREAMING": 1009, "QUEUED": 8991}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060151.7689087, "elapsed_s": 1127.523, "phases": {"STREAMING": 1020, "QUEUED": 8980}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060156.8049622, "elapsed_s": 1132.559, "phases": {"STREAMING": 1027, "QUEUED": 8973}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060161.8986495, "elapsed_s": 1137.653, "phases": {"STREAMING": 1046, "QUEUED": 8954}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060166.9447007, "elapsed_s": 1142.699, "phases": {"STREAMING": 1059, "QUEUED": 8941}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060172.046819, "elapsed_s": 1147.801, "phases": {"STREAMING": 1071, "QUEUED": 8929}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060177.0716558, "elapsed_s": 1152.826, "phases": {"STREAMING": 1089, "QUEUED": 8911}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060182.160901, "elapsed_s": 1157.915, "phases": {"STREAMING": 1099, "QUEUED": 8901}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060187.2075684, "elapsed_s": 1162.962, "phases": {"STREAMING": 1114, "QUEUED": 8886}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060192.298022, "elapsed_s": 1168.052, "phases": {"STREAMING": 1130, "QUEUED": 8870}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060197.31096, "elapsed_s": 1173.065, "phases": {"STREAMING": 1142, "QUEUED": 8858}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060202.3477926, "elapsed_s": 1178.102, "phases": {"STREAMING": 1158, "QUEUED": 8842}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060207.4039023, "elapsed_s": 1183.158, "phases": {"STREAMING": 1181, "QUEUED": 8819}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060212.4163158, "elapsed_s": 1188.17, "phases": {"STREAMING": 1188, "QUEUED": 8812}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060217.496234, "elapsed_s": 1193.25, "phases": {"STREAMING": 1200, "QUEUED": 8800}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060222.5116394, "elapsed_s": 1198.266, "phases": {"STREAMING": 1223, "QUEUED": 8777}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060227.5541754, "elapsed_s": 1203.308, "phases": {"STREAMING": 1230, "QUEUED": 8770}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060232.6027746, "elapsed_s": 1208.357, "phases": {"STREAMING": 1243, "QUEUED": 8757}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060237.612538, "elapsed_s": 1213.367, "phases": {"STREAMING": 1260, "QUEUED": 8740}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060242.6250205, "elapsed_s": 1218.379, "phases": {"STREAMING": 1275, "QUEUED": 8725}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060247.7013748, "elapsed_s": 1223.455, "phases": {"STREAMING": 1288, "QUEUED": 8712}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060252.744477, "elapsed_s": 1228.499, "phases": {"STREAMING": 1303, "QUEUED": 8697}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060257.7945619, "elapsed_s": 1233.549, "phases": {"STREAMING": 1318, "QUEUED": 8682}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060262.8039162, "elapsed_s": 1238.558, "phases": {"STREAMING": 1336, "QUEUED": 8664}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060267.8506916, "elapsed_s": 1243.605, "phases": {"STREAMING": 1357, "QUEUED": 8643}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060272.8603694, "elapsed_s": 1248.614, "phases": {"STREAMING": 1369, "QUEUED": 8631}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060277.868624, "elapsed_s": 1253.623, "phases": {"STREAMING": 1387, "QUEUED": 8613}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060282.878562, "elapsed_s": 1258.633, "phases": {"STREAMING": 1394, "QUEUED": 8606}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060287.9501452, "elapsed_s": 1263.704, "phases": {"STREAMING": 1397, "QUEUED": 8603}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060292.960133, "elapsed_s": 1268.714, "phases": {"STREAMING": 1409, "QUEUED": 8591}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060298.0046341, "elapsed_s": 1273.759, "phases": {"STREAMING": 1440, "QUEUED": 8560}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060303.0990102, "elapsed_s": 1278.853, "phases": {"STREAMING": 1461, "QUEUED": 8539}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060308.152039, "elapsed_s": 1283.906, "phases": {"STREAMING": 1474, "QUEUED": 8526}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060313.168775, "elapsed_s": 1288.923, "phases": {"STREAMING": 1490, "QUEUED": 8510}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060318.2014213, "elapsed_s": 1293.956, "phases": {"STREAMING": 1508, "QUEUED": 8492}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060323.255946, "elapsed_s": 1299.01, "phases": {"STREAMING": 1519, "QUEUED": 8481}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060328.3021216, "elapsed_s": 1304.056, "phases": {"STREAMING": 1536, "QUEUED": 8464}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060333.3474293, "elapsed_s": 1309.102, "phases": {"STREAMING": 1542, "QUEUED": 8458}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060338.3974206, "elapsed_s": 1314.152, "phases": {"STREAMING": 1566, "QUEUED": 8434}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060343.4458826, "elapsed_s": 1319.2, "phases": {"STREAMING": 1575, "QUEUED": 8425}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060348.488555, "elapsed_s": 1324.243, "phases": {"STREAMING": 1590, "QUEUED": 8410}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060353.5526166, "elapsed_s": 1329.307, "phases": {"STREAMING": 1613, "QUEUED": 8387}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060358.5949588, "elapsed_s": 1334.349, "phases": {"STREAMING": 1627, "QUEUED": 8373}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060363.6488726, "elapsed_s": 1339.403, "phases": {"STREAMING": 1638, "QUEUED": 8362}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060368.6644938, "elapsed_s": 1344.419, "phases": {"STREAMING": 1656, "QUEUED": 8344}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060373.7018385, "elapsed_s": 1349.456, "phases": {"STREAMING": 1681, "QUEUED": 8319}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060378.7446542, "elapsed_s": 1354.499, "phases": {"STREAMING": 1704, "QUEUED": 8296}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060383.8121443, "elapsed_s": 1359.566, "phases": {"STREAMING": 1710, "QUEUED": 8290}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060388.8204396, "elapsed_s": 1364.575, "phases": {"STREAMING": 1731, "QUEUED": 8269}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060393.8935034, "elapsed_s": 1369.648, "phases": {"STREAMING": 1748, "QUEUED": 8252}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060398.903837, "elapsed_s": 1374.658, "phases": {"STREAMING": 1752, "QUEUED": 8248}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060403.990074, "elapsed_s": 1379.744, "phases": {"STREAMING": 1762, "QUEUED": 8238}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060409.0037224, "elapsed_s": 1384.758, "phases": {"STREAMING": 1779, "QUEUED": 8221}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060414.0145257, "elapsed_s": 1389.769, "phases": {"STREAMING": 1807, "QUEUED": 8193}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060419.0536382, "elapsed_s": 1394.808, "phases": {"STREAMING": 1822, "QUEUED": 8178}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060424.145334, "elapsed_s": 1399.899, "phases": {"STREAMING": 1839, "QUEUED": 8161}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060429.193188, "elapsed_s": 1404.947, "phases": {"STREAMING": 1858, "QUEUED": 8142}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060434.206321, "elapsed_s": 1409.96, "phases": {"STREAMING": 1874, "QUEUED": 8126}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060439.2521954, "elapsed_s": 1415.006, "phases": {"STREAMING": 1889, "QUEUED": 8111}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060444.2933373, "elapsed_s": 1420.047, "phases": {"STREAMING": 1910, "QUEUED": 8090}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060449.3012362, "elapsed_s": 1425.055, "phases": {"STREAMING": 1924, "QUEUED": 8076}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060454.31139, "elapsed_s": 1430.066, "phases": {"STREAMING": 1939, "QUEUED": 8061}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060459.402918, "elapsed_s": 1435.157, "phases": {"STREAMING": 1956, "QUEUED": 8044}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060464.492252, "elapsed_s": 1440.246, "phases": {"STREAMING": 1971, "QUEUED": 8029}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060469.5008724, "elapsed_s": 1445.255, "phases": {"STREAMING": 1998, "QUEUED": 8002}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060474.556816, "elapsed_s": 1450.311, "phases": {"STREAMING": 2015, "QUEUED": 7985}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060479.5979545, "elapsed_s": 1455.352, "phases": {"STREAMING": 2037, "QUEUED": 7963}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060484.656602, "elapsed_s": 1460.411, "phases": {"STREAMING": 2048, "QUEUED": 7952}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060489.699428, "elapsed_s": 1465.454, "phases": {"STREAMING": 2071, "QUEUED": 7929}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060494.7116265, "elapsed_s": 1470.466, "phases": {"STREAMING": 2094, "QUEUED": 7906}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060499.7201474, "elapsed_s": 1475.474, "phases": {"STREAMING": 2096, "QUEUED": 7904}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060504.7499812, "elapsed_s": 1480.504, "phases": {"STREAMING": 2116, "QUEUED": 7884}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060509.791617, "elapsed_s": 1485.546, "phases": {"STREAMING": 2132, "QUEUED": 7868}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060514.8019986, "elapsed_s": 1490.556, "phases": {"STREAMING": 2149, "QUEUED": 7851}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060519.810386, "elapsed_s": 1495.565, "phases": {"STREAMING": 2173, "QUEUED": 7827}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060524.8524573, "elapsed_s": 1500.607, "phases": {"STREAMING": 2187, "QUEUED": 7813}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060529.8637478, "elapsed_s": 1505.618, "phases": {"STREAMING": 2208, "QUEUED": 7792}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060534.8926702, "elapsed_s": 1510.647, "phases": {"STREAMING": 2224, "QUEUED": 7776}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060539.9082012, "elapsed_s": 1515.662, "phases": {"STREAMING": 2254, "QUEUED": 7746}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060544.994426, "elapsed_s": 1520.749, "phases": {"STREAMING": 2270, "QUEUED": 7730}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060550.0071173, "elapsed_s": 1525.761, "phases": {"STREAMING": 2286, "QUEUED": 7714}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060555.0961552, "elapsed_s": 1530.85, "phases": {"STREAMING": 2317, "QUEUED": 7683}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060560.1056418, "elapsed_s": 1535.86, "phases": {"STREAMING": 2340, "QUEUED": 7660}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060565.1567278, "elapsed_s": 1540.911, "phases": {"STREAMING": 2367, "QUEUED": 7633}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060570.1896348, "elapsed_s": 1545.944, "phases": {"STREAMING": 2377, "QUEUED": 7623}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060575.1997495, "elapsed_s": 1550.954, "phases": {"STREAMING": 2395, "QUEUED": 7605}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060580.2474556, "elapsed_s": 1556.002, "phases": {"STREAMING": 2416, "QUEUED": 7584}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060585.256968, "elapsed_s": 1561.011, "phases": {"STREAMING": 2423, "QUEUED": 7577}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060590.2653503, "elapsed_s": 1566.019, "phases": {"STREAMING": 2451, "QUEUED": 7549}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060595.3590775, "elapsed_s": 1571.113, "phases": {"STREAMING": 2459, "QUEUED": 7541}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060600.367439, "elapsed_s": 1576.122, "phases": {"STREAMING": 2472, "QUEUED": 7528}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060605.376409, "elapsed_s": 1581.131, "phases": {"STREAMING": 2479, "QUEUED": 7521}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060610.3967023, "elapsed_s": 1586.151, "phases": {"STREAMING": 2490, "QUEUED": 7510}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060615.4047623, "elapsed_s": 1591.159, "phases": {"STREAMING": 2501, "QUEUED": 7499}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060620.412889, "elapsed_s": 1596.167, "phases": {"STREAMING": 2521, "QUEUED": 7479}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060625.4472167, "elapsed_s": 1601.201, "phases": {"STREAMING": 2542, "QUEUED": 7458}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060630.4573138, "elapsed_s": 1606.211, "phases": {"STREAMING": 2561, "QUEUED": 7439}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060635.4674108, "elapsed_s": 1611.222, "phases": {"STREAMING": 2581, "QUEUED": 7419}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060640.5030744, "elapsed_s": 1616.257, "phases": {"STREAMING": 2596, "QUEUED": 7404}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060645.5521305, "elapsed_s": 1621.306, "phases": {"STREAMING": 2612, "QUEUED": 7388}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060650.560332, "elapsed_s": 1626.314, "phases": {"STREAMING": 2634, "QUEUED": 7366}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060655.596703, "elapsed_s": 1631.351, "phases": {"STREAMING": 2657, "QUEUED": 7343}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060660.656239, "elapsed_s": 1636.41, "phases": {"STREAMING": 2676, "QUEUED": 7324}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060665.6646867, "elapsed_s": 1641.419, "phases": {"STREAMING": 2695, "QUEUED": 7305}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060670.6975427, "elapsed_s": 1646.452, "phases": {"STREAMING": 2718, "QUEUED": 7282}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060675.71036, "elapsed_s": 1651.464, "phases": {"STREAMING": 2736, "QUEUED": 7264}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060680.7190237, "elapsed_s": 1656.473, "phases": {"STREAMING": 2755, "QUEUED": 7245}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060685.7551093, "elapsed_s": 1661.509, "phases": {"STREAMING": 2772, "QUEUED": 7228}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060690.7970514, "elapsed_s": 1666.551, "phases": {"STREAMING": 2788, "QUEUED": 7212}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060695.8493, "elapsed_s": 1671.603, "phases": {"STREAMING": 2798, "QUEUED": 7202}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060700.8952076, "elapsed_s": 1676.649, "phases": {"STREAMING": 2814, "QUEUED": 7186}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060705.908147, "elapsed_s": 1681.662, "phases": {"STREAMING": 2828, "QUEUED": 7172}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060710.9196146, "elapsed_s": 1686.674, "phases": {"STREAMING": 2854, "QUEUED": 7146}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060715.952447, "elapsed_s": 1691.707, "phases": {"STREAMING": 2866, "QUEUED": 7134}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060720.990357, "elapsed_s": 1696.744, "phases": {"STREAMING": 2893, "QUEUED": 7107}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060725.9996912, "elapsed_s": 1701.754, "phases": {"STREAMING": 2904, "QUEUED": 7096}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060731.0105093, "elapsed_s": 1706.765, "phases": {"STREAMING": 2922, "QUEUED": 7078}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060736.0545068, "elapsed_s": 1711.809, "phases": {"STREAMING": 2951, "QUEUED": 7049}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060741.0638433, "elapsed_s": 1716.818, "phases": {"STREAMING": 2973, "QUEUED": 7027}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060746.0715075, "elapsed_s": 1721.826, "phases": {"STREAMING": 2989, "QUEUED": 7011}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060751.103841, "elapsed_s": 1726.858, "phases": {"STREAMING": 3007, "QUEUED": 6993}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060756.1161451, "elapsed_s": 1731.87, "phases": {"STREAMING": 3025, "QUEUED": 6975}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060761.1539135, "elapsed_s": 1736.908, "phases": {"STREAMING": 3044, "QUEUED": 6956}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060766.1636472, "elapsed_s": 1741.918, "phases": {"STREAMING": 3077, "QUEUED": 6923}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060771.1728191, "elapsed_s": 1746.927, "phases": {"STREAMING": 3089, "QUEUED": 6911}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060776.1957183, "elapsed_s": 1751.95, "phases": {"STREAMING": 3113, "QUEUED": 6887}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060781.2467268, "elapsed_s": 1757.001, "phases": {"STREAMING": 3133, "QUEUED": 6867}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060786.255894, "elapsed_s": 1762.01, "phases": {"STREAMING": 3149, "QUEUED": 6851}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060791.299302, "elapsed_s": 1767.053, "phases": {"STREAMING": 3170, "QUEUED": 6830}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060796.308199, "elapsed_s": 1772.062, "phases": {"STREAMING": 3193, "QUEUED": 6807}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060801.3233292, "elapsed_s": 1777.077, "phases": {"STREAMING": 3206, "QUEUED": 6794}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060806.3496587, "elapsed_s": 1782.104, "phases": {"STREAMING": 3230, "QUEUED": 6770}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060811.3573046, "elapsed_s": 1787.111, "phases": {"STREAMING": 3248, "QUEUED": 6752}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060816.3694975, "elapsed_s": 1792.124, "phases": {"STREAMING": 3268, "QUEUED": 6732}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060821.399425, "elapsed_s": 1797.154, "phases": {"STREAMING": 3281, "QUEUED": 6719}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060826.4105408, "elapsed_s": 1802.165, "phases": {"STREAMING": 3289, "QUEUED": 6711}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060831.4191356, "elapsed_s": 1807.173, "phases": {"STREAMING": 3294, "QUEUED": 6706}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060836.4601436, "elapsed_s": 1812.214, "phases": {"STREAMING": 3312, "QUEUED": 6688}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060841.4993343, "elapsed_s": 1817.253, "phases": {"STREAMING": 3328, "QUEUED": 6672}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060846.5079877, "elapsed_s": 1822.262, "phases": {"STREAMING": 3350, "QUEUED": 6650}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060851.6031191, "elapsed_s": 1827.357, "phases": {"STREAMING": 3355, "QUEUED": 6645}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060856.6136827, "elapsed_s": 1832.368, "phases": {"STREAMING": 3372, "QUEUED": 6628}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060861.6225116, "elapsed_s": 1837.377, "phases": {"STREAMING": 3403, "QUEUED": 6597}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060866.6567538, "elapsed_s": 1842.411, "phases": {"STREAMING": 3420, "QUEUED": 6580}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060871.696315, "elapsed_s": 1847.45, "phases": {"STREAMING": 3441, "QUEUED": 6559}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060876.7055876, "elapsed_s": 1852.46, "phases": {"STREAMING": 3463, "QUEUED": 6537}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060881.7463114, "elapsed_s": 1857.5, "phases": {"STREAMING": 3487, "QUEUED": 6513}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060886.7591622, "elapsed_s": 1862.513, "phases": {"STREAMING": 3507, "QUEUED": 6493}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060891.7886477, "elapsed_s": 1867.543, "phases": {"STREAMING": 3524, "QUEUED": 6476}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060896.9016292, "elapsed_s": 1872.656, "phases": {"STREAMING": 3545, "QUEUED": 6455}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060901.9141622, "elapsed_s": 1877.668, "phases": {"STREAMING": 3563, "QUEUED": 6437}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060906.9500892, "elapsed_s": 1882.704, "phases": {"STREAMING": 3578, "QUEUED": 6422}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060911.9629784, "elapsed_s": 1887.717, "phases": {"STREAMING": 3608, "QUEUED": 6392}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060916.994734, "elapsed_s": 1892.749, "phases": {"STREAMING": 3624, "QUEUED": 6376}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060922.0065536, "elapsed_s": 1897.761, "phases": {"STREAMING": 3635, "QUEUED": 6365}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060927.0161464, "elapsed_s": 1902.77, "phases": {"STREAMING": 3663, "QUEUED": 6337}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060932.0284712, "elapsed_s": 1907.783, "phases": {"STREAMING": 3685, "QUEUED": 6315}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060937.0369818, "elapsed_s": 1912.791, "phases": {"STREAMING": 3692, "QUEUED": 6308}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060942.0513816, "elapsed_s": 1917.805, "phases": {"STREAMING": 3709, "QUEUED": 6291}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060947.06571, "elapsed_s": 1922.82, "phases": {"STREAMING": 3741, "QUEUED": 6259}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060952.1013465, "elapsed_s": 1927.855, "phases": {"STREAMING": 3771, "QUEUED": 6229}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060957.1090395, "elapsed_s": 1932.863, "phases": {"STREAMING": 3786, "QUEUED": 6214}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060962.1177502, "elapsed_s": 1937.872, "phases": {"STREAMING": 3807, "QUEUED": 6193}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060967.1884215, "elapsed_s": 1942.943, "phases": {"STREAMING": 3832, "QUEUED": 6168}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060972.2482471, "elapsed_s": 1948.002, "phases": {"STREAMING": 3856, "QUEUED": 6144}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060977.2637808, "elapsed_s": 1953.018, "phases": {"STREAMING": 3880, "QUEUED": 6120}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060982.3046367, "elapsed_s": 1958.059, "phases": {"STREAMING": 3906, "QUEUED": 6094}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060987.4044523, "elapsed_s": 1963.159, "phases": {"STREAMING": 3933, "QUEUED": 6067}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060992.448288, "elapsed_s": 1968.202, "phases": {"STREAMING": 3953, "QUEUED": 6047}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797060997.4938529, "elapsed_s": 1973.248, "phases": {"STREAMING": 3967, "QUEUED": 6033}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061002.5046089, "elapsed_s": 1978.259, "phases": {"STREAMING": 3993, "QUEUED": 6007}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061007.513389, "elapsed_s": 1983.268, "phases": {"STREAMING": 4010, "QUEUED": 5990}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061012.523858, "elapsed_s": 1988.278, "phases": {"STREAMING": 4028, "QUEUED": 5972}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061017.5508163, "elapsed_s": 1993.305, "phases": {"STREAMING": 4051, "QUEUED": 5949}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061022.5620594, "elapsed_s": 1998.316, "phases": {"STREAMING": 4070, "QUEUED": 5930}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061027.60347, "elapsed_s": 2003.358, "phases": {"STREAMING": 4090, "QUEUED": 5910}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061032.6494505, "elapsed_s": 2008.404, "phases": {"STREAMING": 4118, "QUEUED": 5882}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061037.6604264, "elapsed_s": 2013.415, "phases": {"STREAMING": 4146, "QUEUED": 5854}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061042.6717951, "elapsed_s": 2018.426, "phases": {"STREAMING": 4155, "QUEUED": 5845}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061047.7885375, "elapsed_s": 2023.543, "phases": {"STREAMING": 4158, "QUEUED": 5842}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061052.8008559, "elapsed_s": 2028.555, "phases": {"STREAMING": 4180, "QUEUED": 5820}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061057.811205, "elapsed_s": 2033.565, "phases": {"STREAMING": 4202, "QUEUED": 5798}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061062.8592172, "elapsed_s": 2038.613, "phases": {"STREAMING": 4229, "QUEUED": 5771}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061067.954145, "elapsed_s": 2043.708, "phases": {"STREAMING": 4252, "QUEUED": 5748}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061072.9944422, "elapsed_s": 2048.749, "phases": {"STREAMING": 4266, "QUEUED": 5734}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061078.0038111, "elapsed_s": 2053.758, "phases": {"STREAMING": 4296, "QUEUED": 5704}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061083.0587378, "elapsed_s": 2058.813, "phases": {"STREAMING": 4318, "QUEUED": 5682}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061088.1584208, "elapsed_s": 2063.913, "phases": {"STREAMING": 4340, "QUEUED": 5660}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061093.196347, "elapsed_s": 2068.95, "phases": {"STREAMING": 4368, "QUEUED": 5632}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061098.2552154, "elapsed_s": 2074.009, "phases": {"STREAMING": 4385, "QUEUED": 5615}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061103.2724326, "elapsed_s": 2079.027, "phases": {"STREAMING": 4414, "QUEUED": 5586}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061108.295882, "elapsed_s": 2084.05, "phases": {"STREAMING": 4450, "QUEUED": 5550}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061113.3046725, "elapsed_s": 2089.059, "phases": {"STREAMING": 4462, "QUEUED": 5538}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061118.3511446, "elapsed_s": 2094.105, "phases": {"STREAMING": 4482, "QUEUED": 5518}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061123.3587875, "elapsed_s": 2099.113, "phases": {"STREAMING": 4500, "QUEUED": 5500}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061128.4582448, "elapsed_s": 2104.212, "phases": {"STREAMING": 4509, "QUEUED": 5491}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061133.4950335, "elapsed_s": 2109.249, "phases": {"STREAMING": 4544, "QUEUED": 5456}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061138.5482962, "elapsed_s": 2114.302, "phases": {"STREAMING": 4565, "QUEUED": 5435}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061143.598055, "elapsed_s": 2119.352, "phases": {"STREAMING": 4605, "QUEUED": 5395}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061148.6987371, "elapsed_s": 2124.453, "phases": {"STREAMING": 4636, "QUEUED": 5364}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061153.749824, "elapsed_s": 2129.504, "phases": {"STREAMING": 4654, "QUEUED": 5346}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061158.7612858, "elapsed_s": 2134.515, "phases": {"STREAMING": 4677, "QUEUED": 5323}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061163.8040292, "elapsed_s": 2139.558, "phases": {"STREAMING": 4698, "QUEUED": 5302}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061168.8120942, "elapsed_s": 2144.566, "phases": {"STREAMING": 4717, "QUEUED": 5283}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061173.8585198, "elapsed_s": 2149.613, "phases": {"STREAMING": 4745, "QUEUED": 5255}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061178.9009693, "elapsed_s": 2154.655, "phases": {"STREAMING": 4767, "QUEUED": 5233}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061183.9098577, "elapsed_s": 2159.664, "phases": {"STREAMING": 4789, "QUEUED": 5211}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061188.9483776, "elapsed_s": 2164.702, "phases": {"STREAMING": 4816, "QUEUED": 5184}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061193.9578, "elapsed_s": 2169.712, "phases": {"STREAMING": 4833, "QUEUED": 5167}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061198.967395, "elapsed_s": 2174.722, "phases": {"STREAMING": 4852, "QUEUED": 5148}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061203.9990337, "elapsed_s": 2179.753, "phases": {"STREAMING": 4875, "QUEUED": 5125}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061209.0112276, "elapsed_s": 2184.765, "phases": {"STREAMING": 4900, "QUEUED": 5100}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061214.0466936, "elapsed_s": 2189.801, "phases": {"STREAMING": 4916, "QUEUED": 5084}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061219.0993705, "elapsed_s": 2194.853, "phases": {"STREAMING": 4941, "QUEUED": 5059}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061224.108688, "elapsed_s": 2199.863, "phases": {"STREAMING": 4959, "QUEUED": 5041}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061229.1515543, "elapsed_s": 2204.906, "phases": {"STREAMING": 4993, "QUEUED": 5007}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061234.194304, "elapsed_s": 2209.948, "phases": {"STREAMING": 5024, "QUEUED": 4976}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061239.2486405, "elapsed_s": 2215.003, "phases": {"STREAMING": 5041, "QUEUED": 4959}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061244.2594328, "elapsed_s": 2220.014, "phases": {"STREAMING": 5061, "QUEUED": 4939}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061249.2943313, "elapsed_s": 2225.048, "phases": {"STREAMING": 5085, "QUEUED": 4915}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061254.348858, "elapsed_s": 2230.103, "phases": {"STREAMING": 5099, "QUEUED": 4901}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061259.3585835, "elapsed_s": 2235.113, "phases": {"STREAMING": 5131, "QUEUED": 4869}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061264.3695743, "elapsed_s": 2240.124, "phases": {"STREAMING": 5141, "QUEUED": 4859}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061269.3998785, "elapsed_s": 2245.154, "phases": {"STREAMING": 5164, "QUEUED": 4836}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061274.4087665, "elapsed_s": 2250.163, "phases": {"STREAMING": 5198, "QUEUED": 4802}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061279.4185078, "elapsed_s": 2255.173, "phases": {"STREAMING": 5227, "QUEUED": 4773}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061284.4920993, "elapsed_s": 2260.246, "phases": {"STREAMING": 5248, "QUEUED": 4752}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061289.5028229, "elapsed_s": 2265.257, "phases": {"STREAMING": 5266, "QUEUED": 4734}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061294.5173264, "elapsed_s": 2270.271, "phases": {"STREAMING": 5297, "QUEUED": 4703}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061299.5471814, "elapsed_s": 2275.301, "phases": {"STREAMING": 5309, "QUEUED": 4691}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061304.5944226, "elapsed_s": 2280.349, "phases": {"STREAMING": 5356, "QUEUED": 4644}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061309.6059701, "elapsed_s": 2285.36, "phases": {"STREAMING": 5377, "QUEUED": 4623}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061314.6555223, "elapsed_s": 2290.41, "phases": {"STREAMING": 5403, "QUEUED": 4597}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061319.668746, "elapsed_s": 2295.423, "phases": {"STREAMING": 5424, "QUEUED": 4576}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061324.7074127, "elapsed_s": 2300.462, "phases": {"STREAMING": 5448, "QUEUED": 4552}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061329.721435, "elapsed_s": 2305.476, "phases": {"STREAMING": 5464, "QUEUED": 4536}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061334.7565017, "elapsed_s": 2310.511, "phases": {"STREAMING": 5498, "QUEUED": 4502}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061339.7657788, "elapsed_s": 2315.52, "phases": {"STREAMING": 5518, "QUEUED": 4482}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061344.7751305, "elapsed_s": 2320.529, "phases": {"STREAMING": 5539, "QUEUED": 4461}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061349.8493288, "elapsed_s": 2325.603, "phases": {"STREAMING": 5576, "QUEUED": 4424}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061354.8933024, "elapsed_s": 2330.647, "phases": {"STREAMING": 5605, "QUEUED": 4395}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061359.9515097, "elapsed_s": 2335.706, "phases": {"STREAMING": 5631, "QUEUED": 4369}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061364.9633377, "elapsed_s": 2340.717, "phases": {"STREAMING": 5673, "QUEUED": 4327}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061370.0032744, "elapsed_s": 2345.757, "phases": {"STREAMING": 5687, "QUEUED": 4313}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061375.0568786, "elapsed_s": 2350.811, "phases": {"STREAMING": 5715, "QUEUED": 4285}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061380.0885043, "elapsed_s": 2355.843, "phases": {"STREAMING": 5745, "QUEUED": 4255}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061385.0984755, "elapsed_s": 2360.853, "phases": {"STREAMING": 5755, "QUEUED": 4245}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061390.1532943, "elapsed_s": 2365.907, "phases": {"STREAMING": 5767, "QUEUED": 4233}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061395.1950178, "elapsed_s": 2370.949, "phases": {"STREAMING": 5799, "QUEUED": 4201}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061400.2040598, "elapsed_s": 2375.958, "phases": {"STREAMING": 5829, "QUEUED": 4171}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061405.212254, "elapsed_s": 2380.966, "phases": {"STREAMING": 5854, "QUEUED": 4146}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061410.2216854, "elapsed_s": 2385.976, "phases": {"STREAMING": 5894, "QUEUED": 4106}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061415.2298515, "elapsed_s": 2390.984, "phases": {"STREAMING": 5916, "QUEUED": 4084}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061420.3020644, "elapsed_s": 2396.056, "phases": {"STREAMING": 5930, "QUEUED": 4070}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061425.357723, "elapsed_s": 2401.112, "phases": {"STREAMING": 5964, "QUEUED": 4036}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061430.3678174, "elapsed_s": 2406.122, "phases": {"STREAMING": 5987, "QUEUED": 4013}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061435.4034321, "elapsed_s": 2411.158, "phases": {"STREAMING": 6005, "QUEUED": 3995}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061440.4469247, "elapsed_s": 2416.201, "phases": {"STREAMING": 6035, "QUEUED": 3965}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061445.4589033, "elapsed_s": 2421.213, "phases": {"STREAMING": 6074, "QUEUED": 3926}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061450.469319, "elapsed_s": 2426.223, "phases": {"STREAMING": 6097, "QUEUED": 3903}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061455.4981039, "elapsed_s": 2431.252, "phases": {"STREAMING": 6129, "QUEUED": 3871}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061460.5066369, "elapsed_s": 2436.261, "phases": {"STREAMING": 6144, "QUEUED": 3856}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061465.5554907, "elapsed_s": 2441.31, "phases": {"STREAMING": 6170, "QUEUED": 3830}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061470.5668254, "elapsed_s": 2446.321, "phases": {"STREAMING": 6192, "QUEUED": 3808}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061475.57515, "elapsed_s": 2451.329, "phases": {"STREAMING": 6224, "QUEUED": 3776}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061480.65466, "elapsed_s": 2456.409, "phases": {"STREAMING": 6243, "QUEUED": 3757}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061485.6959264, "elapsed_s": 2461.45, "phases": {"STREAMING": 6276, "QUEUED": 3724}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061490.7055814, "elapsed_s": 2466.46, "phases": {"STREAMING": 6311, "QUEUED": 3689}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061495.7160192, "elapsed_s": 2471.47, "phases": {"STREAMING": 6346, "QUEUED": 3654}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061500.7952511, "elapsed_s": 2476.549, "phases": {"STREAMING": 6376, "QUEUED": 3624}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061505.803965, "elapsed_s": 2481.558, "phases": {"STREAMING": 6402, "QUEUED": 3598}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061510.850621, "elapsed_s": 2486.605, "phases": {"STREAMING": 6428, "QUEUED": 3572}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061515.902039, "elapsed_s": 2491.656, "phases": {"STREAMING": 6451, "QUEUED": 3549}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061520.912811, "elapsed_s": 2496.667, "phases": {"STREAMING": 6471, "QUEUED": 3529}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061525.958364, "elapsed_s": 2501.712, "phases": {"STREAMING": 6492, "QUEUED": 3508}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061531.0449064, "elapsed_s": 2506.799, "phases": {"STREAMING": 6518, "QUEUED": 3482}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061536.052974, "elapsed_s": 2511.807, "phases": {"STREAMING": 6546, "QUEUED": 3454}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061541.0951102, "elapsed_s": 2516.849, "phases": {"STREAMING": 6576, "QUEUED": 3424}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061546.1074853, "elapsed_s": 2521.862, "phases": {"STREAMING": 6606, "QUEUED": 3394}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061551.1158597, "elapsed_s": 2526.87, "phases": {"STREAMING": 6630, "QUEUED": 3370}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061556.152075, "elapsed_s": 2531.906, "phases": {"STREAMING": 6660, "QUEUED": 3340}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061561.1610634, "elapsed_s": 2536.915, "phases": {"STREAMING": 6688, "QUEUED": 3312}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061566.1697636, "elapsed_s": 2541.924, "phases": {"STREAMING": 6706, "QUEUED": 3294}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061571.197103, "elapsed_s": 2546.951, "phases": {"STREAMING": 6722, "QUEUED": 3278}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061576.2082617, "elapsed_s": 2551.962, "phases": {"STREAMING": 6739, "QUEUED": 3261}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061581.2168307, "elapsed_s": 2556.971, "phases": {"STREAMING": 6764, "QUEUED": 3236}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061586.253091, "elapsed_s": 2562.007, "phases": {"STREAMING": 6792, "QUEUED": 3208}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061591.2631905, "elapsed_s": 2567.017, "phases": {"STREAMING": 6825, "QUEUED": 3175}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061596.271197, "elapsed_s": 2572.025, "phases": {"STREAMING": 6838, "QUEUED": 3162}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061601.2956479, "elapsed_s": 2577.05, "phases": {"STREAMING": 6865, "QUEUED": 3135}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061606.3449705, "elapsed_s": 2582.099, "phases": {"STREAMING": 6896, "QUEUED": 3104}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061611.3531868, "elapsed_s": 2587.107, "phases": {"STREAMING": 6914, "QUEUED": 3086}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061616.4026852, "elapsed_s": 2592.157, "phases": {"STREAMING": 6929, "QUEUED": 3071}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061621.411433, "elapsed_s": 2597.166, "phases": {"STREAMING": 6948, "QUEUED": 3052}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061626.4206285, "elapsed_s": 2602.175, "phases": {"STREAMING": 6952, "QUEUED": 3048}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061631.49429, "elapsed_s": 2607.248, "phases": {"STREAMING": 6974, "QUEUED": 3026}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061636.5078015, "elapsed_s": 2612.262, "phases": {"STREAMING": 7015, "QUEUED": 2985}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061641.5917945, "elapsed_s": 2617.346, "phases": {"STREAMING": 7029, "QUEUED": 2971}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061646.602258, "elapsed_s": 2622.356, "phases": {"STREAMING": 7056, "QUEUED": 2944}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061651.6121318, "elapsed_s": 2627.366, "phases": {"STREAMING": 7091, "QUEUED": 2909}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061656.6470916, "elapsed_s": 2632.401, "phases": {"STREAMING": 7113, "QUEUED": 2887}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061661.6943052, "elapsed_s": 2637.448, "phases": {"STREAMING": 7147, "QUEUED": 2853}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061666.708662, "elapsed_s": 2642.463, "phases": {"STREAMING": 7170, "QUEUED": 2830}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061671.747234, "elapsed_s": 2647.501, "phases": {"STREAMING": 7184, "QUEUED": 2816}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061676.756403, "elapsed_s": 2652.511, "phases": {"STREAMING": 7214, "QUEUED": 2786}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061681.793527, "elapsed_s": 2657.548, "phases": {"STREAMING": 7231, "QUEUED": 2769}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061686.8033779, "elapsed_s": 2662.557, "phases": {"STREAMING": 7251, "QUEUED": 2749}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061691.8119133, "elapsed_s": 2667.566, "phases": {"STREAMING": 7278, "QUEUED": 2722}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061696.8572516, "elapsed_s": 2672.611, "phases": {"STREAMING": 7305, "QUEUED": 2695}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061701.9100416, "elapsed_s": 2677.664, "phases": {"STREAMING": 7323, "QUEUED": 2677}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061706.9473367, "elapsed_s": 2682.701, "phases": {"STREAMING": 7359, "QUEUED": 2641}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061711.958598, "elapsed_s": 2687.713, "phases": {"STREAMING": 7389, "QUEUED": 2611}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061716.9951575, "elapsed_s": 2692.749, "phases": {"STREAMING": 7400, "QUEUED": 2600}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061722.0520055, "elapsed_s": 2697.806, "phases": {"STREAMING": 7422, "QUEUED": 2578}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061727.0607364, "elapsed_s": 2702.815, "phases": {"STREAMING": 7442, "QUEUED": 2558}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061732.094051, "elapsed_s": 2707.848, "phases": {"STREAMING": 7458, "QUEUED": 2542}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061737.1068313, "elapsed_s": 2712.861, "phases": {"STREAMING": 7487, "QUEUED": 2513}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061742.1151168, "elapsed_s": 2717.869, "phases": {"STREAMING": 7515, "QUEUED": 2485}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061747.1249518, "elapsed_s": 2722.879, "phases": {"STREAMING": 7520, "QUEUED": 2480}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061752.1597927, "elapsed_s": 2727.914, "phases": {"STREAMING": 7541, "QUEUED": 2459}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061757.1923735, "elapsed_s": 2732.946, "phases": {"STREAMING": 7565, "QUEUED": 2435}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061762.2446172, "elapsed_s": 2737.999, "phases": {"STREAMING": 7591, "QUEUED": 2409}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061767.2566557, "elapsed_s": 2743.011, "phases": {"STREAMING": 7618, "QUEUED": 2382}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061772.2996411, "elapsed_s": 2748.054, "phases": {"STREAMING": 7646, "QUEUED": 2354}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061777.3884175, "elapsed_s": 2753.143, "phases": {"STREAMING": 7660, "QUEUED": 2340}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061782.455353, "elapsed_s": 2758.209, "phases": {"STREAMING": 7678, "QUEUED": 2322}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061787.4970503, "elapsed_s": 2763.251, "phases": {"STREAMING": 7698, "QUEUED": 2302}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061792.5445259, "elapsed_s": 2768.299, "phases": {"STREAMING": 7718, "QUEUED": 2282}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061797.559229, "elapsed_s": 2773.313, "phases": {"STREAMING": 7744, "QUEUED": 2256}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061802.5925536, "elapsed_s": 2778.347, "phases": {"STREAMING": 7765, "QUEUED": 2235}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061807.6087153, "elapsed_s": 2783.363, "phases": {"STREAMING": 7776, "QUEUED": 2224}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061812.6570785, "elapsed_s": 2788.411, "phases": {"STREAMING": 7822, "QUEUED": 2178}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061817.6923966, "elapsed_s": 2793.447, "phases": {"STREAMING": 7850, "QUEUED": 2150}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061822.7510083, "elapsed_s": 2798.505, "phases": {"STREAMING": 7862, "QUEUED": 2138}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061827.8008256, "elapsed_s": 2803.555, "phases": {"STREAMING": 7877, "QUEUED": 2123}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061832.897467, "elapsed_s": 2808.652, "phases": {"STREAMING": 7892, "QUEUED": 2108}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061837.9062908, "elapsed_s": 2813.66, "phases": {"STREAMING": 7913, "QUEUED": 2087}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061842.9588275, "elapsed_s": 2818.713, "phases": {"STREAMING": 7941, "QUEUED": 2059}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061848.0009885, "elapsed_s": 2823.755, "phases": {"STREAMING": 7974, "QUEUED": 2026}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061853.0912488, "elapsed_s": 2828.845, "phases": {"STREAMING": 8002, "QUEUED": 1998}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061858.1052139, "elapsed_s": 2833.859, "phases": {"STREAMING": 8037, "QUEUED": 1963}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061863.113667, "elapsed_s": 2838.868, "phases": {"STREAMING": 8064, "QUEUED": 1936}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061868.149679, "elapsed_s": 2843.904, "phases": {"STREAMING": 8075, "QUEUED": 1925}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061873.159345, "elapsed_s": 2848.913, "phases": {"STREAMING": 8091, "QUEUED": 1909}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061878.2028372, "elapsed_s": 2853.957, "phases": {"STREAMING": 8106, "QUEUED": 1894}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061883.2133815, "elapsed_s": 2858.967, "phases": {"STREAMING": 8114, "QUEUED": 1886}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061888.294691, "elapsed_s": 2864.049, "phases": {"STREAMING": 8147, "QUEUED": 1853}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061893.3445444, "elapsed_s": 2869.099, "phases": {"STREAMING": 8177, "QUEUED": 1823}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061898.3581061, "elapsed_s": 2874.112, "phases": {"STREAMING": 8202, "QUEUED": 1798}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061903.3698921, "elapsed_s": 2879.124, "phases": {"STREAMING": 8213, "QUEUED": 1787}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061908.4097295, "elapsed_s": 2884.164, "phases": {"STREAMING": 8229, "QUEUED": 1771}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061913.4533527, "elapsed_s": 2889.207, "phases": {"STREAMING": 8244, "QUEUED": 1756}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061918.501797, "elapsed_s": 2894.256, "phases": {"STREAMING": 8260, "QUEUED": 1740}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061923.549306, "elapsed_s": 2899.303, "phases": {"STREAMING": 8280, "QUEUED": 1720}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061928.5924547, "elapsed_s": 2904.347, "phases": {"STREAMING": 8293, "QUEUED": 1707}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061933.6013906, "elapsed_s": 2909.356, "phases": {"STREAMING": 8303, "QUEUED": 1697}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061938.6907842, "elapsed_s": 2914.445, "phases": {"STREAMING": 8336, "QUEUED": 1664}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061943.6997025, "elapsed_s": 2919.454, "phases": {"STREAMING": 8370, "QUEUED": 1630}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061948.708987, "elapsed_s": 2924.463, "phases": {"STREAMING": 8402, "QUEUED": 1598}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061953.7510965, "elapsed_s": 2929.505, "phases": {"STREAMING": 8431, "QUEUED": 1569}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061958.8059468, "elapsed_s": 2934.56, "phases": {"STREAMING": 8451, "QUEUED": 1549}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061963.852853, "elapsed_s": 2939.607, "phases": {"STREAMING": 8492, "QUEUED": 1508}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061968.9034562, "elapsed_s": 2944.658, "phases": {"STREAMING": 8507, "QUEUED": 1493}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061973.956572, "elapsed_s": 2949.711, "phases": {"STREAMING": 8518, "QUEUED": 1482}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061978.991689, "elapsed_s": 2954.746, "phases": {"STREAMING": 8532, "QUEUED": 1468}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061984.0046122, "elapsed_s": 2959.759, "phases": {"STREAMING": 8553, "QUEUED": 1447}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061989.0487714, "elapsed_s": 2964.803, "phases": {"STREAMING": 8572, "QUEUED": 1428}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061994.0959537, "elapsed_s": 2969.85, "phases": {"STREAMING": 8598, "QUEUED": 1402}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797061999.103501, "elapsed_s": 2974.858, "phases": {"STREAMING": 8614, "QUEUED": 1386}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062004.1961343, "elapsed_s": 2979.95, "phases": {"STREAMING": 8641, "QUEUED": 1359}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062009.2053373, "elapsed_s": 2984.959, "phases": {"STREAMING": 8669, "QUEUED": 1331}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062014.2917356, "elapsed_s": 2990.046, "phases": {"STREAMING": 8699, "QUEUED": 1301}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062019.3029213, "elapsed_s": 2995.057, "phases": {"STREAMING": 8710, "QUEUED": 1290}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062024.3129268, "elapsed_s": 3000.067, "phases": {"STREAMING": 8727, "QUEUED": 1273}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062029.35786, "elapsed_s": 3005.112, "phases": {"STREAMING": 8739, "QUEUED": 1261}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062034.4032423, "elapsed_s": 3010.157, "phases": {"STREAMING": 8765, "QUEUED": 1235}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062039.411887, "elapsed_s": 3015.166, "phases": {"STREAMING": 8802, "QUEUED": 1198}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062044.4193811, "elapsed_s": 3020.173, "phases": {"STREAMING": 8810, "QUEUED": 1190}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062049.4883351, "elapsed_s": 3025.242, "phases": {"STREAMING": 8812, "QUEUED": 1188}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062054.505704, "elapsed_s": 3030.26, "phases": {"STREAMING": 8840, "QUEUED": 1160}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062059.5503607, "elapsed_s": 3035.304, "phases": {"STREAMING": 8862, "QUEUED": 1138}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062064.5613227, "elapsed_s": 3040.315, "phases": {"STREAMING": 8879, "QUEUED": 1121}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062069.6450243, "elapsed_s": 3045.399, "phases": {"STREAMING": 8898, "QUEUED": 1102}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062074.691426, "elapsed_s": 3050.446, "phases": {"STREAMING": 8919, "QUEUED": 1081}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062079.7043417, "elapsed_s": 3055.458, "phases": {"STREAMING": 8924, "QUEUED": 1076}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062084.7150521, "elapsed_s": 3060.469, "phases": {"STREAMING": 8948, "QUEUED": 1052}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062089.7559147, "elapsed_s": 3065.51, "phases": {"STREAMING": 8984, "QUEUED": 1016}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062094.7915962, "elapsed_s": 3070.546, "phases": {"STREAMING": 8993, "QUEUED": 1007}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062099.8088129, "elapsed_s": 3075.563, "phases": {"STREAMING": 9008, "QUEUED": 992}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062104.8179095, "elapsed_s": 3080.572, "phases": {"STREAMING": 9025, "QUEUED": 975}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062109.8889873, "elapsed_s": 3085.643, "phases": {"STREAMING": 9048, "QUEUED": 952}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062114.9546514, "elapsed_s": 3090.709, "phases": {"STREAMING": 9065, "QUEUED": 935}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062120.001295, "elapsed_s": 3095.755, "phases": {"STREAMING": 9088, "QUEUED": 912}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062125.0479958, "elapsed_s": 3100.802, "phases": {"STREAMING": 9103, "QUEUED": 897}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062130.1069212, "elapsed_s": 3105.861, "phases": {"STREAMING": 9113, "QUEUED": 887}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062135.148304, "elapsed_s": 3110.902, "phases": {"STREAMING": 9147, "QUEUED": 853}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062140.1936586, "elapsed_s": 3115.948, "phases": {"STREAMING": 9158, "QUEUED": 842}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062145.203891, "elapsed_s": 3120.958, "phases": {"STREAMING": 9184, "QUEUED": 816}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062150.2597432, "elapsed_s": 3126.014, "phases": {"STREAMING": 9201, "QUEUED": 799}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062155.2906892, "elapsed_s": 3131.045, "phases": {"STREAMING": 9212, "QUEUED": 788}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062160.34859, "elapsed_s": 3136.103, "phases": {"STREAMING": 9235, "QUEUED": 765}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062165.3563876, "elapsed_s": 3141.111, "phases": {"STREAMING": 9251, "QUEUED": 749}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062170.3731549, "elapsed_s": 3146.127, "phases": {"STREAMING": 9263, "QUEUED": 737}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062175.4573169, "elapsed_s": 3151.211, "phases": {"STREAMING": 9285, "QUEUED": 715}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062180.465747, "elapsed_s": 3156.22, "phases": {"STREAMING": 9306, "QUEUED": 694}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062185.5007792, "elapsed_s": 3161.255, "phases": {"STREAMING": 9333, "QUEUED": 667}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062190.5489204, "elapsed_s": 3166.303, "phases": {"STREAMING": 9373, "QUEUED": 627}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062195.5567667, "elapsed_s": 3171.311, "phases": {"STREAMING": 9399, "QUEUED": 601}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062200.5961554, "elapsed_s": 3176.35, "phases": {"STREAMING": 9411, "QUEUED": 589}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062205.6477246, "elapsed_s": 3181.402, "phases": {"STREAMING": 9429, "QUEUED": 571}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062210.6561537, "elapsed_s": 3186.41, "phases": {"STREAMING": 9444, "QUEUED": 556}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062215.7010098, "elapsed_s": 3191.455, "phases": {"STREAMING": 9454, "QUEUED": 546}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062220.749365, "elapsed_s": 3196.503, "phases": {"STREAMING": 9481, "QUEUED": 519}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062225.7584398, "elapsed_s": 3201.513, "phases": {"STREAMING": 9500, "QUEUED": 500}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062230.8524137, "elapsed_s": 3206.607, "phases": {"STREAMING": 9511, "QUEUED": 489}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062235.8924048, "elapsed_s": 3211.647, "phases": {"STREAMING": 9537, "QUEUED": 463}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062240.900138, "elapsed_s": 3216.654, "phases": {"STREAMING": 9561, "QUEUED": 439}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062245.9470026, "elapsed_s": 3221.701, "phases": {"STREAMING": 9591, "QUEUED": 409}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062250.968381, "elapsed_s": 3226.722, "phases": {"STREAMING": 9611, "QUEUED": 389}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062255.9759948, "elapsed_s": 3231.73, "phases": {"STREAMING": 9627, "QUEUED": 373}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062261.0451324, "elapsed_s": 3236.799, "phases": {"STREAMING": 9649, "QUEUED": 351}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062266.0589309, "elapsed_s": 3241.813, "phases": {"STREAMING": 9667, "QUEUED": 333}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062271.0686533, "elapsed_s": 3246.823, "phases": {"STREAMING": 9685, "QUEUED": 315}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062276.1043248, "elapsed_s": 3251.858, "phases": {"STREAMING": 9699, "QUEUED": 301}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062281.1892855, "elapsed_s": 3256.943, "phases": {"STREAMING": 9718, "QUEUED": 282}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062286.197657, "elapsed_s": 3261.952, "phases": {"STREAMING": 9729, "QUEUED": 271}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062291.2604997, "elapsed_s": 3267.015, "phases": {"STREAMING": 9744, "QUEUED": 256}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062296.3499126, "elapsed_s": 3272.104, "phases": {"STREAMING": 9759, "QUEUED": 241}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062301.3579879, "elapsed_s": 3277.112, "phases": {"STREAMING": 9780, "QUEUED": 220}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062306.4078724, "elapsed_s": 3282.162, "phases": {"STREAMING": 9794, "QUEUED": 206}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062311.4935274, "elapsed_s": 3287.248, "phases": {"STREAMING": 9807, "QUEUED": 193}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062316.5025542, "elapsed_s": 3292.257, "phases": {"STREAMING": 9819, "QUEUED": 181}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062321.5556977, "elapsed_s": 3297.31, "phases": {"STREAMING": 9831, "QUEUED": 169}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062326.6009355, "elapsed_s": 3302.355, "phases": {"STREAMING": 9853, "QUEUED": 147}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062331.6088996, "elapsed_s": 3307.363, "phases": {"STREAMING": 9866, "QUEUED": 134}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062336.6627417, "elapsed_s": 3312.417, "phases": {"STREAMING": 9876, "QUEUED": 124}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062341.7529178, "elapsed_s": 3317.507, "phases": {"STREAMING": 9885, "QUEUED": 115}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062346.7616339, "elapsed_s": 3322.516, "phases": {"STREAMING": 9893, "QUEUED": 107}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062351.8059158, "elapsed_s": 3327.56, "phases": {"STREAMING": 9901, "QUEUED": 99}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062356.8446825, "elapsed_s": 3332.599, "phases": {"STREAMING": 9915, "QUEUED": 85}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062361.8533843, "elapsed_s": 3337.608, "phases": {"STREAMING": 9919, "QUEUED": 81}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062366.9057946, "elapsed_s": 3342.66, "phases": {"STREAMING": 9929, "QUEUED": 71}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062371.9485002, "elapsed_s": 3347.703, "phases": {"STREAMING": 9940, "QUEUED": 60}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062376.956357, "elapsed_s": 3352.71, "phases": {"STREAMING": 9952, "QUEUED": 48}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062382.003094, "elapsed_s": 3357.757, "phases": {"STREAMING": 9961, "QUEUED": 39}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062387.0982661, "elapsed_s": 3362.852, "phases": {"STREAMING": 9966, "QUEUED": 34}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062392.1620717, "elapsed_s": 3367.916, "phases": {"STREAMING": 9971, "QUEUED": 29}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062397.2608023, "elapsed_s": 3373.015, "phases": {"STREAMING": 9981, "QUEUED": 19}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062402.346472, "elapsed_s": 3378.101, "phases": {"STREAMING": 9989, "QUEUED": 11}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062407.4005716, "elapsed_s": 3383.155, "phases": {"STREAMING": 9989, "QUEUED": 11}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062412.453909, "elapsed_s": 3388.208, "phases": {"STREAMING": 9995, "QUEUED": 5}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062417.4999306, "elapsed_s": 3393.254, "phases": {"STREAMING": 9996, "QUEUED": 4}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062422.5646253, "elapsed_s": 3398.319, "phases": {"STREAMING": 10000}, "capture": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062422.654291, "markers": ["SUBSCRIBE_BATCH\t41\t10000"], "active": ["CAPTURE_READY\t10000"]}
+{"unix": 1797062444.886177, "table": "t_00005", "observed_ms": 22170}
+{"unix": 1797062445.0892143, "table": "t_00021", "observed_ms": 22268}
+{"unix": 1797062445.0892656, "table": "t_00028", "observed_ms": 22227}
+{"unix": 1797062445.089275, "table": "t_00051", "observed_ms": 22061}
+{"unix": 1797062445.0892825, "table": "t_00057", "observed_ms": 22028}
+{"unix": 1797062445.2938385, "table": "t_00011", "observed_ms": 22536}
+{"unix": 1797062445.2938962, "table": "t_00026", "observed_ms": 22442}
+{"unix": 1797062445.4967227, "table": "t_00035", "observed_ms": 22577}
+{"unix": 1797062445.70066, "table": "t_00070", "observed_ms": 22556}
+{"unix": 1797062445.9036248, "table": "t_00004", "observed_ms": 23193}
+{"unix": 1797062445.9036756, "table": "t_00008", "observed_ms": 23168}
+{"unix": 1797062446.107026, "table": "t_00002", "observed_ms": 23412}
+{"unix": 1797062446.1070817, "table": "t_00030", "observed_ms": 23230}
+{"unix": 1797062446.3099308, "table": "t_00000", "observed_ms": 23650}
+{"unix": 1797062446.3099852, "table": "t_00036", "observed_ms": 23383}
+{"unix": 1797062446.309995, "table": "t_00040", "observed_ms": 23359}
+{"unix": 1797062446.3100028, "table": "t_00049", "observed_ms": 23294}
+{"unix": 1797062446.512618, "table": "t_00037", "observed_ms": 23577}
+{"unix": 1797062446.5126631, "table": "t_00056", "observed_ms": 23457}
+{"unix": 1797062446.7148173, "table": "t_00016", "observed_ms": 23926}
+{"unix": 1797062446.714869, "table": "t_00020", "observed_ms": 23899}
+{"unix": 1797062446.7148783, "table": "t_00074", "observed_ms": 23542}
+{"unix": 1797062446.7148857, "table": "t_00090", "observed_ms": 23427}
+{"unix": 1797062446.9170122, "table": "t_00001", "observed_ms": 24228}
+{"unix": 1797062446.91705, "table": "t_00042", "observed_ms": 23951}
+{"unix": 1797062446.9170568, "table": "t_00068", "observed_ms": 23785}
+{"unix": 1797062447.1184974, "table": "t_00064", "observed_ms": 24012}
+{"unix": 1797062447.1185272, "table": "t_00081", "observed_ms": 23895}
+{"unix": 1797062447.3199534, "table": "t_00060", "observed_ms": 24237}
+{"unix": 1797062448.3280401, "table": "t_00018", "observed_ms": 25525}
+{"unix": 1797062458.4186685, "table": "t_00012", "observed_ms": 35651}
+{"unix": 1797062458.6203148, "table": "t_00007", "observed_ms": 35892}
+{"unix": 1797062458.6203523, "table": "t_00009", "observed_ms": 35878}
+{"unix": 1797062458.6203609, "table": "t_00054", "observed_ms": 35573}
+{"unix": 1797062458.6203678, "table": "t_00093", "observed_ms": 35313}
+{"unix": 1797062458.8221347, "table": "t_00050", "observed_ms": 35800}
+{"unix": 1797062458.8221743, "table": "t_00086", "observed_ms": 35560}
+{"unix": 1797062459.0234618, "table": "t_00038", "observed_ms": 36082}
+{"unix": 1797062459.427251, "table": "t_00014", "observed_ms": 36650}
+{"unix": 1797062459.6293066, "table": "t_00075", "observed_ms": 36451}
+{"unix": 1797062459.8312206, "table": "t_00019", "observed_ms": 37022}
+{"unix": 1797062460.234976, "table": "t_00031", "observed_ms": 37349}
+{"unix": 1797062460.8396616, "table": "t_00066", "observed_ms": 37721}
+{"unix": 1797062460.839698, "table": "t_00097", "observed_ms": 37502}
+{"unix": 1797062460.8397048, "table": "t_00098", "observed_ms": 37493}
+{"unix": 1797062461.0412505, "table": "t_00032", "observed_ms": 38143}
+{"unix": 1797062461.041297, "table": "t_00046", "observed_ms": 38050}
+{"unix": 1797062461.0413036, "table": "t_00048", "observed_ms": 38033}
+{"unix": 1797062461.0413084, "table": "t_00065", "observed_ms": 37931}
+{"unix": 1797062461.2427301, "table": "t_00043", "observed_ms": 38271}
+{"unix": 1797062461.2427704, "table": "t_00063", "observed_ms": 38145}
+{"unix": 1797062461.2427795, "table": "t_00094", "observed_ms": 37928}
+{"unix": 1797062461.4441104, "table": "t_00022", "observed_ms": 38617}
+{"unix": 1797062461.4441488, "table": "t_00095", "observed_ms": 38124}
+{"unix": 1797062461.4441562, "table": "t_00096", "observed_ms": 38117}
+{"unix": 1797062461.8492258, "table": "t_00024", "observed_ms": 39009}
+{"unix": 1797062461.8492827, "table": "t_00027", "observed_ms": 38991}
+{"unix": 1797062461.8493936, "table": "t_00085", "observed_ms": 38599}
+{"unix": 1797062462.2535973, "table": "t_00025", "observed_ms": 39408}
+{"unix": 1797062463.059043, "table": "t_00041", "observed_ms": 40102}
+{"unix": 1797062471.9257169, "table": "t_00080", "observed_ms": 48709}
+{"unix": 1797062472.1269672, "table": "t_00017", "observed_ms": 49331}
+{"unix": 1797062472.1270003, "table": "t_00092", "observed_ms": 48827}
+{"unix": 1797062472.328039, "table": "t_00045", "observed_ms": 49343}
+{"unix": 1797062472.3280811, "table": "t_00053", "observed_ms": 49287}
+{"unix": 1797062472.3280957, "table": "t_00058", "observed_ms": 49260}
+{"unix": 1797062472.5294547, "table": "t_00069", "observed_ms": 49391}
+{"unix": 1797062472.7305145, "table": "t_00078", "observed_ms": 49533}
+{"unix": 1797062473.3337567, "table": "t_00044", "observed_ms": 50355}
+{"unix": 1797062473.5351918, "table": "t_00052", "observed_ms": 50499}
+{"unix": 1797062473.9372437, "table": "t_00099", "observed_ms": 50580}
+{"unix": 1797062474.5412686, "table": "t_00067", "observed_ms": 51416}
+{"unix": 1797062474.541306, "table": "t_00079", "observed_ms": 51334}
+{"unix": 1797062475.345777, "table": "t_00076", "observed_ms": 52161}
+{"unix": 1797062475.5478837, "table": "t_00071", "observed_ms": 52396}
+{"unix": 1797062475.7494302, "table": "t_00010", "observed_ms": 53001}
+{"unix": 1797062475.7494774, "table": "t_00013", "observed_ms": 52979}
+{"unix": 1797062475.9509668, "table": "t_00033", "observed_ms": 53045}
+{"unix": 1797062475.95102, "table": "t_00034", "observed_ms": 53039}
+{"unix": 1797062475.9510288, "table": "t_00061", "observed_ms": 52864}
+{"unix": 1797062476.154026, "table": "t_00003", "observed_ms": 53450}
+{"unix": 1797062476.1540837, "table": "t_00029", "observed_ms": 53287}
+{"unix": 1797062476.1540933, "table": "t_00077", "observed_ms": 52963}
+{"unix": 1797062476.354924, "table": "t_00006", "observed_ms": 53632}
+{"unix": 1797062476.3549657, "table": "t_00055", "observed_ms": 53304}
+{"unix": 1797062476.3549745, "table": "t_00059", "observed_ms": 53282}
+{"unix": 1797062476.5557601, "table": "t_00015", "observed_ms": 53775}
+{"unix": 1797062476.7564704, "table": "t_00062", "observed_ms": 53665}
+{"unix": 1797062476.9572825, "table": "t_00072", "observed_ms": 53798}
+{"unix": 1797062477.9610038, "table": "t_00073", "observed_ms": 54795}
+{"unix": 1797062485.3898325, "table": "t_00087", "observed_ms": 62121}
+{"unix": 1797062485.3898873, "table": "t_00089", "observed_ms": 62108}
+{"unix": 1797062489.2035043, "table": "t_00082", "observed_ms": 65974}
+{"unix": 1797062490.0064988, "table": "t_00023", "observed_ms": 67173}
+{"unix": 1797062490.20739, "table": "t_00088", "observed_ms": 66932}
+{"unix": 1797062490.4082806, "table": "t_00039", "observed_ms": 67460}
+{"unix": 1797062490.4083269, "table": "t_00047", "observed_ms": 67405}
+{"unix": 1797062490.40834, "table": "t_00083", "observed_ms": 67172}
+{"unix": 1797062490.6089435, "table": "t_00084", "observed_ms": 67366}
+{"unix": 1797062490.608975, "table": "t_00091", "observed_ms": 67316}
+{"unix": 1797062490.6089833, "sample": 100, "missing": []}

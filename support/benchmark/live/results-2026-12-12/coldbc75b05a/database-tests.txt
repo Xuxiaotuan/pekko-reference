@@ -1,0 +1,10 @@
+[info] MultiBitColumnSpec:
+[info] - should keep its exact value through the snapshot codec, not collapse to a boolean
+[info] - should round-trip through bind without collapsing the value
+[info] PostgresCtidSplitStrategySpec:
+[info] - should plan an unbounded last range even for an empty heap and reject invalid sizes
+[info] - should use the same read view across ranges while concurrent DML moves rows and fence against a heap rewrite
+[info] PostgresCtidWalReplaySpec:
+[info] - should scan through the real Runner and replay WAL through a covered F with exact target contents
+[info] Suites: completed 3, aborted 0
+[info] Tests: succeeded 5, failed 0, canceled 0, ignored 0, pending 0

@@ -1,0 +1,52 @@
+{
+  "prefix": "coldbc75b05a",
+  "submitted_unix": 1797059024.2458735,
+  "api": [
+    {
+      "unix": 1797059027.1758978,
+      "api_elapsed_s": 2.93,
+      "accepted": 10000,
+      "created": 10000
+    }
+  ],
+  "first_observed_s": {
+    "catalog": 5.008,
+    "1": 15.02,
+    "100": 160.247,
+    "bound": 517.916,
+    "1000": 1122.499,
+    "5000": 2209.948,
+    "9000": 3075.563,
+    "9900": 3327.56,
+    "10000": 3398.319
+  },
+  "last": {
+    "unix": 1797062422.5646253,
+    "elapsed_s": 3398.319,
+    "phases": {
+      "STREAMING": 10000
+    },
+    "capture": [
+      "CAPTURE_READY\t10000"
+    ]
+  },
+  "markers": [
+    [
+      "SUBSCRIBE_BATCH\t41\t10000"
+    ]
+  ],
+  "warm": [
+    {
+      "unix": 1797062490.6089833,
+      "sample": 100,
+      "missing": []
+    }
+  ],
+  "distinct_observed": 100,
+  "nearest_rank_ms": {
+    "50": 38117,
+    "95": 67172,
+    "99": 67405,
+    "100": 67460
+  }
+}

@@ -1,0 +1,74 @@
+Migration uses isolated instance admin: ordinary fixture account received 1419 on CREATE TRIGGER with binlog enabled. No global settings changed.
+Synthetic rehearsal: ctid_ledger_426e7f840b84 and ctid_ledger_426e7f840b84_restore
+7535e68021691d77e90eb7c50287e8b0abc8205c42d74b8dbc9be74f48aeffc2  pekko-sync-cdc-group-ledger-retention.sql
+0ed28dd5a86608504fb3167d633cf7341120453416626942ad786ceb8dad6a67  pekko-sync-cdc-group-ledger-schema.sql
+VERSION()	@@foreign_key_checks
+8.0.36	1
+TABLE_NAME	ENGINE	COLUMN_NAME	COLUMN_TYPE	CHARACTER_SET_NAME	COLLATION_NAME	COLUMN_KEY
+demo_business	InnoDB	id	int	NULL	NULL	PRI
+demo_progress	InnoDB	seq	bigint	NULL	NULL	PRI
+pekko_sync_cdc_group_ledger	InnoDB	group_id	varchar(64)	ascii	ascii_bin	PRI
+pekko_sync_cdc_group_ledger	InnoDB	evidence	longtext	utf8mb4	utf8mb4_bin
+pekko_sync_cdc_group_ledger	InnoDB	committed_at	timestamp(6)	NULL	NULL
+TRIGGER_NAME	ACTION_TIMING	EVENT_MANIPULATION	ACTION_STATEMENT
+pekko_ledger_no_delete	BEFORE	DELETE	SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='old delete guard'
+pekko_ledger_no_update	BEFORE	UPDATE	SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='old update guard'
+id	seq	group_id	evidence	committed_at
+7	10	legacy	original	2026-12-10 07:58:51.985201
+PASS pre-migration backup and restore comparison
+VERSION()	@@foreign_key_checks
+8.0.36	1
+TABLE_NAME	ENGINE	COLUMN_NAME	COLUMN_TYPE	CHARACTER_SET_NAME	COLLATION_NAME	COLUMN_KEY
+demo_business	InnoDB	id	int	NULL	NULL	PRI
+demo_progress	InnoDB	seq	bigint	NULL	NULL	PRI
+pekko_sync_cdc_group_ledger	InnoDB	group_id	varchar(64)	ascii	ascii_bin	PRI
+pekko_sync_cdc_group_ledger	InnoDB	evidence	longtext	utf8mb4	utf8mb4_bin
+pekko_sync_cdc_group_ledger	InnoDB	committed_at	timestamp(6)	NULL	NULL
+pekko_sync_cdc_ledger_floor	InnoDB	scope_id	char(64)	ascii	ascii_bin	PRI
+pekko_sync_cdc_ledger_floor	InnoDB	applied_seq	bigint	NULL	NULL
+pekko_sync_cdc_ledger_positions	InnoDB	group_id	varchar(64)	ascii	ascii_bin	PRI
+pekko_sync_cdc_ledger_positions	InnoDB	scope_id	char(64)	ascii	ascii_bin	MUL
+pekko_sync_cdc_ledger_positions	InnoDB	upper_seq	bigint	NULL	NULL
+TRIGGER_NAME	ACTION_TIMING	EVENT_MANIPULATION	ACTION_STATEMENT
+pekko_ledger_no_update	BEFORE	UPDATE	SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'ledger evidence is immutable'
+COLUMN_NAME	REFERENCED_TABLE_NAME	REFERENCED_COLUMN_NAME	DELETE_RULE
+group_id	pekko_sync_cdc_group_ledger	group_id	CASCADE
+scope_id	pekko_sync_cdc_ledger_floor	scope_id	NO ACTION
+id	seq	group_id	evidence	committed_at
+7	10	legacy	original	2026-12-10 07:58:51.985201
+Table	Non_unique	Key_name	Seq_in_index	Column_name	Collation	Cardinality	Sub_part	Packed	Null	Index_type	Comment	Index_comment	Visible	Expression
+pekko_sync_cdc_ledger_positions	0	PRIMARY	1	group_id	A	0	NULL	NULL		BTREE			YES	NULL
+pekko_sync_cdc_ledger_positions	1	idx_scope_upper	1	scope_id	A	0	NULL	NULL		BTREE			YES	NULL
+pekko_sync_cdc_ledger_positions	1	idx_scope_upper	2	upper_seq	A	0	NULL	NULL		BTREE			YES	NULL
+result
+PASS immutable update, missing ledger, missing floor, referenced floor deletion
+result
+PASS floor=0 deleted=0
+result
+PASS floor=10 deleted=1 cascade=1 legacy unchanged and unmapped
+group_id	scope_id	upper_seq
+fresh	s	9
+future	s	11
+VERSION()	@@foreign_key_checks
+8.0.36	1
+TABLE_NAME	ENGINE	COLUMN_NAME	COLUMN_TYPE	CHARACTER_SET_NAME	COLLATION_NAME	COLUMN_KEY
+demo_business	InnoDB	id	int	NULL	NULL	PRI
+demo_progress	InnoDB	seq	bigint	NULL	NULL	PRI
+pekko_sync_cdc_group_ledger	InnoDB	group_id	varchar(64)	ascii	ascii_bin	PRI
+pekko_sync_cdc_group_ledger	InnoDB	evidence	longtext	utf8mb4	utf8mb4_bin
+pekko_sync_cdc_group_ledger	InnoDB	committed_at	timestamp(6)	NULL	NULL	MUL
+pekko_sync_cdc_ledger_floor	InnoDB	scope_id	char(64)	ascii	ascii_bin	PRI
+pekko_sync_cdc_ledger_floor	InnoDB	applied_seq	bigint	NULL	NULL
+pekko_sync_cdc_ledger_positions	InnoDB	group_id	varchar(64)	ascii	ascii_bin	PRI
+pekko_sync_cdc_ledger_positions	InnoDB	scope_id	char(64)	ascii	ascii_bin	MUL
+pekko_sync_cdc_ledger_positions	InnoDB	upper_seq	bigint	NULL	NULL
+TRIGGER_NAME	ACTION_TIMING	EVENT_MANIPULATION	ACTION_STATEMENT
+pekko_ledger_no_update	BEFORE	UPDATE	SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'ledger evidence is immutable'
+COLUMN_NAME	REFERENCED_TABLE_NAME	REFERENCED_COLUMN_NAME	DELETE_RULE
+group_id	pekko_sync_cdc_group_ledger	group_id	CASCADE
+scope_id	pekko_sync_cdc_ledger_floor	scope_id	NO ACTION
+id	seq	group_id	evidence	committed_at
+7	10	fresh	c	2026-12-12 07:58:52.747068
+7	10	future	b	2026-12-10 07:58:52.743668
+7	10	legacy	original	2026-12-10 07:58:51.985201
+PASS repeat migration
