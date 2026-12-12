@@ -1,0 +1,20 @@
+{
+  "date": "2026-12-12",
+  "zone": "Asia/Shanghai",
+  "version": "42f25a2",
+  "capture_observations": [
+    "14:23:10.942 wvvr6 CDC capture lease acquired capture=primary epoch=2",
+    "14:23:18.783 wvvr6 Connected to binlog",
+    "14:30:28.997 sixth table registration returned submitted=1 created=1",
+    "14:31:01.104 wvvr6 capture-close-1 POLLING_TASKS -> STOPPING",
+    "14:31:01.170 wvvr6 Stopped reading binlog after 13813 events",
+    "14:31:01.183 wvvr6 STOPPING -> STOPPED",
+    "14:41:17.410 takeover1 verified lease owner vwzrq epoch=3 before the first forced deletion"
+  ],
+  "new_table_first_row_s":20.197408316656947,
+  "constant_healthy_sum":2260,
+  "constant_sample_times_s":[33.589,35.591,37.594,39.596,41.598,43.6,45.605,47.608,49.61,51.613,53.615,55.617,57.619,59.622],
+  "next_sample":{"time_s":61.624,"healthy_sum":2379},
+  "stall_s":24.031,
+  "interpretation":"首行早于旧捕获引擎关闭。五表合计在 +33.589 至 +59.622 秒的样本均为 2260。沿用 Flink 的统计定义，从第一个未增长样本 +35.591 秒起算。窗口内没有安排强删，旧引擎关闭与停写重合，之后确认持有者变化。现有日志不足以确定触发原因，不能单独归因于加表。保留原样本。"
+}

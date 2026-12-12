@@ -1,0 +1,14 @@
+{
+  "date": "2026-12-12",
+  "zone": "Asia/Shanghai",
+  "version": "42f25a2",
+  "takeover1": {"kill_to_row_ms":6870,"write_to_row_ms":6218,"epoch_before":3,"epoch_after":4,"included_in_new_version_series":false},
+  "takeover2": {"stage":"wait for STREAMING before fault injection","timeout_s":180,"pod_deleted":false,"canceled":true},
+  "log_evidence": [
+    "14:41:20.739 CDC capture lease acquired capture=primary epoch=4 acquireMs=26",
+    "14:41:24.103 Connected to binlog",
+    "14:41:24.821 CDC capture admission not ready phase=STOPPING reason=CAPTURE_STOPPING snapshot=SKIPPED durableAck=111223 confirmedAck=111224 ackFloor=21719",
+    "14:41:30.230 CDC capture admission deferred capture=primary size=1",
+    "CaptureAdmissionException: CAPTURE_STOPPING at SharedMySQLCapture.requireAdmission:734 via subscribeBatch:436 and CaptureSubscriptionReconciler:402"
+  ]
+}

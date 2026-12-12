@@ -1,0 +1,6 @@
+{"event": "restart_requested", "table": "fault_31f4214712af", "unix": 1797058387.7421405, "elapsed_s": 3.326}
+{"event": "target_unreachable", "table": "fault_31f4214712af", "unix": 1797058388.3479917, "elapsed_s": 3.932}
+{"event": "committed", "table": "fault_31f4214712af", "unix": 1797058388.369933, "elapsed_s": 3.954, "still_unreachable": true}
+{"event": "target_reachable", "table": "fault_31f4214712af", "unix": 1797058399.695544, "elapsed_s": 15.28}
+{"event": "backlog_converged", "table": "fault_31f4214712af", "unix": 1797058403.9928658, "elapsed_s": 19.577}
+{"event": "exact_match", "table": "fault_31f4214712af", "unix": 1797058404.2406905, "elapsed_s": 19.825, "rows": 102, "phase": "STREAMING"}

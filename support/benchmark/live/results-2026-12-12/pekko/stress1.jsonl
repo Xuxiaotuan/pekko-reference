@@ -1,0 +1,7 @@
+{"time": 1797056739.1198046, "mode": "stress", "prefix": "bench_r14199a7833f7"}
+{"time": 1797056740.3629563, "registration": {"submitted": 1, "created": 1}}
+{"time": 1797056743.6209533, "ready_s": 4.289346929639578}
+{"time": 1797056759.897129, "warmup": {"rows": 2025, "txns": 15, "write_seconds": 0.584, "write_rows_per_sec": 3466, "converge_seconds": 1.276, "e2e_rows_per_sec": 1588, "p50_ms": 591.8, "p95_ms": 680.9, "p99_ms": 696.4, "max_ms": 696.4, "samples": 34, "id_base": 940000, "visible_rows": 2025}}
+{"time": 1797056778.093466, "memory": {"samples": 5, "max_mib": 1624, "avg_mib": 1620, "series": [[1797056762.9410553, 1617], [1797056765.9759388, 1617], [1797056769.008815, 1617], [1797056772.0457573, 1624], [1797056775.0932317, 1624]]}}
+{"time": 1797056778.1329844, "burst": {"rows": 19980, "txns": 148, "write_seconds": 4.364, "write_rows_per_sec": 4579, "converge_seconds": 13.403, "e2e_rows_per_sec": 1491, "p50_ms": 2292.6, "p95_ms": 4354.2, "p99_ms": 9039.4, "max_ms": 9049.7, "samples": 379, "id_base": 9700000, "visible_rows": 19980}, "checksum": true}
+{"time": 1797056778.15104, "done": "stress"}

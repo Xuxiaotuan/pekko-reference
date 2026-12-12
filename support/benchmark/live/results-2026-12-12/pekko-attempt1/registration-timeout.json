@@ -1,0 +1,14 @@
+{
+  "date": "2026-12-12",
+  "zone": "Asia/Shanghai",
+  "mode": "snapshot1",
+  "table": "bench_ree44daf7c1b0_0",
+  "preflight": {"capture_ready": 2, "worker_ready": 2, "tasks": 0, "offset_rows": 1, "binlog_connected_at": "14:19:25.195"},
+  "run_started_unix": 1797056377.6279693,
+  "source_catalog_pool_started_at": "14:19:43.568",
+  "http_timeout_at": "14:20:03.550",
+  "request": "POST /api/v1/cdc-tasks/batch",
+  "http_status": 503,
+  "observed_phases_after_timeout": ["STREAMING", "CANCELING", "CANCELED"],
+  "included_in_statistics": false
+}

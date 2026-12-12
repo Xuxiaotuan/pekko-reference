@@ -1,0 +1,4 @@
+{"time": 1797056692.140555, "mode": "snapshot", "prefix": "bench_r9ae665595ff9"}
+{"time": 1797056700.7145007, "registration": {"submitted": 1, "created": 1}}
+{"time": 1797056702.636151, "snapshot": {"rows": 128000, "first_row_seconds": 3.232, "complete_seconds": 3.441, "rows_per_sec": 37202, "checksum_equal": true, "source_checksum": "128000\t1742414518", "target_checksum": "128000\t1742414518", "register_response": null, "target_rows": 128000}}
+{"time": 1797056702.6517985, "done": "snapshot"}

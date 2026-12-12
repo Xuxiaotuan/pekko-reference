@@ -1,0 +1,7 @@
+{"time": 1797056909.0746434, "mode": "stress", "prefix": "bench_r44c8601dc916"}
+{"time": 1797056911.4809284, "registration": {"submitted": 1, "created": 1}}
+{"time": 1797056939.2876208, "ready_s": 29.201483303681016}
+{"time": 1797056955.129426, "warmup": {"rows": 2025, "txns": 15, "write_seconds": 0.431, "write_rows_per_sec": 4696, "converge_seconds": 0.841, "e2e_rows_per_sec": 2408, "p50_ms": 308.5, "p95_ms": 415.4, "p99_ms": 417.4, "max_ms": 417.4, "samples": 20, "id_base": 940000, "visible_rows": 2025}}
+{"time": 1797056964.2003925, "memory": {"samples": 2, "max_mib": 1654, "avg_mib": 1654, "series": [[1797056958.1667166, 1654], [1797056961.2002566, 1654]]}}
+{"time": 1797056964.298362, "burst": {"rows": 19980, "txns": 148, "write_seconds": 4.869, "write_rows_per_sec": 4103, "converge_seconds": 5.677, "e2e_rows_per_sec": 3520, "p50_ms": 2344.9, "p95_ms": 4526.5, "p99_ms": 4791.8, "max_ms": 4830.1, "samples": 35, "id_base": 9700000, "visible_rows": 19980}, "checksum": true}
+{"time": 1797056964.312857, "done": "stress"}

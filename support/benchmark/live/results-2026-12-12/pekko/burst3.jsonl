@@ -1,0 +1,7 @@
+{"time": 1797056859.6820035, "mode": "burst", "prefix": "bench_rb06840b852c5"}
+{"time": 1797056860.9389348, "registration": {"submitted": 1, "created": 1}}
+{"time": 1797056886.7431798, "ready_s": 26.958806863054633}
+{"time": 1797056902.9280806, "warmup": {"rows": 2025, "txns": 15, "write_seconds": 0.904, "write_rows_per_sec": 2239, "converge_seconds": 1.184, "e2e_rows_per_sec": 1711, "p50_ms": 332.8, "p95_ms": 811.0, "p99_ms": 868.9, "max_ms": 868.9, "samples": 14, "id_base": 940000, "visible_rows": 2025}}
+{"time": 1797056908.9722686, "memory": {"samples": 1, "max_mib": 1649, "avg_mib": 1649, "series": [[1797056905.9720216, 1649]]}}
+{"time": 1797056908.9884646, "burst": {"rows": 4995, "txns": 37, "write_seconds": 1.662, "write_rows_per_sec": 3005, "converge_seconds": 2.019, "e2e_rows_per_sec": 2474, "p50_ms": 736.5, "p95_ms": 1606.2, "p99_ms": 1648.3, "max_ms": 1648.3, "samples": 17, "id_base": 9500000, "visible_rows": 4995}, "checksum": true}
+{"time": 1797056909.0030355, "done": "burst"}

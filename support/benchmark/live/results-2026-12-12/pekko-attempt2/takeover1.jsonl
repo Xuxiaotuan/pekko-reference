@@ -1,0 +1,6 @@
+{"time": 1797057672.3672333, "mode": "takeover", "prefix": "bench_rddc8d0ba3619"}
+{"time": 1797057674.0035017, "registration": {"submitted": 1, "created": 1}}
+{"time": 1797057676.0087392, "ready_s": 3.3160334322601557}
+{"time": 1797057677.4104412, "owner": "pekko-cdc-capture-7c5c5ff547-vwzrq", "epoch": "3"}
+{"time": 1797057684.286243, "delete_ms": 6870, "commit_ms": 6218, "epoch": "4", "target_rows": 2002, "checksum": true}
+{"time": 1797057684.3188426, "done": "takeover"}

@@ -1,0 +1,16 @@
+{
+  "date": "2026-12-12",
+  "timezone": "Asia/Shanghai",
+  "method": "串行执行。每个场景使用独立表名前缀。耗时以脚本进程计时，事件 time 为 Unix 秒。",
+  "series": [
+    {"version":"42f25a2", "trials":19, "cases":{"snapshot":6,"multi":1,"burst":3,"stress":3,"dynamic":3,"poison":3}, "script_fingerprints":"sha256.txt", "owner_epoch_at_start":2, "binlog_connected":"14:23:18.783"},
+    {"version":"6fe4c32", "cases":{"takeover":3}, "script_fingerprints":"sha256-takeover.txt", "owner_epoch_at_start":5, "binlog_connected":"14:50:02.123"}
+  ],
+  "comparison_notes": [
+    "前一版本接管后出现 CAPTURE_STOPPING，第二次接管准备阶段超时。该版本接管数据单独存于同级 pekko-attempt2，不参与新版本统计。",
+    "五张热表每两秒采样一次，停顿时长从连续未增长的首个样本算至末个样本。单次未增长按 0 秒计，详见 dynamic1-observation.json。",
+    "毒丸测试每十秒记录一次健康表状态和行数。execution_id 可能为 NULL，状态、重试次数和行数只能证明采样可见的现象。",
+    "内存取每对 burst/stress 两次正式测试中更大的 kubectl top 四 Pod 合计峰值。",
+    "独立校验涵盖快照、多表、流式增量和预热数据，四列以 id、grp、HEX(payload)、sent_ms 顺序按 id 升序逐行哈希。"
+  ]
+}
