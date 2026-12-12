@@ -86,8 +86,8 @@ final private[cdc] class CdcJdbcConnections(
     catch {
       case error: Throwable =>
         try opened.close()
-        catch { case scala.util.control.NonFatal(_) => () }
-        stateAdmission.release()
+        catch { case scala.util.control.NonFatal(closeError) => error.addSuppressed(closeError) }
+        finally stateAdmission.release()
         throw error
     }
   }
