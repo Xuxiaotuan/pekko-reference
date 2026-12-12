@@ -1,0 +1,11 @@
+seeded 2000
+pre-kill row visible in 1154 ms
+  candidate flink-bench-tm-REDACTED: log hits for faca04d1b_take2_t1 = 4
+  candidate flink-bench-tm-REDACTED: log hits for faca04d1b_take2_t1 = 0
+victim TM: flink-bench-tm-REDACTED
+killed at t=0
+marker 910835 written at +709 ms
+RESULT kill_to_row_ms=2088 write_to_row_ms=1379
+state RUNNING restarts None
+source=2002 target=2002
+source=2002 target=2002

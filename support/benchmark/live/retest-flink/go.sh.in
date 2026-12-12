@@ -1,0 +1,66 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+cd /tmp/flink-bench
+source /tmp/flink-bench/env.sh
+python3 - <<'CHECK'
+import bench,os
+for name,cfg in [('SRC',bench.SRC),('TGT',bench.TGT)]:
+ for key in ('host','port','user','db','password'):
+  assert str(cfg[key]) == os.environ[name+'_'+('PASS' if key=='password' else key.upper())]
+ assert cfg['db']=={'SRC':'pekko_cdc_runtime_acceptance','TGT':'cdc_target'}[name]
+ print(name,cfg['db'])
+CHECK
+mkdir results
+mkdir results/p9_4
+kubectl -n bigdata-lab get pods -o name >pods.before
+if grep -q 'pod/pekko-cdc-' pods.before; then
+  echo 'Pekko still running, cannot begin isolated measurement.' >&2
+  exit 1
+fi
+python3 guard.py start
+trap 'python3 guard.py clean' EXIT
+stage(){ echo "$(date -Is) $*"; }
+run(){ stage "$1"; python3 guard.py clean; bash "$1.sh" >"results/$1.log" 2>&1; python3 guard.py clean; }
+# An optional subset re-runs whole affected fault/dynamic trials in a new bundle.
+if (( $# )); then
+  for trial in "$@"; do
+    case "$trial" in
+      take[123])
+        run "$trial"
+        kubectl -n bigdata-lab rollout status deploy/flink-bench-tm --timeout=150s
+        ;;
+      poison[123]) run "$trial" ;;
+      dyn[123])
+        stage "$trial"
+        python3 dyn.py --arm flink --rep "${trial#dyn}" --out "results/$trial.json" >"results/$trial.log" 2>&1
+        python3 guard.py clean
+        ;;
+      *) echo "Unknown trial" >&2; exit 2 ;;
+    esac
+  done
+  stage done
+  exit 0
+fi
+run snap
+run multi1
+for r in 1 2 3; do
+ for cell in burst stress; do
+  t=@@_${cell}$r; stage "$t"
+  ./reset_pair.sh "$t" > /dev/null 2>&1
+  ./flink_job.sh "$t" 8151-8154 >"$t.submit.log" 2>&1 &
+  python3 guard.py running; sleep 15
+  b(){ python3 bench.py burst --arm "$1" --table "$t" --pod-label flink-bench --txns "$2" --rows-per-tx 135 --gap-ms "$3" --id-base "$4" --timeout 150 --out "results/$t-$1.json" >/dev/null; }
+  b warmup 15 5 940000; sleep 3
+  if [[ $cell == burst ]];then b flink 37 5 9500000;else b flink 148 0 9700000;fi
+  python3 guard.py clean
+ done
+done
+for r in 1 2 3;do run take$r; kubectl -n bigdata-lab rollout status deploy/flink-bench-tm --timeout=150s;done
+for r in 1 2 3;do run poison$r;done
+for r in 1 2 3;do
+ stage dyn$r
+ python3 dyn.py --arm flink --rep "$r" --out results/dyn$r.json >results/dyn$r.log 2>&1
+ python3 guard.py clean
+done
+stage done

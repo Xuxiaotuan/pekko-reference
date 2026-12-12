@@ -1,0 +1,266 @@
+{
+  "snapshot_p1_s": {
+    "samples": [
+      25.554,
+      25.438,
+      24.631
+    ],
+    "median": 25.438,
+    "lo": 24.631,
+    "hi": 25.554
+  },
+  "snapshot_p2_s": {
+    "samples": [
+      16.527,
+      16.29,
+      16.918
+    ],
+    "median": 16.527,
+    "lo": 16.29,
+    "hi": 16.918
+  },
+  "snapshot_p4_s": {
+    "samples": [
+      12.51,
+      13.025,
+      12.788
+    ],
+    "median": 12.788,
+    "lo": 12.51,
+    "hi": 13.025
+  },
+  "multi_ms": 14207,
+  "multi_rows_per_s": 5631,
+  "burst": {
+    "write_rows_per_sec": {
+      "samples": [
+        2629,
+        4243,
+        4403
+      ],
+      "median": 4243,
+      "lo": 2629,
+      "hi": 4403
+    },
+    "e2e_rows_per_sec": {
+      "samples": [
+        2288,
+        3019,
+        3097
+      ],
+      "median": 3019,
+      "lo": 2288,
+      "hi": 3097
+    },
+    "p50_ms": {
+      "samples": [
+        934.5,
+        530.1,
+        613.2
+      ],
+      "median": 613.2,
+      "lo": 530.1,
+      "hi": 934.5
+    },
+    "p95_ms": {
+      "samples": [
+        1716.4,
+        1098.8,
+        1054.0
+      ],
+      "median": 1098.8,
+      "lo": 1054.0,
+      "hi": 1716.4
+    }
+  },
+  "stress": {
+    "write_rows_per_sec": {
+      "samples": [
+        6505,
+        4469,
+        6649
+      ],
+      "median": 6505,
+      "lo": 4469,
+      "hi": 6649
+    },
+    "e2e_rows_per_sec": {
+      "samples": [
+        5476,
+        4061,
+        5452
+      ],
+      "median": 5452,
+      "lo": 4061,
+      "hi": 5476
+    },
+    "p50_ms": {
+      "samples": [
+        1230.5,
+        1255.8,
+        1261.1
+      ],
+      "median": 1255.8,
+      "lo": 1230.5,
+      "hi": 1261.1
+    },
+    "p95_ms": {
+      "samples": [
+        2861.7,
+        4318.8,
+        2818.2
+      ],
+      "median": 2861.7,
+      "lo": 2818.2,
+      "hi": 4318.8
+    }
+  },
+  "peak_mib": {
+    "samples": [
+      1264,
+      1268,
+      1255
+    ],
+    "median": 1264,
+    "lo": 1255,
+    "hi": 1268
+  },
+  "takeover_ms": {
+    "samples": [
+      3483,
+      2164,
+      2181
+    ],
+    "median": 2181,
+    "lo": 2164,
+    "hi": 3483
+  },
+  "poison": [
+    {
+      "healthy_plateaus": [
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "states": [
+        "RUNNING",
+        "RUNNING",
+        "RUNNING",
+        "RESTARTING",
+        "RESTARTING",
+        "RESTARTING",
+        "RESTARTING",
+        "RESTARTING",
+        "RESTARTING"
+      ],
+      "bad_counts": [
+        204,
+        204,
+        204,
+        204,
+        204,
+        204,
+        204,
+        204,
+        204
+      ]
+    },
+    {
+      "healthy_plateaus": [
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "states": [
+        "RUNNING",
+        "RUNNING",
+        "RESTARTING",
+        "RESTARTING",
+        "RESTARTING",
+        "RUNNING",
+        "RESTARTING",
+        "RESTARTING",
+        "RESTARTING"
+      ],
+      "bad_counts": [
+        204,
+        204,
+        204,
+        204,
+        204,
+        204,
+        204,
+        204,
+        204
+      ]
+    },
+    {
+      "healthy_plateaus": [
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "states": [
+        "RUNNING",
+        "RUNNING",
+        "RESTARTING",
+        "RESTARTING",
+        "RESTARTING",
+        "RUNNING",
+        "RESTARTING",
+        "RESTARTING",
+        "RESTARTING"
+      ],
+      "bad_counts": [
+        204,
+        204,
+        204,
+        204,
+        204,
+        204,
+        204,
+        204,
+        204
+      ]
+    }
+  ],
+  "dynamic": {
+    "add_first_row_s": {
+      "samples": [
+        18.86,
+        19.63,
+        18.72
+      ],
+      "median": 18.86,
+      "lo": 18.72,
+      "hi": 19.63
+    },
+    "add_synced_s": {
+      "samples": [
+        21.94,
+        22.71,
+        21.79
+      ],
+      "median": 21.94,
+      "lo": 21.79,
+      "hi": 22.71
+    },
+    "healthy_stall_s": {
+      "samples": [
+        12.1,
+        14.2,
+        14.2
+      ],
+      "median": 14.2,
+      "lo": 12.1,
+      "hi": 14.2
+    }
+  },
+  "verified_table_pairs": 19
+}

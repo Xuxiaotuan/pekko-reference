@@ -1,0 +1,15 @@
+  t=7s mirrors_ready=0/6
+  t=17s mirrors_ready=0/6
+  t=27s mirrors_ready=6/6
+poisoning at t=0 (payload column present=1)
+DDL applied
+t=+10s job=RUNNING None vertices[RUNNING=6] p1=204 healthy: fb54b5167_poison1_p2=211 fb54b5167_poison1_p3=211 fb54b5167_poison1_p4=211 fb54b5167_poison1_p5=211 fb54b5167_poison1_p6=211
+t=+20s job=RUNNING None vertices[RUNNING=6] p1=204 healthy: fb54b5167_poison1_p2=219 fb54b5167_poison1_p3=219 fb54b5167_poison1_p4=219 fb54b5167_poison1_p5=219 fb54b5167_poison1_p6=219
+t=+30s job=RUNNING None vertices[RUNNING=6] p1=204 healthy: fb54b5167_poison1_p2=227 fb54b5167_poison1_p3=227 fb54b5167_poison1_p4=226 fb54b5167_poison1_p5=226 fb54b5167_poison1_p6=226
+t=+40s job=RESTARTING None vertices[FAILED=1,RUNNING=5] p1=204 healthy: fb54b5167_poison1_p2=234 fb54b5167_poison1_p3=234 fb54b5167_poison1_p4=234 fb54b5167_poison1_p5=234 fb54b5167_poison1_p6=234
+t=+50s job=RESTARTING None vertices[FAILED=1,RUNNING=5] p1=204 healthy: fb54b5167_poison1_p2=242 fb54b5167_poison1_p3=242 fb54b5167_poison1_p4=242 fb54b5167_poison1_p5=242 fb54b5167_poison1_p6=242
+t=+60s job=RESTARTING None vertices[FAILED=1,RUNNING=5] p1=204 healthy: fb54b5167_poison1_p2=250 fb54b5167_poison1_p3=250 fb54b5167_poison1_p4=250 fb54b5167_poison1_p5=250 fb54b5167_poison1_p6=250
+t=+70s job=RESTARTING None vertices[FAILED=1,RUNNING=5] p1=204 healthy: fb54b5167_poison1_p2=258 fb54b5167_poison1_p3=258 fb54b5167_poison1_p4=258 fb54b5167_poison1_p5=258 fb54b5167_poison1_p6=258
+t=+80s job=RESTARTING None vertices[FAILED=1,RUNNING=5] p1=204 healthy: fb54b5167_poison1_p2=266 fb54b5167_poison1_p3=266 fb54b5167_poison1_p4=266 fb54b5167_poison1_p5=266 fb54b5167_poison1_p6=266
+t=+90s job=RESTARTING None vertices[FAILED=1,RUNNING=5] p1=204 healthy: fb54b5167_poison1_p2=274 fb54b5167_poison1_p3=274 fb54b5167_poison1_p4=274 fb54b5167_poison1_p5=274 fb54b5167_poison1_p6=274
+history entries: 10

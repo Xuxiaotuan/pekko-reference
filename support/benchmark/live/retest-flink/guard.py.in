@@ -1,0 +1,50 @@
+import json, subprocess, time, sys
+
+cmd = [
+    "kubectl",
+    "-n",
+    "bigdata-lab",
+    "exec",
+    "deploy/flink-bench-jm",
+    "--",
+    "curl",
+    "-fsS",
+    "--max-time",
+    "10",
+]
+
+
+def api(path, *extra):
+    return subprocess.check_output(cmd + list(extra) + ["localhost:8081/" + path])
+
+
+mode = sys.argv[1]
+for _ in range(50):
+    js = [
+        j
+        for j in json.loads(api("jobs/overview"))["jobs"]
+        if j["state"] not in ["FAILED", "FINISHED", "CANCELED"]
+    ]
+    for j in js:
+        if not j["name"].startswith("@@-"):
+            sys.exit("foreign job")
+    if mode == "check":
+        sys.exit(
+            0
+            if len(js) == 1
+            and js[0]["jid"] == sys.argv[2]
+            and js[0]["state"] == "RUNNING"
+            else 1
+        )
+    if mode == "running":
+        if len(js) == 1 and js[0]["state"] == "RUNNING":
+            break
+    elif not js:
+        break
+    else:
+        for j in js:
+            if j["state"] != "CANCELLING":
+                api("jobs/" + j["jid"] + "?mode=cancel", "-X", "PATCH")
+    time.sleep(2)
+else:
+    sys.exit("timeout")

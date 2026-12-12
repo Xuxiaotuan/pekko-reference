@@ -1,0 +1,290 @@
+{
+  "verified_at": "2026-12-12T14:12:31.608116+08:00",
+  "checks": [
+    {
+      "table": "faca04d1b_p1_r1",
+      "expected_rows": 128000,
+      "source": {
+        "rows": 128000,
+        "crc32_xor": 1742414518,
+        "sha256": "4d76836146afb9f88459fc0004c281c330dcc1eca0d2786f5b3412077cadc6c8"
+      },
+      "target": {
+        "rows": 128000,
+        "crc32_xor": 1742414518,
+        "sha256": "4d76836146afb9f88459fc0004c281c330dcc1eca0d2786f5b3412077cadc6c8"
+      },
+      "match": true
+    },
+    {
+      "table": "faca04d1b_p1_r2",
+      "expected_rows": 128000,
+      "source": {
+        "rows": 128000,
+        "crc32_xor": 1742414518,
+        "sha256": "4d76836146afb9f88459fc0004c281c330dcc1eca0d2786f5b3412077cadc6c8"
+      },
+      "target": {
+        "rows": 128000,
+        "crc32_xor": 1742414518,
+        "sha256": "4d76836146afb9f88459fc0004c281c330dcc1eca0d2786f5b3412077cadc6c8"
+      },
+      "match": true
+    },
+    {
+      "table": "faca04d1b_p1_r3",
+      "expected_rows": 128000,
+      "source": {
+        "rows": 128000,
+        "crc32_xor": 1742414518,
+        "sha256": "4d76836146afb9f88459fc0004c281c330dcc1eca0d2786f5b3412077cadc6c8"
+      },
+      "target": {
+        "rows": 128000,
+        "crc32_xor": 1742414518,
+        "sha256": "4d76836146afb9f88459fc0004c281c330dcc1eca0d2786f5b3412077cadc6c8"
+      },
+      "match": true
+    },
+    {
+      "table": "faca04d1b_p2_r1",
+      "expected_rows": 128000,
+      "source": {
+        "rows": 128000,
+        "crc32_xor": 1742414518,
+        "sha256": "4d76836146afb9f88459fc0004c281c330dcc1eca0d2786f5b3412077cadc6c8"
+      },
+      "target": {
+        "rows": 128000,
+        "crc32_xor": 1742414518,
+        "sha256": "4d76836146afb9f88459fc0004c281c330dcc1eca0d2786f5b3412077cadc6c8"
+      },
+      "match": true
+    },
+    {
+      "table": "faca04d1b_p2_r2",
+      "expected_rows": 128000,
+      "source": {
+        "rows": 128000,
+        "crc32_xor": 1742414518,
+        "sha256": "4d76836146afb9f88459fc0004c281c330dcc1eca0d2786f5b3412077cadc6c8"
+      },
+      "target": {
+        "rows": 128000,
+        "crc32_xor": 1742414518,
+        "sha256": "4d76836146afb9f88459fc0004c281c330dcc1eca0d2786f5b3412077cadc6c8"
+      },
+      "match": true
+    },
+    {
+      "table": "faca04d1b_p2_r3",
+      "expected_rows": 128000,
+      "source": {
+        "rows": 128000,
+        "crc32_xor": 1742414518,
+        "sha256": "4d76836146afb9f88459fc0004c281c330dcc1eca0d2786f5b3412077cadc6c8"
+      },
+      "target": {
+        "rows": 128000,
+        "crc32_xor": 1742414518,
+        "sha256": "4d76836146afb9f88459fc0004c281c330dcc1eca0d2786f5b3412077cadc6c8"
+      },
+      "match": true
+    },
+    {
+      "table": "faca04d1b_p4_r1",
+      "expected_rows": 128000,
+      "source": {
+        "rows": 128000,
+        "crc32_xor": 1742414518,
+        "sha256": "4d76836146afb9f88459fc0004c281c330dcc1eca0d2786f5b3412077cadc6c8"
+      },
+      "target": {
+        "rows": 128000,
+        "crc32_xor": 1742414518,
+        "sha256": "4d76836146afb9f88459fc0004c281c330dcc1eca0d2786f5b3412077cadc6c8"
+      },
+      "match": true
+    },
+    {
+      "table": "faca04d1b_p4_r2",
+      "expected_rows": 128000,
+      "source": {
+        "rows": 128000,
+        "crc32_xor": 1742414518,
+        "sha256": "4d76836146afb9f88459fc0004c281c330dcc1eca0d2786f5b3412077cadc6c8"
+      },
+      "target": {
+        "rows": 128000,
+        "crc32_xor": 1742414518,
+        "sha256": "4d76836146afb9f88459fc0004c281c330dcc1eca0d2786f5b3412077cadc6c8"
+      },
+      "match": true
+    },
+    {
+      "table": "faca04d1b_p4_r3",
+      "expected_rows": 128000,
+      "source": {
+        "rows": 128000,
+        "crc32_xor": 1742414518,
+        "sha256": "4d76836146afb9f88459fc0004c281c330dcc1eca0d2786f5b3412077cadc6c8"
+      },
+      "target": {
+        "rows": 128000,
+        "crc32_xor": 1742414518,
+        "sha256": "4d76836146afb9f88459fc0004c281c330dcc1eca0d2786f5b3412077cadc6c8"
+      },
+      "match": true
+    },
+    {
+      "table": "faca04d1b_multi1_1",
+      "expected_rows": 20000,
+      "source": {
+        "rows": 20000,
+        "crc32_xor": 2386654279,
+        "sha256": "84bfafc6e2c7a81d4e12dd4e4e7e48ac7765906c36cbe42964c2d736b7079c0b"
+      },
+      "target": {
+        "rows": 20000,
+        "crc32_xor": 2386654279,
+        "sha256": "84bfafc6e2c7a81d4e12dd4e4e7e48ac7765906c36cbe42964c2d736b7079c0b"
+      },
+      "match": true
+    },
+    {
+      "table": "faca04d1b_multi1_2",
+      "expected_rows": 20000,
+      "source": {
+        "rows": 20000,
+        "crc32_xor": 2386654279,
+        "sha256": "89398ae83eb0ee1e6d5851f0233954c8692cca2e5d9ff9ccfacf89cf36ce7071"
+      },
+      "target": {
+        "rows": 20000,
+        "crc32_xor": 2386654279,
+        "sha256": "89398ae83eb0ee1e6d5851f0233954c8692cca2e5d9ff9ccfacf89cf36ce7071"
+      },
+      "match": true
+    },
+    {
+      "table": "faca04d1b_multi1_3",
+      "expected_rows": 20000,
+      "source": {
+        "rows": 20000,
+        "crc32_xor": 2386654279,
+        "sha256": "07658e1fe2d4982e00055f1c758b1f2840e25732a4a2b3a42c83501014a92224"
+      },
+      "target": {
+        "rows": 20000,
+        "crc32_xor": 2386654279,
+        "sha256": "07658e1fe2d4982e00055f1c758b1f2840e25732a4a2b3a42c83501014a92224"
+      },
+      "match": true
+    },
+    {
+      "table": "faca04d1b_multi1_4",
+      "expected_rows": 20000,
+      "source": {
+        "rows": 20000,
+        "crc32_xor": 2386654279,
+        "sha256": "411d9f9a99507fdf4c9bfe4faf6f05e9054d342b3b800f4c0c8fab1e45928009"
+      },
+      "target": {
+        "rows": 20000,
+        "crc32_xor": 2386654279,
+        "sha256": "411d9f9a99507fdf4c9bfe4faf6f05e9054d342b3b800f4c0c8fab1e45928009"
+      },
+      "match": true
+    },
+    {
+      "table": "faca04d1b_burst1",
+      "expected_rows": 7020,
+      "source": {
+        "rows": 7020,
+        "crc32_xor": 3803304914,
+        "sha256": "92b4f696ba01a225548e1915091a95e1cbf754f075b3457ebeca03f94b89ca5e"
+      },
+      "target": {
+        "rows": 7020,
+        "crc32_xor": 3803304914,
+        "sha256": "92b4f696ba01a225548e1915091a95e1cbf754f075b3457ebeca03f94b89ca5e"
+      },
+      "match": true
+    },
+    {
+      "table": "faca04d1b_burst2",
+      "expected_rows": 7020,
+      "source": {
+        "rows": 7020,
+        "crc32_xor": 3803304914,
+        "sha256": "434f9060d7ed3903366bdc37778de4bad7f31ccdae76917962188ed459678872"
+      },
+      "target": {
+        "rows": 7020,
+        "crc32_xor": 3803304914,
+        "sha256": "434f9060d7ed3903366bdc37778de4bad7f31ccdae76917962188ed459678872"
+      },
+      "match": true
+    },
+    {
+      "table": "faca04d1b_burst3",
+      "expected_rows": 7020,
+      "source": {
+        "rows": 7020,
+        "crc32_xor": 3803304914,
+        "sha256": "ddad03b64f3202703d8b08c3fef97d143b1b37d40ec287f7cc3849cd111cd138"
+      },
+      "target": {
+        "rows": 7020,
+        "crc32_xor": 3803304914,
+        "sha256": "ddad03b64f3202703d8b08c3fef97d143b1b37d40ec287f7cc3849cd111cd138"
+      },
+      "match": true
+    },
+    {
+      "table": "faca04d1b_stress1",
+      "expected_rows": 22005,
+      "source": {
+        "rows": 22005,
+        "crc32_xor": 3889051416,
+        "sha256": "8ff24ff7a566bd142ee58aa5fea075f9b8aa9c287978dae27ec42bbc6325fe7f"
+      },
+      "target": {
+        "rows": 22005,
+        "crc32_xor": 3889051416,
+        "sha256": "8ff24ff7a566bd142ee58aa5fea075f9b8aa9c287978dae27ec42bbc6325fe7f"
+      },
+      "match": true
+    },
+    {
+      "table": "faca04d1b_stress2",
+      "expected_rows": 22005,
+      "source": {
+        "rows": 22005,
+        "crc32_xor": 3889051416,
+        "sha256": "6e10a51abba7673613e9f9c03985af2545abf41a00ea50873dd6742ab4f24fb1"
+      },
+      "target": {
+        "rows": 22005,
+        "crc32_xor": 3889051416,
+        "sha256": "6e10a51abba7673613e9f9c03985af2545abf41a00ea50873dd6742ab4f24fb1"
+      },
+      "match": true
+    },
+    {
+      "table": "faca04d1b_stress3",
+      "expected_rows": 22005,
+      "source": {
+        "rows": 22005,
+        "crc32_xor": 3889051416,
+        "sha256": "1b31c974318e6a7664c6923e028b3d6a6d6bb5ef3733402d71534a5dd2466729"
+      },
+      "target": {
+        "rows": 22005,
+        "crc32_xor": 3889051416,
+        "sha256": "1b31c974318e6a7664c6923e028b3d6a6d6bb5ef3733402d71534a5dd2466729"
+      },
+      "match": true
+    }
+  ]
+}

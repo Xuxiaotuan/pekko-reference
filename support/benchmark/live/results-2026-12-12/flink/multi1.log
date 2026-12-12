@@ -1,0 +1,9 @@
+seeded 4 tables x 20000
+  flink t=2s mirrors=0/4
+  flink t=4s mirrors=0/4
+  flink t=6s mirrors=0/4
+  flink t=8s mirrors=0/4
+  flink t=10s mirrors=0/4
+  flink t=12s mirrors=0/4
+  flink t=14s mirrors=4/4
+ARM_B n=4 rows=20000 complete=4/4 elapsed_ms=14207

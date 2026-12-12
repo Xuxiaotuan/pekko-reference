@@ -1,0 +1,30 @@
+{
+  "arm": "flink",
+  "table": "faca04d1b_burst3",
+  "burst": {
+    "rows": 4995,
+    "txns": 37,
+    "visible_rows": 4995,
+    "id_base": 9500000,
+    "write_seconds": 1.135,
+    "write_rows_per_sec": 4403,
+    "converge_seconds": 1.613,
+    "e2e_rows_per_sec": 3097,
+    "p50_ms": 613.2,
+    "p95_ms": 1054.0,
+    "p99_ms": 1093.5,
+    "max_ms": 1093.5,
+    "samples": 23
+  },
+  "memory": {
+    "samples": 1,
+    "max_mib": 1253,
+    "avg_mib": 1253,
+    "series": [
+      [
+        1797054463.517023,
+        1253
+      ]
+    ]
+  }
+}

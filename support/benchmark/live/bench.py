@@ -56,7 +56,6 @@ class Sql:
             "-h", cfg["host"],
             "-P", str(cfg["port"]),
             "-u", cfg["user"],
-            "-p" + cfg["password"],
             "-D", cfg["db"],
             "--batch",
             "--skip-column-names",
@@ -64,7 +63,8 @@ class Sql:
             "-n",
         ]
         self.proc = subprocess.Popen(
-            args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            args, env={**os.environ, "MYSQL_PWD": cfg["password"]},
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, text=True, bufsize=1,
         )
         self.lock = threading.Lock()

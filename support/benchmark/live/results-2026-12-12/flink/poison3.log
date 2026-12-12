@@ -1,0 +1,15 @@
+  t=7s mirrors_ready=0/6
+  t=17s mirrors_ready=0/6
+  t=27s mirrors_ready=6/6
+poisoning at t=0 (payload column present=1)
+DDL applied
+t=+10s job=RUNNING None vertices[RUNNING=6] p1=204 healthy: faca04d1b_poison3_p2=212 faca04d1b_poison3_p3=212 faca04d1b_poison3_p4=212 faca04d1b_poison3_p5=212 faca04d1b_poison3_p6=212
+t=+20s job=RUNNING None vertices[RUNNING=6] p1=204 healthy: faca04d1b_poison3_p2=220 faca04d1b_poison3_p3=220 faca04d1b_poison3_p4=220 faca04d1b_poison3_p5=220 faca04d1b_poison3_p6=220
+t=+30s job=RESTARTING None vertices[FAILED=1,RUNNING=5] p1=204 healthy: faca04d1b_poison3_p2=228 faca04d1b_poison3_p3=228 faca04d1b_poison3_p4=228 faca04d1b_poison3_p5=228 faca04d1b_poison3_p6=228
+t=+40s job=RESTARTING None vertices[FAILED=1,RUNNING=5] p1=204 healthy: faca04d1b_poison3_p2=236 faca04d1b_poison3_p3=236 faca04d1b_poison3_p4=236 faca04d1b_poison3_p5=236 faca04d1b_poison3_p6=236
+t=+50s job=RESTARTING None vertices[FAILED=1,RUNNING=5] p1=204 healthy: faca04d1b_poison3_p2=244 faca04d1b_poison3_p3=244 faca04d1b_poison3_p4=244 faca04d1b_poison3_p5=244 faca04d1b_poison3_p6=244
+t=+60s job=RUNNING None vertices[RUNNING=6] p1=204 healthy: faca04d1b_poison3_p2=252 faca04d1b_poison3_p3=252 faca04d1b_poison3_p4=252 faca04d1b_poison3_p5=252 faca04d1b_poison3_p6=252
+t=+70s job=RESTARTING None vertices[FAILED=1,RUNNING=5] p1=204 healthy: faca04d1b_poison3_p2=260 faca04d1b_poison3_p3=260 faca04d1b_poison3_p4=260 faca04d1b_poison3_p5=260 faca04d1b_poison3_p6=260
+t=+80s job=RESTARTING None vertices[FAILED=1,RUNNING=5] p1=204 healthy: faca04d1b_poison3_p2=268 faca04d1b_poison3_p3=268 faca04d1b_poison3_p4=268 faca04d1b_poison3_p5=268 faca04d1b_poison3_p6=268
+t=+90s job=RESTARTING None vertices[FAILED=1,RUNNING=5] p1=204 healthy: faca04d1b_poison3_p2=276 faca04d1b_poison3_p3=276 faca04d1b_poison3_p4=276 faca04d1b_poison3_p5=276 faca04d1b_poison3_p6=276
+history entries: 10

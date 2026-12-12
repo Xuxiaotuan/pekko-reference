@@ -1,0 +1,8 @@
+{
+  "table": "faca04d1b_p2_r1_mirror",
+  "target_rows": 128000,
+  "first_row_seconds": 8.778,
+  "complete_seconds": 16.527,
+  "rows_per_sec_from_first": 16518,
+  "rows_per_sec_total": 7745
+}

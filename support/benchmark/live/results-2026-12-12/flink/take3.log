@@ -1,0 +1,10 @@
+seeded 2000
+pre-kill row visible in 1380 ms
+  candidate flink-bench-tm-REDACTED: log hits for fb54b5167_take3_t1 = 3
+  candidate flink-bench-tm-REDACTED: log hits for fb54b5167_take3_t1 = 0
+victim TM: flink-bench-tm-REDACTED
+killed at t=0
+marker 910915 written at +801 ms
+RESULT kill_to_row_ms=2181 write_to_row_ms=1380
+state RUNNING restarts None
+source=2002 target=2002

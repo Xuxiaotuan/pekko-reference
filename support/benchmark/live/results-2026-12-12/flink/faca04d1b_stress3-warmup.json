@@ -1,0 +1,30 @@
+{
+  "arm": "warmup",
+  "table": "faca04d1b_stress3",
+  "burst": {
+    "rows": 2025,
+    "txns": 15,
+    "visible_rows": 2025,
+    "id_base": 940000,
+    "write_seconds": 1.003,
+    "write_rows_per_sec": 2018,
+    "converge_seconds": 1.303,
+    "e2e_rows_per_sec": 1554,
+    "p50_ms": 608.4,
+    "p95_ms": 849.2,
+    "p99_ms": 912.8,
+    "max_ms": 912.8,
+    "samples": 15
+  },
+  "memory": {
+    "samples": 1,
+    "max_mib": 1255,
+    "avg_mib": 1255,
+    "series": [
+      [
+        1797054493.3125942,
+        1255
+      ]
+    ]
+  }
+}
