@@ -12,7 +12,7 @@ import spray.json._
 /** Debezium configuration and deterministic offset representation shared by CDC capture. */
 private[magic] object MySQLDebeziumConnector {
   private val OffsetTableDdl =
-    "CREATE TABLE %s (id VARCHAR(36) NOT NULL, offset_key VARCHAR(1255), offset_val VARCHAR(1255), " +
+    "CREATE TABLE %s (id VARCHAR(36) NOT NULL, offset_key VARCHAR(1255), offset_val LONGTEXT, " +
       "record_insert_ts TIMESTAMP(6) NOT NULL, record_insert_seq INT NOT NULL, PRIMARY KEY (id))"
   private val HistoryTableDdl =
     "CREATE TABLE %s (id VARCHAR(36) NOT NULL, history_data LONGTEXT, history_data_seq INT, " +
