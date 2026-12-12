@@ -196,31 +196,51 @@ final class CdcTaskStore(
             request.table,
             request.generation).nonEmpty)
           throw new CdcPlatformException("CONFLICT")
-        val insertTaskSql =
-          """INSERT INTO pekko_cdc_tasks_v1(
-            |  task_id, capture_id, request_id, table_name, generation, target_table, target_id, projection_json, replaces_task_id, definition_hash,
-            |  desired_state, control_revision, phase, journal_revision, capture_readiness,
-            |  runtime_health, release_status, observed_at, due_at, work_pool, schedulable
-            |) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'RUNNING', 1, 'QUEUED', 0, 'UNKNOWN', 'WAITING', 'RELEASED', ?, ?, 'SNAPSHOT', TRUE)""".stripMargin
-        val projJson = request.columnProjection.filterNot(_.isIdentity).map(_.toJson.compactPrint).orNull
-        update(
-          c,
-          insertTaskSql,
-          request.taskId,
-          request.captureId,
-          request.requestId,
-          request.table,
-          request.generation,
-          request.targetTable,
-          request.targetId.orNull,
-          projJson,
-          request.replacesTaskId.orNull,
-          request.fingerprint,
-          now,
-          now)
-        syncCaptureSubscription(c, request.taskId, now)
+        insertNew(c, Vector(request), now)
         CdcTaskAcceptance(row(c, request.taskId).get.view, true)
     }
+
+  private def insertNew(c: Connection, requests: Vector[CdcTaskRequest], now: Long): Unit = {
+    val values = "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'RUNNING', 1, 'QUEUED', 0, 'UNKNOWN', 'WAITING', 'RELEASED', ?, ?, 'SNAPSHOT', TRUE)"
+    val sql =
+      s"""INSERT INTO pekko_cdc_tasks_v1(
+         |  task_id, capture_id, request_id, table_name, generation, target_table, target_id, projection_json, replaces_task_id, definition_hash,
+         |  desired_state, control_revision, phase, journal_revision, capture_readiness,
+         |  runtime_health, release_status, observed_at, due_at, work_pool, schedulable
+         |) VALUES ${Vector.fill(requests.size)(values).mkString(",")}""".stripMargin
+    val params = requests.flatMap { r =>
+      val projection = r.columnProjection.filterNot(_.isIdentity).map(_.toJson.compactPrint).orNull
+      Vector[Any](r.taskId, r.captureId, r.requestId, r.table, r.generation, r.targetTable,
+        r.targetId.orNull, projection, r.replacesTaskId.orNull, r.fingerprint, now, now)
+    }
+    update(c, sql, params: _*)
+    syncCaptureSubscriptions(c, requests.map(_.taskId), now)
+  }
+
+  /** One transaction per page. The unique keys also protect the table/generation and request identities. */
+  private[cdc] def submitPages(requests: Vector[CdcTaskRequest], now: Long): Vector[CdcTaskAcceptance] =
+    requests.grouped(SubscriptionProjectionBatch).flatMap { page =>
+      page.foreach(_.validate())
+      val ids = page.map(_.taskId)
+      val placeholders = Vector.fill(ids.size)("?").mkString(",")
+      try transaction { c =>
+        val existing = query(c, s"SELECT task_id, definition_hash FROM pekko_cdc_tasks_v1 WHERE task_id IN ($placeholders) FOR UPDATE",
+          ids: _*).map(r => r("task_id") -> r("definition_hash")).toMap
+        if (page.exists(r => existing.get(r.taskId).exists(_ != r.fingerprint))) throw new CdcPlatformException("CONFLICT")
+        val fresh = page.filterNot(r => existing.contains(r.taskId))
+        if (fresh.nonEmpty) insertNew(c, fresh, now)
+        val views = query(c,
+          "SELECT t.*, COALESCE(s.capture_readiness, t.capture_readiness) AS live_capture_readiness " +
+            "FROM pekko_cdc_tasks_v1 t LEFT JOIN pekko_cdc_capture_subscription_v1 s ON s.task_id=t.task_id " +
+            s"WHERE t.task_id IN ($placeholders)", ids: _*).map { m =>
+          m("task_id") -> record(m.updated("capture_readiness", m("live_capture_readiness"))).view
+        }.toMap
+        ids.map(id => CdcTaskAcceptance(views(id), !existing.contains(id)))
+      } catch {
+        case e: SQLException if Option(e.getSQLState).exists(_.startsWith("23")) =>
+          throw new CdcPlatformException("CONFLICT")
+      }
+    }.toVector
 
   def get(id: String): Option[CdcTaskView] = { validateId(id); connection(c => row(c, id).map(_.view)) }
 

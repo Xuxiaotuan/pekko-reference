@@ -255,11 +255,9 @@ final class CdcCaptureControlService(
       blockingFuture {
         val (pkTables, nonPkTables) = selectBatchTables(request, catalogTables).partition(_._2)
         val now = System.currentTimeMillis()
-        val acceptances = pkTables.map { case (table, _) =>
-          val acc = store.submit(batchTask(request, table), now)
-          dispatchWakeWhenReady(acc.task.taskId)
-          acc
-        }
+        val acceptances = store.submitPages(pkTables.map { case (table, _) => batchTask(request, table) }, now)
+        // Fresh rows start UNKNOWN. The reconciler wakes them once their barriers have been bound.
+        acceptances.filterNot(_.created).foreach(a => dispatchWakeWhenReady(a.task.taskId))
         CdcBatchTaskResult(acceptances.size, acceptances.count(_.created), nonPkTables.map(_._1), acceptances)
       }
     }

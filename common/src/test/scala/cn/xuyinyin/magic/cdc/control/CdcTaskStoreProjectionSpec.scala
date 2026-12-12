@@ -1,6 +1,6 @@
 package cn.xuyinyin.magic.cdc.control
 
-import cn.xuyinyin.magic.cdc.config.CdcPlatformLimits
+import cn.xuyinyin.magic.cdc.config.{CdcPlatformException, CdcPlatformLimits, CdcTaskRequest}
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
 
@@ -64,6 +64,24 @@ final class CdcTaskStoreProjectionSpec extends AnyWordSpec with Matchers {
         }
       } finally ps.close()
     } finally c.close()
+  }
+
+  "Catalog admission" should {
+    "preserve order, idempotency and definition conflicts across pages" in {
+      val (_, open) = freshDb()
+      val store = new CdcTaskStore(open, CdcPlatformLimits())
+      store.initialize()
+      val requests = Vector.tabulate(450)(i => CdcTaskRequest(s"req-$i", "primary", s"src_$i", "g1", s"dst_$i"))
+      val accepted = store.submitPages(requests, 1000L)
+      accepted.map(_.task.taskId) shouldBe requests.map(_.taskId)
+      accepted.count(_.created) shouldBe 450
+      store.submitPages(requests.reverse, 2000L).count(_.created) shouldBe 0
+      val fresh = CdcTaskRequest("extra", "primary", "extra", "g1", "dst_extra")
+      val clash = requests.head.copy(targetTable = "different")
+      intercept[CdcPlatformException](store.submitPages(Vector(fresh, clash), 3000L))
+      store.get(fresh.taskId) shouldBe None
+      store.submitPages(Vector(requests.head, fresh), 4000L).map(_.created) shouldBe Vector(false, true)
+    }
   }
 
   "CdcTaskStore.startup projection" should {
