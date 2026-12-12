@@ -17,7 +17,8 @@ object CdcSourceCatalogDiscovery {
   private val InternalTableNames =
     Set("capture_offsets", "capture_history", "event_journal", "event_tag", "snapshot")
 
-  def discover(openSource: () => Connection, pattern: Option[String] = None): Vector[CdcSourceTableInfo] = {
+  def discover(openSource: () => Connection, pattern: Option[String] = None,
+      includeEstimates: Boolean = true): Vector[CdcSourceTableInfo] = {
     val compiledPattern = pattern.map(_.trim).filter(_.nonEmpty).map { raw =>
       try java.util.regex.Pattern.compile(raw)
       catch { case _: java.util.regex.PatternSyntaxException => throw new CdcPlatformException("INVALID_DEFINITION") }
@@ -29,7 +30,8 @@ object CdcSourceCatalogDiscovery {
       val schema  = Option(conn.getSchema).filter(_.nonEmpty).orNull
 
       val estimatedByTable: Map[String, Long] =
-        try {
+        if (!includeEstimates) Map.empty
+        else try {
           val ps = conn.prepareStatement(
             "SELECT TABLE_NAME, COALESCE(TABLE_ROWS, 0) FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = DATABASE()")
           try {

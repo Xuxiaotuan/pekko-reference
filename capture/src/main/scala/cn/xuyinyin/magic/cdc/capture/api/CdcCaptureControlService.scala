@@ -248,10 +248,13 @@ final class CdcCaptureControlService(
     )
 
   override def submitBatch(request: CdcBatchTaskRequest): Future[CdcBatchTaskResult] = {
-    try batchCapture(request)
+    val capture = try batchCapture(request)
     catch { case NonFatal(e) => return Future.failed(e) }
 
-    discoverTables(request.captureId, None).flatMap { catalogTables =>
+    // Task selection uses only table names and key presence. Cold TABLE_ROWS scans can time out the connection.
+    blockingFuture {
+      CdcSourceCatalogDiscovery.discover(() => openSourceForCapture(capture), includeEstimates = false)
+    }.flatMap { catalogTables =>
       blockingFuture {
         val (pkTables, nonPkTables) = selectBatchTables(request, catalogTables).partition(_._2)
         val now = System.currentTimeMillis()
@@ -299,7 +302,7 @@ final class CdcCaptureControlService(
         val request = CdcApiJsonCodecs.batchDefinition(claim.definition.parseJson)
         val capture = batchCapture(request)
         if (claim.state == "DISCOVERING") {
-          val catalog = CdcSourceCatalogDiscovery.discover(() => openSourceForCapture(capture))
+          val catalog = CdcSourceCatalogDiscovery.discover(() => openSourceForCapture(capture), includeEstimates = false)
           store.batches.freeze(claim, selectBatchTables(request, catalog), System.currentTimeMillis())
         } else {
           store.batches.applySlice(claim, System.currentTimeMillis(), table => batchTask(request, table))
