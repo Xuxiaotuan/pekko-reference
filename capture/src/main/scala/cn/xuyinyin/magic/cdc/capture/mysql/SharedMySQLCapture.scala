@@ -95,10 +95,8 @@ class SharedMySQLCapture(
       .orElse(sys.env.get("CDC_SUBSCRIBE_BATCH"))
       .exists(_.equalsIgnoreCase("true"))
 
-  // Resolved per call, not captured: a re-activation replaces the shared state, and every reader in this JVM must see
-  // the same one (see CaptureStartupState.begin).
-  private def startup: CaptureStartupState =
-    CaptureStartupState.forCapture(store.captureId, CaptureStartupGuard.AdmissionGraceMillis)
+  // All lifecycle writes stay on this instance, including late callbacks after ownership changes.
+  private val startup = new CaptureStartupState(java.util.UUID.randomUUID().toString)
   private val snapshots             = snapshotMonitor.getOrElse(CaptureSnapshotMonitor.platform(store.captureId))
   private lazy val tableGraphAccess = new CaptureTableGraphAccess(store, source.database)
   private lazy val callbackRouter = new SharedCaptureCallbackRouter(
@@ -194,11 +192,14 @@ class SharedMySQLCapture(
   def cachedStartupEvidence: CaptureStartupEvidence = {
     if (stopping.get() || closed.get()) startup.stop()
     else if (failure.nonEmpty) startup.fail()
-    startup.evidence
+    if (!started.get() && !stopping.get() && !closed.get() && failure.isEmpty)
+      CaptureStartupState.forCapture(store.captureId, CaptureStartupGuard.AdmissionGraceMillis).evidence
+    else startup.evidence
   }
 
   def startupEvidence: CaptureStartupEvidence = commandLock.synchronized {
-    SharedCaptureStartupSupport.refreshStartupEvidence(
+    if (!started.get()) cachedStartupEvidence
+    else SharedCaptureStartupSupport.refreshStartupEvidence(
       stoppingOrClosed = stopping.get() || closed.get(),
       hasFailure = failure.nonEmpty,
       startup = startup,
@@ -299,6 +300,7 @@ class SharedMySQLCapture(
         captureOwnerLock)
     owner = conn
     ownerId = id
+    CaptureStartupState.begin(store.captureId, startup)
   }
 
   private def evaluateStartupAdmission(controlPresent: Boolean): Vector[String] =
@@ -644,7 +646,7 @@ class SharedMySQLCapture(
     if (!stopping.get()) {
       SharedCaptureStartupSupport.inUseReleaseEvidence(
         startup.evidence.runtimeAttemptId,
-        cachedStartupEvidence.phase == "ADMISSION_READY")
+        started.get() && cachedStartupEvidence.phase == "ADMISSION_READY")
     } else releaseGuard.evidence
 
   override def close(): Unit = {

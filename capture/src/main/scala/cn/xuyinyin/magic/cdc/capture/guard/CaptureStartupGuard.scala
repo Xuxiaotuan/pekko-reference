@@ -124,8 +124,14 @@ object CaptureStartupState {
    */
   def begin(captureId: String, graceMillis: Long): CaptureStartupState = {
     val fresh = new CaptureStartupState(UUID.randomUUID().toString, graceMillis)
-    shared.put(captureId, fresh)
+    begin(captureId, fresh)
     fresh
+  }
+
+  /** Only publish the local attempt after the reader has acquired the owner lock. */
+  private[capture] def begin(captureId: String, attempt: CaptureStartupState): Unit = {
+    shared.put(captureId, attempt)
+    ()
   }
 }
 

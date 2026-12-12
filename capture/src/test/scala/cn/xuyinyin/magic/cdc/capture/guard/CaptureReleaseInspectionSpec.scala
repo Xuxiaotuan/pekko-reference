@@ -9,6 +9,29 @@ import java.util.concurrent.atomic.AtomicInteger
 
 class CaptureReleaseInspectionSpec extends STSpec {
   "release inspection" should {
+    "isolate a closing side reader from the replacement owner" in {
+      val id = java.util.UUID.randomUUID().toString
+      val store = new MySQLCaptureStore(() => throw new AssertionError("unexpected JDBC"), id, "lineage", 1024)
+      val reader = new SharedMySQLCapture(
+        MySQLCdcSourceConfig(id, "localhost", 3306, "db", "a", "user", "secret", 10001, 128, 100),
+        MySQLCdcStateConfig("jdbc:h2:mem:inspect", "sa", "", "offsets", "history", 0),
+        store)
+      reader.enableSharedLogOnly()
+      val previous = CaptureStartupState.begin(id, 0L)
+      previous.stop()
+      reader.cachedStartupEvidence.phase shouldBe "STOPPING"
+      val current = CaptureStartupState.begin(id, 0L)
+      current.starting("MISSING", 0L)
+      val expected = current.evidence
+      try {
+        reader.startupEvidence shouldBe expected
+        reader.failure shouldBe None
+      } finally reader.close()
+      reader.cachedStartupEvidence.phase shouldBe "STOPPING"
+      reader.startupEvidence.phase shouldBe "STOPPING"
+      CaptureStartupState.forCapture(id, 0L).evidence shouldBe expected
+    }
+
     "read cached evidence without stopping a capture or opening JDBC" in {
       val stopped = new AtomicInteger(); val opened = new AtomicInteger()
       val store =
