@@ -1,5 +1,14 @@
 # Pekko CDC Formal Paper, Survey & P1-P8 Verification Suite
 
+## 2026-12-12 · 论文、开源实现与项目架构复核
+
+- [修改手册（16 项）](2026-12-12-pekko-cdc-implementation-guide.md) · 从论文位置、反例和推演到修改顺序、源码入口、验收与回退。
+- [原始研究记录](2026-12-12-pekko-cdc-review-original.md) · 保留对 `998d920` 的评价、来源及当时的实验边界。
+- [架构深度分析](2026-12-12-pekko-cdc-architecture-deep-dive.md) · 两个 MySQL 反例、快照与恢复、万表调度、对账和双节点验证设计。
+- [合并与验收记录](2026-12-12-pekko-cdc-correctness-validation.md) · 合并代码变更、测试和真实数据库验证，并明确标注仍缺的生产验收证据。
+
+## 论文与研究索引
+
 The formal system paper, cross-engine source-code comparisons, two-phase `P1-P8` roadmap, and verified `#1-#26` lifecycle audit documents are maintained in [`docs/zh/research/`](README.md):
 
 - [Sharded Virtual-Actor State Machines over a Range-Partitioned Shared Log (Paper)](2026-12-06-pekko-cdc-sharded-actor-cdc-paper.md)
