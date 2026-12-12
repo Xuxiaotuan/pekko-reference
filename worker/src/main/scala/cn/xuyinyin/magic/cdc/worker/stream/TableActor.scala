@@ -330,7 +330,23 @@ object TableActor extends TableActorProtocolAliases {
           handleFailureOrRetry(error, "bootstrap-snapshot", wasStreaming = false, replyTo, tel)
       }
 
+    // Sharding must not see Terminated while a previous incarnation can still advance the Journal.
+    private def drainBootstrap(tel: ActorTelemetry, phase: TablePhase): Behavior[InternalMsg] = {
+      policy.requestHandoff()
+      Behaviors.receiveMessage {
+        case PhaseAdvanced(_, reply) =>
+          reply.foreach(_ ! Failed("table handoff"))
+          Behaviors.stopped
+        case PhaseFailed(_, _, reply) =>
+          reply.foreach(_ ! Failed("table handoff"))
+          Behaviors.stopped
+        case External(cmd) => transitionalWireFallback(cmd, phase, None, "draining", tel, allowPassivateStop = false)
+        case _ => Behaviors.same
+      }
+    }
+
     private def initializing(tel: ActorTelemetry): Behavior[InternalMsg] = Behaviors.receiveMessage {
+      case External(Passivate) => drainBootstrap(tel, TablePhase.Initializing)
       case PhaseAdvanced(nextPhase, replyTo) if nextPhase == TablePhase.CatchingUp =>
         runCatchUp match {
           case Some(catchUpFn) =>
@@ -364,6 +380,7 @@ object TableActor extends TableActorProtocolAliases {
     }
 
     private def catchingUp(tel: ActorTelemetry): Behavior[InternalMsg] = Behaviors.receiveMessage {
+      case External(Passivate) => drainBootstrap(tel, TablePhase.CatchingUp)
       case PhaseAdvanced(nextPhase, replyTo) if nextPhase == TablePhase.Streaming =>
         replyTo.fold(materializeQuiet(tel))(r => materializeDirect(r, tel))
 

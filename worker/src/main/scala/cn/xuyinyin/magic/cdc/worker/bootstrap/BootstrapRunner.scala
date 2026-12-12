@@ -186,6 +186,12 @@ final class BootstrapRunner(
 
   def state: BootstrapProgress = waitFor(journal.read())
 
+  private[worker] def resumeExhausted(expected: Long, execution: String): BootstrapProgress = {
+    val result = waitFor(journal.resumeExhausted(expected, execution, MySQLCdcGroup.hash(boundDefinition)))
+    require(result.accepted, "stale or unsafe bootstrap resume")
+    recordProgress(result.state)
+  }
+
   private[bootstrap] def validateSource(): Unit = {
     if (source.postgresCtid) {
       val decoder = logStore.captureDecoder.getOrElse(throw new CaptureAdmissionException("CAPTURE_NOT_READY"))
@@ -365,11 +371,17 @@ final class BootstrapRunner(
       val last = BootstrapRunner.exhaustionReason(s.failure)
       emit(
         "RECOVERY_EXHAUSTED",
-        "reason"    -> JsString(last),
-        "lastReason" -> JsString(last),
+        "reason"     -> JsString(reason),
+        "lastReason" -> JsString(BootstrapRunner.exhaustionReason(Some(reason).filter(_.nonEmpty).orElse(s.failure))),
+        "previousReason" -> JsString(last),
         "attempts"  -> JsNumber(s.recoveryAttempts),
         "budget"    -> JsNumber(budget))
-      update(_.copy(phase = BootstrapPhase.Paused, failure = Some(ExecutionFailure.BudgetExhausted)))
+      val safe = Set(ExecutionFailure.CaptureNotReady, ExecutionFailure.Transient, ExecutionFailure.Interrupted)
+      update { current =>
+        require(current == s, "bootstrap moved during exhaustion")
+        current.copy(phase = BootstrapPhase.Paused, failure = Some(ExecutionFailure.BudgetExhausted),
+          exhaustedPhase = Option.when(safe(reason) && safe(last))(s.phase))
+      }
     } else {
       update(_.copy(recoveryAttempts = s.recoveryAttempts + 1, failure = Some(reason)))
     }
@@ -719,7 +731,7 @@ final class BootstrapRunner(
               leaseJdbc.connection { c =>
                 BootstrapRunLoop.setMySqlLeaseWaitTimeout(c, 45)
                 val name     = "bootstrap-" + MySQLCdcGroup.hash(logStore.captureId + "|" + id).take(40)
-                val acquired = leaseJdbc.query(c, "SELECT GET_LOCK(?, 0) AS acquired", name).head("acquired") == "1"
+                val acquired = BootstrapRunLoop.lockQuery(c)(leaseJdbc.query(c, "SELECT GET_LOCK(?, 0) AS acquired", name).head("acquired"))
                 if (!acquired) BootstrapRunLoop.setMySqlLeaseWaitTimeout(c, 28800)
                 require(acquired, "bootstrap already running")
                 try {
@@ -741,14 +753,7 @@ final class BootstrapRunner(
                     }
                 } finally {
                   try {
-                    if (leaseJdbc.query(c, "SELECT RELEASE_LOCK(?) AS released", name).head("released") != "1") {
-                      throw new CdcExecutionException(
-                        ExecutionFailure(
-                          ExecutionFailure.ReleaseUnknown,
-                          "bootstrap-step-lease",
-                          releaseConfirmed = false),
-                        new IllegalStateException("bootstrap lease release unconfirmed"))
-                    }
+                    BootstrapRunLoop.unlock(leaseJdbc, c, name)
                   } finally {
                     BootstrapRunLoop.setMySqlLeaseWaitTimeout(c, 28800)
                   }

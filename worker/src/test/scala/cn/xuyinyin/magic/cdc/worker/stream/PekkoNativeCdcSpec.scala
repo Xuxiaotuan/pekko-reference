@@ -60,7 +60,8 @@ class PekkoNativeCdcSpec extends AnyFlatSpec with Matchers {
   private def fakeGraph(
       tableId: String,
       activations: AtomicInteger,
-      failStream: Boolean = false
+      failStream: Boolean = false,
+      release: () => Future[Unit] = () => Future.successful(())
     )(implicit system: ActorSystem[_]): TableCdcGraph = {
     implicit val ec: ExecutionContext = system.executionContext
     implicit val mat                  = SystemMaterializer(system).materializer
@@ -108,7 +109,7 @@ class PekkoNativeCdcSpec extends AnyFlatSpec with Matchers {
       override def persist(cp: BatchCheckpoint)(implicit ec: ExecutionContext): Future[Long] = Future.successful(1L)
       override def latest: Option[BatchCheckpoint]                                           = None
     }
-    new TableCdcGraph(capture, TableGraphSettings(tableId, "src", "exec-1", "a" * 64), sink, journal)
+    new TableCdcGraph(capture, TableGraphSettings(tableId, "src", "exec-1", "a" * 64), sink, journal, releaseJournal = release)
   }
 
   "TableActor" should "transition cleanly through Idle -> Initializing -> CatchingUp -> Streaming -> Paused -> Idle without locks or Await" in {
@@ -412,15 +413,131 @@ class PekkoNativeCdcSpec extends AnyFlatSpec with Matchers {
 
       // Verify JournalGuardian supervised spawn
       val jg = system.systemActorOf(JournalGuardian(), "spec-journal-guardian")
-      val jProb =
-        TestProbe[org.apache.pekko.actor.typed.ActorRef[cn.xuyinyin.magic.cdc.journal.BootstrapJournal.Command]]()(
-          system)
-      jg ! JournalGuardian.SpawnJournal("spec-pid-1", jProb.ref)
-      val spawnedJournal = jProb.receiveMessage(3.seconds)
+      val spawnedJournal = Await.result(JournalGuardian.acquire(jg, "spec-pid-1")(system), 3.seconds)
       spawnedJournal ! cn.xuyinyin.magic.cdc.journal.BootstrapJournal.Stop
     } finally {
       system.terminate()
       Await.result(system.whenTerminated, 20.seconds)
+    }
+  }
+
+  "Graph completion" should "wait for journal termination after drain and stream failure" in {
+    implicit val system: ActorSystem[Nothing] = localActorSystem("graph-release")
+    try {
+      for (failed <- Seq(false, true)) {
+        val started = Promise[Unit]()
+        val exited = Promise[Unit]()
+        val graph = fakeGraph("release", new AtomicInteger(), failed, () => {
+          started.success(())
+          exited.future
+        }).materialize()
+        if (!failed) graph.stop()
+        Await.result(started.future, 3.seconds)
+        graph.completion.isCompleted shouldBe false
+        exited.success(())
+        if (failed) intercept[IllegalStateException](Await.result(graph.completion, 3.seconds))
+        else Await.result(graph.completion, 3.seconds) shouldBe Done
+      }
+    } finally {
+      system.terminate()
+      Await.result(system.whenTerminated, 10.seconds)
+    }
+  }
+
+  "TableActor handoff" should "drain snapshot or catch-up before releasing the shard without building a graph" in {
+    val system = localActorSystem("snapshot-handoff")
+    try {
+      val shard = TestProbe[org.apache.pekko.cluster.sharding.typed.scaladsl.ClusterSharding.ShardCommand]()(system)
+      for (phase <- Seq(TablePhase.Initializing, TablePhase.CatchingUp)) {
+        val gate = Promise[Done]()
+        val handoff = Promise[Unit]()
+        val builds = new AtomicInteger(0)
+        val actor = system.systemActorOf(TableActor.shardedWithPolicy("test", shard.ref,
+          () => fakeGraph("test", builds)(system), TableActor.Policy(
+            runSnapshot = Some(() => if (phase == TablePhase.Initializing) gate.future else Future.successful(Done)),
+            runCatchUp = Some(() => gate.future), requestHandoff = () => { handoff.trySuccess(()); () })),
+          "test-" + phase.toString)
+        val reply = TestProbe[TableActor.Reply]()(system)
+        val status = TestProbe[TableActor.PhaseReply]()(system)
+        actor ! TableActor.Start(reply.ref)
+        eventuallyPhase(actor, status, phase)
+        actor ! TableActor.Passivate
+        actor ! TableActor.Passivate
+        Await.result(handoff.future, 2.seconds)
+        actor ! TableActor.GetPhase(status.ref)
+        status.expectMessage(TableActor.PhaseReply(phase, None))
+        gate.success(Done)
+        reply.expectMessage(TableActor.Failed("table handoff"))
+        reply.expectTerminated(actor, 2.seconds)
+        builds.get() shouldBe 0
+      }
+    } finally {
+      system.terminate()
+      Await.result(system.whenTerminated, 10.seconds)
+    }
+  }
+
+  "Persistent journal handoff" should "recover every accepted revision across successive incarnations" in {
+    import cn.xuyinyin.magic.cdc.journal.{BootstrapJournal, BootstrapProgress}
+    val config = ConfigFactory.parseString("""
+      pekko.actor.provider = local
+      pekko.persistence.journal.plugin = "pekko.persistence.journal.inmem"
+      pekko.persistence.snapshot-store.plugin = "pekko.persistence.snapshot-store.local"
+      pekko.persistence.snapshot-store.local.dir = "target/journal-handoff-snapshots"
+    """)
+    implicit val system: ActorSystem[Nothing] = ActorSystem[Nothing](Behaviors.empty, "journal-reopen", config)
+    try {
+      val guardian = system.systemActorOf(JournalGuardian(), "guardian")
+      val id = UUID.randomUUID().toString
+      val state = TestProbe[BootstrapProgress]()(system)
+      val writes = TestProbe[BootstrapJournal.Result]()(system)
+      var owner = Await.result(JournalGuardian.acquire(guardian, id), 3.seconds)
+      for (i <- 1L to 20L) {
+        val progress = BootstrapProgress(revision = i, definition = "schema", executionId = "same-execution")
+        owner ! BootstrapJournal.Write(i - 1, progress, writes.ref)
+        writes.expectMessage(BootstrapJournal.Result(true, progress))
+        val next = JournalGuardian.acquire(guardian, id)
+        Await.result(JournalGuardian.release(owner), 3.seconds)
+        owner = Await.result(next, 3.seconds)
+        owner ! BootstrapJournal.Read(state.ref)
+        state.expectMessage(progress)
+        owner ! BootstrapJournal.Write(i - 1, progress, writes.ref)
+        writes.expectMessage(BootstrapJournal.Result(false, progress))
+      }
+      Await.result(JournalGuardian.release(owner), 3.seconds)
+    } finally {
+      system.terminate()
+      Await.result(system.whenTerminated, 10.seconds)
+    }
+  }
+
+  "JournalGuardian" should "wait for termination, reject excess requests and discard expired handoffs" in {
+    import cn.xuyinyin.magic.cdc.journal.BootstrapJournal
+    import cn.xuyinyin.magic.cdc.model.CdcExecutionException
+    implicit val system: ActorSystem[Nothing] = localActorSystem("journal-handoff")
+    try {
+      val guardian = system.systemActorOf(JournalGuardian.withJournal { _ =>
+        Behaviors.receiveMessage[BootstrapJournal.Command] {
+          case BootstrapJournal.Stop => Behaviors.stopped
+          case _ => Behaviors.same
+        }
+      }, "guardian")
+      def take(id: String) = Await.result(JournalGuardian.acquire(guardian, id), 2.seconds)
+      val first = take("a")
+      val next = JournalGuardian.acquire(guardian, "a")
+      val independent = take("b")
+      next.isCompleted shouldBe false
+      intercept[CdcExecutionException](take("a"))
+      first ! BootstrapJournal.Stop
+      val second = Await.result(next, 2.seconds)
+      second should not equal first
+      intercept[CdcExecutionException](Await.result(JournalGuardian.acquire(guardian, "a", 50.millis), 2.seconds))
+      second ! BootstrapJournal.Stop
+      take("a") ! BootstrapJournal.Stop
+      independent ! BootstrapJournal.Stop
+    } finally {
+      system.terminate()
+      Await.result(system.whenTerminated, 10.seconds)
     }
   }
 

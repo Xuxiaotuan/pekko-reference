@@ -13,7 +13,8 @@ import cn.xuyinyin.magic.cdc.config.{
   CdcTaskView
 }
 import cn.xuyinyin.magic.cdc.jdbc.BootstrapJdbc
-import cn.xuyinyin.magic.cdc.model.SwallowedFailures
+import cn.xuyinyin.magic.cdc.model.{ExecutionFailure, SwallowedFailures}
+import cn.xuyinyin.magic.cdc.journal.{BootstrapJournal, BootstrapProgress}
 import cn.xuyinyin.magic.cdc.schema.CdcColumnProjection
 
 import org.slf4j.LoggerFactory
@@ -254,7 +255,9 @@ final class CdcTaskStore(
       failureCode: Option[String],
       now: Long,
       failureDetail: Option[String] = None,
-      retryCount: Option[Int] = None): Unit = transaction { c =>
+      retryCount: Option[Int] = None,
+      exhausted: Option[BootstrapProgress] = None,
+      actorPause: Boolean = false): Unit = transaction { c =>
     val existing = row(c, id, lock = true)
     if (existing.exists(_.view.desiredState == "CANCELED")) {
       if (existing.exists(_.view.phase != "CANCELED")) {
@@ -266,7 +269,20 @@ final class CdcTaskStore(
           id)
         syncCaptureSubscription(c, id, now)
       }
+    } else if ((actorPause || runtimeHealth == "RETRYING") && existing.exists { record =>
+      val v = record.view
+      v.runtimeHealth == "RESUME_PENDING" || (v.phase == "PAUSED" &&
+        v.failureCode.contains(ExecutionFailure.BudgetExhausted) && (runtimeHealth == "RETRYING" || v.failureDetail.nonEmpty))
+    }) {
+      // A delayed actor callback cannot overwrite a pending operator request or its original diagnosis.
+      ()
     } else if (existing.isDefined) {
+      exhausted.foreach { p =>
+        require(phase == "PAUSED" && failureCode.contains(ExecutionFailure.BudgetExhausted))
+        val resumable = p.exhaustedPhase.nonEmpty && BootstrapJournal.resumePhase(p).nonEmpty
+        update(c, "UPDATE pekko_cdc_tasks_v1 SET journal_revision=?,execution_id=? WHERE task_id=?",
+          p.revision, Option.when(resumable)(p.executionId).orNull, id)
+      }
       val initEv = if (phase == "STREAMING") "STREAMING_ACTIVATED" else null
       retryCount match {
         case Some(rc) =>
@@ -302,7 +318,7 @@ final class CdcTaskStore(
   def incrementRetry(id: String, failureCode: String, failureDetail: String, now: Long): Int = transaction { c =>
     update(
       c,
-      "UPDATE pekko_cdc_tasks_v1 SET retry_count=retry_count+1,runtime_health='RETRYING',failure_code=?,failure_detail=?,observed_at=? WHERE task_id=? AND desired_state<>'CANCELED'",
+      "UPDATE pekko_cdc_tasks_v1 SET retry_count=retry_count+1,runtime_health='RETRYING',failure_code=?,failure_detail=?,observed_at=? WHERE task_id=? AND desired_state='RUNNING' AND runtime_health<>'RESUME_PENDING' AND phase<>'PAUSED'",
       failureCode,
       Option(failureDetail).map(_.take(1024)).orNull,
       now,
@@ -445,6 +461,37 @@ final class CdcTaskStore(
     }
   }
 
+  private def legacyBudget(v: CdcTaskView): Boolean =
+    v.journalRevision == 0 && v.executionId.isEmpty &&
+      v.failureDetail.exists(detail => (BootstrapJournal.resumableFailures.exists(detail.contains) ||
+        detail.contains("phase=PAUSED code=" + ExecutionFailure.BudgetExhausted)) &&
+        !Set(ExecutionFailure.ReleaseUnknown, ExecutionFailure.CommitUnknown, ExecutionFailure.ProgressUnknown,
+          ExecutionFailure.CaptureResyncRequired).exists(detail.contains))
+
+  // Serialize the one-shot journal CAS against cancellation, pause and duplicate resume.
+  private[cdc] def consumeBootstrapResume(task: CdcTaskRequest, revision: Long, paused: BootstrapProgress)(
+      resumeJournal: => BootstrapProgress): BootstrapProgress = transaction { c =>
+    val v = row(c, task.taskId, lock = true).getOrElse(throw new CdcPlatformException("NOT_FOUND")).view
+    val legacy = legacyBudget(v) && paused.exhaustedPhase.isEmpty
+    val bound = v.journalRevision == paused.revision && v.executionId.contains(paused.executionId) &&
+      paused.exhaustedPhase.nonEmpty
+    val allowed = paused.phase == "PAUSED" && v.controlRevision == revision && v.desiredState == "RUNNING" && v.phase == "QUEUED" &&
+      v.runtimeHealth == "RESUME_PENDING" && v.releaseStatus == "RELEASED" && v.initializationEvidence.isEmpty &&
+      v.failureCode.contains(ExecutionFailure.BudgetExhausted) && v.generation == task.generation &&
+      v.definitionFingerprint == task.fingerprint && (legacy || (bound && BootstrapJournal.resumePhase(paused).nonEmpty))
+    if (!allowed) throw new CdcPlatformException("CONFLICT")
+    val restored = resumeJournal
+    update(c, "UPDATE pekko_cdc_tasks_v1 SET runtime_health='WAITING', failure_code=NULL, failure_detail=NULL WHERE task_id=?", task.taskId)
+    restored
+  }
+
+  private[cdc] def rejectBootstrapResume(id: String, revision: Long): Unit = transaction { c =>
+    update(c, """UPDATE pekko_cdc_tasks_v1 SET phase='PAUSED', runtime_health='PAUSED', schedulable=FALSE
+      WHERE task_id=? AND control_revision=? AND runtime_health='RESUME_PENDING' AND desired_state='RUNNING'""",
+      id, revision)
+    ()
+  }
+
   def resume(id: String, now: Long): CdcTaskView = {
     validateId(id)
     transaction { c =>
@@ -452,21 +499,28 @@ final class CdcTaskStore(
       val v    = task.view
       if (v.desiredState == "CANCELED" || v.phase == "CANCELED") throw new CdcPlatformException("CONFLICT")
       if (v.releaseStatus == "UNKNOWN") throw new CdcPlatformException("OWNER_RELEASE_UNPROVEN")
+      val budget = v.failureCode.contains(ExecutionFailure.BudgetExhausted) && v.initializationEvidence.isEmpty
+      if (v.phase == "CANCELING" || v.failureCode.exists(Set(ExecutionFailure.ReleaseUnknown,
+          ExecutionFailure.CommitUnknown, ExecutionFailure.ProgressUnknown)) ||
+          (budget && (v.phase != "PAUSED" || v.releaseStatus != "RELEASED" ||
+            !(legacyBudget(v) || (v.journalRevision > 0 && v.executionId.exists(_.nonEmpty))))))
+        throw new CdcPlatformException("CONFLICT")
       val targetPhase = if (v.initializationEvidence.nonEmpty) "STREAMING" else "QUEUED"
       val resumeTaskSql =
         """UPDATE pekko_cdc_tasks_v1
           |SET desired_state = 'RUNNING',
           |    control_revision = control_revision + 1,
           |    phase = ?,
-          |    runtime_health = 'WAITING',
-          |    failure_code = NULL,
-          |    failure_detail = NULL,
+          |    runtime_health = ?,
+          |    failure_code = ?,
+          |    failure_detail = ?,
           |    retry_count = 0,
           |    observed_at = ?,
           |    due_at = ?,
           |    schedulable = TRUE
           |WHERE task_id = ?""".stripMargin
-      update(c, resumeTaskSql, targetPhase, now, now, id)
+      update(c, resumeTaskSql, targetPhase, if (budget) "RESUME_PENDING" else "WAITING",
+        v.failureCode.filter(_ => budget).orNull, v.failureDetail.filter(_ => budget).orNull, now, now, id)
       val resumeSubSql =
         """UPDATE pekko_cdc_capture_subscription_v1
           |SET desired_state = 'RUNNING',

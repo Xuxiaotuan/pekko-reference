@@ -1,6 +1,6 @@
 package cn.xuyinyin.magic.cdc.worker.bootstrap
 
-import cn.xuyinyin.magic.cdc.config.BootstrapPhase
+import cn.xuyinyin.magic.cdc.config.{BootstrapAdmission, BootstrapPhase}
 import cn.xuyinyin.magic.cdc.jdbc.BootstrapJdbc
 import cn.xuyinyin.magic.cdc.journal.BootstrapProgress
 import cn.xuyinyin.magic.cdc.model.{CdcExecutionException, ExecutionFailure, MySQLCdcGroup}
@@ -21,6 +21,30 @@ import scala.util.control.NonFatal
  */
 private[bootstrap] object BootstrapRunLoop {
 
+  // GET_LOCK belongs to the physical MySQL session. Returning a possibly locked session
+  // to a pool would allow the next borrower to acquire the same lock recursively.
+  private[bootstrap] def lockQuery(conn: Connection)(op: => String): Boolean =
+    try op match {
+      case "1" => true
+      case "0" => false
+      case _ => throw new IllegalStateException("unknown MySQL lock result")
+    } catch {
+      case NonFatal(error) =>
+        try conn.abort((r: Runnable) => r.run())
+        catch { case NonFatal(abortError) => error.addSuppressed(abortError) }
+        throw new CdcExecutionException(
+          ExecutionFailure(ExecutionFailure.ReleaseUnknown, "bootstrap-step-lease", releaseConfirmed = false), error)
+    }
+
+  private[bootstrap] def unlock(jdbc: BootstrapJdbc, conn: Connection, name: String): Unit = {
+    lockQuery(conn) {
+      val result = jdbc.query(conn, "SELECT RELEASE_LOCK(?) AS released", name).head("released")
+      require(result == "1", "bootstrap lease release unconfirmed")
+      result
+    }
+    ()
+  }
+
   def execute(runner: BootstrapRunner, stop: () => Boolean): Unit = {
     import runner._
     if (state.phase != BootstrapPhase.RecoveryPending) {
@@ -31,16 +55,14 @@ private[bootstrap] object BootstrapRunLoop {
         leaseJdbc.connection { connection =>
           val lockName = "bootstrap-" + MySQLCdcGroup.hash(logStore.captureId + "|" + id).take(40)
           val acquired =
-            leaseJdbc.query(connection, "SELECT GET_LOCK(?, 0) AS acquired", lockName).head("acquired") == "1"
+            lockQuery(connection)(leaseJdbc.query(connection, "SELECT GET_LOCK(?, 0) AS acquired", lockName).head("acquired"))
           require(acquired, "bootstrap already running")
           try {
             if (prepareRun(runner, stop)) release = release && runUntilStopped(runner, stop)
           } catch {
             case NonFatal(e) => release = handleRunPreparationFailure(runner, e)
           } finally {
-            require(
-              leaseJdbc.query(connection, "SELECT RELEASE_LOCK(?) AS released", lockName).head("released") == "1",
-              "bootstrap lease release unconfirmed")
+            unlock(leaseJdbc, connection, lockName)
           }
         }
       } catch {
@@ -267,6 +289,69 @@ private[bootstrap] object BootstrapRunLoop {
     }
   }
 
+  // Own the permit and connection until the snapshot completes, including partial acquisition failures.
+  private[bootstrap] final class AsyncLease(
+      admission: BootstrapAdmission,
+      active: AtomicBoolean,
+      open: () => Connection,
+      lockName: String,
+      markUnknown: () => Unit) {
+    private val jdbc = new BootstrapJdbc(open, 1)
+    private var reserved = false
+    private var conn: Connection = _
+    private var locked = false
+    private var stopKeepalive: () => Unit = () => ()
+
+    def acquire[A](prepare: => A): A = {
+      require(active.compareAndSet(false, true), "concurrent bootstrap step unsupported")
+      try {
+        admission.reserveRun()
+        reserved = true
+        conn = open()
+        setMySqlLeaseWaitTimeout(conn, 45)
+        locked = lockQuery(conn)(jdbc.query(conn, "SELECT GET_LOCK(?, 2) AS acquired", lockName).head("acquired"))
+        require(locked, "bootstrap already running")
+        val result = prepare
+        stopKeepalive = startLeaseKeepalive(conn)
+        result
+      } catch {
+        case error: Throwable =>
+          try close(ExecutionFailure.from(error, "bootstrap-step-prepare").releaseConfirmed)
+          catch {
+            case NonFatal(cleanup) =>
+              cleanup.addSuppressed(error)
+              throw cleanup
+          }
+          throw error
+      }
+    }
+
+    def close(release: Boolean): Unit = {
+      var confirmed = false
+      try {
+        if (conn != null) conn.synchronized {
+          try {
+            stopKeepalive()
+            if (locked) unlock(jdbc, conn, lockName)
+          } finally {
+            try setMySqlLeaseWaitTimeout(conn, 28800)
+            finally conn.close()
+          }
+        }
+        confirmed = release
+      } catch {
+        case NonFatal(error) =>
+          throw new CdcExecutionException(
+            ExecutionFailure(ExecutionFailure.ReleaseUnknown, "bootstrap-step-lease", releaseConfirmed = false),
+            error)
+      } finally {
+        if (!confirmed) markUnknown()
+        else if (reserved) admission.releaseRun()
+        active.set(false)
+      }
+    }
+  }
+
   /**
    * Non-blocking `stepAsync` coordinator that evaluates state strictly on `ec` (zero caller-thread
    * `Await.result`) and serializes fast-parallel snapshot execution under `stepActive` + `synchronized`
@@ -299,42 +384,17 @@ private[bootstrap] object BootstrapRunLoop {
         Future(blocking(runner.step(stop, continuation)))(ec)
       case (cur, true) =>
         Future(blocking {
-          require(stepActive.compareAndSet(false, true), "concurrent bootstrap step unsupported")
-          try {
-            admission.reserveRun()
-            val conn      = leaseOpen()
-            val leaseJdbc = new BootstrapJdbc(() => conn, 1)
-            val lockName  = "bootstrap-" + MySQLCdcGroup.hash(logStore.captureId + "|" + id).take(40)
-            setMySqlLeaseWaitTimeout(conn, 45)
-            val acquired =
-              try leaseJdbc.query(conn, "SELECT GET_LOCK(?, 2) AS acquired", lockName).head("acquired") == "1"
-              catch {
-                case e: Throwable =>
-                  setMySqlLeaseWaitTimeout(conn, 28800)
-                  try conn.close()
-                  catch { case NonFatal(_) => () } // swallowed: closing the lease connection on the GET_LOCK failure path, which rethrows the original error
-                  admission.releaseRun()
-                  throw e
-              }
-            if (!acquired) {
-              setMySqlLeaseWaitTimeout(conn, 28800)
-              try conn.close()
-              catch { case NonFatal(_) => () } // swallowed: closing the lease connection after GET_LOCK returned not-acquired; the caller retries
-              admission.releaseRun()
-              throw new IllegalArgumentException("bootstrap already running")
-            }
+          val lockName = "bootstrap-" + MySQLCdcGroup.hash(logStore.captureId + "|" + id).take(40)
+          val lease = new AsyncLease(admission, stepActive, leaseOpen, lockName, () => stepReleaseUnknown = true)
+          val scanStartState = lease.acquire {
             runner.synchronized {
               registerRetention(cur)
               prepareStep(continuation)
+              state
             }
-            val stopKeepalive = startLeaseKeepalive(conn)
-            (conn, leaseJdbc, lockName, stopKeepalive, runner.synchronized(state))
-          } catch {
-            case e: Throwable =>
-              stepActive.set(false)
-              throw e
           }
-        })(ec).flatMap { case (conn, leaseJdbc, lockName, stopKeepalive, scanStartState) =>
+          (lease, scanStartState)
+        })(ec).flatMap { case (lease, scanStartState) =>
           val snapFut =
             try {
               BootstrapSnapshotStrategy.executeFastParallelAsync(
@@ -348,7 +408,6 @@ private[bootstrap] object BootstrapRunLoop {
 
           snapFut.transform { outcome =>
             blocking {
-              stopKeepalive()
               runner.synchronized {
                 var release = true
                 try {
@@ -356,6 +415,7 @@ private[bootstrap] object BootstrapRunLoop {
                     case scala.util.Success(_) => ()
                     case scala.util.Failure(e) if NonFatal(e) =>
                       val failure = ExecutionFailure.from(e, "bootstrap-step")
+                      release = failure.releaseConfirmed
                       emit("FAILURE", "code" -> JsString(failure.code), "error" -> JsString(e.toString))
                       stepAudit = None
                       if (failure.releaseConfirmed && ExecutionFailure.Retryable(
@@ -363,40 +423,14 @@ private[bootstrap] object BootstrapRunLoop {
                         recover(failure.code)
                         stepRestoring = true
                       } else {
-                        release = failure.releaseConfirmed
                         update(_.copy(phase = BootstrapPhase.Paused, failure = Some(failure.code)))
                       }
                     case scala.util.Failure(fatal) =>
                       throw fatal
                   }
-                } finally {
-                  try {
-                    val releasedOk = conn.synchronized {
-                      leaseJdbc.query(conn, "SELECT RELEASE_LOCK(?) AS released", lockName).head("released") == "1"
-                    }
-                    if (!releasedOk) {
-                      release = false
-                      stepReleaseUnknown = true
-                      throw new CdcExecutionException(
-                        ExecutionFailure(
-                          ExecutionFailure.ReleaseUnknown,
-                          "bootstrap-step-lease",
-                          releaseConfirmed = false),
-                        new IllegalStateException("bootstrap lease release unconfirmed"))
-                    }
-                  } finally {
-                    conn.synchronized {
-                      setMySqlLeaseWaitTimeout(conn, 28800)
-                      try conn.close()
-                      catch { case NonFatal(_) => () } // swallowed: closing the lease connection in a finally after the guarded work has completed
-                    }
-                    if (release) admission.releaseRun()
-                    stepActive.set(false)
-                  }
-                }
+                } finally lease.close(release)
                 val accepted = state
                 stepLastObserved = Some(accepted)
-                if (!release) stepReleaseUnknown = true
                 if (release) stepLastClean = Some(accepted)
                 scala.util.Success(
                   BootstrapStepResult(accepted, didWork = true, release, 0, validationComplete = !stepRestoring)

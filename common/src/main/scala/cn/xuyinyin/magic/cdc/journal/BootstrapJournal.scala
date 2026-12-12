@@ -28,6 +28,38 @@ object BootstrapJournal {
 
   final case class Write(expected: Long, value: BootstrapProgress, reply: ActorRef[Result]) extends Command
 
+  private[cdc] final case class ResumeExhausted(
+      expected: Long, execution: String, definition: String, reply: ActorRef[Result]) extends Command
+
+  private[cdc] val resumableFailures: Set[String] =
+    Set(ExecutionFailure.CaptureNotReady, ExecutionFailure.Transient, ExecutionFailure.Interrupted)
+
+  // Reconstruct old pauses only from adjacent events. Never mutate replayed state: persisted
+  // progress receipts must still compare equal to the original serialized Advanced event.
+  private[cdc] def legacyPhase(before: BootstrapProgress, after: BootstrapProgress): Option[String] =
+    Option.when(before.exhaustedPhase.isEmpty && before.failure.exists(resumableFailures) &&
+      after == before.copy(revision = before.revision + 1, phase = "PAUSED",
+        failure = Some(ExecutionFailure.BudgetExhausted)))(before.phase)
+
+  private[cdc] def resumePhase(s: BootstrapProgress): Option[String] = {
+    val pristine = s == BootstrapProgress(revision = s.revision, phase = "PAUSED", definition = s.definition,
+      executionId = s.executionId, recoveryAttempts = s.recoveryAttempts, failure = s.failure,
+      exhaustedPhase = s.exhaustedPhase)
+    if (s.phase != "PAUSED" || !s.failure.contains(ExecutionFailure.BudgetExhausted) || s.cancelRequested ||
+        s.recoveryAttempts < 3 || s.recoveryAttempts > BootstrapPhases.MaxRecoveryAttempts ||
+        s.executionId.isEmpty || s.definition.isEmpty || s.recoveryPermit.nonEmpty ||
+        s.recoveryReceiptDigest.nonEmpty || s.gcCheckpoint.nonEmpty) None
+    else s.exhaustedPhase match {
+      case Some("QUEUED") if pristine => Some("QUEUED")
+      case Some(p @ ("REPLAYING" | "ACTIVATING")) if s.planned && s.fence.nonEmpty && s.window.isEmpty &&
+          s.manifest.isEmpty && s.appliedPage == 0 && s.nextLower == s.upper => Some(p)
+      case Some("SCANNING") if s.planned && s.nextLower == s.upper && s.window.isEmpty &&
+          s.manifest.isEmpty && s.appliedPage == 0 && s.fence.isEmpty && s.deltaAfter == 0 &&
+          s.batchSequence == 0 => Some("SCANNING")
+      case _ => None
+    }
+  }
+
   final case class Cancel(reply: ActorRef[BootstrapProgress]) extends Command
 
   private[cdc] case object Stop extends Command
@@ -150,6 +182,7 @@ object BootstrapJournal {
           execution.nonEmpty && s.executionId == execution && definition.nonEmpty && s.definition == definition && !s.cancelRequested &&
           !s.planned && s.upper.isEmpty && s.nextLower.isEmpty && s.index == 0 && s.attempt == 0 && s.window.isEmpty &&
           s.manifest.isEmpty && s.appliedPage == 0 && s.fence.isEmpty && s.deltaAfter == 0 && s.batchSequence == 0 && s.completionRoot.isEmpty
+      var previousPhase = Option.empty[String]
       EventSourcedBehavior[Command, Advanced, BootstrapProgress](
         PersistenceId.ofUniqueId("bootstrap-v1-" + id),
         BootstrapProgress(),
@@ -173,9 +206,19 @@ object BootstrapJournal {
                 d,
                 s.phase)
               Effect.reply(r)(evidence)
+            case ResumeExhausted(expected, execution, definition, r) =>
+              resumePhase(s.copy(exhaustedPhase = s.exhaustedPhase.orElse(previousPhase))) match {
+                case Some(phase) if s.revision == expected && s.executionId == execution && s.definition == definition =>
+                  Effect.persist(Advanced(s.copy(revision = expected + 1, phase = phase, recoveryAttempts = 0,
+                    failure = None, exhaustedPhase = None))).thenReply(r)(x => Result(true, x))
+                case _ => Effect.reply(r)(Result(false, s))
+              }
             case Write(expected, n, r) =>
               val valid =
-                s.phase != "RECOVERY_PENDING" && expected == s.revision && n.revision == expected + 1 && BootstrapPhases
+                s.phase != "RECOVERY_PENDING" && s.phase != "PAUSED" &&
+                  (n.exhaustedPhase.isEmpty || (n.exhaustedPhase.contains(s.phase) && s.failure.exists(resumableFailures) &&
+                    n == s.copy(revision = expected + 1, phase = "PAUSED", exhaustedPhase = Some(s.phase),
+                      failure = Some(ExecutionFailure.BudgetExhausted)))) && expected == s.revision && n.revision == expected + 1 && BootstrapPhases
                   .allowed(s.phase, n.phase) &&
                   (!s.cancelRequested || n.cancelRequested) && (s.definition.isEmpty || n.definition == s.definition) &&
                   (s.executionId.isEmpty || n.executionId == s.executionId) && n.recoveryPermit == s.recoveryPermit && n.recoveryReceiptDigest == s.recoveryReceiptDigest &&
@@ -282,7 +325,10 @@ object BootstrapJournal {
                   .persist(Advanced(s.copy(revision = s.revision + 1, phase = "QUEUED")))
                   .thenReply(r)(_ => "ACCEPTED")
           },
-        (_, e) => e.state)
+        (before, e) => {
+          previousPhase = legacyPhase(before, e.state)
+          e.state
+        })
         .withRetention(RetentionCriteria.snapshotEvery(numberOfEvents = 100, keepNSnapshots = 2).withDeleteEventsOnSnapshot)
     }
 }
@@ -295,6 +341,9 @@ final class BootstrapJournalAccess(
   implicit private val timeout: Timeout = requestTimeout
 
   def read(): Future[BootstrapProgress] = ref.ask(BootstrapJournal.Read)
+
+  private[cdc] def resumeExhausted(expected: Long, execution: String, definition: String): Future[BootstrapJournal.Result] =
+    ref.ask(r => BootstrapJournal.ResumeExhausted(expected, execution, definition, r))
 
   def cancel(): Future[BootstrapProgress] = ref.ask(BootstrapJournal.Cancel)
 

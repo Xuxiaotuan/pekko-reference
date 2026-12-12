@@ -208,14 +208,17 @@ final class CdcBootstrapKernel(
   def runBootstrapUntilStreaming(
       task: CdcTaskRequest,
       taskId: String,
+      handingOff: () => Boolean = () => false,
       onPhase: (String, Option[String]) => Unit = (_, _) => (),
-      onPhaseDetail: (String, Option[String], Option[String]) => Unit = (_, _, _) => ()): Future[Done] = {
+      onPhaseDetail: (String, Option[String], Option[String]) => Unit = (_, _, _) => (),
+      onExhausted: Option[(BootstrapProgress, String) => Unit] = None,
+      resumePaused: Option[(BootstrapProgress, () => BootstrapProgress) => BootstrapProgress] = None): Future[Done] = {
     val handle         = captureRegistry.handle(task.captureId)
     val schemaDeadline = System.nanoTime() + 30000000000L
 
     def awaitSchemaReady(): Future[Unit] =
       Future(blocking(handle.store.schema(task.table).nonEmpty))(graphBlockingEc).flatMap { ready =>
-        if (ready || stopping.get() || System.nanoTime() >= schemaDeadline) Future.successful(())
+        if (ready || handingOff() || stopping.get() || System.nanoTime() >= schemaDeadline) Future.successful(())
         else after(250.millis, system.classicSystem.scheduler)(awaitSchemaReady())(system.executionContext)
       }(system.executionContext)
 
@@ -283,7 +286,9 @@ final class CdcBootstrapKernel(
               richCode,
               detail)
             onPhase(current.phase, Some(richCode))
-            onPhaseDetail(current.phase, Some(richCode), Some(detail))
+            if (current.phase == "PAUSED" && reason == ExecutionFailure.BudgetExhausted && onExhausted.nonEmpty)
+              onExhausted.foreach(_(current, detail))
+            else onPhaseDetail(current.phase, Some(richCode), Some(detail))
             Future.failed(
               new IllegalStateException(s"bootstrap halted in phase=${current.phase} code=$richCode: $detail"))
           }
@@ -315,8 +320,10 @@ final class CdcBootstrapKernel(
           }
         }
 
+        // A shard handoff is not a durable cancellation. Finish the current step before yielding.
         def driveStepsAsync(continuation: Option[BootstrapProgress], lastPhase: String): Future[Done] =
-          runtime
+          if (handingOff()) Future.failed(new java.util.concurrent.CancellationException("table handoff"))
+          else runtime
             .stepAsync(() => stopping.get(), continuation)(graphBlockingEc)
             .flatMap { result =>
               val current  = result.progress
@@ -349,7 +356,12 @@ final class CdcBootstrapKernel(
             }(graphBlockingEc)
 
         val initFut = Future(blocking(runtime.state))(graphBlockingEc).flatMap { initial =>
-          if (initial.phase == "STREAMING") {
+          if (handingOff() || stopping.get()) Future.failed(new java.util.concurrent.CancellationException("table handoff"))
+          else if (resumePaused.nonEmpty) {
+            // Validate even a missing or already advanced checkpoint before allowing any work.
+            val restored = resumePaused.get(initial, () => session.runner.resumeExhausted(initial.revision, initial.executionId))
+            driveStepsAsync(Some(restored), restored.phase)
+          } else if (initial.phase == "STREAMING") {
             logger.info(
               "Bootstrap already STREAMING taskId={} table={} target={} deltaAfter={}",
               taskId.take(12),
@@ -384,9 +396,9 @@ final class CdcBootstrapKernel(
           }
         }(graphBlockingEc)
 
-        initFut.andThen { case _ =>
-          // Stop the temporary bootstrap EventSourced actor immediately so `tableGraphFor` never coexists on the same persistenceId.
-          session.journal ! BootstrapJournal.Stop
+        initFut.transformWith { outcome =>
+          JournalGuardian.release(session.journal)
+            .flatMap(_ => Future.fromTry(outcome))(system.executionContext)
         }(system.executionContext)
       }(system.executionContext)
     }(system.executionContext)

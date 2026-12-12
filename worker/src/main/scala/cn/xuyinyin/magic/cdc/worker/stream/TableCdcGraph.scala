@@ -117,7 +117,8 @@ final class TableCdcGraph(
     journal: TableGraphJournal,
     blockingEc: ExecutionContext = ExecutionContext.global,
     schemaEvolver: TargetSchemaEvolver = TargetSchemaEvolver.NoOp,
-    onClosed: () => Unit = () => ()
+    onClosed: () => Unit = () => (),
+    releaseJournal: () => Future[Unit] = () => Future.successful(())
   )(implicit materializer: Materializer,
     ec: ExecutionContext) {
   require(settings.consumerId.matches("[a-f0-9]{64}"))
@@ -125,11 +126,17 @@ final class TableCdcGraph(
   private val logger     = LoggerFactory.getLogger(getClass)
   private val closedOnce = new AtomicBoolean(false)
 
-  private def runOnClosedOnce(): Unit =
+  private val released = Promise[Unit]()
+
+  private def runOnClosedOnce(): Future[Unit] = {
     if (closedOnce.compareAndSet(false, true)) {
+      try released.completeWith(releaseJournal())
+      catch { case NonFatal(error) => released.tryFailure(error) }
       try onClosed()
       catch { case NonFatal(_) => () } // swallowed: hotness bookkeeping only; it affects the active-entity gauge, not whether the table streams
     }
+    released.future
+  }
 
   def materialize(): TableGraphMaterialized = {
     try materialize(settings)
@@ -146,9 +153,8 @@ final class TableCdcGraph(
    * guaranteeing `onClosed` executes at most once even if recovery or materialization fails.
    */
   def materializeRecovered()(implicit ec: ExecutionContext): Future[TableGraphMaterialized] =
-    journal.recover(settings).map(materialize).transform { res =>
-      if (res.isFailure) runOnClosedOnce()
-      res
+    Future.fromTry(scala.util.Try(journal.recover(settings))).flatten.map(materialize).recoverWith { case NonFatal(error) =>
+      runOnClosedOnce().flatMap(_ => Future.failed(error))
     }
 
   private def materialize(activeSettings: TableGraphSettings): TableGraphMaterialized = {
@@ -359,16 +365,16 @@ final class TableCdcGraph(
       }
     }(ec)
     val failureRef = new AtomicReference[Option[Throwable]](None)
-    done.onComplete { result =>
+    val drained = done.transformWith { result =>
       result match {
         case Failure(error) => failureRef.set(Some(error))
         case Success(_)     => ()
       }
-      runOnClosedOnce()
+      runOnClosedOnce().flatMap(_ => Future.fromTry(result))(ExecutionContext.parasitic)
     }(ExecutionContext.parasitic)
     TableGraphMaterialized(
       kill,
-      done,
+      drained,
       () => journal.latest,
       () => failureRef.get(),
       offerPushed,

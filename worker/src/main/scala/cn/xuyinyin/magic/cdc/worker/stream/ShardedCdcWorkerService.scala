@@ -143,12 +143,25 @@ final class ShardedCdcWorkerService(
     }
   }
 
-  private[worker] def runTableBootstrap(taskId: String): Future[Done] = {
+  private[worker] def runTableBootstrap(taskId: String, handingOff: () => Boolean = () => false): Future[Done] = {
     val record = store.getRecord(taskId).getOrElse(throw new CdcPlatformException("NOT_FOUND"))
     markEntityHot(taskId)
     val fut = kernel.runBootstrapUntilStreaming(
       record.definition,
       taskId,
+      handingOff = handingOff,
+      resumePaused = Option.when(record.view.runtimeHealth == "RESUME_PENDING") {
+        (paused, resume) =>
+          try store.consumeBootstrapResume(record.definition, record.view.controlRevision, paused)(resume())
+          catch {
+            case NonFatal(e) =>
+              store.rejectBootstrapResume(taskId, record.view.controlRevision)
+              throw new IllegalStateException("automatic_recovery_exhausted: bootstrap resume rejected", e)
+          }
+      },
+      onExhausted = Some((paused, detail) =>
+        store.updatePhase(taskId, "PAUSED", "PAUSED", paused.failure, System.currentTimeMillis(), Some(detail),
+          exhausted = Some(paused))),
       onPhaseDetail = (phase, failureCode, failureDetail) => {
         val health     = if (phase == "STREAMING") "HEALTHY" else if (phase == "PAUSED") "PAUSED" else "VERIFYING"
         val resetRetry = if (phase == "STREAMING") Some(0) else None
@@ -184,7 +197,8 @@ final class ShardedCdcWorkerService(
 
   private[worker] def recordPermanentPause(taskId: String, code: String, detail: String): Unit =
     try {
-      store.updatePhase(taskId, "PAUSED", "PAUSED", Some(code), System.currentTimeMillis(), Some(detail))
+      store.updatePhase(taskId, "PAUSED", "PAUSED", Some(code), System.currentTimeMillis(), Some(detail),
+        actorPause = true)
     } catch {
       case NonFatal(e) =>
         logger.debug("Failed to record permanent pause for taskId={}: {}", taskId, e.getMessage)

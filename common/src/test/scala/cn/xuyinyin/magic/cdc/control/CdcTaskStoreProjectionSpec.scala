@@ -67,6 +67,43 @@ final class CdcTaskStoreProjectionSpec extends AnyWordSpec with Matchers {
   }
 
   "Catalog admission" should {
+    "bind explicit bootstrap resume to a single control revision and retain rejected diagnoses" in {
+      val (_, open) = freshDb()
+      val store = new CdcTaskStore(open, CdcPlatformLimits())
+      store.initialize()
+      val task = CdcTaskRequest("retry", "primary", "src", "g1", "dst")
+      store.submitPages(Vector(task), 1000L)
+      val paused = cn.xuyinyin.magic.cdc.journal.BootstrapProgress(revision = 8, phase = "PAUSED",
+        definition = "sealed", executionId = "exec", recoveryAttempts = 3, exhaustedPhase = Some("QUEUED"),
+        failure = Some("automatic_recovery_exhausted"))
+      val detail = Some("transient_infrastructure | timeout")
+      store.updatePhase(task.taskId, "PAUSED", "PAUSED", paused.failure, 1200L, detail, exhausted = Some(paused))
+      val beforeRetry = store.get(task.taskId)
+      store.incrementRetry(task.taskId, "late", "late retry", 1201L)
+      store.updatePhase(task.taskId, "QUEUED", "RETRYING", Some("late"), 1202L)
+      store.get(task.taskId) shouldBe beforeRetry
+      val pending = store.resume(task.taskId, 1300L)
+      store.updatePhase(task.taskId, "PAUSED", "PAUSED", paused.failure, 1301L, Some("late"), actorPause = true)
+      store.incrementRetry(task.taskId, "late", "late retry", 1302L)
+      store.get(task.taskId).get shouldBe pending
+      pending.failureDetail shouldBe detail
+      pending.runtimeHealth shouldBe "RESUME_PENDING"
+      val restored = paused.copy(revision = 9, phase = "QUEUED", recoveryAttempts = 0, failure = None, exhaustedPhase = None)
+      intercept[CdcPlatformException](store.consumeBootstrapResume(task.copy(generation = "g2"), pending.controlRevision, paused)(restored))
+      intercept[CdcPlatformException](store.consumeBootstrapResume(task, pending.controlRevision, paused.copy(revision = 7))(restored))
+      intercept[CdcPlatformException](store.consumeBootstrapResume(task, pending.controlRevision, restored)(fail("wrong phase")))
+      store.rejectBootstrapResume(task.taskId, pending.controlRevision)
+      store.get(task.taskId).get.failureDetail shouldBe detail
+      val next = store.resume(task.taskId, 1400L)
+      intercept[CdcPlatformException](store.consumeBootstrapResume(task, pending.controlRevision, paused)(restored))
+      store.consumeBootstrapResume(task, next.controlRevision, paused)(restored) shouldBe restored
+      store.get(task.taskId).get.failureDetail shouldBe None
+      intercept[CdcPlatformException](store.consumeBootstrapResume(task, next.controlRevision, paused)(restored))
+      store.updatePhase(task.taskId, "PAUSED", "PAUSED", Some("commit_outcome_unknown"), 1500L, detail)
+      intercept[CdcPlatformException](store.resume(task.taskId, 1600L))
+      store.get(task.taskId).get.failureDetail shouldBe detail
+    }
+
     "preserve order, idempotency and definition conflicts across pages" in {
       val (_, open) = freshDb()
       val store = new CdcTaskStore(open, CdcPlatformLimits())

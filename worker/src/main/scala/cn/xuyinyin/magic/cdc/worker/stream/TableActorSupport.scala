@@ -83,7 +83,8 @@ private[stream] object TableActorSupport {
       maxTransientRetries: Int = 8,
       onTransientRetry: (Int, String, String) => Unit = (_, _, _) => (),
       onPermanentPause: (String, String) => Unit = (_, _) => (),
-      graphEc: Option[ExecutionContext] = None)
+      graphEc: Option[ExecutionContext] = None,
+      requestHandoff: () => Unit = () => ())
 
   /** Immutable per-incarnation telemetry and retry state threaded across pure `Behavior` transitions. */
   final case class ActorTelemetry(

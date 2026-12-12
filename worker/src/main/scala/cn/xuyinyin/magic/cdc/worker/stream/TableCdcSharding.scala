@@ -33,18 +33,22 @@ object TableCdcSharding {
       graphEc: Option[ExecutionContext] = None,
       role: Option[String] = None,
       onTransientRetry: (String, Int, String, String) => Unit = (_, _, _, _) => (),
-      onPermanentPause: (String, String, String) => Unit = (_, _, _) => ())
+      onPermanentPause: (String, String, String) => Unit = (_, _, _) => (),
+      cooperativeSnapshot: Option[(String, () => Boolean) => Future[Done]] = None)
       : ActorRef[ShardingEnvelope[TableActor.Command]] = {
     val sharding = ClusterSharding(system)
     val baseEntity = Entity(TypeKey) { entityContext =>
       val tableId = entityContext.entityId
+      val handingOff = new java.util.concurrent.atomic.AtomicBoolean(false)
       TableActor.shardedWithPolicy(
         tableId = tableId,
         shard = entityContext.shard,
         graph = () => graphForTable(tableId),
         policy = TableActor.Policy(
           idlePassivateAfter = idlePassivateAfter,
-          runSnapshot = snapshotForTable(tableId),
+          runSnapshot = cooperativeSnapshot.map(run => () => run(tableId, () => handingOff.get()))
+            .orElse(snapshotForTable(tableId)),
+          requestHandoff = () => handingOff.set(true),
           runCatchUp = catchUpForTable(tableId),
           autoRecoverOnPush = autoRecoverOnPush(tableId),
           onTransientRetry = (attempt, code, detail) => onTransientRetry(tableId, attempt, code, detail),

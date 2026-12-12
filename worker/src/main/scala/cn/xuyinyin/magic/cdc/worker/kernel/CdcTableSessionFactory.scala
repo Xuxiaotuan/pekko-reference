@@ -47,10 +47,8 @@ import cn.xuyinyin.magic.cdc.worker.stream.{
 
 import java.util.concurrent.ConcurrentHashMap
 
-import org.apache.pekko.actor.typed.scaladsl.AskPattern._
-import org.apache.pekko.actor.typed.{ActorRef, ActorSystem, Scheduler}
+import org.apache.pekko.actor.typed.{ActorRef, ActorSystem}
 import org.apache.pekko.stream.{Materializer, SystemMaterializer}
-import org.apache.pekko.util.Timeout
 import spray.json._
 
 import java.util.UUID
@@ -66,7 +64,8 @@ final private[cdc] case class CdcCaptureHandle(
 final private[cdc] case class CdcTableSession(
     graph: TableCdcGraphRuntime,
     journal: ActorRef[BootstrapJournal.Command],
-    target: BootstrapTarget)
+    target: BootstrapTarget,
+    runner: BootstrapRunner)
 
 /** Immutable bundle of supervised Worker-cluster actor references published atomically after startup. */
 final private[cdc] case class WorkerClusterRefs(
@@ -92,8 +91,8 @@ final private[cdc] class CdcTableSessionFactory(
     resolveTargetEndpoint: Option[String] => Option[CdcTargetEndpointSettings]) {
 
   implicit private val actorEc: ExecutionContext = system.executionContext
-  implicit private val scheduler: Scheduler      = system.scheduler
-  implicit private val spawnTimeout: Timeout     = Timeout(10.seconds)
+  implicit private val scheduler: org.apache.pekko.actor.typed.Scheduler = system.scheduler
+  private lazy val standaloneGuardian = system.systemActorOf(JournalGuardian(), "journal-guardian-" + UUID.randomUUID())
   private val verifierCache                      = new ConcurrentHashMap[String, BootstrapJournalProgressVerifier]()
   @volatile private var clusterRefsOpt: Option[WorkerClusterRefs] = None
 
@@ -106,19 +105,18 @@ final private[cdc] class CdcTableSessionFactory(
 
   private def spawnSupervisedJournalAsync(
       persistenceId: String): scala.concurrent.Future[ActorRef[BootstrapJournal.Command]] =
-    clusterRefsOpt match {
-      case Some(refs) =>
-        refs.journalGuardian.ask[ActorRef[BootstrapJournal.Command]](replyTo =>
-          JournalGuardian.SpawnJournal(persistenceId, replyTo))
-      case None =>
-        // Standalone non-guardian unit test fallback
-        scala.concurrent.Future.successful(
-          system.systemActorOf(BootstrapJournal(persistenceId), "cdc-journal-" + UUID.randomUUID().toString)
-        )
-    }
+    JournalGuardian.acquire(clusterRefsOpt.map(_.journalGuardian).getOrElse(standaloneGuardian), persistenceId)(system)
 
   private def spawnSupervisedJournal(persistenceId: String): ActorRef[BootstrapJournal.Command] =
-    Await.result(spawnSupervisedJournalAsync(persistenceId), 10.seconds)
+    {
+      val acquired = spawnSupervisedJournalAsync(persistenceId)
+      try Await.result(acquired, 10.seconds)
+      catch {
+        case err: Throwable =>
+          acquired.foreach(_ ! BootstrapJournal.Stop)(ExecutionContext.parasitic)
+          throw err
+      }
+    }
 
   def createAsync(
       task: CdcTaskRequest,
@@ -474,11 +472,9 @@ final private[cdc] class CdcTableSessionFactory(
         graphJournal,
         graphBlockingEc,
         pipelinedSchemaEvolver,
-        onClosed = () => {
-          stopJournal(journal)
-          onGraphClosed()
-        })
-      CdcTableSession(TableCdcGraphRuntime.fromSnapshot(runner, Some(graph)), journal, target)
+        onClosed = onGraphClosed,
+        releaseJournal = () => JournalGuardian.release(journal))
+      CdcTableSession(TableCdcGraphRuntime.fromSnapshot(runner, Some(graph)), journal, target, runner)
     } catch {
       case e: Throwable =>
         stopJournal(journal)

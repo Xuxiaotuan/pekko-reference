@@ -128,7 +128,7 @@ object WorkerGuardian {
               system = ctx.system,
               graphForTable = workerService.buildTableGraph,
               idlePassivateAfter = configuredPassivateAfter,
-              snapshotForTable = taskId => Some(() => workerService.runTableBootstrap(taskId)),
+              cooperativeSnapshot = Some((id, handingOff) => workerService.runTableBootstrap(id, handingOff)),
               autoRecoverOnPush = taskId => Some(() => workerService.canAutoRecoverOnPush(taskId)),
               graphEc = Some(kernel.activationEc),
               role = Some("worker"),

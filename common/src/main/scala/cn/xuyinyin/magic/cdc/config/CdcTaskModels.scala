@@ -353,7 +353,62 @@ final private[cdc] case class CdcTaskRecord(
     schedulable: Boolean,
     wakeSequence: Long)
 private[cdc] object CdcProgressJson extends DefaultJsonProtocol {
-  implicit val progressFormat: RootJsonFormat[BootstrapProgress] = jsonFormat22(BootstrapProgress.apply)
+  // spray-json's generated product formats stop at 22 fields. Preserve the original flat
+  // representation, including missing optional fields in pre-resume catalog rows.
+  implicit val progressFormat: RootJsonFormat[BootstrapProgress] = new RootJsonFormat[BootstrapProgress] {
+    override def write(p: BootstrapProgress): JsValue = JsObject(Vector(
+      "revision" -> p.revision.toJson,
+      "phase" -> p.phase.toJson,
+      "definition" -> p.definition.toJson,
+      "executionId" -> p.executionId.toJson,
+      "upper" -> p.upper.toJson,
+      "planned" -> p.planned.toJson,
+      "nextLower" -> p.nextLower.toJson,
+      "index" -> p.index.toJson,
+      "attempt" -> p.attempt.toJson,
+      "window" -> p.window.toJson,
+      "manifest" -> p.manifest.toJson,
+      "appliedPage" -> p.appliedPage.toJson,
+      "fence" -> p.fence.toJson,
+      "deltaAfter" -> p.deltaAfter.toJson,
+      "batchSequence" -> p.batchSequence.toJson,
+      "completionRoot" -> p.completionRoot.toJson,
+      "recoveryAttempts" -> p.recoveryAttempts.toJson,
+      "cancelRequested" -> p.cancelRequested.toJson,
+      "failure" -> p.failure.toJson,
+      "recoveryPermit" -> p.recoveryPermit.toJson,
+      "recoveryReceiptDigest" -> p.recoveryReceiptDigest.toJson,
+      "gcCheckpoint" -> p.gcCheckpoint.toJson,
+      "exhaustedPhase" -> p.exhaustedPhase.toJson).filterNot(_._2 == JsNull).toMap)
+
+    override def read(json: JsValue): BootstrapProgress = {
+      val fields = json.asJsObject.fields
+      BootstrapProgress(
+        revision = fields.getOrElse("revision", JsNull).convertTo[Long],
+        phase = fields.getOrElse("phase", JsNull).convertTo[String],
+        definition = fields.getOrElse("definition", JsNull).convertTo[String],
+        executionId = fields.getOrElse("executionId", JsNull).convertTo[String],
+        upper = fields.getOrElse("upper", JsNull).convertTo[Option[String]],
+        planned = fields.getOrElse("planned", JsNull).convertTo[Boolean],
+        nextLower = fields.getOrElse("nextLower", JsNull).convertTo[Option[String]],
+        index = fields.getOrElse("index", JsNull).convertTo[Long],
+        attempt = fields.getOrElse("attempt", JsNull).convertTo[Int],
+        window = fields.getOrElse("window", JsNull).convertTo[Option[String]],
+        manifest = fields.getOrElse("manifest", JsNull).convertTo[Option[String]],
+        appliedPage = fields.getOrElse("appliedPage", JsNull).convertTo[Int],
+        fence = fields.getOrElse("fence", JsNull).convertTo[Option[String]],
+        deltaAfter = fields.getOrElse("deltaAfter", JsNull).convertTo[Long],
+        batchSequence = fields.getOrElse("batchSequence", JsNull).convertTo[Long],
+        completionRoot = fields.getOrElse("completionRoot", JsNull).convertTo[String],
+        recoveryAttempts = fields.getOrElse("recoveryAttempts", JsNull).convertTo[Int],
+        cancelRequested = fields.getOrElse("cancelRequested", JsNull).convertTo[Boolean],
+        failure = fields.getOrElse("failure", JsNull).convertTo[Option[String]],
+        recoveryPermit = fields.getOrElse("recoveryPermit", JsNull).convertTo[Option[String]],
+        recoveryReceiptDigest = fields.getOrElse("recoveryReceiptDigest", JsNull).convertTo[Option[String]],
+        gcCheckpoint = fields.getOrElse("gcCheckpoint", JsNull).convertTo[Option[String]],
+        exhaustedPhase = fields.getOrElse("exhaustedPhase", JsNull).convertTo[Option[String]])
+    }
+  }
 
   def encode(progress: BootstrapProgress): String = progress.toJson.compactPrint
 

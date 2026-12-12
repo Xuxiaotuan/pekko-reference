@@ -107,5 +107,6 @@ final case class BootstrapProgress(
     failure: Option[String] = None,
     recoveryPermit: Option[String] = None,
     recoveryReceiptDigest: Option[String] = None,
-    gcCheckpoint: Option[String] = None)
+    gcCheckpoint: Option[String] = None,
+    exhaustedPhase: Option[String] = None)
     extends CborSerializable

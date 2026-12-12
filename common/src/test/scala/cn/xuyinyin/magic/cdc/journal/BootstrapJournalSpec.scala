@@ -8,6 +8,63 @@ import scala.concurrent.Await
 import scala.concurrent.duration._
 class BootstrapJournalSpec extends AnyWordSpec with Matchers {
   "bootstrap Journal" should {
+    "restore only the exact pre-exhaustion checkpoint, including after legacy event replay" in {
+      val kit = ActorTestKit("bootstrap-explicit-resume", ConfigFactory.parseString("""
+        pekko.persistence.journal.plugin="pekko.persistence.journal.inmem"
+        pekko.persistence.snapshot-store.plugin="pekko.persistence.snapshot-store.local"
+        pekko.persistence.snapshot-store.local.dir="target/bootstrap-explicit-resume-snapshots"
+      """).withFallback(ConfigFactory.load("application-test")))
+      implicit val ec: scala.concurrent.ExecutionContext = kit.system.executionContext
+      implicit val scheduler: org.apache.pekko.actor.typed.Scheduler = kit.system.scheduler
+      def await[A](f: scala.concurrent.Future[A]): A = Await.result(f, 10.seconds)
+      try {
+        for (phase <- Vector("QUEUED", "SCANNING", "REPLAYING", "ACTIVATING"); legacy <- Vector(true, false)) {
+          val id = "exhausted-" + System.nanoTime()
+          val ref = kit.spawn(BootstrapJournal(id))
+          val journal = new BootstrapJournalAccess(ref)
+          await(journal.update(_.copy(definition = "sealed", executionId = "exec", recoveryAttempts = 3,
+            failure = Some("transient_infrastructure"))))
+          if (phase != "QUEUED") await(journal.update(_.copy(phase = "SCANNING", planned = true)))
+          if (phase == "REPLAYING" || phase == "ACTIVATING")
+            await(journal.update(_.copy(phase = "REPLAYING", fence = Some("f"), deltaAfter = 42,
+              batchSequence = 7, completionRoot = "root")))
+          if (phase == "ACTIVATING") await(journal.update(_.copy(phase = phase)))
+          val before = await(journal.read())
+          val paused = await(journal.update(_.copy(phase = "PAUSED", failure = Some("automatic_recovery_exhausted"),
+            exhaustedPhase = Option.unless(legacy)(phase))))
+          kit.stop(ref)
+          val recovered = new BootstrapJournalAccess(kit.spawn(BootstrapJournal(id)))
+          await(recovered.read()) shouldBe paused
+          await(recovered.resumeExhausted(paused.revision - 1, "exec", "sealed")).accepted shouldBe false
+          await(recovered.resumeExhausted(paused.revision, "wrong", "sealed")).accepted shouldBe false
+          await(recovered.resumeExhausted(paused.revision, "exec", "other-generation")).accepted shouldBe false
+          val result = await(recovered.resumeExhausted(paused.revision, "exec", "sealed"))
+          result.accepted shouldBe true
+          result.state shouldBe before.copy(revision = paused.revision + 1, failure = None, recoveryAttempts = 0)
+          await(recovered.resumeExhausted(paused.revision, "exec", "sealed")).accepted shouldBe false
+        }
+      } finally kit.shutdownTestKit()
+    }
+
+    "reject missing evidence, unknown writes, incomplete scans and changed checkpoints" in {
+      val before = BootstrapProgress(revision = 10, phase = "SCANNING", planned = true, definition = "sealed",
+        executionId = "exec", recoveryAttempts = 3, failure = Some("transient_infrastructure"))
+      val paused = before.copy(revision = 11, phase = "PAUSED", failure = Some("automatic_recovery_exhausted"))
+      BootstrapJournal.resumePhase(paused) shouldBe None
+      for (failure <- Vector(None, Some("commit_outcome_unknown"), Some("progress_outcome_unknown"),
+          Some("local_release_unconfirmed")))
+        BootstrapJournal.legacyPhase(before.copy(failure = failure), paused) shouldBe None
+      BootstrapJournal.legacyPhase(before, paused.copy(index = 2)) shouldBe None
+      val bound = paused.copy(exhaustedPhase = Some("SCANNING"))
+      for (unsafe <- Vector(bound.copy(upper = Some("42")), bound.copy(cancelRequested = true),
+          bound.copy(window = Some("pending")), bound.copy(recoveryPermit = Some("reserved")),
+          bound.copy(failure = Some("local_release_unconfirmed"))))
+        BootstrapJournal.resumePhase(unsafe) shouldBe None
+      val codec = cn.xuyinyin.magic.cdc.config.CdcProgressJson
+      codec.decode(codec.encode(bound)) shouldBe bound
+      codec.decode(codec.encode(paused)) shouldBe paused
+    }
+
     "persist a validated receipt binding and stop issuing evidence after cancellation" in {
       val kit = ActorTestKit(
         "bootstrap-receipt-binding",
