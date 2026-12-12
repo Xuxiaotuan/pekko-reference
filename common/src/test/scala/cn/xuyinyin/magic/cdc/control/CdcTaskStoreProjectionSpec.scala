@@ -140,4 +140,31 @@ final class CdcTaskStoreProjectionSpec extends AnyWordSpec with Matchers {
       } finally check.close()
     }
   }
+  "Pre-initialization cancellation" should {
+    "route implicit and explicit claims without deleting matching control rows" in {
+      val (_, open) = freshDb()
+      var released = Vector.empty[(String, Option[String])]
+      val store = new CdcTaskStore(open, CdcPlatformLimits(),
+        releaseExternalTargetClaim = v => released :+= (v.taskId -> v.targetId),
+        defaultTargetId = Some("business"))
+      store.initialize()
+      val c = open()
+      try {
+        val st = c.createStatement()
+        try {
+          st.execute("CREATE TABLE pekko_bootstrap_targets(bootstrap_id VARCHAR(64))")
+          Seq(None, Some("other")).zipWithIndex.foreach { case (target, i) =>
+            val req = CdcTaskRequest(s"req-$i", "primary", s"orders$i", "g1", s"sink$i", targetId = target)
+            val task = store.submit(req, 1000L).task
+            st.executeUpdate(s"INSERT INTO pekko_bootstrap_targets VALUES ('${task.taskId}')")
+            store.cancel(task.taskId, 1010L).targetId shouldBe target
+            released.last shouldBe (task.taskId -> target.orElse(Some("business")))
+          }
+          released.size shouldBe 2
+          val rs = st.executeQuery("SELECT COUNT(*) FROM pekko_bootstrap_targets")
+          try { rs.next() shouldBe true; rs.getInt(1) shouldBe 2 } finally rs.close()
+        } finally st.close()
+      } finally c.close()
+    }
+  }
 }

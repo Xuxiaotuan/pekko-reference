@@ -37,7 +37,8 @@ final class CdcTaskStore(
     val open: () => Connection,
     val limits: CdcPlatformLimits,
     requireCaptureReadiness: Boolean = false,
-    releaseExternalTargetClaim: CdcTaskView => Unit = _ => ()) {
+    releaseExternalTargetClaim: CdcTaskView => Unit = _ => (),
+    defaultTargetId: Option[String] = None) {
   private val jdbc = new BootstrapJdbc(open, 2)
   private implicit val logger: org.slf4j.Logger = LoggerFactory.getLogger(classOf[CdcTaskStore])
   import jdbc._
@@ -362,11 +363,12 @@ final class CdcTaskStore(
 
   def cancel(id: String, now: Long): CdcTaskView = {
     validateId(id)
-    transaction { c =>
+    val releaseDefault = transaction { c =>
       val task = row(c, id, lock = true).getOrElse(throw new CdcPlatformException("NOT_FOUND"))
       val v    = task.view
       if (v.releaseStatus == "UNKNOWN") throw new CdcPlatformException("CANCEL_NOT_PERMITTED")
-      if (v.desiredState != "CANCELED" && v.phase != "CANCELED") {
+      val canceling = v.desiredState != "CANCELED" && v.phase != "CANCELED"
+      if (canceling) {
         val immediate = (v.executionId.isEmpty && v.phase == "QUEUED") || v.phase == "PAUSED"
         val cancelTaskSql =
           """UPDATE pekko_cdc_tasks_v1
@@ -387,7 +389,7 @@ final class CdcTaskStore(
           now,
           !immediate,
           id)
-        if (v.initializationEvidence.isEmpty) {
+        if (v.initializationEvidence.isEmpty && v.targetId.isEmpty && defaultTargetId.isEmpty) {
           // Leaving this row behind permanently occupies the table name: the next submit fails with
           // `target_owner_conflict` even though the target table is empty. The failure is recorded rather than
           // swallowed so the leak is visible before an operator has to rediscover it by hand.
@@ -398,14 +400,15 @@ final class CdcTaskStore(
         }
         syncCaptureSubscription(c, id, now)
       }
-      row(c, id).get.view
+      canceling && v.initializationEvidence.isEmpty && v.targetId.isEmpty
     }
     val out = connection(c => row(c, id).get.view)
-    if (out.initializationEvidence.isEmpty && out.targetId.nonEmpty) {
+    val routedTarget = out.targetId.orElse(defaultTargetId.filter(_ => releaseDefault))
+    if (out.initializationEvidence.isEmpty && routedTarget.nonEmpty) {
       SwallowedFailures.run(
         "control.task-cancel.release-external-claim",
         "an external target endpoint keeps a claim this task will never use again")(
-        releaseExternalTargetClaim(out))
+        releaseExternalTargetClaim(out.copy(targetId = routedTarget)))
     }
     out
   }

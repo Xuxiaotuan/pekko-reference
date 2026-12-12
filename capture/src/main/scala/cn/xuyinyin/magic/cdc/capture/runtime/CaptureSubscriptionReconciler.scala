@@ -115,7 +115,8 @@ final private[runtime] class CaptureSubscriptionReconciler(
     incarnation: String,
     openControl: CdcCaptureSettings => Connection,
     openExternalTarget: String => Option[Connection] = _ => None,
-    onSubscriptionReady: String => Unit = _ => ()
+    onSubscriptionReady: String => Unit = _ => (),
+    defaultTargetId: Option[String] = None
   )(implicit ec: ExecutionContext) {
 
   import CaptureSubscriptionReconciler._
@@ -237,69 +238,73 @@ final private[runtime] class CaptureSubscriptionReconciler(
             )(throw error)(logger)
         } finally finalizeCancel.close()
 
-        var preInitCanceled = false
-        var extTargetIdOpt  = Option.empty[String]
-        val taskCheck = connection.prepareStatement(
-          "SELECT target_id FROM pekko_cdc_tasks_v1 WHERE task_id = ? AND desired_state = 'CANCELED' AND initialization_evidence IS NULL"
-        )
-        try {
-          taskCheck.setString(1, subscription.requestId)
-          val rs = taskCheck.executeQuery()
-          try
-            if (rs.next()) {
-              preInitCanceled = true
-              extTargetIdOpt = Option(rs.getString(1)).map(_.trim).filter(_.nonEmpty)
-            }
-          finally rs.close()
-        } catch {
-          case NonFatal(error) =>
-            // This query decides whether the ownership row should be released. Swallowing it left
-            // `preInitCanceled = false`, so the release block was skipped and the table name stayed occupied by a
-            // task that no longer exists - the operator got `target_owner_conflict` on an empty target and the only
-            // recovery was a hand-written DELETE.
-            SwallowedFailures.run(
-              "capture.reconcile.pre-init-cancel-probe",
-              "the bootstrap ownership row is not released, so the table name stays occupied by a cancelled task"
-            )(throw error)(logger)
-        } finally taskCheck.close()
-
-        if (preInitCanceled) {
-          extTargetIdOpt match {
-            case None =>
-              val releaseTarget =
-                connection.prepareStatement("DELETE FROM pekko_bootstrap_targets WHERE bootstrap_id = ?")
-              try {
-                releaseTarget.setString(1, subscription.requestId)
-                releaseTarget.executeUpdate()
-              } catch {
-                case NonFatal(error) =>
-                  SwallowedFailures.run(
-                    "capture.reconcile.release-ownership-row",
-                    "the ownership row survives the cancel and the table name stays occupied"
-                  )(throw error)(logger)
-              } finally releaseTarget.close()
-            case Some(tid) =>
-              try {
-                openExternalTarget(tid).foreach { targetConn =>
-                  try {
-                    val ps = targetConn.prepareStatement("DELETE FROM pekko_bootstrap_targets WHERE bootstrap_id = ?")
-                    try {
-                      ps.setString(1, subscription.requestId)
-                      ps.executeUpdate()
-                    } finally ps.close()
-                  } finally targetConn.close()
-                }
-              } catch {
-                case NonFatal(error) =>
-                  SwallowedFailures.run(
-                    "capture.reconcile.release-external-ownership-row",
-                    "an external target endpoint keeps an ownership row for a cancelled task"
-                  )(throw error)(logger)
-              }
-          }
-        }
+        releasePreInitOwnership(connection, subscription.requestId)
       }
     } finally connection.close()
+  }
+
+  private[runtime] def releasePreInitOwnership(connection: Connection, requestId: String): Unit = {
+    var preInitCanceled = false
+    var extTargetIdOpt  = Option.empty[String]
+    val taskCheck = connection.prepareStatement(
+      "SELECT target_id FROM pekko_cdc_tasks_v1 WHERE task_id = ? AND desired_state = 'CANCELED' AND initialization_evidence IS NULL"
+    )
+    try {
+      taskCheck.setString(1, requestId)
+      val rs = taskCheck.executeQuery()
+      try
+        if (rs.next()) {
+          preInitCanceled = true
+          extTargetIdOpt = Option(rs.getString(1)).map(_.trim).filter(_.nonEmpty)
+        }
+      finally rs.close()
+    } catch {
+      case NonFatal(error) =>
+        // This query decides whether the ownership row should be released. Swallowing it left
+        // `preInitCanceled = false`, so the release block was skipped and the table name stayed occupied by a
+        // task that no longer exists - the operator got `target_owner_conflict` on an empty target and the only
+        // recovery was a hand-written DELETE.
+        SwallowedFailures.run(
+          "capture.reconcile.pre-init-cancel-probe",
+          "the bootstrap ownership row is not released, so the table name stays occupied by a cancelled task"
+        )(throw error)(logger)
+    } finally taskCheck.close()
+
+    if (preInitCanceled) {
+      extTargetIdOpt.orElse(defaultTargetId) match {
+        case None =>
+          val releaseTarget =
+            connection.prepareStatement("DELETE FROM pekko_bootstrap_targets WHERE bootstrap_id = ?")
+          try {
+            releaseTarget.setString(1, requestId)
+            releaseTarget.executeUpdate()
+          } catch {
+            case NonFatal(error) =>
+              SwallowedFailures.run(
+                "capture.reconcile.release-ownership-row",
+                "the ownership row survives the cancel and the table name stays occupied"
+              )(throw error)(logger)
+          } finally releaseTarget.close()
+        case Some(tid) =>
+          try {
+            openExternalTarget(tid).foreach { targetConn =>
+              try {
+                val ps = targetConn.prepareStatement("DELETE FROM pekko_bootstrap_targets WHERE bootstrap_id = ?")
+                try {
+                  ps.setString(1, requestId)
+                  ps.executeUpdate()
+                } finally ps.close()
+              } finally targetConn.close()
+            }
+          } catch {
+            case NonFatal(error) =>
+              SwallowedFailures.run(
+                "capture.reconcile.release-external-ownership-row",
+                "an external target endpoint keeps an ownership row for a cancelled task"
+              )(throw error)(logger)
+          }
+      }
+    }
   }
 
   def scheduleReconcile(entry: Entry): Unit = {

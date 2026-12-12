@@ -121,7 +121,8 @@ final class CdcCaptureRuntime(
     }
 
   private val reconciler =
-    new CaptureSubscriptionReconciler(incarnation, openControl, openExternalTarget, onSubscriptionReady)(domainBlockingEc)
+    new CaptureSubscriptionReconciler(
+      incarnation, openControl, openExternalTarget, onSubscriptionReady, settings.resolveTarget(None).map(_.id))(domainBlockingEc)
   private val gc = new CaptureGarbageCollector(
     openState = openState,
     openControl = openControl,

@@ -146,7 +146,8 @@ object CdcRuntime {
       openControl,
       settings.limits,
       requireCaptureReadiness = true,
-      releaseExternalTargetClaim = releaseExternalTargetClaim)
+      releaseExternalTargetClaim = releaseExternalTargetClaim,
+      defaultTargetId = settings.resolveTarget(None).map(_.id))
     val telemetryStore = new CdcClusterTelemetryStore(openControl)
     telemetryStore.initialize()
 
