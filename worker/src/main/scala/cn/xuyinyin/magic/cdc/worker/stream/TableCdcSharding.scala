@@ -7,7 +7,7 @@ import org.apache.pekko.actor.typed.{ActorRef, ActorSystem}
 import org.apache.pekko.cluster.sharding.typed.ShardingEnvelope
 import org.apache.pekko.cluster.sharding.typed.scaladsl.{ClusterSharding, Entity, EntityRef, EntityTypeKey}
 
-import scala.concurrent.Future
+import scala.concurrent.{ExecutionContext, Future}
 import scala.concurrent.duration.FiniteDuration
 
 /**
@@ -30,6 +30,7 @@ object TableCdcSharding {
       snapshotForTable: String => Option[() => Future[Done]] = _ => None,
       catchUpForTable: String => Option[() => Future[Done]] = _ => None,
       autoRecoverOnPush: String => Option[() => Future[Boolean]] = _ => None,
+      graphEc: Option[ExecutionContext] = None,
       role: Option[String] = None,
       onTransientRetry: (String, Int, String, String) => Unit = (_, _, _, _) => (),
       onPermanentPause: (String, String, String) => Unit = (_, _, _) => ())
@@ -47,7 +48,8 @@ object TableCdcSharding {
           runCatchUp = catchUpForTable(tableId),
           autoRecoverOnPush = autoRecoverOnPush(tableId),
           onTransientRetry = (attempt, code, detail) => onTransientRetry(tableId, attempt, code, detail),
-          onPermanentPause = (code, detail) => onPermanentPause(tableId, code, detail)
+          onPermanentPause = (code, detail) => onPermanentPause(tableId, code, detail),
+          graphEc = graphEc
         ))
     }.withStopMessage(TableActor.Passivate)
 

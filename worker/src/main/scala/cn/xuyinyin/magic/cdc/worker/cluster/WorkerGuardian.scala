@@ -130,6 +130,7 @@ object WorkerGuardian {
               idlePassivateAfter = configuredPassivateAfter,
               snapshotForTable = taskId => Some(() => workerService.runTableBootstrap(taskId)),
               autoRecoverOnPush = taskId => Some(() => workerService.canAutoRecoverOnPush(taskId)),
+              graphEc = Some(kernel.activationEc),
               role = Some("worker"),
               onTransientRetry = workerService.recordTransientRetry,
               onPermanentPause = workerService.recordPermanentPause

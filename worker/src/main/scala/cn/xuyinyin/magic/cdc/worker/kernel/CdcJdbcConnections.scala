@@ -1,6 +1,6 @@
 package cn.xuyinyin.magic.cdc.worker.kernel
 
-import cn.xuyinyin.magic.cdc.config.{CdcCaptureSettings, CdcTargetEndpointSettings}
+import cn.xuyinyin.magic.cdc.config.{CdcCaptureSettings, CdcTargetEndpointSettings, MySQLCdcStateConfig}
 import cn.xuyinyin.magic.cdc.jdbc.{BootstrapJdbc, CdcConnectionPool, CdcPoolSettings}
 
 import java.sql.Connection
@@ -24,6 +24,20 @@ final private[cdc] class CdcJdbcConnections(
 
   private val pool = new CdcConnectionPool(poolSettings)
 
+  /**
+   * Per-pod state-pool ceiling, matching the `maxPoolSize` passed to Hikari below. The same number
+   * bounds the lease so a caller can never queue inside Hikari for its 15 s `connectionTimeout`:
+   * the (cap + 1)-th borrower fails fast with a retryable `AdmissionBusy` instead.
+   */
+  private val statePoolCapacity = math.min(poolSettings.maxPoolSize, 12)
+
+  private val stateAdmission =
+    new InFlightAdmission("cdc-runtime-state", statePoolCapacity, waitMillis = 2000L)
+
+  def statePoolSize: Int = statePoolCapacity
+
+  private[worker] def stateInFlight: Int = stateAdmission.inFlight
+
   private def tuneJdbcUrl(url: String): String = {
     var out = url
     if (out.startsWith("jdbc:mysql:")) {
@@ -46,14 +60,37 @@ final private[cdc] class CdcJdbcConnections(
 
   private def ensureUtcSession(url: String): String = tuneJdbcUrl(url)
 
-  def state(capture: CdcCaptureSettings): Connection =
-    pool.open(
-      "state",
-      ensureUtcSession(capture.controlState.jdbcUrl),
-      capture.controlState.username,
-      capture.controlState.password,
-      // Per-pod ceiling. A lower configured pool limit still applies.
-      maxPoolSize = math.min(poolSettings.maxPoolSize, 12))
+  def state(capture: CdcCaptureSettings): Connection = openState(capture.controlState)
+
+  private[kernel] def openState(config: MySQLCdcStateConfig): Connection = {
+    // Reserve before opening. The permit is released by LeasedConnection.close(), so it tracks the
+    // physical connection and not just the pool call; nested `material` fallback borrows the same
+    // pool and therefore the same permit. A full lease is a capacity condition, not a failure of
+    // the table: TableActor retries AdmissionBusy after one second without burning its budget.
+    stateAdmission.acquire()
+    val opened =
+      try {
+        pool.open(
+          "state",
+          ensureUtcSession(config.jdbcUrl),
+          config.username,
+          config.password,
+          // Per-pod ceiling. A lower configured pool limit still applies.
+          maxPoolSize = statePoolCapacity)
+      } catch {
+        case error: Throwable =>
+          stateAdmission.release()
+          throw error
+      }
+    try LeasedConnection.wrap(opened, () => stateAdmission.release())
+    catch {
+      case error: Throwable =>
+        try opened.close()
+        catch { case scala.util.control.NonFatal(_) => () }
+        stateAdmission.release()
+        throw error
+    }
+  }
 
   def material(capture: CdcCaptureSettings): Connection = capture.materialState match {
     case Some(account) =>

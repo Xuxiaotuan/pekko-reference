@@ -34,7 +34,9 @@ import scala.concurrent.duration._
  * Kernel factory assembling per-table `TableCdcGraph` sessions and capture log access.
  *
  * Isolates blocking JDBC snapshot/sink IO onto a dedicated blocking executor (`cdc-graph-blocking`)
- * so a slow table cannot starve Pekko's actor or stream dispatchers.
+ * so a slow table cannot starve Pekko's actor or stream dispatchers. Graph activation uses its own
+ * small `cdc-graph-activation` pool: the shared pool also runs every streaming table's 50 ms push
+ * poll, and with ~1,250 tables per pod a graph build queued behind those polls can wait seconds.
  */
 final class CdcBootstrapKernel(
     settings: CdcPlatformSettings,
@@ -51,8 +53,28 @@ final class CdcBootstrapKernel(
     fallbackThreads = math.max(8, (settings.limits.snapshotSteps + settings.limits.tailSteps) * 3))
   private val graphBlockingExecutor             = graphBlockingPool.executor
   private val graphBlockingEc: ExecutionContext = graphBlockingPool.ec
-
   private val jdbcConnections = new CdcJdbcConnections
+
+  // Streaming work is admitted separately from bootstrap so a restart wave cannot occupy every
+  // `cdc-runtime-state` connection with sink commits while graph activation and bootstrap still
+  // need a few. Streaming takes at most half the pool (6 of 12), leaving the rest for activation,
+  // bootstrap and control queries. All of these numbers are per pod; the cluster-wide wake window
+  // is unchanged.
+  private val statePoolCapacity        = jdbcConnections.statePoolSize
+  private val streamApplyConnections   = math.max(1, math.min(6, statePoolCapacity / 2))
+  private val graphActivationLimit     = math.max(1, math.min(3, statePoolCapacity / 4))
+  private val streamApplyAdmission     = new AsyncInFlightAdmission("cdc-stream-apply", streamApplyConnections)
+  private val graphActivation = new GraphActivationGuard(
+    new InFlightAdmission("cdc-graph-activation", graphActivationLimit, waitMillis = 500L))
+
+  // Only the three admitted graph builds need this pool. Queueing a build here (instead of on the
+  // shared pool) keeps the activation wait out of the streaming source polls and out of bootstrap.
+  private val graphActivationPool = CdcBlockingExecutors.create(
+    namePrefix = "cdc-graph-activation",
+    fallbackThreads = graphActivationLimit + 1,
+    preferVirtualThreads = false)
+  private val graphActivationEc: ExecutionContext = graphActivationPool.ec
+
   private val admission = new BootstrapAdmission(
     settings.limits.snapshotSteps,
     settings.limits.snapshotSteps + settings.limits.tailSteps,
@@ -62,15 +84,25 @@ final class CdcBootstrapKernel(
       system,
       jdbcConnections,
       admission,
+      streamApplyAdmission,
       graphBlockingEc,
       observe,
       settings.resolveTarget)
   private val captureRegistry =
     new CdcCaptureRegistry(settings, jdbcConnections, stopping, captureClientFactory)
 
+  logger.info(
+    "CDC per-pod admission statePoolCapacity={} streamApplyConnections={} graphActivations={}",
+    Int.box(statePoolCapacity),
+    Int.box(streamApplyConnections),
+    Int.box(graphActivationLimit))
+
   def captures: Vector[CdcCaptureView] = captureRegistry.captures
 
   def blockingEc: ExecutionContext = graphBlockingEc
+
+  /** Execution context for graph construction and materialization; never the actor dispatcher. */
+  def activationEc: ExecutionContext = graphActivationEc
 
   def subscriptionsWithPendingStreamWork(captureId: String): Set[String] =
     try captureRegistry.handle(captureId).store.subscriptionsWithPendingStreamWork()
@@ -96,19 +128,20 @@ final class CdcBootstrapKernel(
   }(graphBlockingEc)
 
   /** Builds a standalone TableCdcGraph for a sharded TableActor entity, stopping its BootstrapJournal when the stream closes. */
-  def tableGraphFor(task: CdcTaskRequest, taskId: String, onClosed: () => Unit = () => ()): TableCdcGraph = {
-    val session = tableSessionFactory.create(
-      task,
-      taskId,
-      captureRegistry.handle(task.captureId),
-      stopJournal = _ ! BootstrapJournal.Stop,
-      onGraphClosed = onClosed)
-    session.graph.tailGraph.getOrElse {
-      session.journal ! BootstrapJournal.Stop
-      onClosed()
-      throw new IllegalStateException(s"TableCdcGraph unavailable for task=$taskId")
+  def tableGraphFor(task: CdcTaskRequest, taskId: String, onClosed: () => Unit = () => ()): TableCdcGraph =
+    graphActivation.build {
+      val session = tableSessionFactory.create(
+        task,
+        taskId,
+        captureRegistry.handle(task.captureId),
+        stopJournal = _ ! BootstrapJournal.Stop,
+        onGraphClosed = onClosed)
+      session.graph.tailGraph.getOrElse {
+        session.journal ! BootstrapJournal.Stop
+        onClosed()
+        throw new IllegalStateException(s"TableCdcGraph unavailable for task=$taskId")
+      }
     }
-  }
 
   /**
    * Executes a single disjoint snapshot chunk range `(lower, upper]` directly on this Worker pod's
@@ -364,8 +397,10 @@ final class CdcBootstrapKernel(
 
   def closeAndVerify(): Boolean = {
     requestStop()
+    streamApplyAdmission.close()
     val released = captureRegistry.verifyReleased()
     if (released) {
+      graphActivationPool.close()
       graphBlockingExecutor.shutdown()
       jdbcConnections.close()
     }

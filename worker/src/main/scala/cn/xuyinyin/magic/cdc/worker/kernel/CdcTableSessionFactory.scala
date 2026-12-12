@@ -36,6 +36,7 @@ import cn.xuyinyin.magic.cdc.worker.cluster.JournalGuardian
 import cn.xuyinyin.magic.cdc.worker.sink.mysql.{BootstrapReplaySink, CdcTargetConfig}
 import cn.xuyinyin.magic.cdc.worker.sink.postgres.{PostgresSinkApplyEngine, PostgresSinkConfig}
 import cn.xuyinyin.magic.cdc.worker.stream.{
+  AdmittedSinkApplyEngine,
   BootstrapJournalTableGraph,
   SnapshotChunkWorker,
   TableCdcGraph,
@@ -85,6 +86,7 @@ final private[cdc] class CdcTableSessionFactory(
     system: ActorSystem[_],
     jdbc: CdcJdbcConnections,
     admission: BootstrapAdmission,
+    streamApplyAdmission: AsyncInFlightAdmission,
     graphBlockingEc: ExecutionContext,
     observe: (String, JsObject) => Unit,
     resolveTargetEndpoint: Option[String] => Option[CdcTargetEndpointSettings]) {
@@ -416,13 +418,17 @@ final private[cdc] class CdcTableSessionFactory(
       val currentState                        = runner.state
       val activeExecId                        = if (currentState.executionId.nonEmpty) currentState.executionId else id
 
+      val admittedGraphSink = new AdmittedSinkApplyEngine(
+        graphSink,
+        streamApplyAdmission,
+        connectionWeight = effectiveWrite.buckets)
       val pipelinedGraphSink: SinkApplyEngine =
         if (subSpanK > 1)
           new cn.xuyinyin.magic.cdc.worker.stream.SubSpanBatchPipeline(
-            graphSink,
+            admittedGraphSink,
             subSpanK,
             secondaryUniqueKeys = secondaryUks)
-        else graphSink
+        else admittedGraphSink
       val pipelinedSchemaEvolver: TargetSchemaEvolver = pipelinedGraphSink match {
         case p: cn.xuyinyin.magic.cdc.worker.stream.SubSpanBatchPipeline => p.wrapSchemaEvolver(schemaEvolver)
         case _                                                           => schemaEvolver

@@ -8,7 +8,7 @@ import org.apache.pekko.actor.typed.{ActorRef, Behavior, BehaviorInterceptor, Ty
 import org.apache.pekko.actor.typed.scaladsl.ActorContext
 import org.apache.pekko.cluster.typed.Cluster
 
-import scala.concurrent.Future
+import scala.concurrent.{ExecutionContext, Future}
 import scala.concurrent.duration.FiniteDuration
 import scala.util.Try
 import scala.util.control.NonFatal
@@ -82,7 +82,8 @@ private[stream] object TableActorSupport {
       autoRecoverOnPush: Option[() => Future[Boolean]] = None,
       maxTransientRetries: Int = 8,
       onTransientRetry: (Int, String, String) => Unit = (_, _, _) => (),
-      onPermanentPause: (String, String) => Unit = (_, _) => ())
+      onPermanentPause: (String, String) => Unit = (_, _) => (),
+      graphEc: Option[ExecutionContext] = None)
 
   /** Immutable per-incarnation telemetry and retry state threaded across pure `Behavior` transitions. */
   final case class ActorTelemetry(
