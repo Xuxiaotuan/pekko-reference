@@ -15,43 +15,79 @@ class BatchMarkerReaderSpec extends STSpec {
 
   "SUBSCRIBE_BATCH" should {
     "reject a mismatched id, table, payload or subscription before binding" in {
-      def check(page: Vector[(String, String, String)], id: String, table: String = "_batch"): Unit = {
+      def lookup(ids: Vector[String]): Map[String, CaptureSubscription] =
+        intents.filter { case (id, _) => ids.contains(id) }
+      def check(payload: String, id: String, table: String = "_batch"): Unit =
         intercept[IllegalArgumentException] {
-          SharedCaptureCallbackRouter.readBatch("capture", id, table, BatchMarker.encode(page), _ => intents)
+          SharedCaptureCallbackRouter.readBatch("capture", id, table, payload, lookup)
         }
-      }
-      check(items.reverse, operation)
-      check(items, BatchMarker.id("other", items))
-      check(items, operation, "orders")
-      Vector(Vector.empty, items ++ items, items :+ (("c", "new", "g")),
-        Vector(("a", "users", "g1")), Vector(("b", "users", "bad"))).foreach { page =>
-        check(page, BatchMarker.id("capture", page))
-      }
+
+      check(BatchMarker.encode(items.reverse), operation) // page order is part of the id
+      check(BatchMarker.encode(items), BatchMarker.id("other", items))
+      check(BatchMarker.encode(items), operation, "orders")
+      check("[]", operation) // the reader rejects an empty payload even if the id is valid
+      check(" " * (BatchMarker.MaxPayloadBytes + 1), operation) // bounded before parsing
+      check(BatchMarker.encode(items ++ items), BatchMarker.id("capture", items ++ items))
+      Vector(items :+ (("c", "new", "g")), Vector(("a", "users", "g1")), Vector(("b", "users", "bad")))
+        .foreach(page => check(BatchMarker.encode(page), BatchMarker.id("capture", page)))
     }
 
-    "bind the page once per END and cover both callbacks with durable sequences on replay" in {
+    "resolve the whole page with one lookup and bind it once per END" in {
+      var lookups = 0
+      val lookup: Vector[String] => Map[String, CaptureSubscription] = ids => {
+        lookups += 1
+        assert(ids == items.map(_._1), "one batch lookup, in page order")
+        intents.filter { case (id, _) => ids.contains(id) }
+      }
       val rowRefs = mutable.Set.empty[Long]
       val endRefs = mutable.Set.empty[Long]
       var completed = 0
-      var calls = 0
-      val page = SharedCaptureCallbackRouter.readBatch("capture", operation, "_batch", BatchMarker.encode(items), _ => intents)
-      val marker = SharedCaptureCallbackRouter.Marker(operation, "_batch", BatchMarker.encode(items), "SUBSCRIBE_BATCH",
-        point, _ => completed += 1, page, rowRefs)
-      def finish(): Unit = {
-        SharedCaptureCallbackRouter.finishBatch(marker, "cursor", endRefs, rows => {
-          calls += 1
+      var binds  = 0
+
+      val page = SharedCaptureCallbackRouter.readBatch("capture", operation, "_batch", BatchMarker.encode(items), lookup)
+      assert(lookups == 1)
+      val marker = SharedCaptureCallbackRouter.Marker(
+        operation,
+        "_batch",
+        BatchMarker.encode(items),
+        "SUBSCRIBE_BATCH",
+        point,
+        _ => completed += 1,
+        page,
+        rowRefs)
+      def finish(): Unit =
+        SharedCaptureCallbackRouter.finishBatch(marker, "cursor", endRefs, lookup, rows => {
+          binds += 1
           assert(rows == Vector(("a", point, "cursor"), ("b", point, "cursor")))
           Vector("a" -> Some(11L), "b" -> Some(12L))
         })
-      }
+
       assert(completed == 0)
       finish()
-      assert(calls == 1 && completed == 1)
+      assert(lookups == 2, "control row plus END each validate once")
+      assert(binds == 1 && completed == 1)
+      // A replay re-reads the persisted B and must still cover both callbacks with its sequences.
       rowRefs.clear()
       endRefs.clear()
       finish()
-      assert(completed == 2 && calls == 2)
+      assert(lookups == 3 && binds == 2 && completed == 2)
       assert(rowRefs == Set(11L, 12L) && endRefs == rowRefs)
+    }
+
+    "reject an intent replaced between the control row and END before binding" in {
+      val lookup: Vector[String] => Map[String, CaptureSubscription] =
+        ids => intents.filter { case (id, _) => ids.contains(id) }
+      val page = SharedCaptureCallbackRouter.readBatch("capture", operation, "_batch", BatchMarker.encode(items), lookup)
+      val marker = SharedCaptureCallbackRouter.Marker(
+        operation, "_batch", BatchMarker.encode(items), "SUBSCRIBE_BATCH", point, _ => (), page)
+      val replaced = intents.updated("a", intents("a").copy(generation = "g2"))
+      var binds = 0
+      intercept[IllegalArgumentException] {
+        SharedCaptureCallbackRouter.finishBatch(
+          marker, "cursor", mutable.Set.empty[Long], ids => ids.map(id => id -> replaced(id)).toMap,
+          rows => { binds += 1; rows.map(_._1 -> Some(1L)) })
+      }
+      assert(binds == 0)
     }
   }
 }

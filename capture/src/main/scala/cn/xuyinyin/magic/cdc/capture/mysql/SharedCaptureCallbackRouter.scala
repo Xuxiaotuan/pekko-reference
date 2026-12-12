@@ -240,7 +240,11 @@ final private[mysql] class SharedCaptureCallbackRouter(
         pending.foreach { marker =>
           if (marker.action == "SUBSCRIBE_BATCH") {
             val bound = SharedCaptureCallbackRouter.finishBatch(
-              marker, MySQLDebeziumConnector.cursorValue(record), callback.references, rows => store.bindBatch(rows))
+              marker,
+              MySQLDebeziumConnector.cursorValue(record),
+              callback.references,
+              store.subscriptionsById,
+              rows => store.bindBatch(rows))
             marker.items.foreach { case (_, table, _) => assemblers.remove(table).foreach(_.close()) }
             bound.foreach { case (id, sequence) =>
               observe(
@@ -408,7 +412,14 @@ private[mysql] object SharedCaptureCallbackRouter {
       marker: Marker,
       cursor: String,
       endReferences: mutable.Set[Long],
+      lookup: Vector[String] => Map[String, CaptureSubscription],
       bind: Vector[(String, CapturePoint, String)] => Vector[(String, Option[Long])]): Vector[(String, Option[Long])] = {
+    // The page was validated when the control row arrived; the intent may have been replaced before END.
+    val found = lookup(marker.items.map(_._1))
+    marker.items.foreach { case (id, table, gen) =>
+      val intent = found.getOrElse(id, throw new IllegalArgumentException("marker without intent"))
+      require(intent.table == table && intent.generation == gen, "marker intent conflict")
+    }
     val bound = bind(marker.items.map { case (id, _, _) => (id, marker.point, cursor) })
     // Debezium may split the control row and END across two independently covered callbacks.
     val sequences = bound.flatMap(_._2)

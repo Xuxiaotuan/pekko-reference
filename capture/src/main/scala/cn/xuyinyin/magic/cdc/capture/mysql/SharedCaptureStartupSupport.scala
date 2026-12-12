@@ -141,6 +141,10 @@ private[mysql] object SharedCaptureStartupSupport {
       val rs = st.executeQuery("SELECT generation FROM pekko_capture_control WHERE 1 = 0")
       try rs.getMetaData.getPrecision(1) >= BatchMarker.MaxPayloadBytes
       finally rs.close()
+    } catch {
+      // A missing table or column is the same decision as a too-small column: stay on single markers.
+      case e: java.sql.SQLException
+          if Set("42S02", "42S22").contains(e.getSQLState) || Set(42102, 42104, 42122).contains(e.getErrorCode) => false
     } finally st.close()
   }
 

@@ -17,6 +17,7 @@ object BatchMarker {
 
   def validated(captureId: String, operationId: String, table: String, payload: String): Vector[(String, String, String)] = {
     require(table == "_batch", "invalid batch table")
+    require(payload.length <= MaxPayloadBytes, "subscription batch payload too large")
     val items = decode(payload)
     require(items.nonEmpty && items.size <= MaxItems, "invalid subscription batch size")
     require(items.map(_._1).distinct.size == items.size, "duplicate batch request")
@@ -26,11 +27,13 @@ object BatchMarker {
 
   /** Stable id for one page, so a retried write is the same marker rather than a second one. */
   def id(captureId: String, items: Vector[(String, String, String)]): String = {
+    check(items)
     val canonical = items.map { case (id, table, generation) => s"$id|$table|$generation" }.mkString("\n")
     MySQLCdcGroup.hash(s"batch:$captureId:$canonical")
   }
 
-  def encode(items: Vector[(String, String, String)]): String =
+  def encode(items: Vector[(String, String, String)]): String = {
+    check(items)
     JsArray(
       items.map { case (id, table, generation) =>
         JsObject(
@@ -39,6 +42,10 @@ object BatchMarker {
           "generation" -> JsString(generation))
       }
     ).compactPrint
+  }
+
+  private def check(items: Vector[(String, String, String)]): Unit =
+    require(items.nonEmpty && items.size <= MaxItems, "invalid subscription batch size")
 
   def decode(payload: String): Vector[(String, String, String)] =
     payload.parseJson match {

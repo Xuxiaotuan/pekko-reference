@@ -26,6 +26,15 @@ class BatchMarkerStartupSpec extends STSpec {
         update(conn, "CREATE TABLE pekko_capture_control(generation VARCHAR(128))")
         ensureSourceControlTable(conn)
         assert(!supportsBatchMarkers(conn))
+        update(conn, "DROP TABLE pekko_capture_control")
+        update(conn, "CREATE TABLE pekko_capture_control(operation_id VARCHAR(128))")
+        assert(!supportsBatchMarkers(conn))
+      }
+    }
+
+    "treat a missing table as unsupported instead of failing startup" in {
+      Using.resource(DriverManager.getConnection("jdbc:h2:mem:;MODE=MySQL")) { conn =>
+        assert(!supportsBatchMarkers(conn))
       }
     }
 
