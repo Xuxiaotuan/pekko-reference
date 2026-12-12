@@ -34,6 +34,7 @@ class MultiBitColumnSpec extends AnyWordSpec with Matchers {
       case None =>
         cancel("CDC_TEST_MYSQL_URL is not configured; multi-bit BIT needs real MySQL (H2's BIT is BOOLEAN)")
       case Some(url) =>
+        Class.forName("com.mysql.cj.jdbc.Driver")
         val user = env("CDC_TEST_MYSQL_USER").getOrElse("root")
         val pass = env("CDC_TEST_MYSQL_PASSWORD").getOrElse("")
         val c    = DriverManager.getConnection(url, user, pass)
