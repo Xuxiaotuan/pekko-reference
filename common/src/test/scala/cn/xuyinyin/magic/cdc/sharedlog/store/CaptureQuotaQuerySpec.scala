@@ -106,6 +106,30 @@ class CaptureQuotaQuerySpec extends STSpec {
     columns.result().sortBy(_._1).map(_._2)
   }
 
+  "pending stream pages" should {
+    "advance across empty matches without hiding a slower workflow" in {
+      val (store, statements, url) = newStore()
+      subscription(url, "a", "one")
+      subscription(url, "b", "two")
+      subscription(url, "c", "three")
+      consumer(url, "1" * 64, "a", 100L)
+      consumer(url, "2" * 64, "b", 100L)
+      consumer(url, "3" * 64, "b", 40L)
+      group(url, 80L, "b", "two", 10)
+      statements.set(0)
+      store.pendingStreamPage("", 1) shouldBe (Set.empty[String] -> Some("a"))
+      store.pendingStreamPage("a", 2) shouldBe (Set("b", "c") -> Some("c"))
+      store.pendingStreamPage("c", 2) shouldBe (Set.empty[String] -> None)
+      statements.get() shouldBe 5 // one directory query per page, plus one batched lookup per nonempty page
+      val active = cn.xuyinyin.magic.cdc.sharedlog.ack.CaptureConsumerIdentity.bootstrap(CaptureId, "c", "gen-1")
+      consumer(url, active, "c", 100L)
+      update(url)("UPDATE pekko_capture_consumers_v1 SET consumer_kind='BOOTSTRAP' WHERE consumer_id=?", active)
+      store.pendingStreamPage("b", 2)._1 shouldBe empty
+      update(url)("UPDATE pekko_capture_subscriptions SET generation='gen-2' WHERE request_id='c'")
+      store.pendingStreamPage("b", 2)._1 shouldBe Set("c")
+    }
+  }
+
   "overQuotaSubscriptions" should {
 
     "return the same rows as the per-subscription sweep in a single statement" in {

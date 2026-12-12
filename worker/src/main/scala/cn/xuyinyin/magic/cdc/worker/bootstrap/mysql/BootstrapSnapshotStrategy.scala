@@ -11,7 +11,6 @@ import java.util.concurrent.{Executors, ThreadFactory}
 import java.util.concurrent.atomic.AtomicInteger
 import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.concurrent.duration._
-import scala.util.control.NonFatal
 
 /**
  * Encapsulates the baseline snapshot execution strategies driven by [[BootstrapRunner]]:
@@ -51,6 +50,9 @@ private[bootstrap] object BootstrapSnapshotStrategy {
     val tPlan0     = System.nanoTime()
     runner.mark("PLAN_START")
     val ranges     = source.planChunks(current.upper.get, limits.chunkRows, waveWidth)
+    val plan = JsArray(ranges.map(r => JsArray(JsNumber(r.index), r.lower.fold[JsValue](JsNull)(JsString(_)), JsString(r.upper))))
+    target.registerDirectPlan(current.revision, MySQLCdcGroup.canonical(
+      JsObject("upper" -> JsString(current.upper.get), "ranges" -> plan, "schema" -> JsString(source.codec.schemaId))))
     val planMillis = (System.nanoTime() - tPlan0) / 1000000L
     runner.mark("PLAN_DONE")
     emit(
@@ -67,15 +69,16 @@ private[bootstrap] object BootstrapSnapshotStrategy {
     val distFut: Future[Option[(Vector[ChunkSealResult], Set[String])]] =
       distributedChunkExecutor match {
         case Some(exec) =>
-          exec(current.revision, ranges, isCanceled).recover {
-            case NonFatal(_) if !isCanceled() => None
-          }
+          // An ask timeout does not cancel the remote transaction. Only an explicit
+          // "not dispatched" result may fall back to local writers.
+          exec(current.revision, ranges, isCanceled)
         case None =>
           Future.successful(None)
       }
 
     val resultFut: Future[ParallelSnapshotResult] = distFut.flatMap {
       case Some((completedChunks, workerNodes)) =>
+        ParallelChunkSnapshotExecutor.validateCompletion(ranges, completedChunks)
         val root      = ParallelChunkSnapshotExecutor.foldCompletionRoot(current.completionRoot, completedChunks)
         val totalRows = completedChunks.map(_.rowCount.toLong).sum
         val elapsedMs = math.max(1L, (System.nanoTime() - tDist0) / 1000000L)
@@ -111,7 +114,7 @@ private[bootstrap] object BootstrapSnapshotStrategy {
             runChunk = { range =>
               val t0 = System.nanoTime()
               val w  = BootstrapStepContinuation.windowId(id, current.revision, range.index, 0)
-              val scanned = target.withDirectWriter { writePage =>
+              val scanned = target.withDirectWriter(current.revision) { writePage =>
                 source.scanDirect(w, range.lower, range.upper, limits.pageRows, isCanceled) { (_, rows) =>
                   writePage(rows)
                 }
@@ -159,7 +162,7 @@ private[bootstrap] object BootstrapSnapshotStrategy {
       val range = ChunkRange(physical.index.toLong, Some(physical.startPage.toString),
         physical.endPageExclusive.fold("tail")(_.toString))
       val window = BootstrapStepContinuation.windowId(id, current.revision, range.index, 0)
-      val rows   = target.withDirectWriter(scan)
+      val rows   = target.withDirectWriter(current.revision)(scan)
       val digest = MySQLCdcGroup.hash(s"$window|${physical.sqlWherePredicate}|$rows")
       ChunkSealResult(range, window, digest, rows, (System.nanoTime() - chunkStart) / 1000000L)
     }
@@ -180,6 +183,7 @@ private[bootstrap] object BootstrapSnapshotStrategy {
       chunkCount: Int,
       root: String,
       synchronizeUpdate: Boolean): Unit = {
+    runner.target.sealDirectPlan(current.revision, root)
     val applyState: BootstrapProgress => BootstrapProgress = _.copy(
       index = chunkCount.toLong,
       nextLower = current.upper,

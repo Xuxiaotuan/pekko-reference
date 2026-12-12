@@ -27,6 +27,7 @@ import org.scalatest.wordspec.AnyWordSpec
  */
 class BootstrapTargetOwnershipReleaseSpec extends AnyWordSpec with Matchers {
 
+  Class.forName("org.h2.Driver")
   private val table = "orders"
 
   private def open(url: String): () => Connection = () => DriverManager.getConnection(url, "sa", "")
@@ -102,6 +103,12 @@ class BootstrapTargetOwnershipReleaseSpec extends AnyWordSpec with Matchers {
       val first = new BootstrapTarget(open(url), table, codec, "boot-A", "postgres")
       first.claim()
 
+      scala.util.Using.resource(open(url)()) { c =>
+        scala.util.Using.resource(c.createStatement()) { s =>
+          s.executeUpdate("INSERT INTO pekko_sync_cdc_group_ledger VALUES('boot-A','id','hash','proof',1)")
+          s.executeUpdate("INSERT INTO pekko_sync_cdc_group_ledger VALUES('other','id','hash','proof',1)")
+        }
+      }
       // A second attempt takes the target over (the takeover path `claim` already supports).
       val second = new BootstrapTarget(
         open(url),
@@ -113,6 +120,14 @@ class BootstrapTargetOwnershipReleaseSpec extends AnyWordSpec with Matchers {
       second.claim()
       rowCount(url) shouldBe 1L
 
+      scala.util.Using.resource(open(url)()) { c =>
+        scala.util.Using.resource(c.createStatement()) { s =>
+          val rs = s.executeQuery("SELECT subscription_id FROM pekko_sync_cdc_group_ledger")
+          rs.next() shouldBe true
+          rs.getString(1) shouldBe "other"
+          rs.next() shouldBe false
+        }
+      }
       // The stale attempt must not be able to release the new owner's row.
       withClue("a cancelled attempt must not disown its successor: ") {
         first.releaseOwnership() shouldBe false
@@ -126,6 +141,27 @@ class BootstrapTargetOwnershipReleaseSpec extends AnyWordSpec with Matchers {
       t.releaseOwnership() shouldBe true
       t.releaseOwnership() shouldBe false
       rowCount(url) shouldBe 0L
+    }
+
+    "reject stale direct writers after a reset, completion or ownership transfer" in fixture { (url, codec) =>
+      val target = new BootstrapTarget(open(url), table, codec, "boot-A", "postgres")
+      target.claim()
+      target.registerDirectPlan(1L, "bounds-A")
+      intercept[IllegalArgumentException](target.registerDirectPlan(1L, "bounds-B"))
+      target.withDirectWriter(1L)(_ => 42) shouldBe 42
+      target.resetForRescan(2)
+      intercept[IllegalArgumentException](target.withDirectWriter(1L)(_ => 0))
+      target.registerDirectPlan(3L, "bounds-C")
+      target.sealDirectPlan(3L, "root")
+      intercept[IllegalArgumentException](target.withDirectWriter(3L)(_ => 0))
+      target.releaseOwnership() shouldBe true
+      intercept[IllegalArgumentException](target.withDirectWriter(4L)(_ => 0))
+    }
+
+    "propagate metadata failures instead of assuming an unconstrained target" in fixture { (_, codec) =>
+      val target = new BootstrapTarget(() => throw new java.sql.SQLTimeoutException("lookup timed out"),
+        table, codec, "task", "postgres")
+      intercept[java.sql.SQLTimeoutException](target.discoverSecondaryUniqueKeys())
     }
 
     "do nothing when the attempt never claimed the table" in fixture { (url, codec) =>

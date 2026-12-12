@@ -1,7 +1,7 @@
 package cn.xuyinyin.magic.cdc.worker.bootstrap
 
 import cn.xuyinyin.magic.cdc.jdbc.BootstrapJdbc
-import cn.xuyinyin.magic.cdc.model.{MySQLCdcGroup, SwallowedFailures}
+import cn.xuyinyin.magic.cdc.model.MySQLCdcGroup
 import cn.xuyinyin.magic.cdc.schema.{BootstrapSchemaCompatibility, CdcColumnProjection, CdcTableSchema, CdcTargetTableProvisioner}
 import cn.xuyinyin.magic.cdc.worker.bootstrap.mysql.BootstrapRowCodec
 import cn.xuyinyin.magic.cdc.worker.sink.mysql.{GroupLedgerStore, MySQLCdcApplyEngine}
@@ -39,34 +39,54 @@ final class BootstrapTarget(
 
   def secondaryUniqueKeys: Vector[Vector[String]] = detectedSecondaryUks
 
-  /** Queries JDBC `DatabaseMetaData.getIndexInfo` to discover all non-primary secondary `UNIQUE` key column sets. */
-  def discoverSecondaryUniqueKeys(): Vector[Vector[String]] = {
-    try {
-      connection { c =>
-        val schemaName = if (isPostgres) Option(c.getSchema).filter(_.nonEmpty).orNull else null
-        val pkLower    = targetCodec.primaryKeyColumns.map(_.toLowerCase(Locale.ROOT)).toSet
-        val indexes    = c.getMetaData.getIndexInfo(c.getCatalog, schemaName, table, true, false)
-        val byIdx      = scala.collection.mutable.LinkedHashMap.empty[String, scala.collection.mutable.ArrayBuffer[(Int, String)]]
-        try {
-          while (indexes.next()) {
-            val idxName = Option(indexes.getString("INDEX_NAME")).getOrElse("")
-            val colName = Option(indexes.getString("COLUMN_NAME")).getOrElse("")
-            val ord     = indexes.getInt("ORDINAL_POSITION")
-            if (idxName.nonEmpty && !idxName.equalsIgnoreCase("PRIMARY") && colName.nonEmpty) {
-              byIdx.getOrElseUpdate(idxName, scala.collection.mutable.ArrayBuffer.empty) += (ord -> colName)
-            }
-          }
-        } finally indexes.close()
-        val uks = byIdx.valuesIterator
-          .map(_.sortBy(_._1).map(_._2).toVector)
-          .filter(cols => cols.map(_.toLowerCase(Locale.ROOT)).toSet != pkLower)
-          .toVector
-        detectedSecondaryUks = uks
-        uks
-      }
-    } catch {
-      case scala.util.control.NonFatal(_) => Vector.empty
+  private var plannedKeys: Option[Vector[Vector[String]]] = None
+
+  // A failed metadata read is not evidence that writes commute. Resolve a missing MySQL
+  // target using the same provisioning path as claim, before constructing either sink.
+  def discoverSecondaryUniqueKeys(): Vector[Vector[String]] = connection { c =>
+    if (!isPostgres && plannedKeys.isEmpty) {
+      val tables = c.getMetaData.getTables(c.getCatalog, null, table, Array("TABLE"))
+      val exists = try Iterator.continually(tables.next()).takeWhile(identity).exists(_ =>
+        tables.getString("TABLE_NAME") == table)
+      finally tables.close()
+      if (!exists) CdcTargetTableProvisioner.ensureTargetTable(
+        c, table, CdcTableSchema.parse(codec.schema), dialect, activeProjOpt)
     }
+    val keys = uniqueKeys(c)
+    plannedKeys = Some(keys)
+    detectedSecondaryUks = keys
+    keys
+  }
+
+  private def uniqueKeys(c: Connection): Vector[Vector[String]] = {
+    val schema = if (isPostgres) c.getSchema else null
+    val pk = targetCodec.primaryKeyColumns.map(_.toLowerCase(Locale.ROOT))
+    val rs = c.getMetaData.getIndexInfo(c.getCatalog, schema, table, true, false)
+    val byName = scala.collection.mutable.Map.empty[String, Vector[(Int, String)]]
+    try {
+      while (rs.next()) {
+        if (rs.getShort("TYPE") != java.sql.DatabaseMetaData.tableIndexStatistic) {
+          val index = Option(rs.getString("INDEX_NAME")).filter(_.nonEmpty)
+            .getOrElse(throw new IllegalStateException(s"missing unique index name for $table"))
+          val column = Option(rs.getString("COLUMN_NAME")).filter(_.nonEmpty)
+            .getOrElse(throw new IllegalStateException(s"unsupported expression index $index on $table"))
+          byName.update(index, byName.getOrElse(index, Vector.empty) :+ (rs.getInt("ORDINAL_POSITION") -> column))
+        }
+      }
+    } finally rs.close()
+    val indexes = byName.toVector.sortBy(_._1).map { case (name, items) =>
+      val ordered = items.sortBy(_._1)
+      require(ordered.map(_._1) == (1 to items.size).toVector, s"incomplete index $name on $table")
+      name -> ordered.map(_._2)
+    }
+    val primary = indexes.indexWhere { case (name, cols) =>
+      (isPostgres || name.equalsIgnoreCase("PRIMARY") || name.startsWith("PRIMARY_KEY")) &&
+        cols.map(_.toLowerCase(Locale.ROOT)) == pk
+    }
+    require(primary >= 0, s"primary index not visible or changed on $table")
+    val keys = indexes.patch(primary, Nil, 1).map(_._2)
+    require(plannedKeys.forall(_ == keys), s"unique indexes changed during activation of $table")
+    keys
   }
 
   def recordSchemaEvolution(newSchemaId: String): Unit = {
@@ -120,7 +140,9 @@ final class BootstrapTarget(
     try {
       val quoted = if (isPostgres) s"""SELECT COUNT(*) AS n FROM "$table"""" else s"SELECT COUNT(*) AS n FROM `$table`"
       Some(query(c, quoted).head("n"))
-    } catch { case scala.util.control.NonFatal(_) => None }
+    } catch {
+      case e: java.sql.SQLException if Set("42S02", "42P01").contains(e.getSQLState) => None
+    }
 
   /**
    * Takes over a claim left behind by a different initialization, when the target still holds nothing.
@@ -175,25 +197,7 @@ final class BootstrapTarget(
         orderedTargetPks.map(_.toLowerCase(Locale.ROOT)) == targetCodec.primaryKeyColumns.map(
           _.toLowerCase(Locale.ROOT)),
         "bootstrap target key mismatch")
-      val pkNameSetLower = orderedTargetPks.map(_.toLowerCase(Locale.ROOT)).toSet
-      val indexes        = c.getMetaData.getIndexInfo(c.getCatalog, schemaName, table, true, false)
-      val uniqueColsByIdx = scala.collection.mutable.LinkedHashMap
-        .empty[String, scala.collection.mutable.ArrayBuffer[(Int, String)]]
-      try {
-        while (indexes.next()) {
-          val idxName = Option(indexes.getString("INDEX_NAME")).getOrElse("")
-          val colName = Option(indexes.getString("COLUMN_NAME")).getOrElse("")
-          val ord     = indexes.getInt("ORDINAL_POSITION")
-          if (idxName.nonEmpty && colName.nonEmpty) {
-            uniqueColsByIdx
-              .getOrElseUpdate(idxName, scala.collection.mutable.ArrayBuffer.empty[(Int, String)]) += (ord -> colName)
-          }
-        }
-      } finally indexes.close()
-      detectedSecondaryUks = uniqueColsByIdx.valuesIterator
-        .map(_.sortBy(_._1).map(_._2).toVector)
-        .filter(cols => cols.map(_.toLowerCase(Locale.ROOT)).toSet != pkNameSetLower)
-        .toVector
+      detectedSecondaryUks = uniqueKeys(c)
     }
     transaction { c =>
       val isH2 = Option(c.getMetaData.getDatabaseProductName).exists(_.equalsIgnoreCase("H2"))
@@ -216,17 +220,9 @@ final class BootstrapTarget(
           val prevId = r("bootstrap_id")
           update(c, s"""DELETE FROM "$table"""")
           update(c, "DELETE FROM pekko_bootstrap_receipts WHERE bootstrap_id=?", prevId)
-          try update(c, """DELETE FROM "pekko_sync_pg_group_ledger" WHERE subscription_id=?""", prevId)
-          catch {
-            case scala.util.control.NonFatal(error) =>
-              // The previous owner's receipts must go before the row is reassigned. If they survive, the next
-              // replay sees a group it believes it already applied and skips the write - the same failure shape as
-              // the parallel-apply P0, one domain over.
-              SwallowedFailures.run(
-                "worker.bootstrap-target.clear-previous-pg-ledger",
-                "the previous owner's group receipts survive the takeover and can make the next replay skip data"
-              )(throw error)(org.slf4j.LoggerFactory.getLogger(getClass))
-          }
+          // The PostgreSQL sink uses the same table name as the MySQL sink but
+          // a subscription-scoped key. Any failure must roll back the takeover.
+          update(c, """DELETE FROM "pekko_sync_cdc_group_ledger" WHERE subscription_id=?""", prevId)
           update(
             c,
             "UPDATE pekko_bootstrap_targets SET bootstrap_id=?, table_name=?, schema_id=? WHERE target_key=?",
@@ -278,19 +274,7 @@ final class BootstrapTarget(
         .map(_("engine"))
         .getOrElse(throw new IllegalArgumentException("bootstrap target table not found: " + table))
       require(targetEngine == "InnoDB", "bootstrap target requires InnoDB")
-      val indexes = c.getMetaData.getIndexInfo(c.getCatalog, null, table, true, false)
-      val ukByIdx = scala.collection.mutable.LinkedHashMap.empty[String, scala.collection.mutable.ArrayBuffer[(Int, String)]]
-      try {
-        while (indexes.next()) {
-          val idxName = Option(indexes.getString("INDEX_NAME")).getOrElse("")
-          val colName = Option(indexes.getString("COLUMN_NAME")).getOrElse("")
-          if (idxName.nonEmpty && !idxName.equalsIgnoreCase("PRIMARY") && colName.nonEmpty) {
-            ukByIdx.getOrElseUpdate(idxName, scala.collection.mutable.ArrayBuffer.empty) +=
-              (indexes.getInt("ORDINAL_POSITION") -> colName)
-          }
-        }
-      } finally indexes.close()
-      detectedSecondaryUks = ukByIdx.valuesIterator.map(_.sortBy(_._1).map(_._2).toVector).toVector
+      detectedSecondaryUks = uniqueKeys(c)
       require(
         query(
           c,
@@ -422,12 +406,38 @@ final class BootstrapTarget(
     }
   }
 
-  /**
-   * Lock-free direct JDBC batch upsert for parallel fast-snapshot chunks.
-   * Ownership is verified at `claim()` and `activate()`; disjoint PK ranges write without
-   * contending on the single `pekko_bootstrap_targets` row lock or writing per-page JSON receipts.
-   */
+  // The target claim is also the ordering point between distributed writers,
+  // rescan, sealing and activation. FOR SHARE permits disjoint chunks to run together.
+  private def guardDirect(c: Connection, revision: Option[Long]): Unit = {
+    val lock = if (c.getMetaData.getDatabaseProductName.equalsIgnoreCase("H2")) " FOR UPDATE" else " FOR SHARE"
+    val owner = query(c, "SELECT bootstrap_id,table_name,schema_id FROM pekko_bootstrap_targets WHERE target_key=?" + lock,
+      targetKey).headOption
+    require(owner.exists(r => r("bootstrap_id") == id && r("table_name") == table && matchesAcceptedSchema(r("schema_id"))),
+      "snapshot target ownership lost")
+    val states = query(c, "SELECT operation_id FROM pekko_bootstrap_receipts WHERE bootstrap_id=? " +
+      "AND (operation_id='ACTIVATE' OR operation_id LIKE 'RESET:%' OR operation_id LIKE 'SEALED:%')", id)
+      .map(_("operation_id"))
+    require(!states.contains("ACTIVATE"), "cannot snapshot an activated target")
+    revision.foreach { rev =>
+      require(states.forall { state =>
+        if (state.startsWith("RESET:")) state.stripPrefix("RESET:").toLong <= rev
+        else state.stripPrefix("SEALED:").toLong < rev
+      }, "stale snapshot revision")
+    }
+  }
+
+  def registerDirectPlan(revision: Long, proof: String): Unit = transaction { c =>
+    receipt(c, "PLAN:" + revision, proof)(())
+    ()
+  }
+
+  def sealDirectPlan(revision: Long, root: String): Unit = transaction { c =>
+    receipt(c, "SEALED:" + revision, root)(())
+    ()
+  }
+
   def applyPageDirect(rows: Vector[JsObject]): Unit = if (rows.nonEmpty) transaction { c =>
+    guardDirect(c, None)
     val projectedRows = rewriteSnapshotRows(rows)
     val sql           = buildBatchUpsertSql(c)
     val q             = c.prepareStatement(sql)
@@ -443,7 +453,8 @@ final class BootstrapTarget(
    * Reuses a single JDBC transaction & PreparedStatement across all pages of one parallel snapshot chunk,
    * reducing target commits from N pages to 1 commit per chunk.
    */
-  def withDirectWriter[A](f: (Vector[JsObject] => Unit) => A): A = transaction { c =>
+  def withDirectWriter[A](revision: Long)(f: (Vector[JsObject] => Unit) => A): A = transaction { c =>
+    guardDirect(c, Some(revision))
     val sql = buildBatchUpsertSql(c)
     val q   = c.prepareStatement(sql)
     q.setQueryTimeout(60)
@@ -468,7 +479,11 @@ final class BootstrapTarget(
         "table"     -> JsString(table),
         "epoch"     -> JsNumber(epoch)))
     val delSql = if (isPostgres) s"""DELETE FROM "$table"""" else s"DELETE FROM `$table`"
-    receipt(c, "RESET:" + epoch, proof) { update(c, delSql) }
+    receipt(c, "RESET:" + epoch, proof) {
+      require(query(c, "SELECT 1 AS n FROM pekko_bootstrap_receipts WHERE bootstrap_id=? AND operation_id='ACTIVATE'",
+        id).isEmpty, "cannot reset an activated target")
+      update(c, delSql)
+    }
     ()
   }
 

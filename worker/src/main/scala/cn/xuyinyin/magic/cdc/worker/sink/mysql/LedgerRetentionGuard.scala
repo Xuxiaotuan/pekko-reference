@@ -99,9 +99,7 @@ private[cdc] object LedgerRetentionGuard {
       lastBlocked.put(dbKey, java.lang.Boolean.TRUE)
       logger.warn(
         "CDC group ledger retention is not working: target={} retentionMinutes={} error={}. " +
-          "The ledger is growing without bound, and because its primary key is a random digest every insert " +
-          "eventually costs a random B+tree page touch. Drop the DELETE-blocking trigger or set " +
-          "ledger-retention-minutes=0 deliberately.",
+          "Preserve receipts. Check the ledger floor migration, ownership and storage capacity before enabling cleanup.",
         dbKey,
         Int.box(retentionMinutes),
         blocked.getOrElse(""))

@@ -104,9 +104,8 @@ final class CdcBootstrapKernel(
   /** Execution context for graph construction and materialization; never the actor dispatcher. */
   def activationEc: ExecutionContext = graphActivationEc
 
-  def subscriptionsWithPendingStreamWork(captureId: String): Set[String] =
-    try captureRegistry.handle(captureId).store.subscriptionsWithPendingStreamWork()
-    catch { case scala.util.control.NonFatal(_) => Set.empty }
+  def pendingStreamPage(captureId: String, after: String, limit: Int): (Set[String], Option[String]) =
+    captureRegistry.handle(captureId).store.pendingStreamPage(after, limit)
 
   def start(): Unit = captureRegistry.start()
 
@@ -180,7 +179,10 @@ final class CdcBootstrapKernel(
       taskId,
       dialect = targetDialect,
       projectionOpt = activeProjOpt)
-    val scanned = target.withDirectWriter { writePage =>
+    val parts = windowId.stripPrefix(taskId + "_").split("_", -1)
+    require(windowId.startsWith(taskId + "_") && parts.length == 3 && parts.forall(_.toLongOption.exists(_ >= 0)),
+      "invalid distributed snapshot window")
+    val scanned = target.withDirectWriter(parts.head.toLong) { writePage =>
       source.scanDirect(windowId, lower, upper, pageRows, () => stopping.get()) { (_, rows) =>
         writePage(rows)
       }

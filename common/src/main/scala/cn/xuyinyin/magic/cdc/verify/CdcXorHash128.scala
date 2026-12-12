@@ -60,7 +60,7 @@ object CdcXorHash128 {
     digest(sb.toString())
   }
 
-  private[verify] def snapshotRowDigest(row: JsObject, projection: Option[CdcColumnProjection]): XorDigest128 = {
+  private[verify] def snapshotRow(row: JsObject, projection: Option[CdcColumnProjection]): JsObject = {
     val projected = projection.filterNot(_.isIdentity).fold(row)(_.rewriteRowObject(row, isKey = false))
     val fields = projected.fields.map { case (name, value) =>
       name.toLowerCase(Locale.ROOT) -> (value match {
@@ -69,8 +69,11 @@ object CdcXorHash128 {
         case other          => other
       })
     }
-    digest(MySQLCdcGroup.canonical(JsObject(fields)))
+    JsObject(fields)
   }
+
+  private[verify] def snapshotRowDigest(row: JsObject, projection: Option[CdcColumnProjection]): XorDigest128 =
+    digest(MySQLCdcGroup.canonical(snapshotRow(row, projection)))
 
   private def digest(value: String): XorDigest128 = {
     val md    = digestLocal.get()

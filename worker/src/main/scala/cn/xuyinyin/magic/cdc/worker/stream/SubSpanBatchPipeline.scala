@@ -124,6 +124,7 @@ final class SubSpanBatchPipeline(
 
   /** Clears the failed-epoch poison flag before a fresh stream incarnation materializes from durable `J`. */
   def resetStreamEpoch(): Unit = synchronized {
+    currentAborted.set(true)
     currentAborted = new AtomicBoolean(false)
     currentAbortEx = None
   }
@@ -132,14 +133,13 @@ final class SubSpanBatchPipeline(
     if (epochFlag.get()) {
       Future.failed(currentAbortEx.getOrElse(new IllegalStateException("sub-span stream epoch aborted by prior batch failure")))
     } else {
-      val f = op
-      f.onComplete {
+      val f = scala.util.Try(op).fold(Future.failed, identity)
+      f.andThen {
         case Failure(err) =>
           currentAbortEx = Some(err)
           epochFlag.set(true)
         case _ => ()
       }(ExecutionContext.parasitic)
-      f
     }
 
   /** Enqueues `op` strictly behind all prior work on `lane`; if an earlier batch in this stream epoch failed, aborts without mutating `T`. */
@@ -215,22 +215,30 @@ final class SubSpanBatchPipeline(
         }
       }
 
-  private def laneForKey(canonicalKeyJson: String): Int =
-    math.floorMod(MurmurHash3.stringHash(canonicalKeyJson), subSpanParallelism)
+  private def laneForKey(key: JsValue): Int = {
+    // Callers outside the session factory may not provide column metadata.
+    // Without a proved database comparator text and decimal keys share one lane.
+    val fields = key.asJsObject.fields
+    if (fields.values.forall {
+      case JsNumber(n) => n.isWhole
+      case _ => false
+    }) math.floorMod(MurmurHash3.stringHash(MySQLCdcGroup.canonical(key)), subSpanParallelism)
+    else 0
+  }
 
   private def classifyGroupLanes(rawGroup: String): (Int, Int) = {
     val obj     = rawGroup.parseJson.asJsObject.fields
     val members = obj("members").asInstanceOf[JsArray].elements
     if (members.size == 1) {
       val env = members.head.asJsObject.fields("envelope").asJsObject.fields
-      val key = MySQLCdcGroup.canonical(env("key"))
+      val key = env("key")
       val ln  = laneForKey(key)
       (ln, ln)
     } else {
       val firstEnv = members.head.asJsObject.fields("envelope").asJsObject.fields
       val lastEnv  = members.last.asJsObject.fields("envelope").asJsObject.fields
-      val lnA      = laneForKey(MySQLCdcGroup.canonical(firstEnv("key")))
-      val lnB      = laneForKey(MySQLCdcGroup.canonical(lastEnv("key")))
+      val lnA      = laneForKey(firstEnv("key"))
+      val lnB      = laneForKey(lastEnv("key"))
       (lnA, lnB)
     }
   }
@@ -287,10 +295,15 @@ final class SubSpanBatchPipeline(
     )(implicit ec: ExecutionContext): Future[BatchCommitResult] = {
     frontier.register(batch.batchSequence)
     val epochFlag    = currentAborted
+    def write(part: CdcCapturedBatch): Future[BatchCommitResult] = underlying match {
+      case admitted: AdmittedSinkApplyEngine =>
+        admitted.commitWhile(subscriptionId, executionId, part, () => !epochFlag.get())
+      case other => other.commit(subscriptionId, executionId, part)
+    }
     val startedNanos = System.nanoTime()
     val fut: Future[BatchCommitResult] =
       if (subSpanParallelism <= 1 || batch.rows.isEmpty) {
-        guardNotPoisoned(epochFlag)(underlying.commit(subscriptionId, executionId, batch)(ec))
+        guardNotPoisoned(epochFlag)(write(batch))
       } else if (causalityOpt.isDefined) {
         // Multi-unique-key causal slot mode (`P5`): schedules each group along sorted `(PK ∪ UK)` conflict slots!
         val detector    = causalityOpt.get
@@ -298,7 +311,7 @@ final class SubSpanBatchPipeline(
         val groupFuts = batch.rows.zipWithIndex.map { case (rawGroup, gIdx) =>
           val subBatch = batch.copy(batchId = s"${batch.batchId}-uk$gIdx", rows = Vector(rawGroup))
           detector.enqueueCausal(rawGroup) {
-            guardNotPoisoned(epochFlag)(underlying.commit(subscriptionId, executionId, subBatch)(ec))
+            guardNotPoisoned(epochFlag)(write(subBatch))
           }(ec)
         }
         Future.sequence(groupFuts).map { results =>
@@ -317,7 +330,7 @@ final class SubSpanBatchPipeline(
       } else if (batch.rows.size == 1) {
         val (lnA, lnB) = classifyGroupLanes(batch.rows.head)
         enqueueOnDualLanes(lnA, lnB, epochFlag) {
-          underlying.commit(subscriptionId, executionId, batch)(ec)
+          write(batch)
         }
       } else {
         val segments    = planSegments(batch.rows)
@@ -336,12 +349,12 @@ final class SubSpanBatchPipeline(
           case (SingleLaneRun(ln, segRows), segIdx) =>
             val subBatch = batch.copy(batchId = s"${batch.batchId}-s$segIdx-l$ln", rows = segRows)
             enqueueOnLane(ln, epochFlag) {
-              underlying.commit(subscriptionId, executionId, subBatch)(ec)
+              write(subBatch)
             }
           case (DualLaneBarrier(lnA, lnB, rawGroup), segIdx) =>
             val subBatch = batch.copy(batchId = s"${batch.batchId}-s$segIdx-pk-$lnA-$lnB", rows = Vector(rawGroup))
             enqueueOnDualLanes(lnA, lnB, epochFlag) {
-              underlying.commit(subscriptionId, executionId, subBatch)(ec)
+              write(subBatch)
             }
         }
         Future.sequence(segFutures).map { results =>

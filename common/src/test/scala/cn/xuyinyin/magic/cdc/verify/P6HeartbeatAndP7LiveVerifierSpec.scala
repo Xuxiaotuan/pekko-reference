@@ -47,6 +47,24 @@ final class P6HeartbeatAndP7LiveVerifierSpec extends AnyWordSpec with Matchers {
   }
 
   "LiveXorHashVerifier (P7 Dual-Fence Abelian Homomorphic Checksum)" should {
+    "diagnose missing, extra and changed composite keys without returning row contents" in {
+      val url = s"jdbc:h2:mem:diff_${UUID.randomUUID()};DATABASE_TO_LOWER=TRUE"
+      val c = DriverManager.getConnection(url, "sa", "")
+      try {
+        val stmt = c.createStatement()
+        try {
+          for (t <- Vector("src", "tgt"))
+            stmt.execute(s"CREATE TABLE $t(a INT,b INT,v VARCHAR(30),PRIMARY KEY(a,b))")
+          stmt.execute("INSERT INTO src VALUES(1,1,'secret'),(1,2,NULL),(1,4,'same')")
+          stmt.execute("INSERT INTO tgt VALUES(1,1,'changed'),(1,3,NULL),(1,4,'same')")
+          val diff = LiveXorHashVerifier.diagnose(c, c, "src", "tgt", None)
+          Vector("missing","extra","changed").foreach(k => diff.fields(k) shouldBe JsNumber(1))
+          diff.fields("changedColumns") shouldBe JsArray(JsString("v"))
+          diff.compactPrint should not include "secret"
+        } finally stmt.close()
+      } finally c.close()
+    }
+
     "preserve distinct text values and report discrepancies at a proven cut" in {
       val source = CdcXorHash128.snapshotRowDigest(JsObject("account" -> JsString("001")), None)
       val target = CdcXorHash128.snapshotRowDigest(JsObject("account" -> JsString("1")), None)
@@ -144,6 +162,8 @@ final class P6HeartbeatAndP7LiveVerifierSpec extends AnyWordSpec with Matchers {
       store.registerConsumer(consumer, "WORKFLOW", "sub-v1", "source", vEndSeq)
       store.projectConsumerJournal(consumer, "WORKFLOW", "sub-v1", "source", vEndSeq, 1L, "checkpoint")
       store.verificationCut("verify-in-flight", "sub-v1") shouldBe Some(fence)
+      store.verificationCut("verify-in-flight", "sub-v1", Some("0" * 64)) shouldBe None
+      store.verificationCut("verify-in-flight", "sub-v1", Some(consumer)) shouldBe Some(fence)
       store.verificationCut("verify-in-flight", "other-subscription") shouldBe None
 
       // 3. Target table at V_END reflects the exact post-V_END state {(1, 100, 'silver'), (2, 550, 'platinum'), (4, 900, 'vip')}

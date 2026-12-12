@@ -25,6 +25,98 @@ final private[cdc] case class LedgerRecord(
  */
 private[cdc] object GroupLedgerStore {
 
+  // Opt in only after the target migration and a full drain of pre-fence workers.
+  // A missing migration can never authorize a legacy time-only DELETE.
+  private def migrated(c: Connection): Boolean = {
+    def available(sql: String): Boolean =
+      try using(c.prepareStatement(sql))(q => using(q.executeQuery())(_ => true))
+      catch {
+        case e: SQLException if e.getSQLState == "42S02" || e.getSQLState == "42P01" => false
+      }
+    val floor = available("SELECT scope_id, applied_seq FROM pekko_sync_cdc_ledger_floor WHERE 1=0")
+    val positions = available("SELECT group_id, scope_id, upper_seq FROM pekko_sync_cdc_ledger_positions WHERE 1=0")
+    require(floor == positions, "incomplete target ledger migration")
+    floor
+  }
+
+  private[cdc] def registerScope(c: Connection, scope: String): Option[String] = {
+    val enabled = migrated(c)
+    if (!enabled) None
+    else {
+      require(c.getAutoCommit, "ledger scope registration requires a dedicated connection")
+      using(c.prepareStatement("INSERT INTO pekko_sync_cdc_ledger_floor(scope_id, applied_seq) VALUES (?,0) " +
+        "ON DUPLICATE KEY UPDATE applied_seq=applied_seq")) { q =>
+        q.setString(1, scope)
+        q.executeUpdate()
+      }
+      Some(scope)
+    }
+  }
+
+  private[cdc] def publishFloor(c: Connection, scope: String, through: Long): Unit = {
+    require(c.getAutoCommit && through >= 0L, "invalid ledger floor publication")
+    using(c.prepareStatement("UPDATE pekko_sync_cdc_ledger_floor SET applied_seq=GREATEST(applied_seq,?) WHERE scope_id=?")) { q =>
+      q.setLong(1, through)
+      q.setString(2, scope)
+      if (q.executeUpdate() == 0) {
+        // A no-op UPDATE can report zero for an already published prefix.
+        using(c.prepareStatement("SELECT applied_seq FROM pekko_sync_cdc_ledger_floor WHERE scope_id=?")) { read =>
+          read.setString(1, scope)
+          using(read.executeQuery())(r => require(r.next() && r.getLong(1) >= through, "missing target ledger floor"))
+        }
+      }
+    }
+  }
+
+  // Stop-time drain also uses the replay sink. Check its real range, but keep
+  // replay receipts for bootstrap audit even when the streaming prefix advances.
+  private[mysql] def guardInterval(c: Connection, scope: String, subscription: String,
+      cursor: SourceCursor, replay: Boolean): Option[(String, Long)] = {
+    import spray.json._
+    val fields = cursor.value.parseJson.asJsObject.fields
+    if (replay && !fields.contains("firstSequence")) {
+      checkFloor(c, scope, 0L)
+      None
+    } else {
+      val first = fields("firstSequence").asInstanceOf[JsNumber].value.toLongExact
+      val upper = fields("sequence").asInstanceOf[JsNumber].value.toLongExact
+      require(first > 0L && first <= upper && fields("subscriptionId") == JsString(subscription),
+        "invalid target ledger interval")
+      checkFloor(c, scope, first)
+      if (replay) None else Some(scope -> upper)
+    }
+  }
+
+  // Shared lock stays held through the actual bucket commit. A stalled writer must
+  // finish before the exclusive floor update, or observe the new floor and abort.
+  private[cdc] def checkFloor(c: Connection, scope: String, first: Long): Unit = {
+    require(!c.getAutoCommit, "ledger guard must run inside the target transaction")
+    val lock = if (isMySql(c)) " FOR SHARE" else " FOR UPDATE"
+    using(c.prepareStatement("SELECT applied_seq FROM pekko_sync_cdc_ledger_floor WHERE scope_id=?" + lock)) { q =>
+      q.setString(1, scope)
+      using(q.executeQuery()) { r =>
+        require(r.next(), "missing target ledger floor")
+        val through = r.getLong(1)
+        require(through == 0L || first > through, "replay overlaps retired target ledger history")
+      }
+    }
+  }
+
+  private[cdc] def recordPositions(c: Connection, scope: String, upper: Long, ids: Vector[String]): Unit =
+    if (ids.nonEmpty) {
+      require(!c.getAutoCommit && upper > 0L, "invalid ledger position")
+      using(c.prepareStatement("INSERT INTO pekko_sync_cdc_ledger_positions(group_id,scope_id,upper_seq) VALUES (?,?,?)")) { q =>
+        ids.foreach { id =>
+          q.setString(1, id)
+          q.setString(2, scope)
+          q.setLong(3, upper)
+          q.addBatch()
+        }
+        q.executeBatch()
+        ()
+      }
+    }
+
   private val BatchLedgerTable = "pekko_sync_batch_ledger"
 
   /**
@@ -186,6 +278,17 @@ private[cdc] object GroupLedgerStore {
       trimConn: Connection,
       retentionMinutes: Int,
       indexAlreadyVerified: Boolean): LedgerTrimOutcome = {
+    if (retentionMinutes <= 0) return LedgerTrimOutcome(indexAlreadyVerified, 0L, None, failed = false)
+    try {
+      if (!migrated(trimConn)) {
+        using(trimConn.prepareStatement("SELECT group_id FROM pekko_sync_cdc_group_ledger WHERE 1=0")) { q =>
+          using(q.executeQuery())(_ => ())
+        }
+        return LedgerTrimOutcome(indexAlreadyVerified, 0L, Some("target ledger migration required"), failed = false)
+      }
+    } catch {
+      case NonFatal(error) => return LedgerTrimOutcome(indexAlreadyVerified, 0L, Some(error.toString), failed = true)
+    }
     var indexReady = indexAlreadyVerified
     if (!indexReady) {
       val checkIdxSql =
@@ -207,17 +310,18 @@ private[cdc] object GroupLedgerStore {
         }
         indexReady = true
       } catch {
-        case NonFatal(_) => indexReady = true
+        case NonFatal(error) => return LedgerTrimOutcome(false, 0L, Some(error.toString), failed = true)
       }
     }
 
+    // Legacy and snapshot receipts have no mapping. They are retained indefinitely.
+    val cutoff = if (isMySql(trimConn)) "(UTC_TIMESTAMP(6) - INTERVAL ? MINUTE)"
+      else "DATEADD('MINUTE', -?, CURRENT_TIMESTAMP)"
     val deleteSql =
-      if (isMySql(trimConn))
-        "DELETE FROM pekko_sync_cdc_group_ledger WHERE committed_at < (UTC_TIMESTAMP(6) - INTERVAL ? MINUTE) LIMIT " + TrimBatchLimit
-      else
-        // Portable equivalent for embedded/dialect-compatible engines used by tests. Kept separate rather than
-        // unifying on a bound timestamp so the MySQL path keeps using the server's own clock and timezone.
-        "DELETE FROM pekko_sync_cdc_group_ledger WHERE committed_at < DATEADD('MINUTE', -?, CURRENT_TIMESTAMP) LIMIT " + TrimBatchLimit
+      "DELETE FROM pekko_sync_cdc_group_ledger WHERE committed_at < " + cutoff +
+        " AND group_id IN (SELECT p.group_id FROM pekko_sync_cdc_ledger_positions p " +
+        "JOIN pekko_sync_cdc_ledger_floor f ON f.scope_id=p.scope_id WHERE p.upper_seq <= f.applied_seq)" +
+        " LIMIT " + TrimBatchLimit
     var total     = 0L
     var batches   = 0
     var blocked   = Option.empty[String]

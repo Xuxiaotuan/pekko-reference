@@ -1,27 +1,20 @@
--- Group-ledger retention must be possible, or the ledger is unbounded.
---
--- Background (measured, 2026-12-09): the group ledger's primary key is a random SHA-256 digest, so every
--- inserted row lands on a different B+tree leaf page. With the benchmark instance's 128 MB
--- `innodb_buffer_pool_size`, 277 rows with sequential keys cost 10 ms while the same 277 rows with random
--- digest keys cost 192 ms -- a 19x difference that is purely page locality once the table outgrows the pool.
---
--- A deployment had both `ledger-retention-minutes = 60` configured and a `BEFORE DELETE` trigger that raises
--- SQLSTATE 45000 'ledger immutable'. The application's DELETE therefore never removed a single row, the
--- failure was swallowed, and the ledger reached 730,405 rows / 1,350 MB with 100% of rows past retention.
---
--- Resolution: keep tamper protection (a ledger row's evidence must never change) but allow the retention path
--- to delete, because deletion is a lifecycle operation bounded by configuration, not tampering. The safety
--- contract is unchanged and remains the operator's responsibility:
---
---     ledger-retention-minutes  >=  the longest window in which a table may stay un-replayed
---
--- If a table can be down for 24 hours, retention must be >= 1440 minutes; expiring evidence inside that window
--- would remove the proof that a group was already applied.
---
--- Apply this only after deciding that retention is enabled. To keep a ledger permanently immutable instead,
--- leave the trigger in place and set `ledger-retention-minutes = 0` deliberately -- the worker now logs a WARN
--- and exposes `cdc_ledger_trim_failed_total` when the trigger refuses its deletes, so the choice is visible
--- instead of silent.
+-- Apply only after draining all pre-fence writers and cleaners and checking
+-- group_id matches the canonical ledger schema. Never downgrade a retired scope.
+-- This is a separate migration: no legacy receipts are backfilled or expired.
+-- Keep both tables and the ledger in the same InnoDB backup/restore boundary.
+CREATE TABLE IF NOT EXISTS pekko_sync_cdc_ledger_floor (
+  scope_id CHAR(64) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
+  applied_seq BIGINT NOT NULL DEFAULT 0
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS pekko_sync_cdc_ledger_positions (
+  group_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
+  scope_id CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  upper_seq BIGINT NOT NULL,
+  INDEX idx_scope_upper (scope_id, upper_seq),
+  FOREIGN KEY (group_id) REFERENCES pekko_sync_cdc_group_ledger(group_id) ON DELETE CASCADE,
+  FOREIGN KEY (scope_id) REFERENCES pekko_sync_cdc_ledger_floor(scope_id)
+) ENGINE=InnoDB;
 
 -- 1. Tamper protection stays.
 DROP TRIGGER IF EXISTS pekko_ledger_no_update;

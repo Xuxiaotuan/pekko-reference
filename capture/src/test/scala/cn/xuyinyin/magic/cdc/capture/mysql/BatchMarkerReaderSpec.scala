@@ -25,6 +25,10 @@ class BatchMarkerReaderSpec extends STSpec {
       check(BatchMarker.encode(items.reverse), operation) // page order is part of the id
       check(BatchMarker.encode(items), BatchMarker.id("other", items))
       check(BatchMarker.encode(items), operation, "orders")
+      val ambiguous = Vector(("a|b", "orders", "g1"))
+      check(BatchMarker.encode(ambiguous), BatchMarker.id("capture", ambiguous))
+      val oversized = Vector(("a", "orders", "g" * 129))
+      check(BatchMarker.encode(oversized), BatchMarker.id("capture", oversized))
       check("[]", operation) // the reader rejects an empty payload even if the id is valid
       check(" " * (BatchMarker.MaxPayloadBytes + 1), operation) // bounded before parsing
       check(BatchMarker.encode(items ++ items), BatchMarker.id("capture", items ++ items))

@@ -37,7 +37,8 @@ final case class PostgresSinkConfig(
     primaryKeyColumns: Vector[String],
     ledgerTable: String = "pekko_sync_cdc_group_ledger",
     coalescePhase: CoalescePhase = CoalescePhase.Streaming,
-    preserveCrossKeyOrder: Boolean = false) {
+    preserveCrossKeyOrder: Boolean = false,
+    requireOwnership: Boolean = false) {
   require(targetTable.matches("[A-Za-z_][A-Za-z0-9_]*"), s"invalid PostgreSQL target table: $targetTable")
   require(ledgerTable.matches("[A-Za-z_][A-Za-z0-9_]*"), s"invalid PostgreSQL ledger table: $ledgerTable")
   require(
@@ -177,6 +178,18 @@ final class PostgresSinkApplyEngine(
       var stage = "APPLYING"
       try {
         conn.setAutoCommit(false)
+        if (config.requireOwnership) {
+          require(activeProtocol.replicationId == subscriptionId, "PostgreSQL subscription identity changed")
+          val lock = if (conn.getMetaData.getDatabaseProductName.equalsIgnoreCase("H2")) " FOR UPDATE" else " FOR SHARE"
+          scala.util.Using.resource(conn.prepareStatement(
+            "SELECT bootstrap_id FROM pekko_bootstrap_targets WHERE target_key=? AND table_name=?" + lock)) { q =>
+            q.setString(1, CdcGroup.hash(config.targetTable))
+            q.setString(2, config.targetTable)
+            scala.util.Using.resource(q.executeQuery()) { rs =>
+              require(rs.next() && rs.getString(1) == subscriptionId, "PostgreSQL target ownership changed")
+            }
+          }
+        }
         val identityCanonical = CdcGroup.canonical(batch.cursor.upperBound.parseJson)
         val existing          = loadExistingLedgerHashes(conn, subscriptionId, groups.map(_.groupId))
         val pending           = Vector.newBuilder[(CdcGroup, String, String)]
@@ -208,12 +221,13 @@ final class PostgresSinkApplyEngine(
         } else {
           insertLedgerBatch(conn, subscriptionId, toApply)
           val orderedEnvelopes = toApply.flatMap(_._1.members.map(_._2))
-          val (folded, stats)  = CdcZSetBatchFolder.foldWithStats(
-            orderedEnvelopes,
-            config.coalescePhase,
-            config.preserveCrossKeyOrder)
-          CdcMetrics.recordZSetCoalesced(stats.coalescedSaved, stats.zeroAnnihilatedKeys)
-          if (folded.nonEmpty) applyEnvelopesBatched(conn, folded)
+          if (config.preserveCrossKeyOrder)
+            orderedEnvelopes.foreach(event => applyEnvelopesBatched(conn, Vector(event)))
+          else {
+            val (folded, stats) = CdcZSetBatchFolder.foldWithStats(orderedEnvelopes, config.coalescePhase)
+            CdcMetrics.recordZSetCoalesced(stats.coalescedSaved, stats.zeroAnnihilatedKeys)
+            if (folded.nonEmpty) applyEnvelopesBatched(conn, folded)
+          }
           stage = "COMMITTING"
           conn.commit()
           Committed(checkpoint)

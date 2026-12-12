@@ -23,7 +23,8 @@ object LiveXorHashVerifier {
       sourceDigestHex: String,
       targetDigestHex: String,
       elapsedMs: Long,
-      cut: Option[(String, Long)] = None) {
+      cut: Option[(String, Long)] = None,
+      differences: Option[JsObject] = None) {
     private val consistent = sourceRowsScanned == targetRowsScanned && sourceDigestHex == targetDigestHex
     def toJson: JsObject = JsObject(
       "taskId"                     -> JsString(taskId),
@@ -40,6 +41,7 @@ object LiveXorHashVerifier {
       "consistent"                 -> cut.fold[JsValue](JsNull)(_ => JsBoolean(consistent)),
       "fenceId"                    -> cut.fold[JsValue](JsNull)(x => JsString(x._1)),
       "fenceSequence"              -> cut.fold[JsValue](JsNull)(x => JsNumber(x._2)),
+      "differences"                -> differences.getOrElse[JsValue](JsNull),
       "elapsedMs"                  -> JsNumber(elapsedMs)
     )
   }
@@ -97,6 +99,58 @@ object LiveXorHashVerifier {
         (count, digest)
       }
     }
+
+  // Only diagnose bounded mismatches while BOTH original views are open. Compare
+  // exact projected keys rather than imposing a JVM sort on database collations.
+  // Return aggregate counts, never raw keys or column values.
+  private[verify] def diagnose(
+      src: Connection, tgt: Connection, source: String, target: String,
+      projection: Option[CdcColumnProjection]): JsObject = {
+    val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5L)
+    var remaining = 4L * 1024 * 1024
+    def keys(c: Connection, table: String): Vector[String] =
+      Using.resource(c.getMetaData.getPrimaryKeys(c.getCatalog, c.getSchema, table)) { rs =>
+        val names = Vector.newBuilder[(Int, String)]
+        while (rs.next()) names += rs.getInt("KEY_SEQ") -> rs.getString("COLUMN_NAME").toLowerCase(Locale.ROOT)
+        names.result().sortBy(_._1).map(_._2)
+      }
+    val pk = keys(tgt, target)
+    val expected = keys(src, source).map(name => projection.flatMap(_.renameColumns.get(name))
+      .getOrElse(name).toLowerCase(Locale.ROOT))
+    require(pk.nonEmpty && expected == pk, "incompatible verification keys")
+    def read(c: Connection, table: String, proj: Option[CdcColumnProjection]): Map[Vector[JsValue], JsObject] =
+      Using.resource(c.prepareStatement("SELECT * FROM " + quoted(c, table),
+        ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY)) { q =>
+        q.setQueryTimeout(5)
+        q.setFetchSize(if (mysql(c)) Integer.MIN_VALUE else 128)
+        Using.resource(q.executeQuery()) { rs =>
+          val rows = scala.collection.mutable.Map.empty[Vector[JsValue], JsObject]
+          val width = rs.getMetaData.getColumnCount
+          while (rs.next()) {
+            require(rows.size < 4096 && System.nanoTime() < deadline, "verification diagnostic limit")
+            val row = CdcXorHash128.snapshotRow(resultSetRowToJson(rs, width), proj)
+            remaining -= row.compactPrint.getBytes(java.nio.charset.StandardCharsets.UTF_8).length
+            require(remaining >= 0L, "verification diagnostic byte limit")
+            require(rows.put(pk.map(row.fields), row).isEmpty, "ambiguous verification key")
+          }
+          rows.toMap
+        }
+      }
+    val left = read(src, source, projection)
+    val right = read(tgt, target, None)
+    val changed = left.keySet.intersect(right.keySet).filter(k => left(k) != right(k))
+    val columns = changed.iterator.flatMap { k =>
+      val a = left(k).fields
+      val b = right(k).fields
+      (a.keySet ++ b.keySet).filter(col => a.get(col) != b.get(col))
+    }.toSet.toVector.sorted
+    JsObject("complete" -> JsBoolean(true),
+      "missing" -> JsNumber((left.keySet -- right.keySet).size),
+      "extra" -> JsNumber((right.keySet -- left.keySet).size),
+      "changed" -> JsNumber(changed.size),
+      "changedColumns" -> JsArray(columns.take(64).map(JsString(_))),
+      "columnsTruncated" -> JsBoolean(columns.size > 64))
+  }
 
   private def requireSnapshotTable(conn: Connection, table: String): Unit = {
     val sql =
@@ -190,8 +244,15 @@ object LiveXorHashVerifier {
         cut.map { sequence =>
           val (srcRows, srcDigest) = scan(src, srcTable, projection, 1000, CdcXorHash128.snapshotRowDigest)
           val (tgtRows, tgtDigest) = scan(tgt, tgtTable, None, 1000, CdcXorHash128.snapshotRowDigest)
+          def incomplete(reason: String) = JsObject("complete" -> JsBoolean(false), "reason" -> JsString(reason))
+          val differences =
+            if (srcRows == tgtRows && srcDigest == tgtDigest) None
+            else if (math.max(srcRows, tgtRows) > 4096L) Some(incomplete("ROW_LIMIT"))
+            else Some(try diagnose(src, tgt, sourceTable, targetTable, projection)
+              catch { case NonFatal(_) => incomplete("DIAGNOSTIC_UNAVAILABLE") })
+          require(stillCurrent(), "task changed during verification")
           LiveChecksumReport(taskId, sourceTable, targetTable, srcRows, tgtRows, srcDigest.toHex, tgtDigest.toHex,
-            math.max(1L, (System.nanoTime() - started) / 1000000L), Some(fenceId -> sequence))
+            math.max(1L, (System.nanoTime() - started) / 1000000L), Some(fenceId -> sequence), differences)
         }
       }
     }

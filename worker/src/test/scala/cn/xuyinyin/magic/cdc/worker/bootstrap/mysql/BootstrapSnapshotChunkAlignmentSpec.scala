@@ -20,6 +20,17 @@ import org.scalatest.wordspec.AnyWordSpec
  */
 class BootstrapSnapshotChunkAlignmentSpec extends AnyWordSpec with Matchers {
 
+  "snapshot completion" should {
+    "reject missing and substituted ranges even when their indexes look valid" in {
+      val ranges = Vector(ChunkRange(0, None, "10"), ChunkRange(1, Some("10"), "20"))
+      val done = ranges.map(r => ChunkSealResult(r, "w" + r.index, "digest", 3, 1L))
+      ParallelChunkSnapshotExecutor.validateCompletion(ranges, done)
+      intercept[IllegalArgumentException](ParallelChunkSnapshotExecutor.validateCompletion(ranges, done.take(1)))
+      intercept[IllegalArgumentException](ParallelChunkSnapshotExecutor.validateCompletion(ranges,
+        done.updated(1, done.last.copy(range = ranges.last.copy(lower = Some("12"))))))
+    }
+  }
+
   /** Replays the loop in `planChunks` for an integer key span, so the assertions are about the real plan. */
   private def plan(span: BigInt, chunkRows: BigInt, waveWidth: Int): Vector[BigInt] = {
     val step  = BootstrapSnapshot.alignedChunkStep(span, chunkRows, waveWidth)

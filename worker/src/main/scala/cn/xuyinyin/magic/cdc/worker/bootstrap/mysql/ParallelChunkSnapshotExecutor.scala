@@ -47,6 +47,13 @@ object ParallelChunkSnapshotExecutor {
     out.result()
   }
 
+  def validateCompletion(planned: Vector[ChunkRange], completed: Vector[ChunkSealResult]): Unit = {
+    require(completed.map(_.range) == planned, "snapshot completion does not match planned ranges")
+    require(completed.forall(c => c.rowCount >= 0 && c.windowId.nonEmpty && c.manifestDigest.nonEmpty),
+      "invalid chunk completion")
+    require(completed.map(_.windowId).distinct.size == completed.size, "duplicate snapshot window")
+  }
+
   def foldCompletionRoot(initialRoot: String, orderedChunks: Vector[ChunkSealResult]): String =
     orderedChunks.zipWithIndex.foldLeft(initialRoot) { case (parent, (chunk, expectedIdx)) =>
       require(chunk.range.index == expectedIdx.toLong, s"out-of-order chunk index ${chunk.range.index} != $expectedIdx")
@@ -90,8 +97,10 @@ object ParallelChunkSnapshotExecutor {
         })
       }
 
-      Future.sequence(workers).map { _ =>
+      Future.sequence(workers.map(_.transform(r => scala.util.Success(r))(ExecutionContext.parasitic))).map { done =>
+        done.collectFirst { case scala.util.Failure(error) => error }.foreach(e => throw e)
         val completed = Vector.tabulate(ranges.size)(results.get)
+        validateCompletion(ranges, completed)
         val root      = foldCompletionRoot(initialRoot, completed)
         val totalRows = completed.map(_.rowCount.toLong).sum
         val elapsedMs = math.max(1L, (System.nanoTime() - startNanos) / 1000000L)
