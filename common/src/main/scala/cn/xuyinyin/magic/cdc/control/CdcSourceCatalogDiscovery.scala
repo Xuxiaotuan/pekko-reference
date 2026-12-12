@@ -60,15 +60,34 @@ object CdcSourceCatalogDiscovery {
         }
       } finally tablesRs.close()
 
-      candidates.result().distinct.sorted.map { tableName =>
-        val pkRs   = meta.getPrimaryKeys(catalog, schema, tableName)
-        val pkCols = Vector.newBuilder[(Int, String)]
+      // One catalog read instead of one JDBC round trip per table. Preserve composite key order.
+      val names = candidates.result().distinct.sorted
+      val keys = scala.collection.mutable.Map.empty[String, Vector[(Int, String)]]
+      val mysql = meta.getDatabaseProductName == "MySQL"
+      if (names.nonEmpty && (mysql || meta.getDatabaseProductName == "H2")) {
+        val predicate = if (mysql) "TABLE_SCHEMA = DATABASE() AND CONSTRAINT_NAME = 'PRIMARY'"
+        else "TABLE_SCHEMA = CURRENT_SCHEMA AND CONSTRAINT_NAME IN (SELECT CONSTRAINT_NAME FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS WHERE TABLE_SCHEMA = CURRENT_SCHEMA AND CONSTRAINT_TYPE = 'PRIMARY KEY')"
+        val stmt = conn.prepareStatement(
+          "SELECT TABLE_NAME, ORDINAL_POSITION, COLUMN_NAME FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE WHERE " + predicate)
         try {
-          while (pkRs.next()) {
-            pkCols += (pkRs.getInt("KEY_SEQ") -> pkRs.getString("COLUMN_NAME"))
+          val rs = stmt.executeQuery()
+          try {
+            while (rs.next()) {
+              val name = rs.getString(1)
+              keys(name) = keys.getOrElse(name, Vector.empty) :+ (rs.getInt(2) -> rs.getString(3))
+            }
+          } finally rs.close()
+        } finally stmt.close()
+      } else names.foreach { name =>
+        val rs = meta.getPrimaryKeys(catalog, schema, name)
+        try {
+          while (rs.next()) {
+            keys(name) = keys.getOrElse(name, Vector.empty) :+ (rs.getInt("KEY_SEQ") -> rs.getString("COLUMN_NAME"))
           }
-        } finally pkRs.close()
-        val orderedPks = pkCols.result().sortBy(_._1).map(_._2)
+        } finally rs.close()
+      }
+      names.map { tableName =>
+        val orderedPks = keys.getOrElse(tableName, Vector.empty).sortBy(_._1).map(_._2)
         CdcSourceTableInfo(
           table = tableName,
           primaryKeyColumns = orderedPks,
