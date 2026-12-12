@@ -391,4 +391,33 @@ class CdcClusterTelemetrySpec extends AnyWordSpecLike with Matchers with Scalate
       }
     }
   }
+
+  "Capture heartbeat" should {
+    "dispatch a heartbeat while all four fallback domain threads are blocked" in {
+      import cn.xuyinyin.magic.cdc.capture.runtime.CdcCaptureRuntime
+      import cn.xuyinyin.magic.cdc.cluster.CdcRuntimeLeaseStore
+      import java.util.concurrent.{CountDownLatch, TimeUnit}
+      import scala.concurrent.{Await, ExecutionContext}
+      import scala.concurrent.duration._
+
+      val runtime = new CdcCaptureRuntime(
+        samplePlatformSettings(),
+        new CdcRuntimeLeaseStore(() => fail("an inactive domain must not renew")))(ExecutionContext.global)
+      val busy = new CountDownLatch(4)
+      val release = new CountDownLatch(1)
+      try {
+        (1 to 4).foreach { _ =>
+          runtime.domainBlockingEc.execute(() => {
+            busy.countDown()
+            release.await()
+          })
+        }
+        busy.await(5, TimeUnit.SECONDS) shouldBe true
+        Await.result(runtime.tickDomainHeartbeatAsync("inactive"), 1500.millis) shouldBe false
+      } finally {
+        release.countDown()
+        runtime.close()
+      }
+    }
+  }
 }

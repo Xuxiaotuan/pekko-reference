@@ -86,6 +86,9 @@ final class CdcCaptureRuntime(
   /** True once CoordinatedShutdown has handed every capture over; probes must not re-acquire. */
   def isDraining: Boolean = draining.get()
 
+  // A schema snapshot can submit thousands of route evaluations. Queueing renewal behind
+  // them can exhaust the two-second lease even though the database is available.
+  private val heartbeatPool = CdcBlockingExecutors.create("cdc-capture-heartbeat", fallbackThreads = 2)
   private val domainBlockingPool     = CdcBlockingExecutors.create("cdc-capture-domain-io", fallbackThreads = 4)
   private val domainBlockingExecutor = domainBlockingPool.executor
   private[capture] val domainBlockingEc: ExecutionContext = domainBlockingPool.ec
@@ -214,16 +217,23 @@ final class CdcCaptureRuntime(
     }
 
   /**
-   * Driven by `CaptureDomainActor` 1s `Behaviors.withTimers` tick on `domainBlockingEc`.
+   * Driven by `CaptureDomainActor` 500ms `Behaviors.withTimers` tick on the heartbeat pool.
    * If lease renewal fails, drains `e.reader.requestClose()` asynchronously BEFORE returning `false`
    * so `CaptureDomainActor` never starts a replacement `SharedMySQLCapture` while the old one is still closing.
    */
-  def tickDomainHeartbeatAsync(captureId: String): Future[Boolean] =
+  def tickDomainHeartbeatAsync(captureId: String): Future[Boolean] = {
+    val submitted = System.nanoTime()
     Future(scala.concurrent.blocking {
       synchronized(entries.get(captureId)) match {
         case None => Future.successful(false)
         case Some(e) =>
-          if (!leases.renewCapture(e.lease, leaseTtlMillis)) {
+          val started = System.nanoTime()
+          val renewed = leases.renewCapture(e.lease, leaseTtlMillis)
+          val finished = System.nanoTime()
+          if (!renewed || (finished - submitted) / 1000000L >= leaseTtlMillis / 2)
+            logger.warn(s"Capture heartbeat capture=$captureId renewed=$renewed " +
+              s"queueMs=${(started - submitted) / 1000000L} renewMs=${(finished - started) / 1000000L}")
+          if (!renewed) {
             synchronized { entries.remove(captureId); () }
             e.reader
               .requestClose()
@@ -239,7 +249,8 @@ final class CdcCaptureRuntime(
             Future.successful(e.reader.failure.isEmpty)
           }
       }
-    })(domainBlockingEc).flatten
+    })(heartbeatPool.ec).flatten
+  }
 
   def tickDomainHeartbeat(captureId: String): Unit = {
     Await.result(tickDomainHeartbeatAsync(captureId), Duration(15, "seconds"))
@@ -585,6 +596,7 @@ final class CdcCaptureRuntime(
     entries.clear()
     Future.sequence(closing).map { outcome =>
       pools.close()
+      heartbeatPool.close()
       domainBlockingExecutor.shutdown()
       outcome.forall(identity)
     }
@@ -592,6 +604,7 @@ final class CdcCaptureRuntime(
 
   override def close(): Unit = {
     Await.result(stop(), Duration.Inf)
+    heartbeatPool.executor.shutdownNow()
     domainBlockingExecutor.shutdownNow()
     ()
   }
