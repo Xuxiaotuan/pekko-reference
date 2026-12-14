@@ -58,6 +58,16 @@ final class BootstrapTarget(
     keys
   }
 
+  private[worker] def seedKnownSecondaryUniqueKeys(keys: Vector[Vector[String]]): Vector[Vector[String]] = {
+    plannedKeys = Some(keys)
+    detectedSecondaryUks = keys
+    keys
+  }
+
+  private[worker] def clearPlannedKeysForEvolution(): Unit = {
+    plannedKeys = None
+  }
+
   private def uniqueKeys(c: Connection): Vector[Vector[String]] = {
     val schema = if (isPostgres) c.getSchema else null
     val pk = targetCodec.primaryKeyColumns.map(_.toLowerCase(Locale.ROOT))

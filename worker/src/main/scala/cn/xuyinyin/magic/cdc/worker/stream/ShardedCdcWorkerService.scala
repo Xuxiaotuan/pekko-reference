@@ -134,22 +134,7 @@ final class ShardedCdcWorkerService(
       record.definition.targetTable)
     try {
       val g = kernel.tableGraphFor(record.definition, taskId, onClosed = () => markEntityClosed(taskId))
-      if (DesiredState.fromWire(record.view.desiredState).contains(DesiredState.Running) &&
-        (!TaskPhase.fromWire(record.view.phase).contains(TaskPhase.Streaming) ||
-          record.view.failureCode.nonEmpty || record.view.failureDetail.nonEmpty || record.view.runtimeHealth != "HEALTHY")) {
-        SwallowedFailures.run(
-          "worker.activation.persist-streaming-phase",
-          "the graph is streaming but the durable row keeps its old phase, so an operator reading the catalog sees a stuck table that is not stuck"
-        )(
-          store.updatePhase(
-            taskId,
-            TaskPhase.Streaming.wire,
-            "HEALTHY",
-            None,
-            System.currentTimeMillis(),
-            None,
-            Some(0)))(logger.underlying)
-      }
+      persistStreamingPhaseIfNeeded(taskId, record)
       g
     } catch {
       case NonFatal(e) =>
@@ -157,6 +142,46 @@ final class ShardedCdcWorkerService(
         throw e
     }
   }
+
+  private[worker] def buildTableGraphAsync(taskId: String): Future[TableCdcGraph] =
+    Future(scala.concurrent.blocking {
+      cachedOrLoadRecord(taskId).getOrElse(throw new CdcPlatformException("NOT_FOUND"))
+    })(kernel.blockingEc).flatMap { record =>
+      markEntityHot(taskId)
+      logger.info(
+        "Sharded TableActor activating asynchronously on this Worker node taskId={} table={} target={}",
+        taskId,
+        record.definition.table,
+        record.definition.targetTable)
+      kernel
+        .tableGraphForAsync(record.definition, taskId, onClosed = () => markEntityClosed(taskId))
+        .map { g =>
+          persistStreamingPhaseIfNeeded(taskId, record)
+          g
+        }(kernel.blockingEc)
+        .recoverWith { case NonFatal(e) =>
+          markEntityClosed(taskId)
+          Future.failed(e)
+        }(ec)
+    }(ec)
+
+  private def persistStreamingPhaseIfNeeded(taskId: String, record: cn.xuyinyin.magic.cdc.config.CdcTaskRecord): Unit =
+    if (DesiredState.fromWire(record.view.desiredState).contains(DesiredState.Running) &&
+      (!TaskPhase.fromWire(record.view.phase).contains(TaskPhase.Streaming) ||
+        record.view.failureCode.nonEmpty || record.view.failureDetail.nonEmpty || record.view.runtimeHealth != "HEALTHY")) {
+      SwallowedFailures.run(
+        "worker.activation.persist-streaming-phase",
+        "the graph is streaming but the durable row keeps its old phase, so an operator reading the catalog sees a stuck table that is not stuck"
+      )(
+        store.updatePhase(
+          taskId,
+          TaskPhase.Streaming.wire,
+          "HEALTHY",
+          None,
+          System.currentTimeMillis(),
+          None,
+          Some(0)))(logger.underlying)
+    }
 
   private[worker] def runTableBootstrap(taskId: String, handingOff: () => Boolean = () => false): Future[Done] = {
     val record = store.getRecord(taskId).getOrElse(throw new CdcPlatformException("NOT_FOUND"))

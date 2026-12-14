@@ -34,7 +34,8 @@ object TableCdcSharding {
       role: Option[String] = None,
       onTransientRetry: (String, Int, String, String) => Unit = (_, _, _, _) => (),
       onPermanentPause: (String, String, String) => Unit = (_, _, _) => (),
-      cooperativeSnapshot: Option[(String, () => Boolean) => Future[Done]] = None)
+      cooperativeSnapshot: Option[(String, () => Boolean) => Future[Done]] = None,
+      asyncGraphForTable: Option[String => Future[TableCdcGraph]] = None)
       : ActorRef[ShardingEnvelope[TableActor.Command]] = {
     val sharding = ClusterSharding(system)
     val baseEntity = Entity(TypeKey) { entityContext =>
@@ -53,7 +54,8 @@ object TableCdcSharding {
           autoRecoverOnPush = autoRecoverOnPush(tableId),
           onTransientRetry = (attempt, code, detail) => onTransientRetry(tableId, attempt, code, detail),
           onPermanentPause = (code, detail) => onPermanentPause(tableId, code, detail),
-          graphEc = graphEc
+          graphEc = graphEc,
+          graphAsync = asyncGraphForTable.map(fn => () => fn(tableId))
         ))
     }.withStopMessage(TableActor.Passivate)
 

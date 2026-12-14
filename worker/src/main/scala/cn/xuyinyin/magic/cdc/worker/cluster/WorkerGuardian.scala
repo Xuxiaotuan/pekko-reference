@@ -127,6 +127,7 @@ object WorkerGuardian {
             TableCdcSharding.init(
               system = ctx.system,
               graphForTable = workerService.buildTableGraph,
+              asyncGraphForTable = Some(workerService.buildTableGraphAsync),
               idlePassivateAfter = configuredPassivateAfter,
               cooperativeSnapshot = Some((id, handingOff) => workerService.runTableBootstrap(id, handingOff)),
               autoRecoverOnPush = taskId => Some(() => workerService.canAutoRecoverOnPush(taskId)),

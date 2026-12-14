@@ -84,7 +84,8 @@ private[stream] object TableActorSupport {
       onTransientRetry: (Int, String, String) => Unit = (_, _, _) => (),
       onPermanentPause: (String, String) => Unit = (_, _) => (),
       graphEc: Option[ExecutionContext] = None,
-      requestHandoff: () => Unit = () => ())
+      requestHandoff: () => Unit = () => (),
+      graphAsync: Option[() => Future[TableCdcGraph]] = None)
 
   /** Immutable per-incarnation telemetry and retry state threaded across pure `Behavior` transitions. */
   final case class ActorTelemetry(

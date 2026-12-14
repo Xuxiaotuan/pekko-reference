@@ -94,6 +94,24 @@ final private[cdc] class CdcTableSessionFactory(
   implicit private val scheduler: org.apache.pekko.actor.typed.Scheduler = system.scheduler
   private lazy val standaloneGuardian = system.systemActorOf(JournalGuardian(), "journal-guardian-" + UUID.randomUUID())
   private val verifierCache                      = new ConcurrentHashMap[String, BootstrapJournalProgressVerifier]()
+  private val initializedDdlTargets              = ConcurrentHashMap.newKeySet[String]()
+  private val migratedLedgerTargets              = ConcurrentHashMap.newKeySet[String]()
+  private val registeredLedgerScopes =
+    new java.util.LinkedHashMap[(String, String), String](512, 0.75f, true) {
+      override protected def removeEldestEntry(
+          eldest: java.util.Map.Entry[(String, String), String]): Boolean = size() > 16384
+    }
+  private val initialSubSchemaCache =
+    new java.util.LinkedHashMap[(String, String, String), String](512, 0.75f, true) {
+      override protected def removeEldestEntry(
+          eldest: java.util.Map.Entry[(String, String, String), String]): Boolean = size() > 16384
+    }
+  private type TargetUkCacheKey = (String, String, String, String, String, Option[CdcColumnProjection])
+  private val targetUniqueKeysCache =
+    new java.util.LinkedHashMap[TargetUkCacheKey, Vector[Vector[String]]](512, 0.75f, true) {
+      override protected def removeEldestEntry(
+          eldest: java.util.Map.Entry[TargetUkCacheKey, Vector[Vector[String]]]): Boolean = size() > 16384
+    }
   @volatile private var clusterRefsOpt: Option[WorkerClusterRefs] = None
 
   def bindGuardianRefs(
@@ -126,10 +144,72 @@ final private[cdc] class CdcTableSessionFactory(
       extraObserve: (String, JsObject) => Unit = (_, _) => (),
       onGraphClosed: () => Unit = () => ()): scala.concurrent.Future[CdcTableSession] =
     spawnSupervisedJournalAsync(task.captureId + "-" + id).flatMap { journal =>
-      scala.concurrent.Future(scala.concurrent.blocking {
-        buildWithJournal(task, id, capture, journal, stopJournal, extraObserve, onGraphClosed)
-      })(graphBlockingEc)
-    }(graphBlockingEc)
+      val access = new BootstrapJournalAccess(journal)
+      access
+        .read()
+        .flatMap { preState =>
+          scala.concurrent.Future(scala.concurrent.blocking {
+            buildWithJournal(
+              task,
+              id,
+              capture,
+              journal,
+              stopJournal,
+              extraObserve,
+              onGraphClosed,
+              preReadStateOpt = Some(preState),
+              forStreamingOnly = false)
+          })(graphBlockingEc)
+        }(graphBlockingEc)
+        .recoverWith { case err =>
+          stopJournal(journal)
+          scala.concurrent.Future.failed(err)
+        }(actorEc)
+    }(actorEc)
+
+  /**
+   * Non-blocking streaming session builder for cold / passivated `TableActor` wake-ups.
+   *
+   * Spawns the supervised `BootstrapJournal` and replays its durable `BootstrapProgress` state
+   * asynchronously BEFORE acquiring one of the per-pod `asyncGraphActivation` JDBC permits, so
+   * actor creation and journal replay never park blocking threads or hold activation permits.
+   */
+  def createStreamingAsync(
+      task: CdcTaskRequest,
+      id: String,
+      capture: CdcCaptureHandle,
+      admit: AsyncInFlightAdmission,
+      stopJournal: ActorRef[BootstrapJournal.Command] => Unit,
+      onGraphClosed: () => Unit = () => ()): scala.concurrent.Future[CdcTableSession] =
+    spawnSupervisedJournalAsync(task.captureId + "-" + id).flatMap { journal =>
+      val stoppedOnce = new java.util.concurrent.atomic.AtomicBoolean(false)
+      def safeStop(): Unit = if (stoppedOnce.compareAndSet(false, true)) stopJournal(journal)
+      val access = new BootstrapJournalAccess(journal)
+      access
+        .read()
+        .flatMap { preState =>
+          admit.acquire(1).flatMap { _ =>
+            val buildFut = scala.concurrent.Future(scala.concurrent.blocking {
+              buildWithJournal(
+                task,
+                id,
+                capture,
+                journal,
+                _ => safeStop(),
+                (_, _) => (),
+                onGraphClosed,
+                preReadStateOpt = Some(preState),
+                forStreamingOnly = true)
+            })(graphBlockingEc)
+            buildFut.onComplete(_ => admit.release(1))(ExecutionContext.parasitic)
+            buildFut
+          }(actorEc)
+        }(actorEc)
+        .recoverWith { case err =>
+          safeStop()
+          scala.concurrent.Future.failed(err)
+        }(actorEc)
+    }(actorEc)
 
   def create(
       task: CdcTaskRequest,
@@ -137,9 +217,58 @@ final private[cdc] class CdcTableSessionFactory(
       capture: CdcCaptureHandle,
       stopJournal: ActorRef[BootstrapJournal.Command] => Unit,
       extraObserve: (String, JsObject) => Unit = (_, _) => (),
-      onGraphClosed: () => Unit = () => ()): CdcTableSession = {
+      onGraphClosed: () => Unit = () => (),
+      forStreamingOnly: Boolean = false): CdcTableSession = {
     val journal = spawnSupervisedJournal(task.captureId + "-" + id)
-    buildWithJournal(task, id, capture, journal, stopJournal, extraObserve, onGraphClosed)
+    buildWithJournal(
+      task,
+      id,
+      capture,
+      journal,
+      stopJournal,
+      extraObserve,
+      onGraphClosed,
+      preReadStateOpt = None,
+      forStreamingOnly = forStreamingOnly)
+  }
+
+  private def registerLedgerScopeCached(
+      endpointKey: String,
+      openTargetConn: () => java.sql.Connection,
+      scope: String): Option[String] = {
+    val cached = registeredLedgerScopes.synchronized(Option(registeredLedgerScopes.get((endpointKey, scope))))
+    if (cached.isDefined) cached
+    else if (migratedLedgerTargets.contains(endpointKey)) {
+      try {
+        scala.util.Using.resource(openTargetConn()) { c =>
+          val ps = c.prepareStatement(
+            "INSERT INTO pekko_sync_cdc_ledger_floor(scope_id, applied_seq) VALUES (?,0) " +
+              "ON DUPLICATE KEY UPDATE applied_seq=applied_seq")
+          try {
+            ps.setString(1, scope)
+            ps.executeUpdate()
+          } finally ps.close()
+        }
+        registeredLedgerScopes.synchronized { registeredLedgerScopes.put((endpointKey, scope), scope) }
+        Some(scope)
+      } catch {
+        case _: java.sql.SQLException =>
+          migratedLedgerTargets.remove(endpointKey)
+          val fallback = scala.util.Using.resource(openTargetConn())(c => GroupLedgerStore.registerScope(c, scope))
+          fallback.foreach { s =>
+            migratedLedgerTargets.add(endpointKey)
+            registeredLedgerScopes.synchronized { registeredLedgerScopes.put((endpointKey, scope), s) }
+          }
+          fallback
+      }
+    } else {
+      val resolved = scala.util.Using.resource(openTargetConn())(c => GroupLedgerStore.registerScope(c, scope))
+      resolved.foreach { s =>
+        migratedLedgerTargets.add(endpointKey)
+        registeredLedgerScopes.synchronized { registeredLedgerScopes.put((endpointKey, scope), s) }
+      }
+      resolved
+    }
   }
 
   private def buildWithJournal(
@@ -149,7 +278,9 @@ final private[cdc] class CdcTableSessionFactory(
       journal: ActorRef[BootstrapJournal.Command],
       stopJournal: ActorRef[BootstrapJournal.Command] => Unit,
       extraObserve: (String, JsObject) => Unit,
-      onGraphClosed: () => Unit): CdcTableSession = {
+      onGraphClosed: () => Unit,
+      preReadStateOpt: Option[cn.xuyinyin.magic.cdc.journal.BootstrapProgress],
+      forStreamingOnly: Boolean): CdcTableSession = {
     val codec =
       try {
         new BootstrapRowCodec(
@@ -199,7 +330,24 @@ final private[cdc] class CdcTableSessionFactory(
         qosCaptureId = task.captureId,
         postgresCtid = capture.settings.postgresCtidSnapshot)
 
-      val secondaryUks = target.discoverSecondaryUniqueKeys()
+      val targetEndpointKey = targetEndpoint.fold("state:" + capture.settings.id)(ep => "target:" + ep.id)
+      val ukCacheKey: TargetUkCacheKey =
+        (targetEndpointKey, id, task.generation, task.targetTable, codec.schemaId, activeProjectionOpt)
+      val secondaryUks =
+        if (forStreamingOnly) {
+          targetUniqueKeysCache.synchronized(Option(targetUniqueKeysCache.get(ukCacheKey))) match {
+            case Some(cachedUks) =>
+              target.seedKnownSecondaryUniqueKeys(cachedUks)
+            case None =>
+              val discovered = target.discoverSecondaryUniqueKeys()
+              targetUniqueKeysCache.synchronized { targetUniqueKeysCache.put(ukCacheKey, discovered) }
+              discovered
+          }
+        } else {
+          val discovered = target.discoverSecondaryUniqueKeys()
+          targetUniqueKeysCache.synchronized { targetUniqueKeysCache.put(ukCacheKey, discovered) }
+          discovered
+        }
       val hasSecUk     = secondaryUks.nonEmpty
       require(!capture.settings.postgresCtidSnapshot || !hasSecUk,
         "PostgreSQL CTID cutover replay requires a target without secondary unique constraints")
@@ -223,7 +371,7 @@ final private[cdc] class CdcTableSessionFactory(
       val ledgerScope = if (targetDialect != "mysql") None else {
         val scope = cn.xuyinyin.magic.cdc.model.MySQLCdcGroup.hash(
           JsArray(Vector(task.targetTable, task.captureId, capture.store.lineage, id, task.generation).map(JsString(_))).compactPrint)
-        scala.util.Using.resource(openTargetConn())(c => GroupLedgerStore.registerScope(c, scope))
+        registerLedgerScopeCached(targetEndpointKey, openTargetConn, scope)
       }
       val (rawReplaySink, rawGraphSink): (CdcReplaySink, SinkApplyEngine) =
         if (targetDialect == "postgres") {
@@ -345,14 +493,24 @@ final private[cdc] class CdcTableSessionFactory(
           }
       val projectSchemaIfNeeded: CdcTableSchema => CdcTableSchema =
         activeProjectionOpt.fold(identity[CdcTableSchema] _)(proj => s => proj.projectSchema(s))
-      val initialSubSchemaJson = capture.store
-        .subscription(id)
-        .flatMap(sub => Try(capture.store.schemaVersion(task.table, sub.schemaId).definition).toOption)
-        .orElse(capture.store.schema(task.table).map(_.definition))
-        .getOrElse(codec.schema)
+      val subSchemaKey = (task.captureId, id, task.generation)
+      val initialSubSchemaJson = initialSubSchemaCache
+        .synchronized(Option(initialSubSchemaCache.get(subSchemaKey)))
+        .getOrElse {
+          val subSchemaOpt = capture.store
+            .subscription(id)
+            .flatMap(sub => Try(capture.store.schemaVersion(task.table, sub.schemaId).definition).toOption)
+          subSchemaOpt.foreach { defs =>
+            initialSubSchemaCache.synchronized { initialSubSchemaCache.put(subSchemaKey, defs) }
+          }
+          subSchemaOpt.getOrElse(codec.schema)
+        }
       val ddlPolicy   = SchemaEvolutionPolicy(allowDropColumn = false)
       val ddlExecutor = new CdcSchemaEvolutionExecutor(openTargetConn)
-      ddlExecutor.initialize()
+      if (!initializedDdlTargets.contains(targetEndpointKey)) {
+        ddlExecutor.initialize()
+        if (initializedDdlTargets.size() < 1024) initializedDdlTargets.add(targetEndpointKey)
+      }
       val schemaEvolver: TargetSchemaEvolver = new OnlineDdlTableGraphEvolver(
         captureId = task.captureId,
         targetTable = task.targetTable,
@@ -364,7 +522,20 @@ final private[cdc] class CdcTableSessionFactory(
         mysqlDialect = targetDialect == "mysql",
         onEvolved = (from, to, audit) => {
           CdcMetricsRegistry.recordOnlineDdlEvolution()
-          target.discoverSecondaryUniqueKeys()
+          targetUniqueKeysCache.synchronized {
+            val it = targetUniqueKeysCache.keySet().iterator()
+            while (it.hasNext) {
+              val k = it.next()
+              if (k._1 == targetEndpointKey && k._4 == task.targetTable) it.remove()
+            }
+          }
+          target.clearPlannedKeysForEvolution()
+          val refreshedUks = target.discoverSecondaryUniqueKeys()
+          targetUniqueKeysCache.synchronized {
+            targetUniqueKeysCache.put(
+              (targetEndpointKey, id, task.generation, task.targetTable, to.schemaId, activeProjectionOpt),
+              refreshedUks)
+          }
           target.recordSchemaEvolution(to.schemaId)
           val c = openTargetConn()
           try {
@@ -458,9 +629,10 @@ final private[cdc] class CdcTableSessionFactory(
             }
           }
           toPublish.foreach(publishVerifiedFloors)
-        })
+        },
+        preRecoveredState = preReadStateOpt)
       implicit val materializer: Materializer = SystemMaterializer(system).materializer
-      val currentState                        = runner.state
+      val currentState                        = preReadStateOpt.getOrElse(runner.state)
       val activeExecId                        = if (currentState.executionId.nonEmpty) currentState.executionId else id
 
       val admittedGraphSink = new AdmittedSinkApplyEngine(

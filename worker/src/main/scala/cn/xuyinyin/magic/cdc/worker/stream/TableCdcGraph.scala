@@ -3,7 +3,7 @@ package cn.xuyinyin.magic.cdc.worker.stream
 import scala.util.control.NonFatal
 
 import cn.xuyinyin.magic.cdc.cluster.ddata.CdcQosStateCache
-import cn.xuyinyin.magic.cdc.journal.{BootstrapJournal, BootstrapJournalAccess}
+import cn.xuyinyin.magic.cdc.journal.{BootstrapJournal, BootstrapJournalAccess, BootstrapProgress}
 import cn.xuyinyin.magic.cdc.model.{
   AlreadyCommitted,
   BatchCheckpoint,
@@ -138,8 +138,11 @@ final class TableCdcGraph(
     released.future
   }
 
-  def materialize(): TableGraphMaterialized = {
-    try materialize(settings)
+  def materialize(): TableGraphMaterialized =
+    materializeWithInitialPush(Vector.empty)
+
+  def materializeWithInitialPush(initialPushed: Vector[PushedCaptureGroup]): TableGraphMaterialized = {
+    try materialize(settings, initialPushed)
     catch {
       case e: Throwable =>
         runOnClosedOnce()
@@ -151,13 +154,27 @@ final class TableCdcGraph(
    * Recovers the last durable cursor (`deltaAfter` and `nextBatchSequence`) from `journal` (`J`)
    * and materializes the ordered `ensureSchema -> Sink(T) -> Journal(J) -> ACK(L)` Pekko Stream,
    * guaranteeing `onClosed` executes at most once even if recovery or materialization fails.
+   *
+   * When `initialPushed` is non-empty (e.g., the Artery `PushCapturedGroups` burst that woke a
+   * passivated `TableActor`), those frames are seeded into the push inbox BEFORE `.run()` pulls
+   * `CaptureBatchStage`, avoiding an unnecessary 7-step `readDurable` SQL poll when the pushed
+   * prefix aligns cleanly with durable `deltaAfter` (while preserving automatic `Gap` fallback to
+   * durable `L` whenever any sequence gap exists).
    */
-  def materializeRecovered()(implicit ec: ExecutionContext): Future[TableGraphMaterialized] =
-    Future.fromTry(scala.util.Try(journal.recover(settings))).flatten.map(materialize).recoverWith { case NonFatal(error) =>
-      runOnClosedOnce().flatMap(_ => Future.failed(error))
-    }
+  def materializeRecovered(
+      initialPushed: Vector[PushedCaptureGroup] = Vector.empty
+    )(implicit ec: ExecutionContext): Future[TableGraphMaterialized] =
+    Future
+      .fromTry(scala.util.Try(journal.recover(settings)))
+      .flatten
+      .map(recovered => materialize(recovered, initialPushed))
+      .recoverWith { case NonFatal(error) =>
+        runOnClosedOnce().flatMap(_ => Future.failed(error))
+      }
 
-  private def materialize(activeSettings: TableGraphSettings): TableGraphMaterialized = {
+  private def materialize(
+      activeSettings: TableGraphSettings,
+      initialPushed: Vector[PushedCaptureGroup] = Vector.empty): TableGraphMaterialized = {
     sink match {
       case p: SubSpanBatchPipeline => p.resetStreamEpoch()
       case _                       => ()
@@ -170,6 +187,9 @@ final class TableCdcGraph(
       activeSettings.nextBatchSequence,
       activeSettings.batchSize,
       activeSettings.consumerId)(blockingEc)
+    if (initialPushed.nonEmpty) {
+      offerPushed(initialPushed)
+    }
     val coalesceEvery         = math.max(1, activeSettings.coalesceAckBatches)
     var batchesSinceAck       = 0
     val flushLock = new Object
@@ -396,15 +416,22 @@ final class TableCdcGraph(
 /** Adapter that keeps the existing EventSourcedBehavior and its CAS protocol. */
 final class BootstrapJournalTableGraph(
     journal: BootstrapJournalAccess,
-    afterPersist: BootstrapJournal.PersistedProgress => Unit = (_: BootstrapJournal.PersistedProgress) => ())
+    afterPersist: BootstrapJournal.PersistedProgress => Unit = (_: BootstrapJournal.PersistedProgress) => (),
+    preRecoveredState: Option[BootstrapProgress] = None)
     extends TableGraphJournal {
   private val latestRef      = new AtomicReference[Option[BatchCheckpoint]](None)
   private val pendingReceipt = new AtomicReference[Option[BootstrapJournal.PersistedProgress]](None)
+  private val preReadOnce    = new AtomicReference[Option[BootstrapProgress]](preRecoveredState)
 
   override def latest: Option[BatchCheckpoint] = latestRef.get()
 
   override def recover(settings: TableGraphSettings)(implicit ec: ExecutionContext): Future[TableGraphSettings] =
-    journal.read().map(state => settings.copy(after = state.deltaAfter, nextBatchSequence = state.batchSequence + 1L))
+    preReadOnce.getAndSet(None) match {
+      case Some(state) =>
+        Future.successful(settings.copy(after = state.deltaAfter, nextBatchSequence = state.batchSequence + 1L))
+      case None =>
+        journal.read().map(state => settings.copy(after = state.deltaAfter, nextBatchSequence = state.batchSequence + 1L))
+    }
 
   override def persist(checkpoint: BatchCheckpoint)(implicit ec: ExecutionContext): Future[Long] = {
     latestRef.set(Some(checkpoint))

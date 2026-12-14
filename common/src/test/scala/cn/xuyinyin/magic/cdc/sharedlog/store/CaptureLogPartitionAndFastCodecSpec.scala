@@ -385,6 +385,9 @@ class CaptureLogPartitionAndFastCodecSpec extends STSpec {
       val schema = store.rememberSchema(
         "orders",
         """{"columns":[{"name":"id","jdbcType":-5,"typeName":"BIGINT"}],"primaryKeyColumnNames":["id"]}""")
+      val commitsAfterSchema = commits.get()
+      store.schemaVersion("orders", schema.id) shouldBe schema
+      commits.get() shouldBe commitsAfterSchema
       val subId = "sub-fused-1"
       store.register(subId, "orders", "g1", schema.id)
       val file = "mysql-bin.000001"

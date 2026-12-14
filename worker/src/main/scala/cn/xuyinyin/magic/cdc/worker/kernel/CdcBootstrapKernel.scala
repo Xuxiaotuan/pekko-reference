@@ -64,6 +64,7 @@ final class CdcBootstrapKernel(
   private val streamApplyConnections   = math.max(1, math.min(6, statePoolCapacity / 2))
   private val graphActivationLimit     = math.max(2, math.min(6, statePoolCapacity / 2))
   private val streamApplyAdmission     = new AsyncInFlightAdmission("cdc-stream-apply", streamApplyConnections)
+  private val asyncGraphActivation     = new AsyncInFlightAdmission("cdc-async-graph-activation", graphActivationLimit)
   private val graphActivation = new GraphActivationGuard(
     new InFlightAdmission("cdc-graph-activation", graphActivationLimit, waitMillis = 2000L))
 
@@ -136,13 +137,45 @@ final class CdcBootstrapKernel(
         taskId,
         captureRegistry.handle(task.captureId),
         stopJournal = _ ! BootstrapJournal.Stop,
-        onGraphClosed = onClosed)
+        onGraphClosed = onClosed,
+        forStreamingOnly = true)
       session.graph.tailGraph.getOrElse {
         session.journal ! BootstrapJournal.Stop
         onClosed()
         throw new IllegalStateException(s"TableCdcGraph unavailable for task=$taskId")
       }
     }
+
+  /**
+   * Non-blocking asynchronous `TableCdcGraph` builder for sharded `TableActor` activation waves.
+   *
+   * Spawns and replays `BootstrapJournal` asynchronously before queueing on `asyncGraphActivation`,
+   * eliminating blocking `Await.result` waits and `AdmissionBusy` timeout storms when hundreds of
+   * cold tables wake concurrently on a single Worker pod.
+   */
+  def tableGraphForAsync(
+      task: CdcTaskRequest,
+      taskId: String,
+      onClosed: () => Unit = () => ()): Future[TableCdcGraph] =
+    Future
+      .fromTry(scala.util.Try(captureRegistry.handle(task.captureId)))
+      .flatMap { handle =>
+        tableSessionFactory
+          .createStreamingAsync(
+            task,
+            taskId,
+            handle,
+            asyncGraphActivation,
+            stopJournal = _ ! BootstrapJournal.Stop,
+            onGraphClosed = onClosed)
+          .map { session =>
+            session.graph.tailGraph.getOrElse {
+              session.journal ! BootstrapJournal.Stop
+              onClosed()
+              throw new IllegalStateException(s"TableCdcGraph unavailable for task=$taskId")
+            }
+          }(system.executionContext)
+      }(system.executionContext)
 
   /**
    * Executes a single disjoint snapshot chunk range `(lower, upper]` directly on this Worker pod's
@@ -414,6 +447,7 @@ final class CdcBootstrapKernel(
   def closeAndVerify(): Boolean = {
     requestStop()
     streamApplyAdmission.close()
+    asyncGraphActivation.close()
     val released = captureRegistry.verifyReleased()
     if (released) {
       graphActivationPool.close()
