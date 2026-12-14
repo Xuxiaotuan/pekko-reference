@@ -111,7 +111,7 @@ final private[cdc] class CdcJdbcConnections(
       ensureUtcSession(capture.controlState.jdbcUrl),
       capture.sdkState.username,
       capture.sdkState.password,
-      maxPoolSize = math.min(poolSettings.maxPoolSize, 3))
+      maxPoolSize = math.min(poolSettings.maxPoolSize, 6))
 
   def source(capture: CdcCaptureSettings, observer: Boolean = false): Connection = {
     val (role, username, password, maxConns) =

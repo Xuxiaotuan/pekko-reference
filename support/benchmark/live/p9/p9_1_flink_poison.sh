@@ -48,7 +48,10 @@ done
 echo "seeded"
 
 echo "=== 3. submit one job with six pipelines ==="
-cat > /tmp/flink-bench/p9_poison.sql <<SQL
+umask 077
+sql_tmp=$(mktemp /tmp/flink-bench/p9_poison.XXXXXX.sql)
+trap 'rm -f "$sql_tmp"' EXIT
+cat > "$sql_tmp" <<SQL
 SET 'execution.runtime-mode' = 'streaming';
 SET 'execution.checkpointing.interval' = '3s';
 SET 'execution.checkpointing.mode' = 'EXACTLY_ONCE';
@@ -58,7 +61,7 @@ SQL
 sid=7310
 for t in $TABLES; do
 sid=$((sid + 10))
-cat >> /tmp/flink-bench/p9_poison.sql <<SQL
+cat >> "$sql_tmp" <<SQL
 CREATE TABLE src_${t} (id BIGINT, grp INT, payload STRING, sent_ms BIGINT, PRIMARY KEY (id) NOT ENFORCED) WITH (
   'connector' = 'mysql-cdc', 'hostname' = '${SRC_HOST}', 'port' = '${SRC_PORT}',
   'username' = '${SRC_USER}', 'password' = '${SRC_PASS}',
@@ -81,11 +84,14 @@ done
   echo "EXECUTE STATEMENT SET BEGIN"
   for t in $TABLES; do echo "INSERT INTO sink_${t} SELECT id, grp, payload, sent_ms FROM src_${t};"; done
   echo "END;"
-} >> /tmp/flink-bench/p9_poison.sql
+} >> "$sql_tmp"
 
-kubectl -n "$NS" exec -i "$JM" -- bash -c 'cat > /tmp/p9_poison.sql' < /tmp/flink-bench/p9_poison.sql
-nohup kubectl -n "$NS" exec "$JM" -- /opt/flink/bin/sql-client.sh -f /tmp/p9_poison.sql \
-  > /tmp/flink-bench/p9_poison_submit.log 2>&1 &
+remote_sql=$(kubectl -n "$NS" exec -i "$JM" -- bash -c 'umask 077; tmp=$(mktemp /tmp/p9_poison.XXXXXX.sql); cat > "$tmp"; echo "$tmp"' < "$sql_tmp")
+rm -f "$sql_tmp"
+nohup bash -c '
+  kubectl -n "$1" exec "$2" -- bash -c "trap '\''rm -f \"$3\"'\'' EXIT; /opt/flink/bin/sql-client.sh -f \"$3\"" 2>&1 | \
+    sed -E "s/('\''password'\''[[:space:]]*=[[:space:]]*)'\''[^'\'']*'\''/\1'\''<REDACTED>'\''/g"
+' _ "$NS" "$JM" "$remote_sql" > /tmp/flink-bench/p9_poison_submit.log 2>&1 &
 echo "submit pid $!"
 
 echo "=== 4. wait for all six mirrors to receive 200 rows ==="

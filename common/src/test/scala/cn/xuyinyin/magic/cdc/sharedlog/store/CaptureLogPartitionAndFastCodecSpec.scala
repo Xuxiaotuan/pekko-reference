@@ -343,6 +343,13 @@ class CaptureLogPartitionAndFastCodecSpec extends STSpec {
       val m4             = r34(1)._2.get
       m3.prevSubscriptionSeq shouldBe m2.sequence
       m4.prevSubscriptionSeq shouldBe m3.sequence
+
+      // 4. Batched pendingStreamPage must identify unacknowledged groups and clear once consumer floor catches up
+      val bootConsumer = cn.xuyinyin.magic.cdc.sharedlog.ack.CaptureConsumerIdentity.bootstrap("cap-fast", subId, "g1")
+      restartedStore.registerConsumer(bootConsumer, "BOOTSTRAP", subId, "bootstrap", bSeq)
+      restartedStore.subscriptionsWithPendingStreamWork() should contain(subId)
+      restartedStore.projectConsumerJournal(bootConsumer, "BOOTSTRAP", subId, "bootstrap", m4.sequence, 1L, "ckpt-1")
+      restartedStore.subscriptionsWithPendingStreamWork() should not contain subId
     }
   }
 }

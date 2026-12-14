@@ -36,7 +36,7 @@ final class MySQLCaptureStore(
 
   private val jdbc = new FencedJdbc(
     open = open,
-    slots = 4,
+    slots = 8,
     statementTimeoutSeconds = 30,
     closeComponent = "capture-store-close",
     wrapCommitUnknown = false,

@@ -69,7 +69,8 @@ for rep in $(seq 1 "$REPS"); do
   done
   echo "schema+seed ok" | tee -a "$log"
 
-  sql=/tmp/flink-bench/p9q_poison.sql
+  umask 077
+  sql=$(mktemp /tmp/flink-bench/p9q_poison.XXXXXX.sql)
   {
     echo "SET 'execution.runtime-mode' = 'streaming';"
     echo "SET 'execution.checkpointing.interval' = '3s';"
@@ -96,9 +97,10 @@ SQL
     echo "END;"
   } >>"$sql"
 
-  kubectl -n "$NS" exec -i "$JM" -- bash -c 'cat > /tmp/p9q_poison.sql' <"$sql"
-  ( kubectl -n "$NS" exec "$JM" -- /opt/flink/bin/sql-client.sh -f /tmp/p9q_poison.sql \
-      >"$OUT/rep${rep}.submit.log" 2>&1 ) &
+  remote_sql=$(kubectl -n "$NS" exec -i "$JM" -- bash -c 'umask 077; tmp=$(mktemp /tmp/p9q_poison.XXXXXX.sql); cat > "$tmp"; echo "$tmp"' <"$sql")
+  rm -f "$sql"
+  ( kubectl -n "$NS" exec "$JM" -- bash -c "trap 'rm -f \"$remote_sql\"' EXIT; /opt/flink/bin/sql-client.sh -f \"$remote_sql\"" 2>&1 | \
+      sed -E "s/('password'[[:space:]]*=[[:space:]]*)'[^']*'/\1'<REDACTED>'/g" >"$OUT/rep${rep}.submit.log" ) &
   submit=$!
 
   # Wait for all six mirrors to reach the seeded count.

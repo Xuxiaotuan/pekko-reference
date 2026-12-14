@@ -78,7 +78,10 @@ echo "=== ARM B: Flink CDC, $N tables in one job (prefix $PREFIX_F) ==="
 cancel_flink
 seed "$PREFIX_F"
 
-cat > /tmp/flink-bench/p9_multi.sql <<SQL
+umask 077
+sql_tmp=$(mktemp /tmp/flink-bench/p9_multi.XXXXXX.sql)
+trap 'rm -f "$sql_tmp"' EXIT
+cat > "$sql_tmp" <<SQL
 SET 'execution.runtime-mode' = 'streaming';
 SET 'execution.checkpointing.interval' = '3s';
 SET 'execution.checkpointing.mode' = 'EXACTLY_ONCE';
@@ -88,7 +91,7 @@ SQL
 sid=7510
 for i in $(seq 1 "$N"); do
 sid=$((sid + 10))
-cat >> /tmp/flink-bench/p9_multi.sql <<SQL
+cat >> "$sql_tmp" <<SQL
 CREATE TABLE src_${PREFIX_F}_${i} (id BIGINT, grp INT, payload STRING, sent_ms BIGINT, PRIMARY KEY (id) NOT ENFORCED) WITH (
   'connector' = 'mysql-cdc', 'hostname' = '${SRC_HOST}', 'port' = '${SRC_PORT}',
   'username' = '${SRC_USER}', 'password' = '${SRC_PASS}',
@@ -107,12 +110,15 @@ done
   echo "EXECUTE STATEMENT SET BEGIN"
   for i in $(seq 1 "$N"); do echo "INSERT INTO sink_${PREFIX_F}_${i} SELECT id, grp, payload, sent_ms FROM src_${PREFIX_F}_${i};"; done
   echo "END;"
-} >> /tmp/flink-bench/p9_multi.sql
+} >> "$sql_tmp"
 
-kubectl -n "$NS" exec -i "$JM" -- bash -c 'cat > /tmp/p9_multi.sql' < /tmp/flink-bench/p9_multi.sql
+remote_sql=$(kubectl -n "$NS" exec -i "$JM" -- bash -c 'umask 077; tmp=$(mktemp /tmp/p9_multi.XXXXXX.sql); cat > "$tmp"; echo "$tmp"' < "$sql_tmp")
+rm -f "$sql_tmp"
 t0=$(now_ms)
-setsid nohup kubectl -n "$NS" exec "$JM" -- /opt/flink/bin/sql-client.sh -f /tmp/p9_multi.sql \
-  > /tmp/flink-bench/p9_multi_submit.log 2>&1 < /dev/null &
+setsid nohup bash -c '
+  kubectl -n "$1" exec "$2" -- bash -c "trap '\''rm -f \"$3\"'\'' EXIT; /opt/flink/bin/sql-client.sh -f \"$3\"" 2>&1 | \
+    sed -E "s/('\''password'\''[[:space:]]*=[[:space:]]*)'\''[^'\'']*'\''/\1'\''<REDACTED>'\''/g"
+' _ "$NS" "$JM" "$remote_sql" > /tmp/flink-bench/p9_multi_submit.log 2>&1 < /dev/null &
 for s in $(seq 1 60); do
   sleep 2
   ok=$(mirrors_done "$PREFIX_F")

@@ -38,7 +38,10 @@ SRC "INSERT INTO $T SELECT n, n%8, CONCAT('seed-',n), UNIX_TIMESTAMP()*1000 FROM
 echo "seeded $ROWS"
 
 echo "=== 2. submit one pipeline ==="
-cat > /tmp/flink-bench/p9_takeover.sql <<SQL
+umask 077
+sql_tmp=$(mktemp /tmp/flink-bench/p9_takeover.XXXXXX.sql)
+trap 'rm -f "$sql_tmp"' EXIT
+cat > "$sql_tmp" <<SQL
 SET 'execution.runtime-mode' = 'streaming';
 SET 'execution.checkpointing.interval' = '3s';
 SET 'execution.checkpointing.mode' = 'EXACTLY_ONCE';
@@ -61,9 +64,12 @@ INSERT INTO sink_${T} SELECT id, grp, payload, sent_ms FROM src_${T};
 END;
 SQL
 
-kubectl -n "$NS" exec -i "$JM" -- bash -c 'cat > /tmp/p9_takeover.sql' < /tmp/flink-bench/p9_takeover.sql
-nohup kubectl -n "$NS" exec "$JM" -- /opt/flink/bin/sql-client.sh -f /tmp/p9_takeover.sql \
-  > /tmp/flink-bench/p9_takeover_submit.log 2>&1 &
+remote_sql=$(kubectl -n "$NS" exec -i "$JM" -- bash -c 'umask 077; tmp=$(mktemp /tmp/p9_takeover.XXXXXX.sql); cat > "$tmp"; echo "$tmp"' < "$sql_tmp")
+rm -f "$sql_tmp"
+nohup bash -c '
+  kubectl -n "$1" exec "$2" -- bash -c "trap '\''rm -f \"$3\"'\'' EXIT; /opt/flink/bin/sql-client.sh -f \"$3\"" 2>&1 | \
+    sed -E "s/('\''password'\''[[:space:]]*=[[:space:]]*)'\''[^'\'']*'\''/\1'\''<REDACTED>'\''/g"
+' _ "$NS" "$JM" "$remote_sql" > /tmp/flink-bench/p9_takeover_submit.log 2>&1 &
 
 deadline=$((SECONDS + 300))
 while [ $SECONDS -lt $deadline ]; do

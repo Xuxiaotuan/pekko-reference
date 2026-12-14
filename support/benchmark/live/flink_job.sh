@@ -12,7 +12,11 @@ JM="${JM:-deploy/flink-bench-jm}"
 : "${TGT_PASS:?}"
 : "${SRC_HOST:?}" "${TGT_HOST:?}"
 
-cat > /tmp/flink-bench/job.sql <<SQL
+umask 077
+sql=$(mktemp /tmp/flink-bench/job.XXXXXX.sql)
+trap 'rm -f "$sql"' EXIT
+
+cat > "$sql" <<SQL
 SET 'execution.runtime-mode' = 'streaming';
 SET 'execution.checkpointing.interval' = '3s';
 SET 'execution.checkpointing.mode' = 'EXACTLY_ONCE';
@@ -59,5 +63,11 @@ CREATE TABLE sink_${TABLE} (
 INSERT INTO sink_${TABLE} SELECT id, grp, payload, sent_ms FROM src_${TABLE};
 SQL
 
-kubectl -n "$NS" exec -i "$JM" -- bash -c 'cat > /tmp/job.sql' < /tmp/flink-bench/job.sql
-timeout 300 kubectl -n "$NS" exec "$JM" -- /opt/flink/bin/sql-client.sh -f /tmp/job.sql
+timeout 300 kubectl -n "$NS" exec -i "$JM" -- bash -c '
+  set -euo pipefail
+  umask 077
+  tmp=$(mktemp /tmp/flink_job.XXXXXX.sql)
+  trap "rm -f \"$tmp\"" EXIT
+  cat > "$tmp"
+  /opt/flink/bin/sql-client.sh -f "$tmp" 2>&1 | sed -E "s/('\''password'\''[[:space:]]*=[[:space:]]*)'\''[^'\'']*'\''/\1'\''<REDACTED>'\''/g"
+' < "$sql"
