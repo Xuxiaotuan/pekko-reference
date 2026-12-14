@@ -279,5 +279,152 @@ class BatchMarkerReaderSpec extends STSpec {
       pushedGroups(1).prevSubscriptionSeq shouldBe pushedGroups(0).sequence
       router.closeAndClear()
     }
+
+    "fuse single-callback data + ACK into 1 JDBC commit while falling back when a PK migration delete half straddles callbacks" in {
+      val dbName  = "tx_fused_" + UUID.randomUUID().toString.replace("-", "")
+      val url     = s"jdbc:h2:mem:$dbName;MODE=MySQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1"
+      val commits = new AtomicInteger(0)
+      val open: () => java.sql.Connection = () => {
+        val underlying = DriverManager.getConnection(url, "sa", "")
+        java.lang.reflect.Proxy
+          .newProxyInstance(
+            classOf[java.sql.Connection].getClassLoader,
+            Array(classOf[java.sql.Connection]),
+            (_: AnyRef, method: java.lang.reflect.Method, args: Array[AnyRef]) => {
+              if (method.getName == "commit") commits.incrementAndGet()
+              try {
+                if (args == null) method.invoke(underlying) else method.invoke(underlying, args: _*)
+              } catch {
+                case e: java.lang.reflect.InvocationTargetException => throw e.getTargetException
+              }
+            }
+          )
+          .asInstanceOf[java.sql.Connection]
+      }
+
+      val events = mutable.ArrayBuffer.empty[String]
+      val store  = new MySQLCaptureStore(open, "cap-fused-cb", "uuid-fused-cb", 1048576L)
+      store.initialize()
+      val profileSeq = store.rememberProfile("""{"database":"db","protocol":1}""")
+      val schema = store.rememberSchema(
+        "rows",
+        """{"columns":[{"name":"id","jdbcType":-5,"typeName":"BIGINT"}],"primaryKeyColumnNames":["id"]}""")
+      store.register("sub-rows", "rows", "g1", schema.id)
+      val bSeq = store.bind("sub-rows", CapturePoint("mysql-bin.000003", 50L, 0), "{}", stop = false).bSequence.get
+
+      val srcCfg = MySQLCdcSourceConfig("orders", "localhost", 3306, "db", "rows", "u", "p", 1L, 16, 100)
+      val router = new SharedCaptureCallbackRouter(
+        srcCfg,
+        store,
+        _ => false,
+        (_, _) => (),
+        groups => events += s"PUSH:${groups.size}")
+
+      val keySchema = SchemaBuilder.struct().name("db.rows.Key").field("id", Schema.INT64_SCHEMA).build()
+      val imgSchema = SchemaBuilder.struct().name("db.rows.Value").optional().field("id", Schema.INT64_SCHEMA).build()
+      val srcSchema = SchemaBuilder
+        .struct()
+        .name("io.debezium.connector.mysql.Source")
+        .field("db", Schema.STRING_SCHEMA)
+        .field("table", Schema.STRING_SCHEMA)
+        .field("snapshot", Schema.STRING_SCHEMA)
+        .field("file", Schema.STRING_SCHEMA)
+        .field("pos", Schema.INT64_SCHEMA)
+        .field("row", Schema.INT32_SCHEMA)
+        .field("ts_ms", Schema.INT64_SCHEMA)
+        .build()
+      val envSchema = SchemaBuilder
+        .struct()
+        .name("db.rows.Envelope")
+        .field("op", Schema.STRING_SCHEMA)
+        .field("source", srcSchema)
+        .field("before", imgSchema)
+        .field("after", imgSchema)
+        .build()
+      val part = Map[String, AnyRef]("server" -> "orders").asJava
+
+      def mkRow(op: String, id: Long, pos: Long, newKeyOpt: Option[Long] = None): SourceRecord = {
+        val v = new Struct(envSchema)
+          .put("op", op)
+          .put(
+            "source",
+            new Struct(srcSchema)
+              .put("db", "db")
+              .put("table", "rows")
+              .put("snapshot", "false")
+              .put("file", "mysql-bin.000003")
+              .put("pos", pos)
+              .put("row", 0)
+              .put("ts_ms", 1700000000000L))
+          .put("before", if (op == "d") new Struct(imgSchema).put("id", id) else null)
+          .put("after", if (op == "c") new Struct(imgSchema).put("id", id) else null)
+        val headers = new org.apache.kafka.connect.header.ConnectHeaders()
+        newKeyOpt.foreach { nk =>
+          headers.addStruct("__debezium.newkey", new Struct(keySchema).put("id", nk))
+        }
+        new SourceRecord(
+          part,
+          Map[String, AnyRef]("file" -> "mysql-bin.000003", "pos" -> Long.box(pos), "row" -> Int.box(0)).asJava,
+          "orders.db.rows",
+          null,
+          keySchema,
+          new Struct(keySchema).put("id", id),
+          envSchema,
+          v,
+          Long.box(1700000000000L),
+          headers)
+      }
+
+      // 1. Complete single-callback batch fuses GROUPs + ACK in 1 JDBC commit and orders PUSH strictly before COVER
+      val offset1 = """{"offset":{"file":"mysql-bin.000003","pos":120,"row":0}}"""
+      val cb1 = SharedCaptureCallbackRouter.Pending(
+        1L,
+        offset1,
+        new CdcBatchCommitHandle { override def markProcessedAndFinished(): Unit = events += "DEBZ_MARK" },
+        2,
+        128L,
+        mutable.Set(profileSeq, bSeq))
+
+      commits.set(0)
+      var coveredAck = 0L
+      router.routeCallbackBatch(
+        Vector(mkRow("c", 10L, 110L), mkRow("c", 11L, 120L)),
+        cb1,
+        Some(
+          (
+            () => events += "BEFORE_COVER",
+            ackSeq => {
+              coveredAck = ackSeq
+              cb1.handle.markProcessedAndFinished()
+              events += s"COVERED:$ackSeq"
+            })))
+
+      commits.get() shouldBe 1
+      cb1.remaining shouldBe 0
+      coveredAck shouldBe store.lastAckSequence
+      store.frontier shouldBe Some(offset1)
+      store.verifyOffset(offset1)
+      events.toVector shouldBe Vector("BEFORE_COVER", "PUSH:2", "DEBZ_MARK", s"COVERED:$coveredAck")
+
+      // 2. Callback ending with an open PK-migration delete half must NOT trigger fused cover
+      events.clear()
+      val offset2 = """{"offset":{"file":"mysql-bin.000003","pos":140,"row":0}}"""
+      val cb2 = SharedCaptureCallbackRouter.Pending(
+        2L,
+        offset2,
+        new CdcBatchCommitHandle { override def markProcessedAndFinished(): Unit = events += "DEBZ_MARK_2" },
+        2,
+        128L,
+        mutable.Set(profileSeq))
+      router.routeCallbackBatch(
+        Vector(mkRow("c", 12L, 130L), mkRow("d", 10L, 140L, newKeyOpt = Some(20L))),
+        cb2,
+        Some((() => events += "UNEXPECTED_BEFORE_COVER", _ => events += "UNEXPECTED_COVERED")))
+
+      cb2.remaining shouldBe 1
+      events.toVector shouldBe Vector("PUSH:1")
+      store.frontier shouldBe Some(offset1)
+      router.closeAndClear()
+    }
   }
 }

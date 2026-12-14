@@ -119,6 +119,86 @@ final private[cdc] class CaptureAckChainStore(
    * @return assigned monotonic sequence number of the newly appended `ACK` frame
    */
   def coverSequence(conn: Connection, offset: String, references: Vector[Long]): Long = {
+    val distinctRefs                      = references.distinct.sorted
+    val (canonicalOffset, payload, _, _, _) = buildAckFrame(conn, offset, distinctRefs, Map.empty)
+    val ack =
+      appendRaw(conn, "ack:" + payload, "ACK", MySQLCdcGroup.hash(canonicalOffset), "", "", payload, None, offset)
+    coverUncoveredFences(conn, distinctRefs, ack)
+    jdbc.update(conn, "UPDATE pekko_capture_readers SET frontier = ? WHERE capture_id = ?", offset, captureId)
+    ack
+  }
+
+  /**
+   * Appends or deduplicates the covering `ACK` frame inside the same fenced JDBC transaction as
+   * `MySQLCaptureStore.appendBatchAndCover`, collapsing reader-head (`next_seq`, `used_bytes`) and
+   * `frontier` advancement into a single `UPDATE pekko_capture_readers` statement.
+   */
+  private[cdc] def coverSequenceInBatchTx(
+      conn: Connection,
+      offset: String,
+      references: Vector[Long],
+      inTxDigests: Map[Long, String],
+      nextSeqStart: Long,
+      usedBytesStart: Long,
+      addedGroupBytes: Long,
+      maxBytes: Long): (Long, Long, Option[(Long, String)]) = {
+    val distinctRefs                                    = references.distinct.sorted
+    val (_, payload, tableHash, ackKeyHash, ackDigest) = buildAckFrame(conn, offset, distinctRefs, inTxDigests)
+    CaptureLogPartitionManager.lookupBySourceKey(jdbc, conn, captureId, ackKeyHash) match {
+      case Some((existingAckSeq, existingDigest)) =>
+        require(existingDigest == ackDigest, "capture occurrence content conflict")
+        coverUncoveredFences(conn, distinctRefs, existingAckSeq)
+        if (addedGroupBytes > 0L) {
+          jdbc.update(
+            conn,
+            "UPDATE pekko_capture_readers SET next_seq = ?, used_bytes = used_bytes + ?, frontier = ? WHERE capture_id = ?",
+            nextSeqStart,
+            addedGroupBytes,
+            offset,
+            captureId)
+        } else {
+          jdbc.update(conn, "UPDATE pekko_capture_readers SET frontier = ? WHERE capture_id = ?", offset, captureId)
+        }
+        (existingAckSeq, addedGroupBytes, None)
+
+      case None =>
+        val storedAckPayload = CapturePayloadCodec.encodeStoredPayload("ACK", payload)
+        val ackBytes =
+          storedAckPayload.getBytes(java.nio.charset.StandardCharsets.UTF_8).length.toLong + offset.length + 256L
+        val totalAddedBytes = addedGroupBytes + ackBytes
+        require(BigInt(usedBytesStart) + BigInt(totalAddedBytes) <= BigInt(maxBytes), "capture log capacity exhausted")
+        val ackSeq = nextSeqStart
+        jdbc.update(
+          conn,
+          "INSERT INTO pekko_capture_log VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          captureId,
+          ackSeq,
+          ackKeyHash,
+          "ACK",
+          tableHash,
+          "",
+          "",
+          storedAckPayload,
+          ackDigest,
+          null,
+          offset)
+        coverUncoveredFences(conn, distinctRefs, ackSeq)
+        jdbc.update(
+          conn,
+          "UPDATE pekko_capture_readers SET next_seq = ?, used_bytes = used_bytes + ?, frontier = ? WHERE capture_id = ?",
+          ackSeq + 1L,
+          totalAddedBytes,
+          offset,
+          captureId)
+        (ackSeq, totalAddedBytes, Some(ackSeq -> ackDigest))
+    }
+  }
+
+  private def buildAckFrame(
+      conn: Connection,
+      offset: String,
+      distinctRefs: Vector[Long],
+      inTxDigests: Map[Long, String]): (String, String, String, String, String) = {
     def refJsonObj(seq: Long, digest: String): JsValue =
       JsObject("sequence" -> JsNumber(seq), "digest" -> JsString(digest))
 
@@ -134,10 +214,9 @@ final private[cdc] class CaptureAckChainStore(
             "SELECT seq, digest FROM pekko_capture_log_pinned WHERE capture_id = ? AND kind = 'ACK' ORDER BY seq DESC LIMIT 1",
             captureId)
           .headOption)
-    val distinctRefs = references.distinct.sorted
     val refFrames =
       if (distinctRefs.isEmpty) Map.empty[Long, String]
-      else loadAndVerifyRefDigests(conn, distinctRefs)
+      else loadAndVerifyRefDigests(conn, distinctRefs, inTxDigests)
 
     val refJson = distinctRefs.map { n =>
       val digest =
@@ -153,9 +232,13 @@ final private[cdc] class CaptureAckChainStore(
         "offset"     -> canonicalOffset.parseJson,
         "parent"     -> parent.map(r => refJsonObj(r("seq").toLong, r("digest"))).getOrElse(JsNull),
         "references" -> JsArray(refJson)))
-    val ack =
-      appendRaw(conn, "ack:" + payload, "ACK", MySQLCdcGroup.hash(canonicalOffset), "", "", payload, None, offset)
+    val tableHash  = MySQLCdcGroup.hash(canonicalOffset)
+    val ackKeyHash = MySQLCdcGroup.hash("ack:" + payload)
+    val ackDigest  = frameDigest("ACK", tableHash, "", "", payload, None)
+    (canonicalOffset, payload, tableHash, ackKeyHash, ackDigest)
+  }
 
+  private def coverUncoveredFences(conn: Connection, distinctRefs: Vector[Long], ackSeq: Long): Unit =
     if (distinctRefs.nonEmpty) {
       val hasUncoveredFences = jdbc
         .query(
@@ -171,7 +254,7 @@ final private[cdc] class CaptureAckChainStore(
           val ps = conn.prepareStatement(updateFenceSql)
           ps.setQueryTimeout(10)
           try {
-            ps.setLong(1, ack)
+            ps.setLong(1, ackSeq)
             ps.setString(2, captureId)
             chunk.zipWithIndex.foreach { case (s, i) => ps.setLong(i + 3, s) }
             ps.executeUpdate()
@@ -179,14 +262,14 @@ final private[cdc] class CaptureAckChainStore(
         }
       }
     }
-    jdbc.update(conn, "UPDATE pekko_capture_readers SET frontier = ? WHERE capture_id = ?", offset, captureId)
-    ack
-  }
 
-  private def loadAndVerifyRefDigests(conn: Connection, distinctRefs: Vector[Long]): Map[Long, String] = {
+  private def loadAndVerifyRefDigests(
+      conn: Connection,
+      distinctRefs: Vector[Long],
+      inTxDigests: Map[Long, String]): Map[Long, String] = {
     val found = mutable.Map.empty[Long, String]
     distinctRefs.foreach { seq =>
-      lookupCachedDigest(seq).foreach(d => found.update(seq, d))
+      inTxDigests.get(seq).orElse(lookupCachedDigest(seq)).foreach(d => found.update(seq, d))
     }
     def scanTable(tableName: String, seqs: Vector[Long]): Unit =
       seqs.grouped(256).foreach { chunk =>

@@ -572,222 +572,257 @@ final class MySQLCaptureStore(
       groups: Vector[MySQLCdcGroup],
       alreadyValidated: Boolean = false): Vector[(String, Option[PushedCaptureGroup])] =
     if (groups.isEmpty) Vector.empty
-    else {
-      // Pre-validate and pre-compute canonical JSON + Z1 Deflate + sourceKeyHash OUTSIDE the `tx` reader lock.
-      final case class PreparedGroup(
-          group: MySQLCdcGroup,
-          headEnvelope: cn.xuyinyin.magic.cdc.model.MySQLCdcEnvelope,
+    else appendBatchInternal(groups, alreadyValidated, coverOpt = None)._1
+
+  /**
+   * Atomically appends `groups` into `pekko_capture_log`, updates per-subscription `last_group_seq`,
+   * records the covering cryptographic `ACK` frame (`priorReferences ++ appendedGroupSeqs`), and
+   * advances `(next_seq, used_bytes, frontier)` on `pekko_capture_readers` within a single fenced
+   * `state-mysql` transaction.
+   */
+  def appendBatchAndCover(
+      groups: Vector[MySQLCdcGroup],
+      coverOffset: String,
+      priorReferences: Vector[Long] = Vector.empty,
+      alreadyValidated: Boolean = false,
+      requireAllRouted: Boolean = false): (Vector[(String, Option[PushedCaptureGroup])], Long) =
+    if (groups.isEmpty) {
+      require(!requireAllRouted, "group lost its durable route")
+      Vector.empty -> tx(ackChainStore.coverSequence(_, coverOffset, priorReferences))
+    } else {
+      val (out, ackOpt) =
+        appendBatchInternal(groups, alreadyValidated, Some((coverOffset, priorReferences, requireAllRouted)))
+      out -> ackOpt.get
+    }
+
+  private def appendBatchInternal(
+      groups: Vector[MySQLCdcGroup],
+      alreadyValidated: Boolean,
+      coverOpt: Option[(String, Vector[Long], Boolean)])
+      : (Vector[(String, Option[PushedCaptureGroup])], Option[Long]) = {
+    // Pre-validate and pre-compute canonical JSON + Z1 Deflate + sourceKeyHash OUTSIDE the `tx` reader lock.
+    final case class PreparedGroup(
+        group: MySQLCdcGroup,
+        headEnvelope: cn.xuyinyin.magic.cdc.model.MySQLCdcEnvelope,
+        point: CapturePoint,
+        sourceKeyHash: String,
+        payload: String,
+        storedPayload: String,
+        bytes: Long)
+
+    val preparedGroups: Vector[PreparedGroup] = groups.map { group =>
+      if (!alreadyValidated) MySQLCdcGroup.validateInMemory(group, protocol)
+      val e             = group.members.head._2
+      val p             = CapturePoint.from(e)
+      val payload       = group.canonicalJson
+      val storedPayload = CapturePayloadCodec.encodeStoredPayload("GROUP", payload)
+      val sourceKeyHash = MySQLCdcGroup.hash("group:" + group.groupId)
+      val bytes         = CdcFastJson.utf8ByteLength(storedPayload) + 256L
+      PreparedGroup(group, e, p, sourceKeyHash, payload, storedPayload, bytes)
+    }
+
+    val (resultOut, ackOut, committedDigests, committedSubSeqs) = tx { c =>
+      final case class RoutedGroup(
+          groupId: String,
+          sub: CaptureSubscription,
+          effectiveSchemaId: String,
           point: CapturePoint,
           sourceKeyHash: String,
           payload: String,
           storedPayload: String,
+          preboundPayload: String,
+          digest: String,
           bytes: Long)
 
-      val preparedGroups: Vector[PreparedGroup] = groups.map { group =>
-        if (!alreadyValidated) MySQLCdcGroup.validateInMemory(group, protocol)
-        val e             = group.members.head._2
-        val p             = CapturePoint.from(e)
-        val payload       = group.canonicalJson
-        val storedPayload = CapturePayloadCodec.encodeStoredPayload("GROUP", payload)
-        val sourceKeyHash = MySQLCdcGroup.hash("group:" + group.groupId)
-        val bytes         = CdcFastJson.utf8ByteLength(storedPayload) + 256L
-        PreparedGroup(group, e, p, sourceKeyHash, payload, storedPayload, bytes)
+      val routeCache       = mutable.Map.empty[String, Vector[CaptureSubscription]]
+      val schemaCache      = mutable.Map.empty[String, String]
+      val subProtocolCache = mutable.Map.empty[String, MySQLCdcGroupProtocol]
+
+      val resolved: Vector[(String, Option[RoutedGroup])] = preparedGroups.map { prep =>
+        val e           = prep.headEnvelope
+        val p           = prep.point
+        val tableRoutes = routeCache.getOrElseUpdate(e.source.table, subscriptionStore.routes(c, e.source.table))
+        val selected    = tableRoutes.filter(_.accepts(p))
+        require(selected.size <= 1, "overlapping capture intervals")
+        val routed = selected.headOption.map { s =>
+          val effectiveSchemaId = schemaCache.getOrElseUpdate(
+            s.table,
+            jdbc
+              .query(
+                c,
+                "SELECT schema_id FROM pekko_capture_schemas WHERE capture_id = ? AND table_name = ?",
+                captureId,
+                s.table)
+              .headOption
+              .map(_("schema_id"))
+              .getOrElse(s.schemaId))
+          val subProto =
+            subProtocolCache.getOrElseUpdate(s.requestId, MySQLCdcGroupProtocol(s.requestId, s.generation, lineage))
+          val preboundPayload =
+            CdcFastJson.rebindCanonicalGroup(prep.payload, MySQLCdcGroup.id(subProto, e), prep.group.members)
+          val digest = frameDigest("GROUP", s.table, s.requestId, effectiveSchemaId, prep.payload, Some(p.json))
+          RoutedGroup(
+            prep.group.groupId,
+            s,
+            effectiveSchemaId,
+            p,
+            prep.sourceKeyHash,
+            prep.payload,
+            prep.storedPayload,
+            preboundPayload,
+            digest,
+            prep.bytes)
+        }
+        prep.group.groupId -> routed
       }
 
-      val (resultOut, committedDigests, committedSubSeqs) = tx { c =>
-        final case class RoutedGroup(
-            groupId: String,
-            sub: CaptureSubscription,
-            effectiveSchemaId: String,
-            point: CapturePoint,
-            sourceKeyHash: String,
-            payload: String,
-            storedPayload: String,
-            preboundPayload: String,
-            digest: String,
-            bytes: Long)
+      val routedItems = resolved.flatMap(_._2)
+      if (coverOpt.exists(_._3)) {
+        require(routedItems.size == preparedGroups.size, "group lost its durable route")
+      }
 
-        val routeCache       = mutable.Map.empty[String, Vector[CaptureSubscription]]
-        val schemaCache      = mutable.Map.empty[String, String]
-        val subProtocolCache = mutable.Map.empty[String, MySQLCdcGroupProtocol]
-
-        val resolved: Vector[(String, Option[RoutedGroup])] = preparedGroups.map { prep =>
-          val e           = prep.headEnvelope
-          val p           = prep.point
-          val tableRoutes = routeCache.getOrElseUpdate(e.source.table, subscriptionStore.routes(c, e.source.table))
-          val selected    = tableRoutes.filter(_.accepts(p))
-          require(selected.size <= 1, "overlapping capture intervals")
-          val routed = selected.headOption.map { s =>
-            val effectiveSchemaId = schemaCache.getOrElseUpdate(
-              s.table,
-              jdbc
-                .query(
-                  c,
-                  "SELECT schema_id FROM pekko_capture_schemas WHERE capture_id = ? AND table_name = ?",
-                  captureId,
-                  s.table)
-                .headOption
-                .map(_("schema_id"))
-                .getOrElse(s.schemaId))
-            val subProto =
-              subProtocolCache.getOrElseUpdate(s.requestId, MySQLCdcGroupProtocol(s.requestId, s.generation, lineage))
-            val preboundPayload =
-              CdcFastJson.rebindCanonicalGroup(prep.payload, MySQLCdcGroup.id(subProto, e), prep.group.members)
-            val digest = frameDigest("GROUP", s.table, s.requestId, effectiveSchemaId, prep.payload, Some(p.json))
-            RoutedGroup(
-              prep.group.groupId,
-              s,
-              effectiveSchemaId,
-              p,
-              prep.sourceKeyHash,
-              prep.payload,
-              prep.storedPayload,
-              preboundPayload,
-              digest,
-              prep.bytes)
+      if (routedItems.isEmpty) {
+        val ackOpt = coverOpt.map { case (coverOffset, priorReferences, _) =>
+          ackChainStore.coverSequence(c, coverOffset, priorReferences)
+        }
+        (
+          resolved.map { case (gid, _) => gid -> None },
+          ackOpt,
+          Vector.empty[(Long, String)],
+          Vector.empty[(String, Long)])
+      } else {
+        val uncachedSubs  = routedItems.map(_.sub.requestId).distinct.filterNot(lastSubSeqCache.containsKey)
+        val maxGroupBySub = mutable.Map.empty[String, Long]
+        val maxFenceBySub = mutable.Map.empty[String, Long]
+        uncachedSubs.grouped(256).foreach { subs =>
+          val ph               = subs.map(_ => "?").mkString(",")
+          val missingLastGroup = Vector.newBuilder[String]
+          jdbc
+            .query(
+              c,
+              s"SELECT request_id, last_group_seq FROM pekko_capture_subscriptions WHERE capture_id = ? AND request_id IN ($ph)",
+              (captureId +: subs): _*)
+            .foreach { r =>
+              Option(r("last_group_seq")) match {
+                case Some(v) => maxGroupBySub.update(r("request_id"), v.toLong)
+                case None    => missingLastGroup += r("request_id")
+              }
+            }
+          val fallbackSubs = missingLastGroup.result()
+          if (fallbackSubs.nonEmpty) {
+            val fph = fallbackSubs.map(_ => "?").mkString(",")
+            jdbc
+              .query(
+                c,
+                s"SELECT subscription_id, COALESCE(MAX(seq), 0) AS m FROM pekko_capture_log WHERE capture_id = ? AND kind = 'GROUP' AND subscription_id IN ($fph) GROUP BY subscription_id",
+                (captureId +: fallbackSubs): _*)
+              .foreach(r => maxGroupBySub.update(r("subscription_id"), r("m").toLong))
           }
-          prep.group.groupId -> routed
+          jdbc
+            .query(
+              c,
+              s"SELECT subscription_id, COALESCE(MAX(seq), 0) AS m FROM pekko_capture_fences WHERE capture_id = ? AND action = 'F' AND seq IS NOT NULL AND subscription_id IN ($ph) GROUP BY subscription_id",
+              (captureId +: subs): _*)
+            .foreach(r => maxFenceBySub.update(r("subscription_id"), r("m").toLong))
+        }
+        val subCursor = mutable.Map.empty[String, Long]
+        routedItems.foreach { item =>
+          val subId = item.sub.requestId
+          if (!subCursor.contains(subId)) {
+            val cached = Option(lastSubSeqCache.get(subId)).map(_.longValue()).getOrElse(0L)
+            val floor =
+              if (cached > 0L) cached
+              else
+                math.max(
+                  maxGroupBySub.getOrElse(subId, 0L),
+                  math.max(maxFenceBySub.getOrElse(subId, 0L), item.sub.bSequence.getOrElse(0L)))
+            subCursor.update(subId, floor)
+          }
         }
 
-        val routedItems = resolved.flatMap(_._2)
-        if (routedItems.isEmpty) {
-          (resolved.map { case (gid, _) => gid -> None }, Vector.empty[(Long, String)], Vector.empty[(String, Long)])
-        } else {
-          val uncachedSubs  = routedItems.map(_.sub.requestId).distinct.filterNot(lastSubSeqCache.containsKey)
-          val maxGroupBySub = mutable.Map.empty[String, Long]
-          val maxFenceBySub = mutable.Map.empty[String, Long]
-          uncachedSubs.grouped(256).foreach { subs =>
-            val ph = subs.map(_ => "?").mkString(",")
-            val missingLastGroup = Vector.newBuilder[String]
-            jdbc
-              .query(
-                c,
-                s"SELECT request_id, last_group_seq FROM pekko_capture_subscriptions WHERE capture_id = ? AND request_id IN ($ph)",
-                (captureId +: subs): _*)
-              .foreach { r =>
-                Option(r("last_group_seq")) match {
-                  case Some(v) => maxGroupBySub.update(r("request_id"), v.toLong)
-                  case None    => missingLastGroup += r("request_id")
-                }
-              }
-            val fallbackSubs = missingLastGroup.result()
-            if (fallbackSubs.nonEmpty) {
-              val fph = fallbackSubs.map(_ => "?").mkString(",")
-              jdbc
-                .query(
-                  c,
-                  s"SELECT subscription_id, COALESCE(MAX(seq), 0) AS m FROM pekko_capture_log WHERE capture_id = ? AND kind = 'GROUP' AND subscription_id IN ($fph) GROUP BY subscription_id",
-                  (captureId +: fallbackSubs): _*)
-                .foreach(r => maxGroupBySub.update(r("subscription_id"), r("m").toLong))
-            }
-            jdbc
-              .query(
-                c,
-                s"SELECT subscription_id, COALESCE(MAX(seq), 0) AS m FROM pekko_capture_fences WHERE capture_id = ? AND action = 'F' AND seq IS NOT NULL AND subscription_id IN ($ph) GROUP BY subscription_id",
-                (captureId +: subs): _*)
-              .foreach(r => maxFenceBySub.update(r("subscription_id"), r("m").toLong))
-          }
-          val subCursor = mutable.Map.empty[String, Long]
-          routedItems.foreach { item =>
-            val subId = item.sub.requestId
-            if (!subCursor.contains(subId)) {
-              val cached = Option(lastSubSeqCache.get(subId)).map(_.longValue()).getOrElse(0L)
-              val floor =
-                if (cached > 0L) cached
-                else
-                  math.max(
-                    maxGroupBySub.getOrElse(subId, 0L),
-                    math.max(maxFenceBySub.getOrElse(subId, 0L), item.sub.bSequence.getOrElse(0L)))
-              subCursor.update(subId, floor)
-            }
-          }
-
-          val existing = mutable.Map.empty[String, (Long, String, String)]
-          routedItems.map(_.sourceKeyHash).distinct.grouped(256).foreach { keys =>
-            val placeholders = keys.map(_ => "?").mkString(",")
-            val sql =
-              s"SELECT source_key, seq, digest, payload FROM pekko_capture_log WHERE capture_id = ? AND source_key IN ($placeholders)"
-            val ps = c.prepareStatement(sql)
-            ps.setQueryTimeout(10)
+        val existing = mutable.Map.empty[String, (Long, String)]
+        routedItems.map(_.sourceKeyHash).distinct.grouped(256).foreach { keys =>
+          val placeholders = keys.map(_ => "?").mkString(",")
+          val sql =
+            s"SELECT source_key, seq, digest FROM pekko_capture_log WHERE capture_id = ? AND source_key IN ($placeholders)"
+          val ps = c.prepareStatement(sql)
+          ps.setQueryTimeout(10)
+          try {
+            ps.setString(1, captureId)
+            keys.zipWithIndex.foreach { case (k, i) => ps.setString(i + 2, k) }
+            val rs = ps.executeQuery()
             try {
-              ps.setString(1, captureId)
-              keys.zipWithIndex.foreach { case (k, i) => ps.setString(i + 2, k) }
-              val rs = ps.executeQuery()
-              try {
-                while (rs.next()) {
-                  val decoded = CapturePayloadCodec.decodeStoredPayload(rs.getString(4))
-                  existing += (rs.getString(1) -> (rs.getLong(2), rs.getString(3), decoded))
-                }
-              } finally rs.close()
+              while (rs.next()) {
+                existing += (rs.getString(1) -> (rs.getLong(2), rs.getString(3)))
+              }
+            } finally rs.close()
+          } finally ps.close()
+        }
+
+        val h =
+          jdbc.query(c, "SELECT next_seq, used_bytes FROM pekko_capture_readers WHERE capture_id = ?", captureId).head
+        var nextSeq    = h("next_seq").toLong
+        val usedBytes  = h("used_bytes").toLong
+        var addedBytes = 0L
+        val toInsert   = Vector.newBuilder[(Long, RoutedGroup)]
+        val assigned   = mutable.Map.empty[String, Long]
+        val prevByKey  = mutable.Map.empty[String, Long]
+
+        routedItems.foreach { item =>
+          existing.get(item.sourceKeyHash) match {
+            case Some((seq, oldDigest)) =>
+              require(oldDigest == item.digest, "capture occurrence content conflict")
+              require(frame(c, seq)("payload") == item.payload, "capture occurrence payload conflict")
+              assigned += (item.sourceKeyHash -> seq)
+            case None =>
+              if (!assigned.contains(item.sourceKeyHash)) {
+                addedBytes += item.bytes
+                require(BigInt(usedBytes) + BigInt(addedBytes) <= BigInt(maxBytes), "capture log capacity exhausted")
+                val seq = nextSeq
+                nextSeq += 1L
+                assigned += (item.sourceKeyHash -> seq)
+                prevByKey += (item.sourceKeyHash -> subCursor(item.sub.requestId))
+                subCursor.update(item.sub.requestId, seq)
+                toInsert += ((seq, item))
+              }
+          }
+        }
+
+        val newRows = toInsert.result()
+        if (newRows.nonEmpty) {
+          newRows.grouped(512).foreach { chunk =>
+            val valuesSql = chunk.map(_ => "(?,?,?,?,?,?,?,?,?,?,?)").mkString(",")
+            val ps        = c.prepareStatement(s"INSERT INTO pekko_capture_log VALUES $valuesSql")
+            ps.setQueryTimeout(30)
+            try {
+              var idx = 1
+              chunk.foreach { case (seq, item) =>
+                ps.setString(idx, captureId); idx += 1
+                ps.setLong(idx, seq); idx += 1
+                ps.setString(idx, item.sourceKeyHash); idx += 1
+                ps.setString(idx, "GROUP"); idx += 1
+                ps.setString(idx, item.sub.table); idx += 1
+                ps.setString(idx, item.sub.requestId); idx += 1
+                ps.setString(idx, item.effectiveSchemaId); idx += 1
+                ps.setString(idx, item.storedPayload); idx += 1
+                ps.setString(idx, item.digest); idx += 1
+                ps.setString(idx, item.point.json); idx += 1
+                ps.setString(idx, ""); idx += 1
+              }
+              ps.executeUpdate()
             } finally ps.close()
           }
-
-          val h =
-            jdbc.query(c, "SELECT next_seq, used_bytes FROM pekko_capture_readers WHERE capture_id = ?", captureId).head
-          var nextSeq    = h("next_seq").toLong
-          val usedBytes  = h("used_bytes").toLong
-          var addedBytes = 0L
-          val toInsert   = Vector.newBuilder[(Long, RoutedGroup)]
-          val assigned   = mutable.Map.empty[String, Long]
-          val prevByKey  = mutable.Map.empty[String, Long]
-
-          routedItems.foreach { item =>
-            existing.get(item.sourceKeyHash) match {
-              case Some((seq, oldDigest, oldPayload)) =>
-                require(oldDigest == item.digest, "capture occurrence content conflict")
-                require(oldPayload == item.payload, "capture occurrence payload conflict")
-                assigned += (item.sourceKeyHash -> seq)
-              case None =>
-                if (!assigned.contains(item.sourceKeyHash)) {
-                  addedBytes += item.bytes
-                  require(BigInt(usedBytes) + BigInt(addedBytes) <= BigInt(maxBytes), "capture log capacity exhausted")
-                  val seq = nextSeq
-                  nextSeq += 1L
-                  assigned += (item.sourceKeyHash -> seq)
-                  prevByKey += (item.sourceKeyHash -> subCursor(item.sub.requestId))
-                  subCursor.update(item.sub.requestId, seq)
-                  toInsert += ((seq, item))
-                }
-            }
+          val maxNewSeqBySub = mutable.LinkedHashMap.empty[String, Long]
+          newRows.foreach { case (seq, item) =>
+            val subId = item.sub.requestId
+            val prev  = maxNewSeqBySub.getOrElse(subId, 0L)
+            if (seq > prev) maxNewSeqBySub.update(subId, seq)
           }
+          advanceLastGroupSeqBatch(c, maxNewSeqBySub)
+        }
 
-          val newRows = toInsert.result()
+        def recordGroupAppendMetrics(): Unit =
           if (newRows.nonEmpty) {
-            newRows.grouped(512).foreach { chunk =>
-              val valuesSql = chunk.map(_ => "(?,?,?,?,?,?,?,?,?,?,?)").mkString(",")
-              val ps        = c.prepareStatement(s"INSERT INTO pekko_capture_log VALUES $valuesSql")
-              ps.setQueryTimeout(30)
-              try {
-                var idx = 1
-                chunk.foreach { case (seq, item) =>
-                  ps.setString(idx, captureId); idx += 1
-                  ps.setLong(idx, seq); idx += 1
-                  ps.setString(idx, item.sourceKeyHash); idx += 1
-                  ps.setString(idx, "GROUP"); idx += 1
-                  ps.setString(idx, item.sub.table); idx += 1
-                  ps.setString(idx, item.sub.requestId); idx += 1
-                  ps.setString(idx, item.effectiveSchemaId); idx += 1
-                  ps.setString(idx, item.storedPayload); idx += 1
-                  ps.setString(idx, item.digest); idx += 1
-                  ps.setString(idx, item.point.json); idx += 1
-                  ps.setString(idx, ""); idx += 1
-                }
-                ps.executeUpdate()
-              } finally ps.close()
-            }
-            val maxNewSeqBySub = mutable.LinkedHashMap.empty[String, Long]
-            newRows.foreach { case (seq, item) =>
-              val subId = item.sub.requestId
-              val prev  = maxNewSeqBySub.getOrElse(subId, 0L)
-              if (seq > prev) maxNewSeqBySub.update(subId, seq)
-            }
-            advanceLastGroupSeqBatch(c, maxNewSeqBySub)
-            jdbc.update(
-              c,
-              "UPDATE pekko_capture_readers SET next_seq = ?, used_bytes = used_bytes + ? WHERE capture_id = ?",
-              nextSeq,
-              addedBytes,
-              captureId)
             val nowMs = System.currentTimeMillis()
             val latestTsOpt = groups.iterator
               .flatMap(_.members.headOption.flatMap(_._2.source.eventTimestampMillis))
@@ -795,31 +830,68 @@ final class MySQLCaptureStore(
               .lastOption
             val lagMs = latestTsOpt.map(ts => math.max(0L, nowMs - ts)).getOrElse(-1L)
             CdcMetrics.recordCaptureAppended(captureId, newRows.size, lagMs)
-            CdcMetrics.updateCaptureLogUsage(captureId, usedBytes + addedBytes, maxBytes)
           }
 
-          val outVec = resolved.map { case (gid, opt) =>
-            gid -> opt.map { item =>
-              val seq = assigned(item.sourceKeyHash)
-              PushedCaptureGroup(
-                item.sub.requestId,
-                item.sub.table,
-                item.effectiveSchemaId,
-                seq,
-                prevByKey.getOrElse(item.sourceKeyHash, 0L),
-                item.preboundPayload,
-                prebound = true)
+        val (ackOpt, extraAckDigestOpt) = coverOpt match {
+          case None =>
+            if (newRows.nonEmpty) {
+              jdbc.update(
+                c,
+                "UPDATE pekko_capture_readers SET next_seq = ?, used_bytes = used_bytes + ? WHERE capture_id = ?",
+                nextSeq,
+                addedBytes,
+                captureId)
+              recordGroupAppendMetrics()
+              CdcMetrics.updateCaptureLogUsage(captureId, usedBytes + addedBytes, maxBytes)
             }
-          }
-          (outVec, newRows.map { case (seq, item) => seq -> item.digest }, subCursor.toVector)
+            (None, None)
+
+          case Some((coverOffset, priorReferences, _)) =>
+            val matchedSeqs = resolved.flatMap(_._2.map(item => assigned(item.sourceKeyHash)))
+            val inTxDigests =
+              (existing.valuesIterator ++ newRows.iterator.map { case (seq, item) => seq -> item.digest }).toMap
+            val (ackSeq, totalAddedBytes, ackDigestOpt) = ackChainStore.coverSequenceInBatchTx(
+              c,
+              coverOffset,
+              priorReferences ++ matchedSeqs,
+              inTxDigests,
+              nextSeq,
+              usedBytes,
+              addedBytes,
+              maxBytes)
+            recordGroupAppendMetrics()
+            if (totalAddedBytes > 0L) {
+              CdcMetrics.updateCaptureLogUsage(captureId, usedBytes + totalAddedBytes, maxBytes)
+            }
+            (Some(ackSeq), ackDigestOpt)
         }
+
+        val outVec = resolved.map { case (gid, opt) =>
+          gid -> opt.map { item =>
+            val seq = assigned(item.sourceKeyHash)
+            PushedCaptureGroup(
+              item.sub.requestId,
+              item.sub.table,
+              item.effectiveSchemaId,
+              seq,
+              prevByKey.getOrElse(item.sourceKeyHash, 0L),
+              item.preboundPayload,
+              prebound = true)
+          }
+        }
+        (
+          outVec,
+          ackOpt,
+          newRows.map { case (seq, item) => seq -> item.digest } ++ extraAckDigestOpt.toVector,
+          subCursor.toVector)
       }
-      committedDigests.foreach { case (seq, digest) => ackChainStore.rememberDigest(seq, digest) }
-      committedSubSeqs.foreach { case (subId, lastSeq) =>
-        if (lastSeq > 0L) lastSubSeqCache.put(subId, java.lang.Long.valueOf(lastSeq))
-      }
-      resultOut
     }
+    committedDigests.foreach { case (seq, digest) => ackChainStore.rememberDigest(seq, digest) }
+    committedSubSeqs.foreach { case (subId, lastSeq) =>
+      if (lastSeq > 0L) lastSubSeqCache.put(subId, java.lang.Long.valueOf(lastSeq))
+    }
+    resultOut -> ackOut
+  }
 
   // --- ACK Coverage, Recovery Inspection & Purge ---
 

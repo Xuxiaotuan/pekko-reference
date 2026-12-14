@@ -56,14 +56,23 @@ final private[mysql] class SharedCaptureCallbackRouter(
   private val lastPushedSeqBySub = mutable.Map.empty[String, Long]
   private val quarantinedSubs    = mutable.Set.empty[String]
 
-  /** Routes an ordered Debezium callback batch into `L` and emits Artery fast-path push hints. */
-  def routeCallbackBatch(records: Vector[SourceRecord], callback: Pending): Unit = {
+  /**
+   * Routes an ordered Debezium callback batch into `L` and emits Artery fast-path push hints.
+   *
+   * When `singleCallbackCover` (`Some((beforeCover, onCovered))`) is supplied for the sole queued
+   * callback and the trailing staged groups satisfy all remaining record coverage (`callback.remaining`),
+   * fuses the `GROUP` append and covering cryptographic `ACK` into a single `state-mysql` transaction.
+   */
+  def routeCallbackBatch(
+      records: Vector[SourceRecord],
+      callback: Pending,
+      singleCallbackCover: Option[(() => Unit, Long => Unit)] = None): Unit = {
     val routeCache = mutable.Map.empty[String, Vector[CaptureSubscription]]
 
     records.foreach { record =>
       processRecord(record, callback, routeCache)
     }
-    flushStagedGroups()
+    flushFinalStagedGroups(callback, singleCallbackCover)
   }
 
   /** Closes all per-table PK assemblers and clears transient callback state during engine shutdown. */
@@ -74,28 +83,58 @@ final private[mysql] class SharedCaptureCallbackRouter(
     stagedGroups.clear()
   }
 
+  private def flushFinalStagedGroups(
+      callback: Pending,
+      singleCallbackCover: Option[(() => Unit, Long => Unit)]): Unit =
+    if (stagedGroups.nonEmpty) {
+      val stagedHookCount = stagedGroups.valuesIterator.map(_.onDurable.size).sum
+      singleCallbackCover match {
+        case Some((beforeCover, onCovered)) if stagedHookCount > 0 && callback.remaining == stagedHookCount =>
+          beforeCover()
+          val batch = stagedGroups.values.toVector
+          stagedGroups.clear()
+          val (appended, ackSeq) = store.appendBatchAndCover(
+            batch.map(_.group),
+            callback.offset,
+            callback.references.toVector,
+            alreadyValidated = true,
+            requireAllRouted = true)
+          emitAppendedGroups(batch, appended)
+          require(callback.remaining == 0, "fused callback coverage incomplete")
+          onCovered(ackSeq)
+        case _ =>
+          flushStagedGroups()
+      }
+    }
+
   private def flushStagedGroups(): Unit =
     if (stagedGroups.nonEmpty) {
       val batch = stagedGroups.values.toVector
       stagedGroups.clear()
       val appended = store.appendBatchWithMeta(batch.map(_.group), alreadyValidated = true)
-      val traceTp  = Some(CdcTraceContext.newTraceparent())
-      val pushed   = Vector.newBuilder[PushedCaptureGroup]
-      batch.zip(appended).foreach { case (staged, (_, metaOpt)) =>
-        val meta = metaOpt.getOrElse(throw new IllegalArgumentException("group lost its durable route"))
-        val prev =
-          if (meta.prevSubscriptionSeq > 0L) meta.prevSubscriptionSeq
-          else lastPushedSeqBySub.getOrElse(meta.subscriptionId, 0L)
-        lastPushedSeqBySub.update(meta.subscriptionId, meta.sequence)
-        pushed += meta.copy(prevSubscriptionSeq = prev, traceparent = traceTp)
-        staged.onDurable.foreach(hook => hook(meta.sequence))
-      }
-      val toPush = pushed.result()
-      if (toPush.nonEmpty) {
-        try onGroupsAppended(toPush)
-        catch { case NonFatal(_) => () } // swallowed: push hint; the reader falls back to polling L when a push is missed
-      }
+      emitAppendedGroups(batch, appended)
     }
+
+  private def emitAppendedGroups(
+      batch: Vector[StagedGroup],
+      appended: Vector[(String, Option[PushedCaptureGroup])]): Unit = {
+    val traceTp = Some(CdcTraceContext.newTraceparent())
+    val pushed  = Vector.newBuilder[PushedCaptureGroup]
+    batch.zip(appended).foreach { case (staged, (_, metaOpt)) =>
+      val meta = metaOpt.getOrElse(throw new IllegalArgumentException("group lost its durable route"))
+      val prev =
+        if (meta.prevSubscriptionSeq > 0L) meta.prevSubscriptionSeq
+        else lastPushedSeqBySub.getOrElse(meta.subscriptionId, 0L)
+      lastPushedSeqBySub.update(meta.subscriptionId, meta.sequence)
+      pushed += meta.copy(prevSubscriptionSeq = prev, traceparent = traceTp)
+      staged.onDurable.foreach(hook => hook(meta.sequence))
+    }
+    val toPush = pushed.result()
+    if (toPush.nonEmpty) {
+      try onGroupsAppended(toPush)
+      catch { case NonFatal(_) => () } // swallowed: push hint; the reader falls back to polling L when a push is missed
+    }
+  }
 
   private def processRecord(
       record: SourceRecord,

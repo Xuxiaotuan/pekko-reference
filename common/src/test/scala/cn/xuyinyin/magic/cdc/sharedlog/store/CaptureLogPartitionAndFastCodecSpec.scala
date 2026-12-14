@@ -357,5 +357,107 @@ class CaptureLogPartitionAndFastCodecSpec extends STSpec {
       restartedStore.projectConsumerJournal(bootConsumer, "BOOTSTRAP", subId, "bootstrap", m4.sequence, 1L, "ckpt-1")
       restartedStore.subscriptionsWithPendingStreamWork() should not contain subId
     }
+
+    "fuse GROUP batch append, last_group_seq, and cryptographic ACK coverage into one atomic commit via appendBatchAndCover" in {
+      val rawOpen = newH2MySqlModeDb()
+      val commits = new java.util.concurrent.atomic.AtomicInteger(0)
+      val open: () => java.sql.Connection = () => {
+        val underlying = rawOpen()
+        java.lang.reflect.Proxy
+          .newProxyInstance(
+            classOf[java.sql.Connection].getClassLoader,
+            Array(classOf[java.sql.Connection]),
+            (_: AnyRef, method: java.lang.reflect.Method, args: Array[AnyRef]) => {
+              if (method.getName == "commit") commits.incrementAndGet()
+              try {
+                if (args == null) method.invoke(underlying) else method.invoke(underlying, args: _*)
+              } catch {
+                case e: java.lang.reflect.InvocationTargetException => throw e.getTargetException
+              }
+            }
+          )
+          .asInstanceOf[java.sql.Connection]
+      }
+
+      val store = new MySQLCaptureStore(open, "cap-fused", "lineage-fused", maxBytes = 1024L * 1024)
+      store.initialize()
+      val profileSeq = store.rememberProfile("""{"database":"shop","protocol":1}""")
+      val schema = store.rememberSchema(
+        "orders",
+        """{"columns":[{"name":"id","jdbcType":-5,"typeName":"BIGINT"}],"primaryKeyColumnNames":["id"]}""")
+      val subId = "sub-fused-1"
+      store.register(subId, "orders", "g1", schema.id)
+      val file = "mysql-bin.000001"
+      val bSeq = store.bind(subId, CapturePoint(file, 100L, 0), "{}", stop = false).bSequence.get
+
+      def mkGroup(pk: Long, pos: Long, valueIdOpt: Option[Long] = None): MySQLCdcGroup = {
+        val keyRow = JsObject("id" -> JsNumber(pk))
+        val valRow = JsObject("id" -> JsNumber(valueIdOpt.getOrElse(pk)))
+        val env = MySQLCdcEnvelope(
+          1,
+          CdcOperation.Create,
+          keyRow,
+          None,
+          Some(valRow),
+          MySQLCdcSourcePosition("cap-fused", "shop", "orders", false, Some(file), Some(pos), Some(0), None))
+        MySQLCdcGroup(MySQLCdcGroup.id(store.protocol, env), Vector("single.c" -> env))
+      }
+
+      val g1      = mkGroup(1L, 110L)
+      val g2      = mkGroup(2L, 120L)
+      val offset1 = """{"offset":{"file":"mysql-bin.000001","pos":120,"row":1}}"""
+
+      commits.set(0)
+      val (appended1, ackSeq1) = store.appendBatchAndCover(
+        Vector(g1, g2),
+        offset1,
+        priorReferences = Vector(profileSeq, bSeq),
+        alreadyValidated = true,
+        requireAllRouted = true)
+      commits.get() shouldBe 1
+
+      val m1 = appended1(0)._2.get
+      val m2 = appended1(1)._2.get
+      m1.prevSubscriptionSeq shouldBe bSeq
+      m2.prevSubscriptionSeq shouldBe m1.sequence
+      ackSeq1 shouldBe (m2.sequence + 1L)
+      store.frontier shouldBe Some(offset1)
+      store.lastAckSequence shouldBe ackSeq1
+      store.verifyOffset(offset1)
+
+      // Idempotent replay deduplicates GROUP sequences and chains a new covering ACK link -> parent ackSeq1
+      val (replayed, replayAck) = store.appendBatchAndCover(
+        Vector(g1, g2),
+        offset1,
+        priorReferences = Vector(profileSeq, bSeq),
+        alreadyValidated = true,
+        requireAllRouted = true)
+      replayed.map(_._2.get.sequence) shouldBe Vector(m1.sequence, m2.sequence)
+      replayAck shouldBe (ackSeq1 + 1L)
+      store.lastAckSequence shouldBe replayAck
+      store.verifyOffset(offset1)
+
+      // Conflicting payload under the same group_id must still fail closed
+      val conflicting = mkGroup(1L, 110L, valueIdOpt = Some(999L))
+      intercept[IllegalArgumentException] {
+        store.appendBatchAndCover(Vector(conflicting), offset1, Vector(profileSeq, bSeq))
+      }
+
+      // Unrouted table with requireAllRouted = true must roll back without advancing lastAckSequence or frontier
+      val unroutedEnv = MySQLCdcEnvelope(
+        1,
+        CdcOperation.Create,
+        JsObject("id" -> JsNumber(1)),
+        None,
+        Some(JsObject("id" -> JsNumber(1))),
+        MySQLCdcSourcePosition("cap-fused", "shop", "unsubscribed_tbl", false, Some(file), Some(200L), Some(0), None))
+      val unroutedGroup = MySQLCdcGroup(MySQLCdcGroup.id(store.protocol, unroutedEnv), Vector("single.c" -> unroutedEnv))
+      val badOffset     = """{"offset":{"file":"mysql-bin.000001","pos":200,"row":1}}"""
+      intercept[IllegalArgumentException] {
+        store.appendBatchAndCover(Vector(unroutedGroup), badOffset, Vector(profileSeq), requireAllRouted = true)
+      }
+      store.lastAckSequence shouldBe replayAck
+      store.frontier shouldBe Some(offset1)
+    }
   }
 }

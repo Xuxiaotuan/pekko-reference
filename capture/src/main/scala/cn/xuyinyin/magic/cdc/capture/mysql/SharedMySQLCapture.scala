@@ -372,7 +372,25 @@ class SharedMySQLCapture(
             "records" -> JsNumber(records.size),
             "offset"  -> callbackEntry.offset.parseJson))
 
-        callbackRouter.routeCallbackBatch(records, callbackEntry)
+        val singleCoverOpt: Option[(() => Unit, Long => Unit)] =
+          if (pending.size == 1 && (pending.head eq callbackEntry)) {
+            Some(
+              (
+                () => assertOwner(),
+                (ackSeq: Long) => {
+                  observe(
+                    "RAW_ACK_BEGIN",
+                    JsObject("id" -> JsNumber(callbackEntry.id), "offset" -> callbackEntry.offset.parseJson))
+                  callbackEntry.handle.markProcessedAndFinished()
+                  confirmedAckSequence = ackSeq
+                  val dequeued = pending.dequeue()
+                  require(dequeued eq callbackEntry, "fused callback queue head mismatch")
+                  observe("RAW_ACK_RETURNED", JsObject("id" -> JsNumber(callbackEntry.id)))
+                }
+              ))
+          } else None
+
+        callbackRouter.routeCallbackBatch(records, callbackEntry, singleCoverOpt)
         acknowledgeCoveredCallbacks()
       } catch {
         case e: Throwable =>
