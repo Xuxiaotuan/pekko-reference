@@ -1,0 +1,205 @@
+package cn.xuyinyin.magic.cdc.sharedlog.wal
+
+import cn.xuyinyin.magic.cdc.sharedlog.wal.PekkoWalReplicationActor._
+import cn.xuyinyin.magic.cdc.spi.SharedLogFrame
+
+import com.typesafe.config.ConfigFactory
+import org.apache.pekko.actor.testkit.typed.scaladsl.ActorTestKit
+import org.scalatest.BeforeAndAfterAll
+import org.scalatest.funsuite.AnyFunSuite
+import org.scalatest.matchers.should.Matchers
+
+import java.nio.file.{Files, Path}
+import scala.concurrent.duration._
+
+final class PekkoWalQuorumAndCatchUpSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
+
+  private val testKit = ActorTestKit(
+    "pekko-wal-quorum-spec",
+    ConfigFactory.parseString("pekko.actor.provider = local").withFallback(ConfigFactory.load())
+  )
+
+  override protected def afterAll(): Unit = testKit.shutdownTestKit()
+
+  private def tempDir(prefix: String): Path = Files.createTempDirectory(prefix)
+
+  private def deleteTree(dir: Path): Unit = {
+    val s = Files.walk(dir)
+    try s.sorted(java.util.Comparator.reverseOrder()).forEach(Files.deleteIfExists)
+    finally s.close()
+  }
+
+  private def mkFrame(seq: Long, epoch: Long, sub: String = "sub-orders"): SharedLogFrame =
+    SharedLogFrame(
+      seq = seq,
+      epoch = epoch,
+      kind = "GROUP",
+      table = "orders",
+      subscriptionId = sub,
+      schemaId = "v1",
+      prevSubscriptionSeq = if (seq > 1L) seq - 1L else -1L,
+      sourceKey = s"sk-$epoch-$seq",
+      digest = s"dg-$epoch-$seq",
+      payload = s"""{"id":$seq,"amount":${seq * 10},"epoch":$epoch}"""
+    )
+
+  test("3-replica 2/3 Quorum commits with 1 follower down, truncates split-brain dirty tail, and catches up via StreamRefs") {
+    val d0 = tempDir("wal-r0-")
+    val d1 = tempDir("wal-r1-")
+    val d2 = tempDir("wal-r2-")
+    val s0 = new PekkoWalSegmentStore(d0, maxFramesPerSegment = 64)
+    val s1 = new PekkoWalSegmentStore(d1, maxFramesPerSegment = 64)
+    val s2 = new PekkoWalSegmentStore(d2, maxFramesPerSegment = 64)
+
+    try {
+      val r0 = testKit.spawn(PekkoWalReplicationActor("capture-0", s0, quorumSize = 2, initialEpoch = 1L))
+      val r1 = testKit.spawn(PekkoWalReplicationActor("capture-1", s1, quorumSize = 2, initialEpoch = 1L))
+      val r2 = testKit.spawn(PekkoWalReplicationActor("capture-2", s2, quorumSize = 2, initialEpoch = 1L))
+
+      // 1. Capture-0 is Leader at epoch=1 with followers r1 and r2; commit seq 1..4 on all 3 replicas
+      r0 ! BecomeLeader(epoch = 1L, followers = Vector(r1, r2))
+      val commitProbe = testKit.createTestProbe[QuorumCommitResult]()
+      r0 ! LeaderAppend((1L to 4L).toVector.map(mkFrame(_, epoch = 1L)), commitProbe.ref)
+      val c1 = commitProbe.receiveMessage(5.seconds)
+      c1.committed shouldBe true
+      c1.commitSeq shouldBe 4L
+
+      // Wait briefly for r2 to also observe seq=4
+      val statusProbe = testKit.createTestProbe[ReplicaStatus]()
+      eventuallyStatus(r1, statusProbe, expectedSeq = 4L)
+      eventuallyStatus(r2, statusProbe, expectedSeq = 4L)
+
+      // 2. Simulate split-brain: r0 writes uncommitted (epoch=1, seq=5) locally while isolated (never reaches r1/r2)
+      s0.appendBatch(Vector(mkFrame(5L, epoch = 1L)))
+      s0.lastSeq shouldBe 5L
+      s0.epochAt(5L) shouldBe Some(1L)
+
+      // 3. r1 wins election at epoch=2; r2 is stopped (1 of 3 down), r0 rejoins as follower!
+      testKit.stop(r2)
+      r1 ! BecomeLeader(epoch = 2L, followers = Vector(r0))
+      r1 ! LeaderAppend((5L to 7L).toVector.map(mkFrame(_, epoch = 2L)), commitProbe.ref)
+      val c2 = commitProbe.receiveMessage(5.seconds)
+      c2.committed shouldBe true
+      c2.epoch shouldBe 2L
+      c2.commitSeq shouldBe 7L
+
+      // Verify r0 automatically truncated its dirty (epoch=1, seq=5) tail and matched (epoch=2, seq=5..7)
+      s0.lastSeq shouldBe 7L
+      s0.epochAt(5L) shouldBe Some(2L)
+      s0.epochAt(7L) shouldBe Some(2L)
+      s0.lookupFrame(5L).map(_.payload) shouldBe s1.lookupFrame(5L).map(_.payload)
+
+      // 4. Restart lagging replica r2 (still stuck at seq=4) and catch up via Pekko StreamRefs!
+      val r2Restarted = testKit.spawn(PekkoWalReplicationActor("capture-2", s2, quorumSize = 2, initialEpoch = 1L))
+      val offerProbe  = testKit.createTestProbe[CatchUpStreamOffer]()
+      r1 ! RequestCatchUpStream("capture-2", afterSeq = s2.lastSeq, offerProbe.ref)
+      val offer = offerProbe.receiveMessage(5.seconds)
+      offer.epoch shouldBe 2L
+      offer.fromSeq shouldBe 5L
+
+      r2Restarted ! ApplyCatchUpStream(offer, statusProbe.ref)
+      val syncedStatus = statusProbe.receiveMessage(5.seconds)
+      syncedStatus.lastSeq shouldBe 7L
+      syncedStatus.epoch shouldBe 2L
+      s2.epochAt(5L) shouldBe Some(2L)
+      s2.lookupFrame(7L).map(_.payload) shouldBe s1.lookupFrame(7L).map(_.payload)
+
+      // 5. Verify MonotonicRevisionFence on Leader rejects stale zombie consumer ACKs
+      val floorProbe = testKit.createTestProbe[cn.xuyinyin.magic.cdc.spi.ConsumerFloorAck]()
+      r1 ! AdvanceConsumerFloor("c-1", "sub-orders", floorSeq = 6L, journalRevision = 10L, floorProbe.ref)
+      floorProbe.receiveMessage().accepted shouldBe true
+      r1 ! AdvanceConsumerFloor("c-1", "sub-orders", floorSeq = 7L, journalRevision = 9L, floorProbe.ref)
+      floorProbe.receiveMessage().accepted shouldBe false
+    } finally {
+      s0.close()
+      s1.close()
+      s2.close()
+      deleteTree(d0)
+      deleteTree(d1)
+      deleteTree(d2)
+    }
+  }
+
+  test("sequential WAL append throughput benchmark (20,000 frames in 128-frame batches)") {
+    val dir   = tempDir("wal-bench-")
+    val store = new PekkoWalSegmentStore(dir, maxSegmentBytes = 64L * 1024L * 1024L, maxFramesPerSegment = 100000, syncOnAppend = false)
+    try {
+      val totalFrames = 20000
+      val batchSize   = 128
+      val batches = (1 to totalFrames).grouped(batchSize).map { range =>
+        range.toVector.map(i => mkFrame(i.toLong, epoch = 1L, sub = s"sub-${i % 16}"))
+      }.toVector
+
+      val t0 = System.nanoTime()
+      batches.foreach(store.appendBatch)
+      val elapsedMs = math.max(1.0, (System.nanoTime() - t0) / 1e6)
+      val rate      = totalFrames * 1000.0 / elapsedMs
+
+      info(f"PekkoWalSegmentStore 20,000 frames sequential append: elapsed=${elapsedMs}%.2f ms, throughput=${rate}%.0f frames/s")
+      store.lastSeq shouldBe totalFrames.toLong
+      rate should be > 10000.0
+    } finally {
+      store.close()
+      deleteTree(dir)
+    }
+  }
+
+  test("3-replica 2/3 Quorum replication throughput benchmark (20,000 frames in 128-frame batches)") {
+    val d0 = tempDir("wal-qb0-")
+    val d1 = tempDir("wal-qb1-")
+    val d2 = tempDir("wal-qb2-")
+    val s0 = new PekkoWalSegmentStore(d0, maxFramesPerSegment = 100000, syncOnAppend = false)
+    val s1 = new PekkoWalSegmentStore(d1, maxFramesPerSegment = 100000, syncOnAppend = false)
+    val s2 = new PekkoWalSegmentStore(d2, maxFramesPerSegment = 100000, syncOnAppend = false)
+    try {
+      val r0 = testKit.spawn(PekkoWalReplicationActor("bench-0", s0, quorumSize = 2, initialEpoch = 1L))
+      val r1 = testKit.spawn(PekkoWalReplicationActor("bench-1", s1, quorumSize = 2, initialEpoch = 1L))
+      val r2 = testKit.spawn(PekkoWalReplicationActor("bench-2", s2, quorumSize = 2, initialEpoch = 1L))
+      r0 ! BecomeLeader(epoch = 1L, followers = Vector(r1, r2))
+
+      val totalFrames = 20000
+      val batchSize   = 128
+      val batches = (1 to totalFrames).grouped(batchSize).map { range =>
+        range.toVector.map(i => mkFrame(i.toLong, epoch = 1L, sub = s"sub-${i % 16}"))
+      }.toVector
+
+      val probe = testKit.createTestProbe[QuorumCommitResult]()
+      val t0    = System.nanoTime()
+      batches.foreach { batch =>
+        r0 ! LeaderAppend(batch, probe.ref)
+        val ack = probe.receiveMessage(5.seconds)
+        ack.committed shouldBe true
+      }
+      val elapsedMs = math.max(1.0, (System.nanoTime() - t0) / 1e6)
+      val rate      = totalFrames * 1000.0 / elapsedMs
+      info(f"PekkoWal 3-replica 2/3 Quorum 20,000 frames: elapsed=${elapsedMs}%.2f ms, throughput=${rate}%.0f frames/s")
+      s0.lastSeq shouldBe totalFrames.toLong
+      rate should be > 5000.0
+    } finally {
+      s0.close()
+      s1.close()
+      s2.close()
+      deleteTree(d0)
+      deleteTree(d1)
+      deleteTree(d2)
+    }
+  }
+
+  private def eventuallyStatus(
+      ref: org.apache.pekko.actor.typed.ActorRef[Command],
+      probe: org.apache.pekko.actor.testkit.typed.scaladsl.TestProbe[ReplicaStatus],
+      expectedSeq: Long): Unit = {
+    var ok = false
+    var i  = 0
+    while (!ok && i < 40) {
+      ref ! GetReplicaStatus(probe.ref)
+      val st = probe.receiveMessage(2.seconds)
+      if (st.lastSeq >= expectedSeq) ok = true
+      else {
+        Thread.sleep(25L)
+        i += 1
+      }
+    }
+    ok shouldBe true
+  }
+}
