@@ -232,67 +232,107 @@ final private[store] class CaptureLogQuerySupport(
   def readInternal(id: String, after: Long, limit: Int, consumer: Option[String]): Vector[CaptureLogEntry] = {
     require(limit > 0 && limit <= 1000)
     connection { c =>
-      c.setAutoCommit(false)
-      try {
-        val shareLock = if (CaptureLogPartitionManager.isMySql(c)) " FOR SHARE" else ""
-        val head =
-          jdbc.query(c, s"SELECT lineage FROM pekko_capture_readers WHERE capture_id = ?$shareLock", captureId).head
-        require(head("lineage") == lineage, "capture source lineage conflict")
-        val state = jdbc
-          .query(
-            c,
-            "SELECT discovery_status, barrier_status FROM pekko_capture_gc_state_v1 WHERE capture_id = ?",
-            captureId)
-          .head
-        require(
-          Set("UNKNOWN", "COMPLETE")(state("discovery_status")) && state("barrier_status") == "OPEN",
-          "capture read fenced")
-        require(state("discovery_status") != "COMPLETE" || consumer.nonEmpty, "capture consumer registration required")
-        val registration = consumer.map { key =>
-          val registered = jdbc.query(
-            c,
-            "SELECT subscription_id, consumer_kind, audit_floor FROM pekko_capture_consumers_v1 WHERE capture_id = ? AND consumer_id = ?",
-            captureId,
-            key)
+      // Fast lock-free MVCC preflight for the 99%+ empty-poll path: verifies lineage, GC barrier,
+      // consumer floor, and active `[B, K)` state alongside an indexed `deliveries` existence probe
+      // in one auto-commit query without acquiring `pekko_capture_readers FOR SHARE`. Any pending
+      // rows or failed invariant falls through to the full transactional validation path below.
+      val preflightSql =
+        """SELECT r.lineage AS r_lineage,
+          |       g.discovery_status AS g_disc,
+          |       g.barrier_status AS g_bar,
+          |       CASE WHEN s.request_id IS NOT NULL AND s.b_point IS NOT NULL THEN 1 ELSE 0 END AS has_b,
+          |       CASE WHEN s.k_point IS NOT NULL THEN 1 ELSE 0 END AS has_k,
+          |       w.subscription_id AS c_sub,
+          |       w.consumer_kind AS c_kind,
+          |       w.audit_floor AS c_audit,
+          |       CASE WHEN EXISTS(
+          |         SELECT 1 FROM pekko_capture_log l
+          |         WHERE l.capture_id = r.capture_id
+          |           AND l.subscription_id = ?
+          |           AND l.kind = 'GROUP'
+          |           AND l.seq > ?
+          |       ) THEN 1 ELSE 0 END AS has_rows
+          |FROM pekko_capture_readers r
+          |LEFT JOIN pekko_capture_gc_state_v1 g ON g.capture_id = r.capture_id
+          |LEFT JOIN pekko_capture_subscriptions s ON s.capture_id = r.capture_id AND s.request_id = ?
+          |LEFT JOIN pekko_capture_consumers_v1 w ON w.capture_id = r.capture_id AND w.consumer_id = ?
+          |WHERE r.capture_id = ?""".stripMargin
+      val preflight = jdbc.query(c, preflightSql, id, after, id, consumer.getOrElse(""), captureId).headOption
+      val fastEmptyVerified = preflight.exists { pf =>
+        pf("has_rows") == "0" &&
+        pf("r_lineage") == lineage &&
+        pf("g_disc") != null &&
+        Set("UNKNOWN", "COMPLETE")(pf("g_disc")) &&
+        pf("g_bar") == "OPEN" &&
+        (pf("g_disc") != "COMPLETE" || consumer.nonEmpty) &&
+        consumer.forall(_ => pf("c_sub") == id && pf("c_audit") != null && after >= pf("c_audit").toLong) &&
+        pf("has_b") == "1" &&
+        !(pf("has_k") == "1" && consumer.nonEmpty && pf("c_kind") == "WORKFLOW")
+      }
+      if (fastEmptyVerified) Vector.empty
+      else {
+        c.setAutoCommit(false)
+        try {
+          val shareLock = if (CaptureLogPartitionManager.isMySql(c)) " FOR SHARE" else ""
+          val head =
+            jdbc.query(c, s"SELECT lineage FROM pekko_capture_readers WHERE capture_id = ?$shareLock", captureId).head
+          require(head("lineage") == lineage, "capture source lineage conflict")
+          val state = jdbc
+            .query(
+              c,
+              "SELECT discovery_status, barrier_status FROM pekko_capture_gc_state_v1 WHERE capture_id = ?",
+              captureId)
+            .head
           require(
-            registered.size == 1 && registered.head("subscription_id") == id,
-            "capture consumer missing or below retained floor")
-          registered.head
-        }
-        val sub = subscriptionStore
-          .find(c, id)
-          .filter(_.b.nonEmpty)
-          .getOrElse(throw new IllegalArgumentException("subscription not capture-ready"))
-        if (sub.k.nonEmpty && registration.exists(_("consumer_kind") == "WORKFLOW")) {
-          // K closes the subscribed interval. Only bootstrap can drain the retained prefix for cancellation.
-          val (code, detail) = if (subscriptionStore.isDestructivelyFenced(c, id))
-            ExecutionFailure.SchemaIncompatible -> "SCHEMA_EVOLUTION_REJECTED: SOURCE_TABLE_DROPPED_OR_TRUNCATED"
-          else
-            ExecutionFailure.CaptureResyncRequired -> "Capture subscription is sealed at K. Resync with a new generation."
-          throw new CdcExecutionException(
-            ExecutionFailure(code, "capture-log-read", detail = Some(detail)),
-            new IllegalStateException(s"$code: $detail"))
-        }
-        registration.foreach { row =>
-          require(after >= row("audit_floor").toLong, "capture consumer missing or below retained floor")
-        }
-        val sql =
-          """SELECT * FROM pekko_capture_log
-            |WHERE capture_id = ? AND subscription_id = ? AND kind = 'GROUP' AND seq > ?
-            |ORDER BY seq LIMIT ?""".stripMargin
-        jdbc.query(c, sql, captureId, id, after, limit).map { r =>
-          val decoded = CapturePayloadCodec.decodeStoredPayload(r("payload"))
-          val actual = CdcFastJson.computeFrameDigest(
-            r("kind"),
-            r("table_name"),
-            r("subscription_id"),
-            r("schema_id"),
-            decoded,
-            Option(r("point_json")))
-          require(actual == r("digest"), "capture frame corrupted")
-          CaptureLogEntry(r("seq").toLong, id, r("schema_id"), MySQLCdcGroup.parse(decoded, protocol))
-        }
-      } finally c.rollback()
+            Set("UNKNOWN", "COMPLETE")(state("discovery_status")) && state("barrier_status") == "OPEN",
+            "capture read fenced")
+          require(state("discovery_status") != "COMPLETE" || consumer.nonEmpty, "capture consumer registration required")
+          val registration = consumer.map { key =>
+            val registered = jdbc.query(
+              c,
+              "SELECT subscription_id, consumer_kind, audit_floor FROM pekko_capture_consumers_v1 WHERE capture_id = ? AND consumer_id = ?",
+              captureId,
+              key)
+            require(
+              registered.size == 1 && registered.head("subscription_id") == id,
+              "capture consumer missing or below retained floor")
+            registered.head
+          }
+          val sub = subscriptionStore
+            .find(c, id)
+            .filter(_.b.nonEmpty)
+            .getOrElse(throw new IllegalArgumentException("subscription not capture-ready"))
+          if (sub.k.nonEmpty && registration.exists(_("consumer_kind") == "WORKFLOW")) {
+            // K closes the subscribed interval. Only bootstrap can drain the retained prefix for cancellation.
+            val (code, detail) = if (subscriptionStore.isDestructivelyFenced(c, id))
+              ExecutionFailure.SchemaIncompatible -> "SCHEMA_EVOLUTION_REJECTED: SOURCE_TABLE_DROPPED_OR_TRUNCATED"
+            else
+              ExecutionFailure.CaptureResyncRequired -> "Capture subscription is sealed at K. Resync with a new generation."
+            throw new CdcExecutionException(
+              ExecutionFailure(code, "capture-log-read", detail = Some(detail)),
+              new IllegalStateException(s"$code: $detail"))
+          }
+          registration.foreach { row =>
+            require(after >= row("audit_floor").toLong, "capture consumer missing or below retained floor")
+          }
+          val sql =
+            """SELECT * FROM pekko_capture_log
+              |WHERE capture_id = ? AND subscription_id = ? AND kind = 'GROUP' AND seq > ?
+              |ORDER BY seq LIMIT ?""".stripMargin
+          jdbc.query(c, sql, captureId, id, after, limit).map { r =>
+            val decoded = CapturePayloadCodec.decodeStoredPayload(r("payload"))
+            val actual = CdcFastJson.computeFrameDigest(
+              r("kind"),
+              r("table_name"),
+              r("subscription_id"),
+              r("schema_id"),
+              decoded,
+              Option(r("point_json")))
+            require(actual == r("digest"), "capture frame corrupted")
+            CaptureLogEntry(r("seq").toLong, id, r("schema_id"), MySQLCdcGroup.parse(decoded, protocol))
+          }
+        } finally c.rollback()
+      }
     }
   }
 

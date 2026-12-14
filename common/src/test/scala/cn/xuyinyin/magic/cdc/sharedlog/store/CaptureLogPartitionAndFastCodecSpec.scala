@@ -276,4 +276,73 @@ class CaptureLogPartitionAndFastCodecSpec extends STSpec {
       tailEntries.last.sequence shouldBe lastSeq
     }
   }
+
+  "Lock-free preflight and durable prevSubscriptionSeq warmup" should {
+    "preserve fail-closed checks on empty reads and re-registrations while seeding prevSubscriptionSeq across B, F, and restarts" in {
+      val open  = newH2MySqlModeDb()
+      val store = new MySQLCaptureStore(open, "cap-fast", "lineage-fast", maxBytes = 1024L * 1024)
+      store.initialize()
+      val schema = store.rememberSchema(
+        "orders",
+        """{"columns":[{"name":"id","jdbcType":-5,"typeName":"BIGINT"}],"primaryKeyColumnNames":["id"]}""")
+      val subId = "sub-fast-1"
+      store.register(subId, "orders", "g1", schema.id)
+      val file = "mysql-bin.000001"
+      val bSeq = store.bind(subId, CapturePoint(file, 100L, 0), "{}", stop = false).bSequence.get
+
+      val consumer = "e" * 64
+      store.registerConsumer(consumer, "BOOTSTRAP", subId, "bootstrap", bSeq)
+      // Idempotent lock-free re-registration on CAPTURE_READY subscription succeeds
+      store.registerConsumer(consumer, "BOOTSTRAP", subId, "bootstrap", bSeq)
+      // Conflicting consumer_kind must still fail closed
+      intercept[IllegalArgumentException] {
+        store.registerConsumer(consumer, "WORKFLOW", subId, "bootstrap", bSeq)
+      }
+      // Lock-free empty preflight returns empty without error
+      store.readForConsumer(subId, bSeq, 16, consumer) shouldBe empty
+      // Unregistered consumer must still fail closed on empty read
+      intercept[IllegalArgumentException] {
+        store.readForConsumer(subId, bSeq, 16, "f" * 64)
+      }
+
+      def mkGroup(pk: Long, pos: Long): MySQLCdcGroup = {
+        val row = JsObject("id" -> JsNumber(pk))
+        val env = MySQLCdcEnvelope(
+          1,
+          CdcOperation.Create,
+          row,
+          None,
+          Some(row),
+          MySQLCdcSourcePosition("cap-fast", "shop", "orders", false, Some(file), Some(pos), Some(0), None))
+        MySQLCdcGroup(MySQLCdcGroup.id(store.protocol, env), Vector("single.c" -> env))
+      }
+
+      // 1. First group right after B (no F yet) carries prevSubscriptionSeq == bSeq
+      val g1 = mkGroup(1L, 110L)
+      val r1 = store.appendBatchWithMeta(Vector(g1))
+      val m1 = r1.head._2.get
+      m1.prevSubscriptionSeq shouldBe bSeq
+
+      // 2. Bind F fence after g1 (simulating snapshot completion): next group must switch prevSubscriptionSeq to fSeq
+      store.registerFence(subId + "_F", subId, "F", """{"window":"F"}""")
+      val fSeq = store.bindFence(subId + "_F", CapturePoint(file, 120L, 0), "{}")
+      fSeq should be > m1.sequence
+
+      val g2 = mkGroup(2L, 130L)
+      val r2 = store.appendBatchWithMeta(Vector(g2))
+      val m2 = r2.head._2.get
+      m2.prevSubscriptionSeq shouldBe fSeq
+
+      // 3. Brand-new MySQLCaptureStore instance (cold in-memory cache after Capture failover/restart)
+      //    must recover prevSubscriptionSeq == m2.sequence and chain consecutive groups in the same batch!
+      val restartedStore = new MySQLCaptureStore(open, "cap-fast", "lineage-fast", maxBytes = 1024L * 1024)
+      val g3             = mkGroup(3L, 140L)
+      val g4             = mkGroup(4L, 150L)
+      val r34            = restartedStore.appendBatchWithMeta(Vector(g3, g4))
+      val m3             = r34(0)._2.get
+      val m4             = r34(1)._2.get
+      m3.prevSubscriptionSeq shouldBe m2.sequence
+      m4.prevSubscriptionSeq shouldBe m3.sequence
+    }
+  }
 }

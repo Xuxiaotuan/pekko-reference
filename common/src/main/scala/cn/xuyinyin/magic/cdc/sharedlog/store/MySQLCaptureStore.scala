@@ -32,6 +32,7 @@ final class MySQLCaptureStore(
   require(captureId.matches("[A-Za-z0-9_-]{1,64}") && lineage.nonEmpty && maxBytes > 0 && partitionStep >= 16L)
 
   val protocol: MySQLCdcGroupProtocol = MySQLCdcGroupProtocol(captureId, "capture-v1", lineage)
+  private val lastSubSeqCache         = new java.util.concurrent.ConcurrentHashMap[String, java.lang.Long]()
 
   private val jdbc = new FencedJdbc(
     open = open,
@@ -364,7 +365,11 @@ final class MySQLCaptureStore(
     finally c.rollback()
   }
 
-  private[cdc] def cancelPending(id: String): Unit = tx(subscriptionStore.cancelPending(_, id))
+  private[cdc] def cancelPending(id: String): Unit = {
+    tx(subscriptionStore.cancelPending(_, id))
+    lastSubSeqCache.remove(id)
+    ()
+  }
 
   def markerId(id: String, stop: Boolean): String = subscriptionStore.markerId(id, stop)
   def wakeId(ownerBoot: String): String           = MySQLCdcGroup.hash(s"$captureId|wake|$ownerBoot")
@@ -376,8 +381,11 @@ final class MySQLCaptureStore(
   def markerIntent(operationId: String, table: String, generation: String, stop: Boolean): Option[CaptureSubscription] =
     connection(subscriptionStore.markerIntent(_, operationId, table, generation, stop))
 
-  def register(id: String, table: String, generation: String, schemaId: String): CaptureSubscription =
-    tx(subscriptionStore.register(_, id, table, generation, schemaId, None))
+  def register(id: String, table: String, generation: String, schemaId: String): CaptureSubscription = {
+    val out = tx(subscriptionStore.register(_, id, table, generation, schemaId, None))
+    lastSubSeqCache.remove(id)
+    out
+  }
 
   def registerAnchored(
       id: String,
@@ -396,27 +404,36 @@ final class MySQLCaptureStore(
     if (requests.isEmpty) Vector.empty
     else {
       querySupport.verifyRouteTable()
-      tx { c =>
+      val res = tx { c =>
         val sequence = querySupport.verifiedAckOn(c, offset)
         val key = ackChainStore.offsetKey(offset)
         val ack = frame(c, sequence)
         require(ack("kind") == "ACK" && ack("table_name") == MySQLCdcGroup.hash(key), "anchor ACK changed")
         val anchor = Some((key, sequence, ack("digest")))
-        requests.map { case (id, table, generation, schemaId) =>
+        val out = requests.map { case (id, table, generation, schemaId) =>
           subscriptionStore.register(c, id, table, generation, schemaId, anchor)
         }
+        out
       }
+      requests.foreach { case (id, _, _, _) => lastSubSeqCache.remove(id) }
+      res
     }
   }
 
-  def bind(id: String, point: CapturePoint, resume: String, stop: Boolean): CaptureSubscription =
-    tx(subscriptionStore.bind(_, id, point, resume, stop))
+  def bind(id: String, point: CapturePoint, resume: String, stop: Boolean): CaptureSubscription = {
+    val out = tx(subscriptionStore.bind(_, id, point, resume, stop))
+    lastSubSeqCache.remove(id)
+    out
+  }
 
   /** One transaction for a whole page of subscriptions: see CaptureSubscriptionStore.bindBatch. */
   def bindBatch(
       ids: Vector[(String, CapturePoint, String)],
-      stop: Boolean = false): Vector[(String, Option[Long])] =
-    tx(subscriptionStore.bindBatch(_, ids, stop))
+      stop: Boolean = false): Vector[(String, Option[Long])] = {
+    val out = tx(subscriptionStore.bindBatch(_, ids, stop))
+    ids.foreach { case (id, _, _) => lastSubSeqCache.remove(id) }
+    out
+  }
 
   def route(table: String, p: CapturePoint): Option[CaptureSubscription] = connection { c =>
     val found = subscriptionStore.routes(c, table).filter(_.accepts(p))
@@ -460,37 +477,46 @@ final class MySQLCaptureStore(
   def fenceIntent(operation: String, table: String, generation: String): Option[(CaptureFence, CaptureSubscription)] =
     connection(subscriptionStore.fenceIntent(_, operation, table, generation))
 
-  def bindFence(id: String, point: CapturePoint, resume: String): Long =
-    tx(subscriptionStore.bindFence(_, id, point, resume))
+  def bindFence(id: String, point: CapturePoint, resume: String): Long = {
+    val out = tx(subscriptionStore.bindFence(_, id, point, resume))
+    lastSubSeqCache.clear()
+    out
+  }
 
   // --- Group Ingestion (`append` / `appendBatchWithMeta`) ---
 
-  def append(group: MySQLCdcGroup): Option[Long] = tx { c =>
-    MySQLCdcGroup.validateInMemory(group, protocol)
-    val e        = group.members.head._2
-    val p        = CapturePoint.from(e)
-    val selected = subscriptionStore.routes(c, e.source.table).filter(_.accepts(p))
-    require(selected.size <= 1, "overlapping capture intervals")
-    selected.headOption.map { s =>
-      val currentSchemaId = jdbc
-        .query(
+  def append(group: MySQLCdcGroup): Option[Long] = {
+    var touchedSub = Option.empty[String]
+    val out = tx { c =>
+      MySQLCdcGroup.validateInMemory(group, protocol)
+      val e        = group.members.head._2
+      val p        = CapturePoint.from(e)
+      val selected = subscriptionStore.routes(c, e.source.table).filter(_.accepts(p))
+      require(selected.size <= 1, "overlapping capture intervals")
+      selected.headOption.map { s =>
+        touchedSub = Some(s.requestId)
+        val currentSchemaId = jdbc
+          .query(
+            c,
+            "SELECT schema_id FROM pekko_capture_schemas WHERE capture_id = ? AND table_name = ?",
+            captureId,
+            s.table)
+          .headOption
+          .map(_("schema_id"))
+          .getOrElse(s.schemaId)
+        appendRaw(
           c,
-          "SELECT schema_id FROM pekko_capture_schemas WHERE capture_id = ? AND table_name = ?",
-          captureId,
-          s.table)
-        .headOption
-        .map(_("schema_id"))
-        .getOrElse(s.schemaId)
-      appendRaw(
-        c,
-        "group:" + group.groupId,
-        "GROUP",
-        s.table,
-        s.requestId,
-        currentSchemaId,
-        group.canonicalJson,
-        Some(p))
+          "group:" + group.groupId,
+          "GROUP",
+          s.table,
+          s.requestId,
+          currentSchemaId,
+          group.canonicalJson,
+          Some(p))
+      }
     }
+    touchedSub.foreach(subId => out.foreach(seq => lastSubSeqCache.put(subId, java.lang.Long.valueOf(seq))))
+    out
   }
 
   def appendBatch(groups: Vector[MySQLCdcGroup]): Vector[(String, Option[Long])] =
@@ -529,7 +555,7 @@ final class MySQLCaptureStore(
         PreparedGroup(group, e, p, sourceKeyHash, payload, storedPayload, bytes)
       }
 
-      val (resultOut, committedDigests) = tx { c =>
+      val (resultOut, committedDigests, committedSubSeqs) = tx { c =>
         final case class RoutedGroup(
             groupId: String,
             sub: CaptureSubscription,
@@ -585,8 +611,41 @@ final class MySQLCaptureStore(
 
         val routedItems = resolved.flatMap(_._2)
         if (routedItems.isEmpty) {
-          (resolved.map { case (gid, _) => gid -> None }, Vector.empty[(Long, String)])
+          (resolved.map { case (gid, _) => gid -> None }, Vector.empty[(Long, String)], Vector.empty[(String, Long)])
         } else {
+          val uncachedSubs  = routedItems.map(_.sub.requestId).distinct.filterNot(lastSubSeqCache.containsKey)
+          val maxGroupBySub = mutable.Map.empty[String, Long]
+          val maxFenceBySub = mutable.Map.empty[String, Long]
+          uncachedSubs.grouped(256).foreach { subs =>
+            val ph = subs.map(_ => "?").mkString(",")
+            jdbc
+              .query(
+                c,
+                s"SELECT subscription_id, COALESCE(MAX(seq), 0) AS m FROM pekko_capture_log WHERE capture_id = ? AND kind = 'GROUP' AND subscription_id IN ($ph) GROUP BY subscription_id",
+                (captureId +: subs): _*)
+              .foreach(r => maxGroupBySub.update(r("subscription_id"), r("m").toLong))
+            jdbc
+              .query(
+                c,
+                s"SELECT subscription_id, COALESCE(MAX(seq), 0) AS m FROM pekko_capture_fences WHERE capture_id = ? AND action = 'F' AND seq IS NOT NULL AND subscription_id IN ($ph) GROUP BY subscription_id",
+                (captureId +: subs): _*)
+              .foreach(r => maxFenceBySub.update(r("subscription_id"), r("m").toLong))
+          }
+          val subCursor = mutable.Map.empty[String, Long]
+          routedItems.foreach { item =>
+            val subId = item.sub.requestId
+            if (!subCursor.contains(subId)) {
+              val cached = Option(lastSubSeqCache.get(subId)).map(_.longValue()).getOrElse(0L)
+              val floor =
+                if (cached > 0L) cached
+                else
+                  math.max(
+                    maxGroupBySub.getOrElse(subId, 0L),
+                    math.max(maxFenceBySub.getOrElse(subId, 0L), item.sub.bSequence.getOrElse(0L)))
+              subCursor.update(subId, floor)
+            }
+          }
+
           val existing = mutable.Map.empty[String, (Long, String, String)]
           routedItems.map(_.sourceKeyHash).distinct.grouped(256).foreach { keys =>
             val placeholders = keys.map(_ => "?").mkString(",")
@@ -614,6 +673,7 @@ final class MySQLCaptureStore(
           var addedBytes = 0L
           val toInsert   = Vector.newBuilder[(Long, RoutedGroup)]
           val assigned   = mutable.Map.empty[String, Long]
+          val prevByKey  = mutable.Map.empty[String, Long]
 
           routedItems.foreach { item =>
             existing.get(item.sourceKeyHash) match {
@@ -628,6 +688,8 @@ final class MySQLCaptureStore(
                   val seq = nextSeq
                   nextSeq += 1L
                   assigned += (item.sourceKeyHash -> seq)
+                  prevByKey += (item.sourceKeyHash -> subCursor(item.sub.requestId))
+                  subCursor.update(item.sub.requestId, seq)
                   toInsert += ((seq, item))
                 }
             }
@@ -681,15 +743,18 @@ final class MySQLCaptureStore(
                 item.sub.table,
                 item.effectiveSchemaId,
                 seq,
-                0L,
+                prevByKey.getOrElse(item.sourceKeyHash, 0L),
                 item.preboundPayload,
                 prebound = true)
             }
           }
-          (outVec, newRows.map { case (seq, item) => seq -> item.digest })
+          (outVec, newRows.map { case (seq, item) => seq -> item.digest }, subCursor.toVector)
         }
       }
       committedDigests.foreach { case (seq, digest) => ackChainStore.rememberDigest(seq, digest) }
+      committedSubSeqs.foreach { case (subId, lastSeq) =>
+        if (lastSeq > 0L) lastSubSeqCache.put(subId, java.lang.Long.valueOf(lastSeq))
+      }
       resultOut
     }
 

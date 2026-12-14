@@ -61,12 +61,41 @@ final private[cdc] class CaptureConsumerStore(
    * Durably registers a consumer (`WORKFLOW` or `BOOTSTRAP`) before stream materialization, verifying
    * that its requested `resume` cursor has not already fallen behind `reclaimed_before`.
    */
-  def registerConsumer(consumer: String, kind: String, subscription: String, node: String, resume: Long): Unit =
-    tx { c =>
-      require(
-        consumer.matches("[a-f0-9]{64}") && Set("WORKFLOW", "BOOTSTRAP")(kind) && subscription.nonEmpty &&
-          subscription.length <= 128 && node.nonEmpty && node.length <= 128 && resume >= 0,
-        "invalid capture consumer")
+  def registerConsumer(consumer: String, kind: String, subscription: String, node: String, resume: Long): Unit = {
+    require(
+      consumer.matches("[a-f0-9]{64}") && Set("WORKFLOW", "BOOTSTRAP")(kind) && subscription.nonEmpty &&
+        subscription.length <= 128 && node.nonEmpty && node.length <= 128 && resume >= 0,
+      "invalid capture consumer")
+    // Lock-free fast path when an active `CAPTURE_READY` subscription rematerializes an already-admitted
+    // consumer: avoids taking `pekko_capture_readers FOR UPDATE` across 1,000+ waking TableActors when no
+    // consumer row mutation is needed. New consumers, non-ready/orphaned rows, or fenced states fall through.
+    val alreadyAdmitted = jdbc.connection { c =>
+      val fastSql =
+        """SELECT r.lineage AS r_lineage,
+          |       g.discovery_status AS g_disc,
+          |       g.barrier_status AS g_bar,
+          |       s.status AS s_status,
+          |       w.consumer_kind AS c_kind,
+          |       w.subscription_id AS c_sub,
+          |       w.source_node AS c_node,
+          |       w.journal_floor AS c_floor
+          |FROM pekko_capture_readers r
+          |JOIN pekko_capture_gc_state_v1 g ON g.capture_id = r.capture_id
+          |JOIN pekko_capture_subscriptions s ON s.capture_id = r.capture_id AND s.request_id = ?
+          |JOIN pekko_capture_consumers_v1 w ON w.capture_id = r.capture_id AND w.consumer_id = ?
+          |WHERE r.capture_id = ?""".stripMargin
+      jdbc.query(c, fastSql, subscription, consumer, captureId).headOption.exists { row =>
+        row("r_lineage") == lineage &&
+        Set("UNKNOWN", "COMPLETE")(row("g_disc")) &&
+        row("g_bar") == "OPEN" &&
+        row("s_status") == "CAPTURE_READY" &&
+        row("c_kind") == kind &&
+        row("c_sub") == subscription &&
+        row("c_node") == node &&
+        resume >= row("c_floor").toLong
+      }
+    }
+    if (!alreadyAdmitted) tx { c =>
       val barrier = jdbc
         .query(
           c,
@@ -132,6 +161,7 @@ final private[cdc] class CaptureConsumerStore(
             "consumer identity or persisted Journal cursor changed")
       }
     }
+  }
 
   /**
    * True when a persisted consumer row can no longer be honoured: its `journal_floor` points at a

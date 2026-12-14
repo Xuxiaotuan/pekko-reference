@@ -76,7 +76,9 @@ final private[mysql] class SharedCaptureCallbackRouter(
       val pushed   = Vector.newBuilder[PushedCaptureGroup]
       batch.zip(appended).foreach { case (staged, (_, metaOpt)) =>
         val meta = metaOpt.getOrElse(throw new IllegalArgumentException("group lost its durable route"))
-        val prev = lastPushedSeqBySub.getOrElse(meta.subscriptionId, 0L)
+        val prev =
+          if (meta.prevSubscriptionSeq > 0L) meta.prevSubscriptionSeq
+          else lastPushedSeqBySub.getOrElse(meta.subscriptionId, 0L)
         lastPushedSeqBySub.update(meta.subscriptionId, meta.sequence)
         pushed += meta.copy(prevSubscriptionSeq = prev, traceparent = traceTp)
         staged.onDurable.foreach(hook => hook(meta.sequence))
