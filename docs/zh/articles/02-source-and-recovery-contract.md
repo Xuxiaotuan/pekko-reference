@@ -45,7 +45,7 @@ sequenceDiagram
 
 这个机制像一个有界的前缀屏障：后面的普通回调可以先完成自身处理，但只要队首还有未闭合记录，源端确认就不能越过它。队列有数量和驻留字节上限；超限时系统必须显式失败，不能靠丢弃半组来“恢复吞吐”。
 
-要区分两个时刻：调用 `markProcessedAndFinished()` 表示 Capture 通知 Debezium 这段输入已被覆盖；Debezium Offset `D` 何时刷盘，是另一层持久化结果。之后重启时，Capture 还会验证 Offset 所声称的位置是否对应 `L` 中有效的 ACK 覆盖链。相关代码在 [`SharedMySQLCapture`](../../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/mysql/SharedMySQLCapture.scala)；状态链的验证见第三篇。
+要区分两个时刻：调用 `markProcessedAndFinished()` 表示 Capture 通知 Debezium 这段输入已被覆盖；Debezium Offset `D` 何时刷盘，是另一层持久化结果。当队列中仅有单个待确认回调且末尾没有悬空的主键删除半组时，`SharedCaptureCallbackRouter` 会通过 `MySQLCaptureStore.appendBatchAndCover` 将 `GROUP` 批量写入、订阅 `last_group_seq` 推进、加密哈希链 `ACK` 证明帧及 `pekko_capture_readers` 头游标（`next_seq, used_bytes, frontier`）合并进**单次状态库围栏事务**提交，既省去一半 `FOR UPDATE` 头锁与 InnoDB `COMMIT` fsync，也消除了“已落 `GROUP` 未落 `ACK`”的中间崩溃窗；跨回调主键迁移或控制帧则自动回退两阶段刷盘与前缀确认。之后重启时，Capture 还会验证 Offset 所声称的位置是否对应 `L` 中有效的 ACK 覆盖链。相关代码在 [`SharedMySQLCapture`](../../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/mysql/SharedMySQLCapture.scala) 与 [`MySQLCaptureStore`](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/store/MySQLCaptureStore.scala)；状态链的验证见第三篇。
 
 ## Artery 快路为何需要订阅前驱
 
@@ -59,7 +59,7 @@ sequenceDiagram
 前驱:      -               100               105
 ```
 
-这是一个很实用的工程折中：日志承担耐久性和顺序依据，Actor 内存队列承担尽力而为的低延迟。它免掉了分布式快路的重传协议，但也意味着缺口出现时必须能读到仍处于保留期内的日志。
+这是一个很实用的工程折中：日志承担耐久性和顺序依据，Actor 内存队列承担尽力而为的低延迟。为了让冷表与切主后的首批数据也不退化回 SQL 轮询，`MySQLCaptureStore` 会结合订阅 `last_group_seq`、`F` 围栏与 `B` 序号持久恢复每张表的 `prevSubscriptionSeq`；而在未物化的冷 `TableActor` 收到推流自动唤醒时，`TableCdcGraph.materializeRecovered` 会在流图 `.run()` 拉取首个元素之前将唤醒推流帧预注入 `CapturePushInbox`，避免因 Actor `unstash` 晚于流图首次拉取而触发多余的 `Initial` 持久回读。它免掉了分布式快路的重传协议，但也意味着一旦真正出现序号缺口，必须能读到仍处于保留期内的日志。
 
 ## 目标端从哪一步开始可以判重
 
@@ -83,6 +83,6 @@ BEGIN
 
 例如 `Create(k) → Update(k) → Delete(k)` 在稳定流里可能折叠成零次业务行写入，但快照回放期间，某个异时快照分片可能已经写入 `k`。此时删除不能简单抵消，否则残影会留下。归并规则必须知道自己处于 `STREAMING` 还是 `REPLAYING` 相位。
 
-项目里的 `SubSpanBatchPipeline`、目标批写和阶段感知折叠都是在这些约束内优化；其受控 JVM 加速数字不能直接当成线上容量承诺。12 月集群比较中，多 SubSpan 臂的噪声超过臂间差异，现有数据不足以证明该配置在那套部署上提高吞吐。详细样本见[对照测量档案](../research/2026-12-09-pekko-vs-flink-cdc-live-benchmark.md)。
+项目里的 `SubSpanBatchPipeline`、显式编译的多行 `INSERT VALUES (...),(...) ON DUPLICATE KEY UPDATE` / 单主键 `DELETE ... WHERE pk IN (...)` 批写与阶段感知折叠都是在这些约束内优化。早期集群对照因共享环境噪声较大未能剥离单表流水线收益；2026 年 12 月 14 日在隔离容器中固定严格相等的总资源复测（5,000 行预热 + 20,000 行事务突发，30 次运行双端 25,001 行 SHA-256 全部一致）后，多行批写、单次解析 `SubSpan` 4 通道流水线与 `appendBatchAndCover` 单事务合并在 `3 × 1 CPU / 1.5 GiB` 单核下将吞吐中位数从 `1,113.44` 提升 **144.8%** 至 **2,725.55 行/秒**，在 `3 × 2 CPU / 1.5 GiB` 双核等资源下进一步提升 **49.3%** 至 **4,068.55 行/秒**（单轮最高 **4,362.08 行/秒**，P95 **3,371 ms**），将与双核 Flink CDC（`p=2`，中位 `11,670.82 行/秒`）的单表短突发差距收窄至中位 **2.87 倍**（配对轮最低 **2.60 倍**）。详细样本见[论文重写定稿](../research/2026-12-06-pekko-cdc-sharded-actor-cdc-paper-rewrite.md)与[对照测量档案](../research/2026-12-09-pekko-vs-flink-cdc-live-benchmark.md)。
 
 一条主键变更现在有了稳定身份、持久覆盖位置、可缺口回退的传输路径和目标收据。下一篇讨论最棘手的交界：目标可能已提交，但 Worker 没收到 `COMMIT` 回复。

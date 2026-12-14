@@ -71,9 +71,9 @@ LIMIT 2 FOR SHARE
 
 ## Purge 会缩小能够恢复的历史
 
-`L` 的 GROUP 数据、ACK 链、长期控制帧和目标 `group_ledger` 都可能随运行时间增长。系统分别采用订阅消费水位清理 GROUP、检查点锚点限制 ACK 回溯、控制帧归档后回收分区，以及按时间窗口清理目标收据。
+`L` 的 GROUP 数据、ACK 链、长期控制帧和目标 `group_ledger` 都可能随运行时间增长。系统分别采用订阅消费水位清理 GROUP、检查点锚点限制 ACK 回溯、控制帧归档至 `pekko_capture_log_pinned` 后按 `RANGE(seq)` 物理删分区，以及对目标收据做受水位约束的保留裁剪。
 
-这些回收动作服务不同的证明，不能合并成一句“日志已经 GC”。物理分区删除速度很快，但删除后旧消费者是否还能重启，取决于它的游标是否仍落在可读范围、控制帧是否有归档、目标收据是否仍覆盖可能重放的窗口。历史实验曾出现消费者水位指向已删帧、重新绑定停在 `UNKNOWN` 的情况。当前合并前的万表验收又明确指出，合并版故障恢复和回收的端到端演练尚不完整；不能把旧版故障矩阵或当前源码检查写成合并版已通过实机验收。 [12 月 12 日验收记录](../research/2026-12-12-pekko-cdc-correctness-validation.md) · [日志回收实现](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/store/CaptureLogPartitionManager.scala)
+这些回收动作服务不同的证明，不能合并成一句“日志已经 GC”。两类真实踩过的边界在 2026 年 12 月 13 至 14 日均已补齐闭环：第一，早期取消过的表重新订阅时曾因 `pekko_capture_consumers_v1` 残留旧水位指向已删分区而静默挂起，现由 `CaptureConsumerStore.isOrphanedLeftover` 仅在“引用帧已被回收 **且** 订阅已非 `CAPTURE_READY`”时安全清理孤儿行并重准入，而活跃订阅缺帧仍严格报错；第二，目标收据若只按时间 TTL 删除，停跑超过 TTL 的表恢复重放时会失去去重保护，因此新收据清理引入 `pekko_sync_cdc_ledger_floor` 与 `pekko_sync_cdc_ledger_positions`，要求“超龄 **且** 已被 `scope_floor` 覆盖”才可删除，越过已发布下界的迟到重放直接硬拒绝——该机制已在真实 MySQL 8.0.36 上跑通 65 分钟（3,904 秒、770 轮）连续 soak（跨越 60 分钟阈值后淘汰 59 条过期收据并拦截全部越界迟到重放），并在生产目标库 `target-mysql` 完成逻辑备份与在线迁移（13,732 条存量收据零损保留）。即便如此，把目标提交、Journal 持久化、水位投影和并发分区回收串进同一次运行做逐点断电故障矩阵，仍属于待补的后续验证。 [论文重写定稿](../research/2026-12-06-pekko-cdc-sharded-actor-cdc-paper-rewrite.md) · [12 月 12 日验收记录](../research/2026-12-12-pekko-cdc-correctness-validation.md) · [日志回收实现](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/store/CaptureLogPartitionManager.scala)
 
 ## 当前结论的适用范围
 

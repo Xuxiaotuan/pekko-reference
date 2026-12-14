@@ -11,7 +11,8 @@
 
 The formal system paper, cross-engine source-code comparisons, two-phase `P1-P8` roadmap, and verified `#1-#26` lifecycle audit documents are maintained in [`docs/zh/research/`](README.md):
 
-- [Sharded Virtual-Actor State Machines over a Range-Partitioned Shared Log (Paper)](2026-12-06-pekko-cdc-sharded-actor-cdc-paper.md)
+- [**Pekko CDC：基于共享日志与分片 Actor 的常驻多表变更捕获（2026-12-14 正式重写定稿 @ `ed8a9ae`）**](2026-12-06-pekko-cdc-sharded-actor-cdc-paper-rewrite.md) · 含单核/双核等总资源 30 轮 Pekko vs Flink 对比、两域 19,996 表切点对账、65 分钟收据 TTL 淘汰及千表冷唤醒 100% 直推消融实证
+- [Sharded Virtual-Actor State Machines over a Range-Partitioned Shared Log (Archival Long Draft)](2026-12-06-pekko-cdc-sharded-actor-cdc-paper.md)
 - [Next-Generation P1-P8 Architectural Roadmap (All Implemented & Verified)](2026-12-06-pekko-cdc-roadmap.md)
 - [Phase 1 (P1-P3) Detailed Implementation Specification](2026-12-06-pekko-cdc-phase1-implementation-spec.md)
 - [End-to-End Lifecycle Code Audit Ledger (#1-#26)](2026-12-06-pekko-cdc-sigmod-rebuttal-and-tuning-plan.md)

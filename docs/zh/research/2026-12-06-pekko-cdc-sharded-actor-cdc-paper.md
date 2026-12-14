@@ -16,7 +16,10 @@ baseline: "Xuxiaotuan/pekko-reference @ f571524 (measured) / 0a73d65 (code state
 **作者**：许小团（Xuxiaotuan / xuyinyin）  
 **代码与验证基线**：`Xuxiaotuan/pekko-reference` — 测量基线 Commit `f571524`，代码状态同步至 `0a73d65`（Scala 2.13 · Apache Pekko Typed 1.1.3 · Debezium 3.6.1）  
 **对标基线**：LinkedIn Databus（`SoCC 2012`）[16]、Meta Wormhole（`NSDI 2015`）[15]、Netflix DBLog（`arXiv:2010.12597`）[1]、Apache Flink ABS & Clonos（`PVLDB 2017` [2, 3], `SIGMOD 2021` [18]）、Apache Flink CDC（`release-3.6 / 3.7`）[4]、Microsoft Orleans & Chi（`MSR-TR-2014-41` [5], `PVLDB 2018` [17]）、UC Berkeley CALM 定理（`CACM 2020`）[19]  
-**配套研究与对比档案**：[路线图 P1–P8](2026-12-06-pekko-cdc-roadmap.md) · [主流四强横评](2026-12-06-pekko-cdc-industrial-engines-comparison.md) · [顶会与新锐深挖](2026-12-06-pekko-cdc-academic-and-frontier-survey.md) · [P1–P3 实施详规](2026-12-06-pekko-cdc-phase1-implementation-spec.md)
+**配套研究与对比档案**：[2026-12-14 定版论文重写稿（最新证据闭环 @ ed8a9ae）](2026-12-06-pekko-cdc-sharded-actor-cdc-paper-rewrite.md) · [路线图 P1–P8](2026-12-06-pekko-cdc-roadmap.md) · [主流四强横评](2026-12-06-pekko-cdc-industrial-engines-comparison.md) · [顶会与新锐深挖](2026-12-06-pekko-cdc-academic-and-frontier-survey.md) · [P1–P3 实施详规](2026-12-06-pekko-cdc-phase1-implementation-spec.md)
+
+> [!IMPORTANT]
+> **版本导引**：本文保留 2026-12-06 至 12-12 各轮探索与原始长篇推导记录；经过 2026-12-13 至 12-14 完成万张非空表冷启动、两域 19,996 表逐表切点对账、65 分钟真实 MySQL 8.0.36 收据 TTL 淘汰与生产库在线迁移、单核/双核严格等总资源 Pekko vs Flink 30 轮突发对照（双核 `4,068.55 rows/s` 中位 / `4,362.08 rows/s` 峰值，差距 `2.87×` 中位 / `2.60×` 配对轮）及千表冷唤醒 `1,000/1,000` 直推收敛后的**正式精炼定稿**，请以 [`2026-12-06-pekko-cdc-sharded-actor-cdc-paper-rewrite.md`](2026-12-06-pekko-cdc-sharded-actor-cdc-paper-rewrite.md)（基线 `ed8a9ae`）为准。
 
 ---
 
