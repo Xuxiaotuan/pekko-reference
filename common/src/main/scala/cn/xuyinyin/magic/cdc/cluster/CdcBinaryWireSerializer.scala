@@ -9,6 +9,7 @@ import org.apache.pekko.serialization.{ByteBufferSerializer, SerializerWithStrin
 
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets.UTF_8
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Zero-copy Pekko Artery `ByteBufferSerializer` for high-frequency CDC data-plane frames:
@@ -44,82 +45,91 @@ final class CdcBinaryWireSerializer(@annotation.unused system: ExtendedActorSyst
   override def fromBinary(bytes: Array[Byte], manifest: String): AnyRef =
     fromBinary(ByteBuffer.wrap(bytes), manifest)
 
-  override def toBinary(o: AnyRef, buf: ByteBuffer): Unit = o match {
-    case TablePushProtocol.PushCompressedBatch(batch) =>
-      writeUtf8(buf, batch.subscriptionId)
-      writeUtf8(buf, batch.traceparent.getOrElse(""))
-      writeBytes(buf, batch.compressedBytes)
+  override def toBinary(o: AnyRef, buf: ByteBuffer): Unit = {
+    val startPos = buf.position()
+    o match {
+      case TablePushProtocol.PushCompressedBatch(batch) =>
+        writeUtf8(buf, batch.subscriptionId)
+        writeUtf8(buf, batch.traceparent.getOrElse(""))
+        writeBytes(buf, batch.compressedBytes)
 
-    case GapHit(subId, compressed, empty) =>
-      writeUtf8(buf, subId)
-      buf.put(if (empty) 1.toByte else 0.toByte)
-      writeBytes(buf, compressed)
+      case GapHit(subId, compressed, empty) =>
+        writeUtf8(buf, subId)
+        buf.put(if (empty) 1.toByte else 0.toByte)
+        writeBytes(buf, compressed)
 
-    case GapMiss(subId, evictedFloorSeq) =>
-      writeUtf8(buf, subId)
-      buf.putLong(evictedFloorSeq)
+      case GapMiss(subId, evictedFloorSeq) =>
+        writeUtf8(buf, subId)
+        buf.putLong(evictedFloorSeq)
 
-    case WalWireFrames(epoch, prevSeq, prevEpoch, firstSeq, lastSeq, frameCount, rawBytes) =>
-      buf.putLong(epoch)
-      buf.putLong(prevSeq)
-      buf.putLong(prevEpoch)
-      buf.putLong(firstSeq)
-      buf.putLong(lastSeq)
-      buf.putInt(frameCount)
-      writeBytes(buf, rawBytes)
+      case WalWireFrames(epoch, prevSeq, prevEpoch, firstSeq, lastSeq, frameCount, rawBytes) =>
+        buf.putLong(epoch)
+        buf.putLong(prevSeq)
+        buf.putLong(prevEpoch)
+        buf.putLong(firstSeq)
+        buf.putLong(lastSeq)
+        buf.putInt(frameCount)
+        writeBytes(buf, rawBytes)
 
-    case WalWireAck(replicaId, epoch, matchedSeq, success, conflictEpoch, conflictSeq) =>
-      writeUtf8(buf, replicaId)
-      buf.putLong(epoch)
-      buf.putLong(matchedSeq)
-      buf.put(if (success) 1.toByte else 0.toByte)
-      buf.putLong(conflictEpoch)
-      buf.putLong(conflictSeq)
+      case WalWireAck(replicaId, epoch, matchedSeq, success, conflictEpoch, conflictSeq) =>
+        writeUtf8(buf, replicaId)
+        buf.putLong(epoch)
+        buf.putLong(matchedSeq)
+        buf.put(if (success) 1.toByte else 0.toByte)
+        buf.putLong(conflictEpoch)
+        buf.putLong(conflictSeq)
 
-    case other =>
-      throw new IllegalArgumentException(s"Unsupported type for CdcBinaryWireSerializer: ${other.getClass.getName}")
+      case other =>
+        throw new IllegalArgumentException(s"Unsupported type for CdcBinaryWireSerializer: ${other.getClass.getName}")
+    }
+    CdcBinaryWireSerializer.recordSerialized(buf.position() - startPos)
   }
 
-  override def fromBinary(buf: ByteBuffer, manifest: String): AnyRef = manifest match {
-    case ManifestPushBatch =>
-      val subId   = readUtf8(buf)
-      val rawTp   = readUtf8(buf)
-      val tpOpt   = if (rawTp.nonEmpty) Some(rawTp) else None
-      val payload = readBytes(buf)
-      TablePushProtocol.PushCompressedBatch(CompressedPushBatch(subId, payload, tpOpt))
+  override def fromBinary(buf: ByteBuffer, manifest: String): AnyRef = {
+    val startPos = buf.position()
+    val res: AnyRef = manifest match {
+      case ManifestPushBatch =>
+        val subId   = readUtf8(buf)
+        val rawTp   = readUtf8(buf)
+        val tpOpt   = if (rawTp.nonEmpty) Some(rawTp) else None
+        val payload = readBytes(buf)
+        TablePushProtocol.PushCompressedBatch(CompressedPushBatch(subId, payload, tpOpt))
 
-    case ManifestGapHit =>
-      val subId   = readUtf8(buf)
-      val empty   = buf.get() != 0
-      val payload = readBytes(buf)
-      GapHit(subId, payload, empty)
+      case ManifestGapHit =>
+        val subId   = readUtf8(buf)
+        val empty   = buf.get() != 0
+        val payload = readBytes(buf)
+        GapHit(subId, payload, empty)
 
-    case ManifestGapMiss =>
-      val subId           = readUtf8(buf)
-      val evictedFloorSeq = buf.getLong()
-      GapMiss(subId, evictedFloorSeq)
+      case ManifestGapMiss =>
+        val subId           = readUtf8(buf)
+        val evictedFloorSeq = buf.getLong()
+        GapMiss(subId, evictedFloorSeq)
 
-    case ManifestWalFrames =>
-      val epoch      = buf.getLong()
-      val prevSeq    = buf.getLong()
-      val prevEpoch  = buf.getLong()
-      val firstSeq   = buf.getLong()
-      val lastSeq    = buf.getLong()
-      val frameCount = buf.getInt()
-      val rawBytes   = readBytes(buf)
-      WalWireFrames(epoch, prevSeq, prevEpoch, firstSeq, lastSeq, frameCount, rawBytes)
+      case ManifestWalFrames =>
+        val epoch      = buf.getLong()
+        val prevSeq    = buf.getLong()
+        val prevEpoch  = buf.getLong()
+        val firstSeq   = buf.getLong()
+        val lastSeq    = buf.getLong()
+        val frameCount = buf.getInt()
+        val rawBytes   = readBytes(buf)
+        WalWireFrames(epoch, prevSeq, prevEpoch, firstSeq, lastSeq, frameCount, rawBytes)
 
-    case ManifestWalAck =>
-      val replicaId     = readUtf8(buf)
-      val epoch         = buf.getLong()
-      val matchedSeq    = buf.getLong()
-      val success       = buf.get() != 0
-      val conflictEpoch = buf.getLong()
-      val conflictSeq   = buf.getLong()
-      WalWireAck(replicaId, epoch, matchedSeq, success, conflictEpoch, conflictSeq)
+      case ManifestWalAck =>
+        val replicaId     = readUtf8(buf)
+        val epoch         = buf.getLong()
+        val matchedSeq    = buf.getLong()
+        val success       = buf.get() != 0
+        val conflictEpoch = buf.getLong()
+        val conflictSeq   = buf.getLong()
+        WalWireAck(replicaId, epoch, matchedSeq, success, conflictEpoch, conflictSeq)
 
-    case other =>
-      throw new IllegalArgumentException(s"Unknown manifest for CdcBinaryWireSerializer: $other")
+      case other =>
+        throw new IllegalArgumentException(s"Unknown manifest for CdcBinaryWireSerializer: $other")
+    }
+    CdcBinaryWireSerializer.recordDeserialized(buf.position() - startPos)
+    res
   }
 }
 
@@ -131,6 +141,26 @@ object CdcBinaryWireSerializer {
   val ManifestGapMiss: String   = "GM"
   val ManifestWalFrames: String = "WF"
   val ManifestWalAck: String    = "WA"
+
+  private val serializedMsgs   = new AtomicLong(0L)
+  private val deserializedMsgs = new AtomicLong(0L)
+  private val serializedByteSum = new AtomicLong(0L)
+  private val deserializedByteSum = new AtomicLong(0L)
+
+  private[cluster] def recordSerialized(bytes: Int): Unit = {
+    serializedMsgs.incrementAndGet()
+    serializedByteSum.addAndGet(bytes.toLong)
+    ()
+  }
+
+  private[cluster] def recordDeserialized(bytes: Int): Unit = {
+    deserializedMsgs.incrementAndGet()
+    deserializedByteSum.addAndGet(bytes.toLong)
+    ()
+  }
+
+  def wireStats: (Long, Long, Long, Long) =
+    (serializedMsgs.get(), deserializedMsgs.get(), serializedByteSum.get(), deserializedByteSum.get())
 
   private def utf8Len(s: String): Int =
     if (s == null || s.isEmpty) 0 else s.getBytes(UTF_8).length

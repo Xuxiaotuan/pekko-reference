@@ -3,7 +3,7 @@ package cn.xuyinyin.magic.cdc.capture
 import cn.xuyinyin.magic.cdc.capture.api.{CdcCaptureControlService, CdcControlHttp, CdcControlReadiness, CdcTaskRoutes}
 import cn.xuyinyin.magic.cdc.capture.cluster.CaptureGuardian
 import cn.xuyinyin.magic.cdc.capture.runtime.{CdcAutoRouteEvaluator, CdcCaptureRuntime}
-import cn.xuyinyin.magic.cdc.cluster.{CdcRuntimeLeaseStore, TablePushProtocol}
+import cn.xuyinyin.magic.cdc.cluster.{CdcBinaryWireSerializer, CdcRuntimeLeaseStore, TablePushProtocol}
 import cn.xuyinyin.magic.cdc.cluster.ddata.CdcQosStateCache
 import cn.xuyinyin.magic.cdc.config.{CdcCaptureSettings, CdcPlatformSettings, CdcTaskService}
 import cn.xuyinyin.magic.cdc.control.{CdcAutoRouteStore, CdcClusterTelemetryStore, CdcQosStore, CdcTaskStore}
@@ -11,6 +11,15 @@ import cn.xuyinyin.magic.cdc.jdbc.{CdcConnectionPool, CdcJdbc, CdcPoolSettings}
 import cn.xuyinyin.magic.cdc.model.{CdcMetrics, CompressedPushBatch, PushedCaptureGroup}
 import cn.xuyinyin.magic.cdc.sharedlog.codec.CapturePayloadCodec
 import cn.xuyinyin.magic.cdc.sharedlog.ring.{CaptureRingBuffer, CaptureRingResponder}
+import cn.xuyinyin.magic.cdc.sharedlog.wal.PekkoWalSegmentStore
+import cn.xuyinyin.magic.cdc.spi.SharedLogFrame
+
+import org.apache.pekko.http.scaladsl.model.{ContentTypes, HttpEntity, StatusCodes}
+import org.apache.pekko.http.scaladsl.server.Directives._
+import spray.json._
+
+import java.nio.file.Paths
+import java.util.concurrent.atomic.AtomicLong
 
 import com.sun.net.httpserver.{HttpExchange, HttpServer}
 import java.net.{InetAddress, InetSocketAddress}
@@ -190,6 +199,18 @@ object CdcCaptureRuntimeMain {
     val readyPromise          = Promise[CdcCaptureRuntime]()
     val qosCachePromise       = Promise[Option[org.apache.pekko.actor.typed.ActorRef[CdcQosStateCache.Command]]]()
     @volatile var evaluatorRef: CdcAutoRouteEvaluator = null
+    val captureRingBuffer = new CaptureRingBuffer()
+    val walShadowDirOpt: Option[String] =
+      if (config.hasPath("pekko.cdc.wal.shadow-dir")) Option(config.getString("pekko.cdc.wal.shadow-dir")).filter(_.nonEmpty)
+      else None
+    val walShadowStoreOpt: Option[PekkoWalSegmentStore] = walShadowDirOpt.map { dir =>
+      logger.info("Pekko-Native v2 WAL shadow segment store enabled at {}", dir)
+      new PekkoWalSegmentStore(Paths.get(dir), maxSegmentBytes = 64L * 1024L * 1024L, maxFramesPerSegment = 100000)
+    }
+    val walShadowFrames  = new AtomicLong(0L)
+    val walShadowNanos   = new AtomicLong(0L)
+    val walShadowBatches = new AtomicLong(0L)
+    val walShadowSeqGen  = new AtomicLong(walShadowStoreOpt.map(_.lastSeq).getOrElse(0L))
 
     val guardian = CaptureGuardian(
       clusterActive = clusterActive,
@@ -214,16 +235,41 @@ object CdcCaptureRuntimeMain {
             }
           }
         evaluatorRef = autoEvaluator
-        val captureRingBuffer = new CaptureRingBuffer()
         if (clusterActive) {
           settings.captures.foreach { cap =>
             sys.systemActorOf(CaptureRingResponder(cap.id, captureRingBuffer), s"cdc-ring-${cap.id}")
           }
         }
-        val onGroupsAppended: Vector[PushedCaptureGroup] => Unit =
-          if (!clusterPushEnabled) groups => captureRingBuffer.recordBatch(groups)
-          else { groups =>
-            captureRingBuffer.recordBatch(groups)
+        val onGroupsAppended: Vector[PushedCaptureGroup] => Unit = { groups =>
+          captureRingBuffer.recordBatch(groups)
+          walShadowStoreOpt.foreach { wal =>
+            try {
+              val t0 = System.nanoTime()
+              val walFrames = groups.map { g =>
+                val walSeq = walShadowSeqGen.incrementAndGet()
+                SharedLogFrame(
+                  seq = walSeq,
+                  epoch = 1L,
+                  kind = "GROUP",
+                  table = g.table,
+                  subscriptionId = g.subscriptionId,
+                  schemaId = g.schemaId,
+                  prevSubscriptionSeq = g.prevSubscriptionSeq,
+                  sourceKey = s"w-${g.subscriptionId}-${g.sequence}",
+                  digest = "",
+                  payload = g.payload
+                )
+              }
+              wal.appendBatch(walFrames)
+              walShadowNanos.addAndGet(System.nanoTime() - t0)
+              walShadowFrames.addAndGet(walFrames.size.toLong)
+              walShadowBatches.incrementAndGet()
+            } catch {
+              case NonFatal(e) =>
+                logger.warn("WAL shadow append skipped: {}", e.getMessage)
+            }
+          }
+          if (clusterPushEnabled) {
             try {
               groups.groupBy(_.subscriptionId).foreach { case (subId, subGroups) =>
                 val batchTp = subGroups.reverseIterator.flatMap(_.traceparent).nextOption()
@@ -236,6 +282,7 @@ object CdcCaptureRuntimeMain {
                 logger.debug("Cluster push skipped (durable log fallback active): {}", e.getMessage)
             }
           }
+        }
         val onRemotePauseTask: (String, String) => Unit =
           if (!clusterActive) (_, _) => ()
           else { (subId, detail) =>
@@ -300,10 +347,51 @@ object CdcCaptureRuntimeMain {
       openReadiness,
       () => controlService.acceptsControlRequests && !runtime.isDraining &&
         (!clusterActive || Cluster(system).selfMember.status == MemberStatus.Up))
+    val v2StatusRoute = path("api" / "v1" / "cdc-v2" / "status") {
+      get {
+        val (serMsgs, deserMsgs, serBytes, deserBytes) = CdcBinaryWireSerializer.wireStats
+        val (rec, evict, hits, misses)                 = captureRingBuffer.stats
+        val walBatches                                 = walShadowBatches.get()
+        val avgMicros =
+          if (walBatches > 0L) (walShadowNanos.get().toDouble / walBatches.toDouble) / 1000.0
+          else 0.0
+        val body = JsObject(
+          "binaryWire" -> JsObject(
+            "serializerId"      -> JsNumber(CdcBinaryWireSerializer.SerializerId),
+            "serializedCount"   -> JsNumber(serMsgs),
+            "deserializedCount" -> JsNumber(deserMsgs),
+            "serializedBytes"   -> JsNumber(serBytes),
+            "deserializedBytes" -> JsNumber(deserBytes)
+          ),
+          "captureRing" -> JsObject(
+            "maxBytes"        -> JsNumber(captureRingBuffer.maxBytes),
+            "currentFrames"   -> JsNumber(captureRingBuffer.currentFrames),
+            "currentBytes"    -> JsNumber(captureRingBuffer.currentBytes),
+            "evictedFloorSeq" -> JsNumber(captureRingBuffer.evictedFloorSeq),
+            "highestSeq"      -> JsNumber(captureRingBuffer.highestRecordedSeq),
+            "recorded"        -> JsNumber(rec),
+            "evicted"         -> JsNumber(evict),
+            "hits"            -> JsNumber(hits),
+            "misses"          -> JsNumber(misses)
+          ),
+          "walShadow" -> JsObject(
+            "enabled"         -> JsBoolean(walShadowStoreOpt.isDefined),
+            "dir"             -> JsString(walShadowDirOpt.getOrElse("")),
+            "lastSeq"         -> JsNumber(walShadowStoreOpt.map(_.lastSeq).getOrElse(0L)),
+            "segmentCount"    -> JsNumber(walShadowStoreOpt.map(_.segmentCount).getOrElse(0)),
+            "pinnedCount"     -> JsNumber(walShadowStoreOpt.map(_.pinnedCount).getOrElse(0)),
+            "totalFrames"     -> JsNumber(walShadowFrames.get()),
+            "totalBatches"    -> JsNumber(walBatches),
+            "avgBatchMicros"  -> JsNumber(BigDecimal(avgMicros).setScale(2, BigDecimal.RoundingMode.HALF_UP))
+          )
+        )
+        complete(StatusCodes.OK, HttpEntity(ContentTypes.`application/json`, body.compactPrint))
+      }
+    }
     val httpBinding = Await.result(
       Http()
         .newServerAt(httpHost, httpPort)
-        .bind(CdcControlHttp(routes(controlService), readiness))
+        .bind(CdcControlHttp(concat(v2StatusRoute, routes(controlService)), readiness))
         .map(_.addToCoordinatedShutdown(grace)),
       30.seconds
     )
@@ -347,6 +435,7 @@ object CdcCaptureRuntimeMain {
       CoordinatedShutdown.PhaseBeforeActorSystemTerminate,
       "stop-cdc-capture-master") { () =>
       readiness.close()
+      walShadowStoreOpt.foreach(_.close())
       controlService.close()
       auxMetricsServerOpt.foreach(_.stop(0))
       runtime.stop().map(_ => Done).andThen { case _ => masterPool.close() }
