@@ -58,7 +58,7 @@ for rep in $(seq 1 "$REPS"); do
     cancel_jobs
     ./reset_pair.sh "$t" >/dev/null 2>&1
     python3 bench.py seed --table "$t" --rows "$ROWS" >/dev/null 2>&1
-    echo "  seeded $(mysql -N -B -h "$SRC_HOST" -P "$SRC_PORT" -u "$SRC_USER" -p"$SRC_PASS" -D "$SRC_DB" \
+    echo "  seeded $(MYSQL_PWD="$SRC_PASS" mysql -N -B -h "$SRC_HOST" -P "$SRC_PORT" -u "$SRC_USER" -D "$SRC_DB" \
       -e "SELECT COUNT(*) FROM \`$t\`" 2>/dev/null) rows"
 
     ( python3 bench.py watch --table "${t}_mirror" --rows "$ROWS" --timeout 900 \

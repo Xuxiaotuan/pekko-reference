@@ -280,6 +280,8 @@ final class ShardedCdcWorkerService(
       activeSteps = activeLocalEntities.get(),
       maxActiveSteps = settings.limits.snapshotSteps + settings.limits.tailSteps)
 
+  private[worker] def capturePoolStats = kernel.capturePoolStats
+
   override def captures(): Future[Vector[CdcCaptureView]] =
     Future.successful(kernel.captures)
 

@@ -15,8 +15,8 @@ NS=${NS:-bigdata-lab}
 JM=${JM:-deploy/flink-bench-jm}
 TABLES="p9_p1 p9_p2 p9_p3 p9_p4 p9_p5 p9_p6"
 
-SRC() { mysql -N -B -h "$SRC_HOST" -P "$SRC_PORT" -u "$SRC_USER" -p"$SRC_PASS" -D "$SRC_DB" -e "$1"; }
-TGT() { mysql -N -B -h "$TGT_HOST" -P "$TGT_PORT" -u "$TGT_USER" -p"$TGT_PASS" -D "$TGT_DB" -e "$1"; }
+SRC() { MYSQL_PWD="$SRC_PASS" mysql -N -B -h "$SRC_HOST" -P "$SRC_PORT" -u "$SRC_USER" -D "$SRC_DB" -e "$1"; }
+TGT() { MYSQL_PWD="$TGT_PASS" mysql -N -B -h "$TGT_HOST" -P "$TGT_PORT" -u "$TGT_USER" -D "$TGT_DB" -e "$1"; }
 
 echo "=== 0. cancel any leftover p9 jobs ==="
 # A detached SQL client leaves its job running. Two jobs on the same tables produce interleaved

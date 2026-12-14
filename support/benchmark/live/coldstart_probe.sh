@@ -4,8 +4,8 @@
 set -uo pipefail
 source /tmp/flink-bench/env.sh
 
-SRC() { mysql -N -B -h "$SRC_HOST" -P "$SRC_PORT" -u "$SRC_USER" -p"$SRC_PASS" -D "$SRC_DB" -e "$1" 2>/dev/null; }
-TGT() { mysql -N -B -h "$TGT_HOST" -P "$TGT_PORT" -u "$TGT_USER" -p"$TGT_PASS" -D "$TGT_DB" -e "$1" 2>/dev/null; }
+SRC() { MYSQL_PWD="$SRC_PASS" mysql -N -B -h "$SRC_HOST" -P "$SRC_PORT" -u "$SRC_USER" -D "$SRC_DB" -e "$1" 2>/dev/null; }
+TGT() { MYSQL_PWD="$TGT_PASS" mysql -N -B -h "$TGT_HOST" -P "$TGT_PORT" -u "$TGT_USER" -D "$TGT_DB" -e "$1" 2>/dev/null; }
 D="(id BIGINT NOT NULL, grp INT NOT NULL, payload VARCHAR(256) NOT NULL, sent_ms BIGINT NOT NULL, PRIMARY KEY(id)) ENGINE=InnoDB"
 N=${1:-6}
 PREFIX=${2:-cp}

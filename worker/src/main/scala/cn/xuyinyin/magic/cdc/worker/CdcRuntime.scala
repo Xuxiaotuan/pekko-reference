@@ -52,7 +52,20 @@ object CdcRuntime {
     s"worker-$host-$pid" -> s"$host:$port"
   }
 
-  private def startWorkerMetricsServer(port: Int, store: CdcTaskStore): (Option[HttpServer], Int) =
+  private[worker] def renderCapturePool(stats: Vector[cn.xuyinyin.magic.cdc.jdbc.CdcPoolStats]): String = {
+    val pools = stats.filter(_.role == "capture-log")
+    Vector(
+      "active" -> pools.map(_.activeConnections).sum,
+      "idle" -> pools.map(_.idleConnections).sum,
+      "total" -> pools.map(_.totalConnections).sum,
+      "waiters" -> pools.map(_.threadsAwaitingConnection).sum
+    ).map { case (field, value) =>
+      val name = s"cdc_worker_pool_$field"
+      s"# TYPE $name gauge\n$name{role=\"capture-log\"} $value\n"
+    }.mkString
+  }
+
+  private def startWorkerMetricsServer(port: Int, store: CdcTaskStore, service: ShardedCdcWorkerService): (Option[HttpServer], Int) =
     if (port < 0) (None, 0)
     else {
       val server = HttpServer.create(new InetSocketAddress("0.0.0.0", port), 0)
@@ -62,7 +75,7 @@ object CdcRuntime {
           val counts =
             try store.counts
             catch { case NonFatal(_) => Map.empty[String, Long] }
-          val body = CdcMetrics.renderPrometheus(counts).getBytes(StandardCharsets.UTF_8)
+          val body = (CdcMetrics.renderPrometheus(counts) + renderCapturePool(service.capturePoolStats)).getBytes(StandardCharsets.UTF_8)
           exchange.getResponseHeaders.set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
           exchange.sendResponseHeaders(200, body.length.toLong)
           val out = exchange.getResponseBody
@@ -183,7 +196,7 @@ object CdcRuntime {
           if (resolved.hasPath("pekko.cdc.metrics.port")) resolved.getInt("pekko.cdc.metrics.port")
           else if (clusterActive) 9090
           else -1
-        val (metricsServerOpt, boundMetricsPort) = startWorkerMetricsServer(configuredMetricsPort, store)
+        val (metricsServerOpt, boundMetricsPort) = startWorkerMetricsServer(configuredMetricsPort, store, service)
 
         CoordinatedShutdown(system).addTask(
           CoordinatedShutdown.PhaseBeforeActorSystemTerminate,

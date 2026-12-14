@@ -34,6 +34,8 @@ final private[cdc] class CdcJdbcConnections(
   private val stateAdmission =
     new InFlightAdmission("cdc-runtime-state", statePoolCapacity, waitMillis = 2000L)
 
+  private[worker] def capturePoolStats = pool.stats.filter(_.role == "capture-log")
+
   def statePoolSize: Int = statePoolCapacity
 
   private[worker] def stateInFlight: Int = stateAdmission.inFlight

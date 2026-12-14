@@ -72,7 +72,8 @@ final private[cdc] class CdcCaptureRegistry(
     store.initialize()
     val reader = clientFactory match {
       case Some(factory) => factory(cfg, store)
-      case None          => new SharedLogCaptureClient(cfg.source, store, Some(() => jdbcConnections.source(cfg)))
+      case None =>
+        new SharedLogCaptureClient(cfg.source, store, Some(() => jdbcConnections.source(cfg)), settings.pollIntervalMillis)
     }
     val handle = CdcCaptureHandle(cfg, store, reader)
     val registered = synchronized {

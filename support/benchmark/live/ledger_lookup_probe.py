@@ -20,8 +20,9 @@ TGT = dict(
 
 def session():
     args = ["mysql", "-h", TGT["host"], "-P", TGT["port"], "-u", TGT["user"],
-            "-p" + TGT["password"], "-D", TGT["db"], "--batch", "--skip-column-names", "-n"]
-    return subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            "-D", TGT["db"], "--batch", "--skip-column-names", "-n"]
+    return subprocess.Popen(args, env={**os.environ, "MYSQL_PWD": TGT["password"]},
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, text=True, bufsize=1)
 
 

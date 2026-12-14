@@ -8,8 +8,8 @@
 # therefore uses `after=` and drains until `nextAfter` is absent.
 source /tmp/flink-bench/env.sh 2>/dev/null || true
 
-SRC() { mysql -N -B -h "$SRC_HOST" -P "$SRC_PORT" -u "$SRC_USER" -p"$SRC_PASS" -D "$SRC_DB" -e "$1" 2>/dev/null; }
-TGT() { mysql -N -B -h "$TGT_HOST" -P "$TGT_PORT" -u "$TGT_USER" -p"$TGT_PASS" -D "$TGT_DB" -e "$1" 2>/dev/null; }
+SRC() { MYSQL_PWD="$SRC_PASS" mysql -N -B -h "$SRC_HOST" -P "$SRC_PORT" -u "$SRC_USER" -D "$SRC_DB" -e "$1" 2>/dev/null; }
+TGT() { MYSQL_PWD="$TGT_PASS" mysql -N -B -h "$TGT_HOST" -P "$TGT_PORT" -u "$TGT_USER" -D "$TGT_DB" -e "$1" 2>/dev/null; }
 API() { curl -s -m 30 "$@"; }
 
 # Emits "table<TAB>phase" for every task, sending `after=` until the response has no `nextAfter`.

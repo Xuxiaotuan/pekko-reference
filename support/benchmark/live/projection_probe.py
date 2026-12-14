@@ -1,6 +1,7 @@
 """Measure new bindings after an upgrade without replaying the original catalog."""
 
 import os
+from contextlib import ExitStack
 import secrets
 import time
 
@@ -20,9 +21,9 @@ def main():
     src, tgt = bench.Sql(bench.SRC), bench.Sql(bench.TGT)
     prefix = "probe" + secrets.token_hex(4)
     names = [f"{prefix}_{i:03d}" for i in range(256)]
+    creation_attempted = False
     try:
-        # A random prefix makes collisions unlikely; still prove that cleanup only
-        # ever touches tables created by this invocation.
+        # Reject collisions without ever deleting pre-existing tables.
         for db, suffix in [(src, ""), (tgt, "_" + prefix)]:
             existing = db.q(
                 "SELECT table_name FROM information_schema.tables "
@@ -30,6 +31,7 @@ def main():
             )
             if existing:
                 raise RuntimeError(f"Refusing to reuse existing fixture tables: {existing[:3]}")
+        creation_attempted = True
         emit(event="fixture", prefix=prefix)
         for db, suffix in [(src, ""), (tgt, "_" + prefix)]:
             db.q(
@@ -64,17 +66,18 @@ def main():
             time.sleep(2)
         raise TimeoutError("Projection or activation incomplete")
     finally:
-        # Creation may fail partway through the two 256-table batches. Only drop
-        # names with this invocation's random prefix, and only when they exist.
-        for db, suffix in [(src, ""), (tgt, "_" + prefix)]:
-            existing = db.q(
-                "SELECT table_name FROM information_schema.tables "
-                f"WHERE table_schema=DATABASE() AND table_name LIKE '{prefix}%'"
-            )
-            if existing:
-                db.q(";".join(f"DROP TABLE IF EXISTS {name}" for (name,) in (r.split("\t") for r in existing)))
-        for db in (src, tgt, state):
-            db.close()
+        # DDL or registration may have committed even when the client saw an
+        # error. Preserve fixtures until cancellation and release are proven;
+        # prefix matching alone is never sufficient authority to drop tables.
+        with ExitStack() as closing:
+            for db in (src, tgt, state):
+                closing.callback(db.close)
+            if creation_attempted:
+                emit(
+                    event="fixture_retained",
+                    prefix=prefix,
+                    reason="Cancel this generation and verify release before explicit cleanup",
+                )
 
 
 if __name__ == "__main__":

@@ -71,13 +71,14 @@ trait CaptureControlClient extends TableGraphCapture with AutoCloseable {
 final class SharedLogCaptureClient(
     source: MySQLCdcSourceConfig,
     val store: MySQLCaptureStore,
-    openSourceOverride: Option[() => Connection] = None)
+    openSourceOverride: Option[() => Connection] = None,
+    pollIntervalMillis: Long = 100L)
     extends CaptureControlClient {
 
   private val attemptId        = UUID.randomUUID().toString
   private val closed           = new AtomicBoolean(false)
   private val error            = new AtomicReference[Throwable](null)
-  private val tableGraphAccess = new CaptureTableGraphAccess(store, source.database)
+  private[client] val tableGraphAccess = new CaptureTableGraphAccess(store, source.database, pollIntervalMillis)
 
   override def tableSourceWithPush(
       subscriptionId: String,

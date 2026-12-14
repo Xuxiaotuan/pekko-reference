@@ -17,27 +17,19 @@ import org.apache.pekko.{Done, NotUsed}
 import org.apache.pekko.stream.scaladsl.Source
 import spray.json._
 
-import java.util.concurrent.{LinkedBlockingQueue, TimeUnit}
+import java.util.concurrent.LinkedBlockingQueue
+import org.apache.pekko.stream.{Attributes, Outlet, SourceShape}
+import org.apache.pekko.stream.stage.{AsyncCallback, GraphStage, GraphStageLogic, OutHandler, TimerGraphStageLogic}
 import scala.concurrent.{ExecutionContext, Future}
+import scala.concurrent.duration._
+import scala.util.{Failure, Success, Try}
 
-/**
- * Hybrid lock-free Artery TCP push + durable shared-log (`L`) fallback reader for one `TableCdcGraph`.
- *
- * Correctness & latency invariants:
- *   1. **Zero-SQL Fast Path (`94.6%` hit rate under bursts)**: Each `PushedCaptureGroup` carries a
- *      per-subscription singly-linked causal predecessor pointer (`prevSubscriptionSeq`). Whenever
- *      `g.prevSubscriptionSeq == expected`, `consider` proves no intermediate log entry for this table
- *      was missed across interleaved multi-table appends, coalesces up to `batchSize` groups in RAM,
- *      and emits immediately (`< 0.1 ms` wakeup on `pushQueue.poll(50ms)`) with zero SQL reads on `L`.
- *   2. **Schema-Boundary Splitting**: If an adjacent pushed group carries a new `schemaId` (indicating an
- *      upstream Online DDL transition), batch coalescing stops cleanly *before* the new schema frame so
- *      `OnlineDdlTableGraphEvolver` executes `ALTER TABLE` at the exact DDL boundary.
- *   3. **Lossless Self-Healing Fallback**: On any causal gap (`prevSubscriptionSeq != expected` due to UDP/TCP
- *      drop, shard rebalance, or queue overflow) or idle timeout, `pushQueue` is cleared and the stream
- *      transparently falls back to `CapturedLogReader.readBatch` from `pekko_capture_log`, guaranteeing
- *      zero lost or out-of-order row mutations.
- */
-final private[cdc] class CaptureTableGraphAccess(store: MySQLCaptureStore, database: String) extends TableGraphCapture {
+/** Hybrid push and durable shared-log reader for one TableCdcGraph. */
+final private[cdc] class CaptureTableGraphAccess(
+    store: MySQLCaptureStore,
+    database: String,
+    pollIntervalMillis: Long = 100L) extends TableGraphCapture {
+  require(pollIntervalMillis > 0L, "pollIntervalMillis must be positive")
   private val logger       = org.slf4j.LoggerFactory.getLogger(getClass)
   private val readersBySub = new ConcurrentHashMap[String, CapturedLogReader]()
 
@@ -68,16 +60,6 @@ final private[cdc] class CaptureTableGraphAccess(store: MySQLCaptureStore, datab
     store.registerConsumer(consumerId, consumerKind, subscriptionId, sourceNodeId, after)
     val reader = new CapturedLogReader(store, database)
     readersBySub.put(subscriptionId, reader)
-    val pushQueue = new LinkedBlockingQueue[PushedCaptureGroup](8192)
-    val offerPushed: Vector[PushedCaptureGroup] => Unit = { groups =>
-      groups.foreach { g =>
-        if (g.subscriptionId == subscriptionId) pushQueue.offer(g)
-      }
-    }
-
-    val backlogBoosted = new java.util.concurrent.atomic.AtomicBoolean(false)
-    val maxBoostBatch  = math.min(512, math.max(batchSize, batchSize * 4))
-
     // Optional bounded accumulation window. The push queue is drained the instant one group arrives, so a
     // low-rate single-table stream (one transaction every few dozen milliseconds) degenerates to exactly one
     // group per batch, and the `K`-lane sink pipeline never gets a second group to overlap with. A small
@@ -93,120 +75,19 @@ final private[cdc] class CaptureTableGraphAccess(store: MySQLCaptureStore, datab
         Long.box(pushLingerMs),
         Int.box(batchSize))
 
-    val source = Source
-      .unfoldAsync((after, sequence)) { case (current, nextSequence) =>
-        Future {
-          // Wait up to 50ms for an in-memory cluster push (wakes in <0.1ms when Capture pushes).
-          val first = pushQueue.poll(50L, TimeUnit.MILLISECONDS)
-          if (first != null) {
-            val contiguous  = Vector.newBuilder[PushedCaptureGroup]
-            var expected    = current
-            var gapFound    = false
-            var batchSchema = Option.empty[String]
+    batchSource(new CapturePushInbox(subscriptionId), after, sequence, batchSize, pushLingerMs.millis,
+      (current, limit, seq) => reader.readBatch(
+        subscriptionId, current, limit, sourceNodeId, executionId, seq, Some(consumerId)),
+      (groups, seq) => reader.batchFromPushed(subscriptionId, groups, sourceNodeId, executionId, seq))
+  }
 
-            def consider(g: PushedCaptureGroup): Boolean = {
-              if (g.sequence <= expected) {
-                true // already applied; ignore duplicate push and keep draining
-              } else if (batchSchema.exists(_ != g.schemaId)) {
-                false // schema boundary (Online DDL); leave in queue for next batch!
-              } else if (expected > 0L && g.prevSubscriptionSeq == expected) {
-                if (batchSchema.isEmpty) batchSchema = Some(g.schemaId)
-                contiguous += g
-                expected = g.sequence
-                true
-              } else {
-                gapFound = true
-                false
-              }
-            }
-
-            consider(first)
-            var count = if (expected > current) 1 else 0
-
-            def drainQueue(waitUntilMillis: Long): Unit =
-              while (!gapFound && count < batchSize) {
-                val peeked = pushQueue.peek()
-                if (peeked == null) {
-                  if (waitUntilMillis <= 0L || System.currentTimeMillis() >= waitUntilMillis) count = batchSize
-                  else Thread.sleep(1L)
-                } else if (peeked.sequence > expected && batchSchema.exists(_ != peeked.schemaId)) {
-                  count = batchSize // stop cleanly before Online DDL schema transition
-                } else {
-                  val next   = pushQueue.poll()
-                  val before = expected
-                  if (next != null) {
-                    consider(next)
-                    if (expected > before) count += 1
-                  }
-                }
-              }
-
-            drainQueue(if (pushLingerMs > 0L) System.currentTimeMillis() + pushLingerMs else 0L)
-
-            val fastGroups = contiguous.result()
-            if (fastGroups.nonEmpty) {
-              CdcMetrics.recordBatchSource(fromDirectPush = true)
-              val inheritedTrace = fastGroups.reverseIterator
-                .flatMap(_.traceparent)
-                .nextOption()
-                .orElse(Some(CdcTraceContext.newTraceparent()))
-              val batch = reader
-                .batchFromPushed(subscriptionId, fastGroups, sourceNodeId, executionId, nextSequence)
-                .copy(traceparent = inheritedTrace)
-              BatchShapeDiagnostics.onBatchRead(batch.rows.size, fromDirectPush = true)
-              Some(((fastGroups.last.sequence, nextSequence + 1L), Some(batch)))
-            } else {
-              // Gap or stale push: fall back immediately to durable pekko_capture_log
-              pushQueue.clear()
-              val effectiveBatch = if (backlogBoosted.get()) maxBoostBatch else batchSize
-              reader.readBatch(
-                subscriptionId,
-                current,
-                effectiveBatch,
-                sourceNodeId,
-                executionId,
-                nextSequence,
-                Some(consumerId)) match {
-                case Some(batch) =>
-                  backlogBoosted.set(batch.rows.size >= effectiveBatch)
-                  CdcMetrics.recordBatchSource(fromDirectPush = false)
-                  BatchShapeDiagnostics.onBatchRead(batch.rows.size, fromDirectPush = false)
-                  val traced    = batch.copy(traceparent = Some(CdcTraceContext.newTraceparent()))
-                  val nextAfter = traced.cursor.value.parseJson.asJsObject.long("sequence")
-                  Some(((nextAfter, nextSequence + 1L), Some(traced)))
-                case None =>
-                  backlogBoosted.set(false)
-                  Some(((current, nextSequence), None))
-              }
-            }
-          } else {
-            // No push within 50ms: poll durable pekko_capture_log (handles catch-up & non-cluster mode)
-            val effectiveBatch = if (backlogBoosted.get()) maxBoostBatch else batchSize
-            reader.readBatch(
-              subscriptionId,
-              current,
-              effectiveBatch,
-              sourceNodeId,
-              executionId,
-              nextSequence,
-              Some(consumerId)) match {
-              case Some(batch) =>
-                backlogBoosted.set(batch.rows.size >= effectiveBatch)
-                CdcMetrics.recordBatchSource(fromDirectPush = false)
-                BatchShapeDiagnostics.onBatchRead(batch.rows.size, fromDirectPush = false)
-                val nextAfter = batch.cursor.value.parseJson.asJsObject.long("sequence")
-                Some(((nextAfter, nextSequence + 1L), Some(batch)))
-              case None =>
-                backlogBoosted.set(false)
-                Some(((current, nextSequence), None))
-            }
-          }
-        }
-      }
-      .collect { case Some(batch) => batch }
-      .mapMaterializedValue(_ => NotUsed)
-
-    (source, offerPushed)
+  private[client] def batchSource(
+      inbox: CapturePushInbox, after: Long, sequence: Long, batchSize: Int, linger: FiniteDuration,
+      readDurable: (Long, Int, Long) => Option[CdcCapturedBatch],
+      fromPush: (Vector[PushedCaptureGroup], Long) => CdcCapturedBatch
+    )(implicit ec: ExecutionContext): (Source[CdcCapturedBatch, NotUsed], Vector[PushedCaptureGroup] => Unit) = {
+    val stage = new CaptureBatchStage(inbox, after, sequence, batchSize, pollIntervalMillis.millis, linger, readDurable, fromPush)
+    (Source.fromGraph(stage), inbox.offer)
   }
 
   override def acknowledgeTableBatch(
@@ -229,5 +110,161 @@ final private[cdc] class CaptureTableGraphAccess(store: MySQLCaptureStore, datab
       journalRevision,
       batch.batchId)
     Done
+  }
+}
+
+/** The external offer handle must not retain a stopped stage or its queued payloads. */
+private[client] final class CapturePushInbox(subscriptionId: String) {
+  val queue = new LinkedBlockingQueue[PushedCaptureGroup](8192)
+  private var listener = Option.empty[AsyncCallback[Unit]]
+  private var stopped = false
+
+  def attach(callback: AsyncCallback[Unit]): Unit = synchronized {
+    require(listener.isEmpty, "one capture consumer per push inbox")
+    // Sequential rematerialization starts from the original cursor. L covers pushes dropped between runs.
+    stopped = false
+    listener = Some(callback)
+  }
+
+  def offer(groups: Vector[PushedCaptureGroup]): Unit = synchronized {
+    if (!stopped) {
+      var accepted = false
+      groups.foreach { g =>
+        if (g.subscriptionId == subscriptionId && queue.offer(g)) accepted = true
+      }
+      if (accepted) listener.foreach(_.invoke(()))
+    }
+  }
+
+  def close(callback: AsyncCallback[Unit]): Unit = synchronized {
+    if (listener.contains(callback)) {
+      listener = None
+      stopped = true
+      queue.clear()
+    }
+  }
+}
+
+private[client] final class CaptureBatchStage(
+    inbox: CapturePushInbox,
+    after: Long,
+    sequence: Long,
+    batchSize: Int,
+    interval: FiniteDuration,
+    linger: FiniteDuration,
+    readDurable: (Long, Int, Long) => Option[CdcCapturedBatch],
+    fromPush: (Vector[PushedCaptureGroup], Long) => CdcCapturedBatch
+  )(implicit ec: ExecutionContext) extends GraphStage[SourceShape[CdcCapturedBatch]] {
+  require(interval > Duration.Zero)
+  private val out = Outlet[CdcCapturedBatch]("capture.out")
+  override val shape = SourceShape(out)
+
+  override def createLogic(attributes: Attributes): GraphStageLogic = new TimerGraphStageLogic(shape) with OutHandler {
+    private val idleTimer = "idle"
+    private val lingerTimer = "linger"
+    private val maxIdleInterval = (interval * 16L).min(5.seconds).max(interval)
+    private var current = after
+    private var nextSequence = sequence
+    private var pending = Vector.empty[PushedCaptureGroup]
+    import CdcMetrics.CaptureReads
+    private var attached = false
+    private var initial = true
+    private var reading = false
+    private var boosted = false
+    private var durableLimit = 0
+    private var emptyStreak = 0
+    private def nextIdleDelay(): FiniteDuration = {
+      val shift = math.min(emptyStreak - 1, 4)
+      val factor = 1L << shift
+      val scaledMs = math.min(maxIdleInterval.toMillis, interval.toMillis * factor)
+      math.max(interval.toMillis, scaledMs).millis
+    }
+    private val wake = getAsyncCallback[Unit](_ => pump())
+    private val completed = getAsyncCallback[Try[Option[(Long, CdcCapturedBatch)]]] {
+      case Failure(error) => failStage(error)
+      case Success(result) =>
+        reading = false
+        result match {
+          case None =>
+            boosted = false
+            emptyStreak = math.min(emptyStreak + 1, 8)
+            scheduleOnce(idleTimer, nextIdleDelay())
+            pump() // a push may have arrived while the read was in flight
+          case Some((cursor, batch)) =>
+            emptyStreak = 0
+            if (durableLimit > 0) boosted = batch.rows.size >= durableLimit
+            if (durableLimit == 0 || !boosted) scheduleOnce(idleTimer, interval)
+            current = cursor
+            nextSequence += 1L
+            push(out, batch)
+        }
+    }
+    setHandler(out, this)
+    override def preStart(): Unit = {
+      inbox.attach(wake)
+      attached = true
+      CaptureReads.active.incrementAndGet()
+    }
+    override def postStop(): Unit = {
+      cancelTimer(idleTimer)
+      cancelTimer(lingerTimer)
+      inbox.close(wake)
+      if (attached) CaptureReads.active.decrementAndGet()
+    }
+    override def onPull(): Unit = pump()
+    override protected def onTimer(key: Any): Unit = pump(key == lingerTimer)
+
+    private def pump(flush: Boolean = false): Unit = {
+      if (reading || !isAvailable(out)) return
+      val queue = inbox.queue
+      var head = queue.peek()
+      var expected = pending.lastOption.fold(current)(_.sequence)
+      while (head != null && pending.size < batchSize && (head.sequence <= expected ||
+          (expected > 0 && head.prevSubscriptionSeq == expected && pending.headOption.forall(_.schemaId == head.schemaId)))) {
+        queue.poll()
+        if (head.sequence > expected) {
+          pending :+= head
+          expected = head.sequence
+        }
+        head = queue.peek()
+      }
+      // Duplicate-only notifications must neither trigger SQL nor postpone the idle deadline.
+      if (pending.isEmpty && head == null && isTimerActive(idleTimer)) return
+      cancelTimer(idleTimer)
+      // Leave a different schema or a gap behind a valid prefix for the next pull.
+      if (!flush && pending.nonEmpty && pending.size < batchSize && head == null && linger > Duration.Zero) {
+        if (!isTimerActive(lingerTimer)) scheduleOnce(lingerTimer, linger)
+        return
+      }
+      cancelTimer(lingerTimer)
+      val groups = pending
+      pending = Vector.empty
+      val gap = groups.isEmpty && head != null
+      if (gap) queue.clear()
+      val limit = if (boosted) math.min(512, batchSize * 4) else batchSize
+      val cursor = current
+      val seq = nextSequence
+      val reason = if (gap) CaptureReads.Gap else if (initial) CaptureReads.Initial
+        else if (durableLimit > 0 && boosted) CaptureReads.Backlog else CaptureReads.Idle
+      durableLimit = if (groups.isEmpty) limit else 0
+      initial = false
+      reading = true
+      val submitted = System.nanoTime()
+      Future {
+        val direct = groups.nonEmpty
+        val result = if (direct) {
+          val trace = groups.reverseIterator.flatMap(_.traceparent).nextOption().orElse(Some(CdcTraceContext.newTraceparent()))
+          Some(groups.last.sequence -> fromPush(groups, seq).copy(traceparent = trace))
+        } else CaptureReads.observe(reason, submitted)(readDurable(cursor, limit, seq)).map { batch =>
+          val traced = if (gap) batch.copy(traceparent = Some(CdcTraceContext.newTraceparent())) else batch
+          batch.cursor.value.parseJson.asJsObject.long("sequence") -> traced
+        }
+        result.foreach { case (_, batch) =>
+          CdcMetrics.recordBatchSource(fromDirectPush = direct)
+          BatchShapeDiagnostics.onBatchRead(batch.rows.size, fromDirectPush = direct)
+        }
+        result
+      }.onComplete(completed.invoke)(ExecutionContext.parasitic)
+    }
   }
 }

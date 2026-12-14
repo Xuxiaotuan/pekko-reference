@@ -28,8 +28,8 @@ TABLES="p9q_p1 p9q_p2 p9q_p3 p9q_p4 p9q_p5 p9q_p6"
 OUT=results/p9rep1b
 mkdir -p "$OUT"
 
-SRC() { mysql -N -B -h "$SRC_HOST" -P "$SRC_PORT" -u "$SRC_USER" -p"$SRC_PASS" -D "$SRC_DB" -e "$1" 2>/dev/null; }
-TGT() { mysql -N -B -h "$TGT_HOST" -P "$TGT_PORT" -u "$TGT_USER" -p"$TGT_PASS" -D "$TGT_DB" -e "$1" 2>/dev/null; }
+SRC() { MYSQL_PWD="$SRC_PASS" mysql -N -B -h "$SRC_HOST" -P "$SRC_PORT" -u "$SRC_USER" -D "$SRC_DB" -e "$1" 2>/dev/null; }
+TGT() { MYSQL_PWD="$TGT_PASS" mysql -N -B -h "$TGT_HOST" -P "$TGT_PORT" -u "$TGT_USER" -D "$TGT_DB" -e "$1" 2>/dev/null; }
 API() { kubectl -n "$NS" exec "$JM" -- curl -s -m 8 "$@"; }
 
 cancel_jobs() {

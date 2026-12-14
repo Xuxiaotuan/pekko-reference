@@ -42,7 +42,7 @@ print(sum(1 for t in tasks if (t.get("table") or "").startswith("bench_")
 }
 
 echo "=== truncate ledger to a known state ==="
-mysql -h "$TGT_HOST" -P "$TGT_PORT" -u "$TGT_USER" -p"$TGT_PASS" -D "$TGT_DB" \
+MYSQL_PWD="$TGT_PASS" mysql -h "$TGT_HOST" -P "$TGT_PORT" -u "$TGT_USER" -D "$TGT_DB" \
   -e "TRUNCATE TABLE pekko_sync_cdc_group_ledger" 2>/dev/null && echo "ledger truncated"
 
 echo "=== [P1] 128k snapshot ==="
@@ -75,6 +75,6 @@ python3 bench.py burst --arm pekko --table bench_full_st --pod-label pekko-cdc \
   --out "$R/pekko_stress.json" 2>&1 | tail -8
 
 echo "=== ledger size at end ==="
-mysql -N -B -h "$TGT_HOST" -P "$TGT_PORT" -u "$TGT_USER" -p"$TGT_PASS" -D "$TGT_DB" \
+MYSQL_PWD="$TGT_PASS" mysql -N -B -h "$TGT_HOST" -P "$TGT_PORT" -u "$TGT_USER" -D "$TGT_DB" \
   -e "SELECT CONCAT(\"rows=\", COUNT(*)) FROM pekko_sync_cdc_group_ledger" 2>/dev/null
 echo FULL_PEKKO_DONE

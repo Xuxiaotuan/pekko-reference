@@ -97,6 +97,8 @@ final class CdcBootstrapKernel(
     Int.box(streamApplyConnections),
     Int.box(graphActivationLimit))
 
+  private[worker] def capturePoolStats = jdbcConnections.capturePoolStats
+
   def captures: Vector[CdcCaptureView] = captureRegistry.captures
 
   def blockingEc: ExecutionContext = graphBlockingEc

@@ -54,6 +54,63 @@ object CdcMetrics {
   // Sink commit latency histogram buckets in milliseconds: 5, 10, 25, 50, 100, 250, 500, 1000, 2500, +Inf
   private val HistogramBoundsMs    = Array[Long](5L, 10L, 25L, 50L, 100L, 250L, 500L, 1000L, 2500L)
   private val HistogramBoundLabels = Array("0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1.0", "2.5")
+  private[cdc] object CaptureReads {
+    sealed abstract class Reason(val label: String) {
+      val hit, empty, error = new AtomicLong()
+    }
+    case object Initial extends Reason("initial")
+    case object Gap extends Reason("gap")
+    case object Idle extends Reason("idle")
+    case object Backlog extends Reason("backlog")
+    val active = new AtomicInteger()
+
+    private final class Timing(name: String) {
+      private val bins = new AtomicLongArray(HistogramBoundsMs.length + 1)
+      private val nanos = new AtomicLong()
+      def add(ns: Long): Unit = {
+        var i = 0
+        while (i < HistogramBoundsMs.length && ns > HistogramBoundsMs(i) * 1000000L) i += 1
+        bins.incrementAndGet(i)
+        nanos.addAndGet(ns)
+      }
+      def render(sb: StringBuilder): Unit = {
+        sb.append(s"# TYPE $name histogram\n")
+        var count = 0L
+        (HistogramBoundLabels :+ "+Inf").zipWithIndex.foreach { case (le, index) =>
+          count += bins.get(index)
+          sb.append(s"${name}_bucket{le=\"$le\"} $count\n")
+        }
+        sb.append(s"${name}_sum ${nanos.get() / 1e9}\n${name}_count $count\n")
+      }
+    }
+    private val queue = new Timing("cdc_capture_durable_queue_seconds")
+    private val read = new Timing("cdc_capture_durable_read_seconds")
+
+    def observe(reason: Reason, submitted: Long)(op: => Option[CdcCapturedBatch]): Option[CdcCapturedBatch] = {
+      queue.add(System.nanoTime() - submitted)
+      val start = System.nanoTime()
+      try {
+        val result = op
+        (if (result.isDefined) reason.hit else reason.empty).incrementAndGet()
+        result
+      } catch {
+        case scala.util.control.NonFatal(e) => reason.error.incrementAndGet(); throw e
+      } finally read.add(System.nanoTime() - start)
+    }
+
+    def render(sb: StringBuilder): Unit = {
+      sb.append(s"# TYPE cdc_capture_sources_active gauge\ncdc_capture_sources_active ${active.get()}\n")
+      sb.append("# TYPE cdc_capture_durable_reads_total counter\n")
+      Vector(Initial, Gap, Idle, Backlog).foreach { reason =>
+        Vector("hit" -> reason.hit, "empty" -> reason.empty, "error" -> reason.error).foreach { case (result, value) =>
+          sb.append(s"cdc_capture_durable_reads_total{reason=\"${reason.label}\",result=\"$result\"} ${value.get()}\n")
+        }
+      }
+      queue.render(sb)
+      read.render(sb)
+    }
+  }
+
   private val sinkCommitBuckets    = new AtomicLongArray(HistogramBoundsMs.length + 1)
   private val sinkCommitCount      = new AtomicLong(0L)
   private val sinkCommitSumNanos   = new AtomicLong(0L)
@@ -233,6 +290,7 @@ object CdcMetrics {
 
   def renderPrometheus(phaseCounts: Map[String, Long] = Map.empty): String = {
     val sb = new StringBuilder(2048)
+    CaptureReads.render(sb)
     sb.append("# TYPE cdc_activator_reconcile_skips_total counter\n")
     sb.append(s"cdc_activator_reconcile_skips_total ${reconcileSkipCount()}\n")
     sb.append("# TYPE cdc_activator_stuck_wake_hints_total counter\n")

@@ -15,10 +15,10 @@ done
 sleep 4
 
 echo "=== 2. drop bench tables and claims ==="
-mysql -h "$SRC_HOST" -P "$SRC_PORT" -u "$SRC_USER" -p"$SRC_PASS" -D "$SRC_DB" <<'SQL' 2>/dev/null
+MYSQL_PWD="$SRC_PASS" mysql -h "$SRC_HOST" -P "$SRC_PORT" -u "$SRC_USER" -D "$SRC_DB" <<'SQL' 2>/dev/null
 DROP TABLE IF EXISTS bench_a_stream, bench_a_snap, bench_b_stream, bench_b_snap;
 SQL
-mysql -h "$TGT_HOST" -P "$TGT_PORT" -u "$TGT_USER" -p"$TGT_PASS" -D "$TGT_DB" <<'SQL' 2>/dev/null
+MYSQL_PWD="$TGT_PASS" mysql -h "$TGT_HOST" -P "$TGT_PORT" -u "$TGT_USER" -D "$TGT_DB" <<'SQL' 2>/dev/null
 DROP TABLE IF EXISTS bench_a_stream_mirror, bench_a_snap_mirror, bench_b_stream_mirror, bench_b_snap_mirror;
 DELETE FROM pekko_bootstrap_targets WHERE table_name LIKE 'bench_%';
 SQL

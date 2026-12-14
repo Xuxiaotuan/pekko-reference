@@ -5,7 +5,7 @@ set -euo pipefail
 T="${1:?table name}"
 : "${SRC_PASS:?}" "${TGT_PASS:?}"
 
-mysql -h "$SRC_HOST" -P "$SRC_PORT" -u "$SRC_USER" -p"$SRC_PASS" -D "$SRC_DB" <<SQL
+MYSQL_PWD="$SRC_PASS" mysql -h "$SRC_HOST" -P "$SRC_PORT" -u "$SRC_USER" -D "$SRC_DB" <<SQL
 DROP TABLE IF EXISTS \`$T\`;
 CREATE TABLE \`$T\` (
   id BIGINT NOT NULL,
@@ -16,7 +16,7 @@ CREATE TABLE \`$T\` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 SQL
 
-mysql -h "$TGT_HOST" -P "$TGT_PORT" -u "$TGT_USER" -p"$TGT_PASS" -D "$TGT_DB" <<SQL
+MYSQL_PWD="$TGT_PASS" mysql -h "$TGT_HOST" -P "$TGT_PORT" -u "$TGT_USER" -D "$TGT_DB" <<SQL
 DROP TABLE IF EXISTS \`${T}_mirror\`;
 CREATE TABLE \`${T}_mirror\` (
   id BIGINT NOT NULL,

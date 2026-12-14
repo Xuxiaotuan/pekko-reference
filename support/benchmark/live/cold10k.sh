@@ -29,14 +29,14 @@ OUT=${2:-results/cold10k}
 PREFIX=${PREFIX:-cold}
 mkdir -p "$OUT"
 
-SRC() { mysql -N -B -h "$SRC_HOST" -P "$SRC_PORT" -u "$SRC_USER" -p"$SRC_PASS" -D "$SRC_DB" -e "$1"; }
-TGT() { mysql -N -B -h "$TGT_HOST" -P "$TGT_PORT" -u "$TGT_USER" -p"$TGT_PASS" -D "$TGT_DB" -e "$1"; }
+SRC() { MYSQL_PWD="$SRC_PASS" mysql -N -B -h "$SRC_HOST" -P "$SRC_PORT" -u "$SRC_USER" -D "$SRC_DB" -e "$1"; }
+TGT() { MYSQL_PWD="$TGT_PASS" mysql -N -B -h "$TGT_HOST" -P "$TGT_PORT" -u "$TGT_USER" -D "$TGT_DB" -e "$1"; }
 # The task catalog and the phase histogram live in the state domain, not on the target: since the 2026-12-11
 # split `L/J/D` have their own instance, and reading `pekko_cdc_tasks_v1` from TGT now fails with an empty
 # result - which would look like "every task vanished" rather than "wrong endpoint".
-STATE() { mysql -N -B -h "$STATE_HOST" -P "$STATE_PORT" -u "$STATE_USER" -p"$STATE_PASS" -D "$STATE_DB" -e "$1"; }
-SRC_RAW() { mysql -h "$SRC_HOST" -P "$SRC_PORT" -u "$SRC_USER" -p"$SRC_PASS" -D "$SRC_DB" "$@"; }
-TGT_RAW() { mysql -h "$TGT_HOST" -P "$TGT_PORT" -u "$TGT_USER" -p"$TGT_PASS" -D "$TGT_DB" "$@"; }
+STATE() { MYSQL_PWD="$STATE_PASS" mysql -N -B -h "$STATE_HOST" -P "$STATE_PORT" -u "$STATE_USER" -D "$STATE_DB" -e "$1"; }
+SRC_RAW() { MYSQL_PWD="$SRC_PASS" mysql -h "$SRC_HOST" -P "$SRC_PORT" -u "$SRC_USER" -D "$SRC_DB" "$@"; }
+TGT_RAW() { MYSQL_PWD="$TGT_PASS" mysql -h "$TGT_HOST" -P "$TGT_PORT" -u "$TGT_USER" -D "$TGT_DB" "$@"; }
 
 ddl() { # $1 = suffix
   local suffix=$1 i
