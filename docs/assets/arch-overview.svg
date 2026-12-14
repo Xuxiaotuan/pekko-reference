@@ -143,9 +143,9 @@
     <g>
       <rect x="348" y="134" width="224" height="88" rx="8" fill="#ffffff" stroke="#d8b4fe" stroke-width="1.5" />
       <rect x="348" y="134" width="5" height="88" rx="2.5" fill="#9333ea"/>
-      <text x="362" y="156" fill="#9333ea" font-size="10" font-weight="700" class="mono">CaptureDomainSharding</text>
+      <text x="362" y="156" fill="#9333ea" font-size="10" font-weight="700" class="mono">LocalCaptureDomains</text>
       <text x="362" y="177" fill="#111827" font-size="12.5" font-weight="700">CaptureDomainActor</text>
-      <text x="362" y="197" fill="#6b7280" font-size="10" class="mono">GET_LOCK + Link_buf HA</text>
+      <text x="362" y="197" fill="#6b7280" font-size="10" class="mono">Lease Epoch + Link_buf HA</text>
     </g>
   
     <g>
@@ -171,7 +171,7 @@
       <rect x="700" y="226" width="5" height="90" rx="2.5" fill="#16a34a"/>
       <text x="714" y="248" fill="#16a34a" font-size="10" font-weight="700" class="mono">TableCdcSharding (100 Shards)</text>
       <text x="714" y="269" fill="#111827" font-size="12.5" font-weight="700">TableActor + Graph</text>
-      <text x="714" y="289" fill="#6b7280" font-size="10" class="mono">mapAsync(1) · 30m Passivate</text>
+      <text x="714" y="289" fill="#6b7280" font-size="10" class="mono">Async FSM · K=4 SubSpan</text>
     </g>
 
   <!-- Durable State Cylinders (D, L, J) -->
@@ -207,7 +207,7 @@
       <ellipse cx="1148.0" cy="207" rx="94.0" ry="11" fill="#ffffff" stroke="#d97706" stroke-width="1.6"/>
       <text x="1068" y="232" fill="#d97706" font-size="10" font-weight="700" class="mono">DOMAIN T (ATOMIC)</text>
       <text x="1068" y="252" fill="#111827" font-size="12.5" font-weight="700">Target + Ledger</text>
-      <text x="1068" y="271" fill="#6b7280" font-size="10" class="mono">PK-Hash + Dedup</text>
+      <text x="1068" y="271" fill="#6b7280" font-size="10" class="mono">Savepoint + scope_floor</text>
     </g>
   
     <g>
@@ -221,15 +221,15 @@
     <g>
       <rect x="1054" y="438" width="188" height="86" rx="8" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5" />
       <rect x="1054" y="438" width="5" height="86" rx="2.5" fill="#0284c7"/>
-      <text x="1068" y="460" fill="#0284c7" font-size="10" font-weight="700" class="mono">Pluggable Sink SPI</text>
-      <text x="1068" y="481" fill="#111827" font-size="12.5" font-weight="700">MySQL &amp; PostgreSQL</text>
-      <text x="1068" y="501" fill="#6b7280" font-size="10" class="mono">UNNEST / Batch Upsert</text>
+      <text x="1068" y="460" fill="#0284c7" font-size="10" font-weight="700" class="mono">MySQL Apply Engine</text>
+      <text x="1068" y="481" fill="#111827" font-size="12.5" font-weight="700">Explicit Batch SQL</text>
+      <text x="1068" y="501" fill="#6b7280" font-size="10" class="mono">VALUES (...) / DELETE IN</text>
     </g>
 
   <!-- Legend -->
   <g transform="translate(32, 582)">
     <line x1="0" y1="8" x2="32" y2="8" stroke="#16a34a" stroke-width="2.5" marker-end="url(#arr-green)"/>
-    <text x="40" y="12" fill="#374151" font-size="12">Artery Fast-Path &amp; Atomic Sink Commit (94.6% hit)</text>
+    <text x="40" y="12" fill="#374151" font-size="12">Artery Fast-Path &amp; Pre-Seeded Wake Push (100% 1k hit)</text>
 
     <line x1="360" y1="8" x2="392" y2="8" stroke="#2563eb" stroke-width="2.2" marker-end="url(#arr-blue)"/>
     <text x="400" y="12" fill="#374151" font-size="12">Shared Log (L) Durable Append &amp; Parallel PK Snapshot</text>

@@ -27,7 +27,7 @@
 
   <rect width="1160" height="490" fill="#ffffff"/>
   <text x="28" y="34" fill="#111827" font-size="17" font-weight="700">Lockless Parallel Snapshot Cutover (B -&gt; Chunks -&gt; F) &amp; Multi-Version Schema Evolution</text>
-  <text x="28" y="54" fill="#6b7280" font-size="12">Zero FTWRL, sub-second InnoDB ReadViews, 35,585 rows/s parallel scan, and zero-downtime online DDL</text>
+  <text x="28" y="54" fill="#6b7280" font-size="12">Zero FTWRL, sub-second InnoDB ReadViews, wave-aligned PK chunks (F=B zero-row fast cutover), and zero-downtime online DDL</text>
 
   <!-- Part A: Lockless Snapshot Timeline -->
   <rect x="24" y="74" width="1112" height="182" rx="10" fill="#f0fdf4" stroke="#86efac" stroke-width="1.4"/>
