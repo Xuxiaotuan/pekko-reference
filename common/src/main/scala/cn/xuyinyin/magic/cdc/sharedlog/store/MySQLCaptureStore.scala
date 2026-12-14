@@ -1012,4 +1012,14 @@ final class MySQLCaptureStore(
     querySupport.readThroughInternal(id, after, fenceId, limit, Some(consumer))
 
   def evidence: JsObject = querySupport.evidence
+
+  private[store] def lookupFrameOption(sequence: Long): Option[Map[String, String]] =
+    connection { c =>
+      CaptureLogPartitionManager.lookupFrameRow(jdbc, c, captureId, sequence).map(checkedFrame)
+    }
+
+  private[store] def lookupSourceKeyOption(sourceKey: String): Option[(Long, String)] =
+    connection { c =>
+      CaptureLogPartitionManager.lookupBySourceKey(jdbc, c, captureId, sourceKey)
+    }
 }

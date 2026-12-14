@@ -10,6 +10,7 @@ import cn.xuyinyin.magic.cdc.control.{CdcAutoRouteStore, CdcClusterTelemetryStor
 import cn.xuyinyin.magic.cdc.jdbc.{CdcConnectionPool, CdcJdbc, CdcPoolSettings}
 import cn.xuyinyin.magic.cdc.model.{CdcMetrics, CompressedPushBatch, PushedCaptureGroup}
 import cn.xuyinyin.magic.cdc.sharedlog.codec.CapturePayloadCodec
+import cn.xuyinyin.magic.cdc.sharedlog.ring.{CaptureRingBuffer, CaptureRingResponder}
 
 import com.sun.net.httpserver.{HttpExchange, HttpServer}
 import java.net.{InetAddress, InetSocketAddress}
@@ -213,9 +214,16 @@ object CdcCaptureRuntimeMain {
             }
           }
         evaluatorRef = autoEvaluator
+        val captureRingBuffer = new CaptureRingBuffer()
+        if (clusterActive) {
+          settings.captures.foreach { cap =>
+            sys.systemActorOf(CaptureRingResponder(cap.id, captureRingBuffer), s"cdc-ring-${cap.id}")
+          }
+        }
         val onGroupsAppended: Vector[PushedCaptureGroup] => Unit =
-          if (!clusterPushEnabled) _ => ()
+          if (!clusterPushEnabled) groups => captureRingBuffer.recordBatch(groups)
           else { groups =>
+            captureRingBuffer.recordBatch(groups)
             try {
               groups.groupBy(_.subscriptionId).foreach { case (subId, subGroups) =>
                 val batchTp = subGroups.reverseIterator.flatMap(_.traceparent).nextOption()
