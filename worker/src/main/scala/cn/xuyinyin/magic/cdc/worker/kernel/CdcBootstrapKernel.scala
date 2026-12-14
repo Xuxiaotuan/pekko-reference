@@ -90,7 +90,7 @@ final class CdcBootstrapKernel(
       observe,
       settings.resolveTarget)
   private val captureRegistry =
-    new CdcCaptureRegistry(settings, jdbcConnections, stopping, captureClientFactory)
+    new CdcCaptureRegistry(settings, jdbcConnections, stopping, captureClientFactory, Some(system))
 
   logger.info(
     "CDC per-pod admission statePoolCapacity={} streamApplyConnections={} graphActivations={}",

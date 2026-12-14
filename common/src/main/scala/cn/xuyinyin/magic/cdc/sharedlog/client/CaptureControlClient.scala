@@ -79,14 +79,16 @@ final class SharedLogCaptureClient(
     source: MySQLCdcSourceConfig,
     val store: MySQLCaptureStore,
     openSourceOverride: Option[() => Connection] = None,
-    pollIntervalMillis: Long = 100L)
+    pollIntervalMillis: Long = 100L,
+    ringGapFetch: Option[(String, Long, Int) => Option[Vector[PushedCaptureGroup]]] = None)
     extends CaptureControlClient {
 
   private val attemptId        = UUID.randomUUID().toString
   private val closed           = new AtomicBoolean(false)
   private val error            = new AtomicReference[Throwable](null)
   @volatile private var fenceBatchSupportedOpt: Option[Boolean] = None
-  private[client] val tableGraphAccess = new CaptureTableGraphAccess(store, source.database, pollIntervalMillis)
+  private[client] val tableGraphAccess =
+    new CaptureTableGraphAccess(store, source.database, pollIntervalMillis, ringGapFetch)
 
   override def tableSourceWithPush(
       subscriptionId: String,

@@ -169,7 +169,7 @@ final private[cdc] class CaptureTableGraphAccess(
 
 /** The external offer handle must not retain a stopped stage or its queued payloads. */
 private[sharedlog] final class CapturePushInbox(subscriptionId: String) {
-  val queue = new LinkedBlockingQueue[PushedCaptureGroup](8192)
+  val queue = new LinkedBlockingQueue[PushedCaptureGroup](32768)
   private var listener = Option.empty[AsyncCallback[Unit]]
   private var stopped = false
 
@@ -313,7 +313,7 @@ private[sharedlog] final class CaptureBatchStage(
       val submitted = System.nanoTime()
       Future {
         val ringHitGroups =
-          if (groups.isEmpty && gap) fetchRingGap.flatMap(fn => fn(cursor, limit))
+          if (groups.isEmpty) fetchRingGap.flatMap(fn => fn(cursor, limit))
           else None
         val direct = groups.nonEmpty || ringHitGroups.isDefined
         val result = if (groups.nonEmpty) {

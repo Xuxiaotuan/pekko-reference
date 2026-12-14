@@ -3,13 +3,20 @@ package cn.xuyinyin.magic.cdc.sharedlog.ring
 import cn.xuyinyin.magic.cdc.cluster.CaptureRingProtocol
 import cn.xuyinyin.magic.cdc.model.PushedCaptureGroup
 import cn.xuyinyin.magic.cdc.sharedlog.codec.CapturePayloadCodec
+import cn.xuyinyin.magic.cdc.sharedlog.wal.PekkoWalPrimaryLog
 
-import org.apache.pekko.actor.typed.Behavior
+import org.apache.pekko.actor.typed.{ActorRef, ActorSystem, Behavior}
 import org.apache.pekko.actor.typed.receptionist.Receptionist
+import org.apache.pekko.actor.typed.scaladsl.AskPattern._
 import org.apache.pekko.actor.typed.scaladsl.Behaviors
+import org.apache.pekko.util.Timeout
 
 import java.nio.charset.StandardCharsets.UTF_8
+import java.util.concurrent.atomic.AtomicReference
 import scala.collection.mutable
+import scala.concurrent.Await
+import scala.concurrent.duration._
+import scala.util.control.NonFatal
 
 /**
  * Result of querying [[CaptureRingBuffer]] for a subscription gap `(afterSeq, ...]`.
@@ -34,7 +41,7 @@ object RingLookupResult {
  */
 final class CaptureRingBuffer(
     val maxBytes: Long = 128L * 1024L * 1024L,
-    val maxFramesPerSubscription: Int = 8192) {
+    val maxFramesPerSubscription: Int = 32768) {
   require(maxBytes >= 1024L, "maxBytes must be >= 1024")
   require(maxFramesPerSubscription >= 16, "maxFramesPerSubscription must be >= 16")
 
@@ -178,10 +185,19 @@ object CaptureRingBuffer {
   private[ring] final case class Entry(group: PushedCaptureGroup, approxBytes: Long)
 }
 
-/** Lightweight Typed Actor serving `CaptureRingProtocol.FetchGap` over Artery `ByteBufferSerializer`. */
+/**
+ * Lightweight Typed Actor serving `CaptureRingProtocol.FetchGap` over Artery `ByteBufferSerializer`.
+ *
+ * Checks the in-memory `CaptureRingBuffer` first (`< 1 ms` zero-disk RAM hit). When `walFallbackOpt`
+ * is attached (`pekko.cdc.shared-log.backend = "pekko-wal"`), falls back directly to
+ * `PekkoWalPrimaryLog.fetchSubscriptionGroups` on Ring Miss so Workers never need to read `state-mysql`.
+ */
 object CaptureRingResponder {
 
-  def apply(captureId: String, ring: CaptureRingBuffer): Behavior[CaptureRingProtocol.Command] =
+  def apply(
+      captureId: String,
+      ring: CaptureRingBuffer,
+      walFallbackOpt: Option[PekkoWalPrimaryLog] = None): Behavior[CaptureRingProtocol.Command] =
     Behaviors.setup { ctx =>
       ctx.system.receptionist ! Receptionist.Register(CaptureRingProtocol.serviceKey(captureId), ctx.self)
       Behaviors.receiveMessage { case CaptureRingProtocol.FetchGap(subId, afterSeq, limit, replyTo) =>
@@ -190,9 +206,62 @@ object CaptureRingResponder {
             val packed = if (groups.isEmpty) Array.emptyByteArray else CapturePayloadCodec.packPushBatch(groups)
             replyTo ! CaptureRingProtocol.GapHit(subId, packed, empty = groups.isEmpty)
           case RingLookupResult.Miss(evictedFloor) =>
-            replyTo ! CaptureRingProtocol.GapMiss(subId, evictedFloor)
+            walFallbackOpt match {
+              case Some(wal) =>
+                val walGroups = wal.fetchSubscriptionGroups(subId, afterSeq, limit)
+                val packed =
+                  if (walGroups.isEmpty) Array.emptyByteArray else CapturePayloadCodec.packPushBatch(walGroups)
+                replyTo ! CaptureRingProtocol.GapHit(subId, packed, empty = walGroups.isEmpty)
+              case None =>
+                replyTo ! CaptureRingProtocol.GapMiss(subId, evictedFloor)
+            }
         }
         Behaviors.same
+      }
+    }
+}
+
+/**
+ * Worker-side Receptionist client querying Capture's [[CaptureRingResponder]] over `CdcBinaryWireSerializer`.
+ */
+final class CaptureRingClient(captureId: String, system: ActorSystem[_]) {
+
+  private val currentResponder = new AtomicReference[Option[ActorRef[CaptureRingProtocol.Command]]](None)
+  private val key              = CaptureRingProtocol.serviceKey(captureId)
+
+  private val subscriberBehavior: Behavior[Receptionist.Listing] =
+    Behaviors.setup { ctx =>
+      ctx.system.receptionist ! Receptionist.Subscribe(key, ctx.self)
+      Behaviors.receiveMessage { listing =>
+        val refs = listing.serviceInstances(key)
+        currentResponder.set(refs.headOption)
+        Behaviors.same
+      }
+    }
+
+  system.systemActorOf(subscriberBehavior, s"cdc-ring-client-$captureId-${java.util.UUID.randomUUID().toString.take(8)}")
+
+  def fetchGap(subscriptionId: String, afterSeq: Long, limit: Int): Option[Vector[PushedCaptureGroup]] =
+    currentResponder.get().flatMap { responder =>
+      implicit val timeout: Timeout     = 2.seconds
+      implicit val scheduler            = system.scheduler
+      try {
+        val reply = Await.result(
+          responder.ask[CaptureRingProtocol.GapReply](replyTo =>
+            CaptureRingProtocol.FetchGap(subscriptionId, afterSeq, limit, replyTo)
+          ),
+          3.seconds
+        )
+        reply match {
+          case CaptureRingProtocol.GapHit(_, _, true) =>
+            Some(Vector.empty)
+          case CaptureRingProtocol.GapHit(_, packed, false) =>
+            Some(CapturePayloadCodec.unpackPushBatch(packed))
+          case CaptureRingProtocol.GapMiss(_, _) =>
+            None
+        }
+      } catch {
+        case NonFatal(_) => None
       }
     }
 }

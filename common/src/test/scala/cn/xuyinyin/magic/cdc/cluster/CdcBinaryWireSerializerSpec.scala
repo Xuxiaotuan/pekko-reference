@@ -11,7 +11,7 @@ import org.scalatest.BeforeAndAfterAll
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 
-import java.nio.ByteBuffer
+import java.nio.{ByteBuffer, ByteOrder}
 import java.nio.charset.StandardCharsets.UTF_8
 
 final class CdcBinaryWireSerializerSpec extends AnyFunSuite with Matchers with BeforeAndAfterAll {
@@ -93,5 +93,32 @@ final class CdcBinaryWireSerializerSpec extends AnyFunSuite with Matchers with B
           fromDirect shouldBe original
       }
     }
+  }
+
+  test("Artery LITTLE_ENDIAN ByteBuffer and Array[Byte] BIG_ENDIAN interop never misreads lengths") {
+    val ext = SerializationExtension(system)
+    val msg = TablePushProtocol.PushCompressedBatch(
+      CompressedPushBatch("sub-artery-le", "payload-12345".getBytes(UTF_8), Some("00-le-test-01"))
+    )
+    val ser = ext.findSerializerFor(msg).asInstanceOf[CdcBinaryWireSerializer]
+    val m   = ser.manifest(msg)
+
+    // Case 1: serialized to Array[Byte] (ShardingSerializer) and read from a LITTLE_ENDIAN ByteBuffer (Artery)
+    val bytes = ser.toBinary(msg)
+    val leBuf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+    val d1    = ser.fromBinary(leBuf, m).asInstanceOf[TablePushProtocol.PushCompressedBatch]
+    d1.batch.subscriptionId shouldBe "sub-artery-le"
+    leBuf.order() shouldBe ByteOrder.LITTLE_ENDIAN
+
+    // Case 2: serialized into a LITTLE_ENDIAN direct ByteBuffer (Artery) and read via Array[Byte]
+    val leDirect = ByteBuffer.allocateDirect(512).order(ByteOrder.LITTLE_ENDIAN)
+    ser.toBinary(msg, leDirect)
+    leDirect.order() shouldBe ByteOrder.LITTLE_ENDIAN
+    leDirect.flip()
+    val arr = new Array[Byte](leDirect.remaining())
+    leDirect.get(arr)
+    val d2 = ser.fromBinary(arr, m).asInstanceOf[TablePushProtocol.PushCompressedBatch]
+    d2.batch.subscriptionId shouldBe "sub-artery-le"
+    new String(d2.batch.compressedBytes, UTF_8) shouldBe "payload-12345"
   }
 }

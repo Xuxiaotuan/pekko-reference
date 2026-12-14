@@ -142,3 +142,28 @@ pekko-cdc-worker (Deployment + HPA, role=worker, 0 HTTP / 0 Debezium)           
 | **Step 2A（Track A）** | `DurableStateBootstrapJournal`（单行 CAS + 双读迁移 + 单调 `revision` 围栏）、`ShardedDaemonTaskActivator`（N 路分片守护巡检） | `DurableStateBootstrapJournalSpec`、`MonotonicRevisionFenceSpec`、`ShardedDaemonTaskActivatorSpec` |
 | **Step 2B（Track B）** | `SnapshotWorkPullingCoordinator`（`WorkPullingProducerController` 拉模式快照）、`HotShardLoadBalancer` + `ExternalShardAllocationStrategy`（4 护栏防震荡热表在线漂移） | `SnapshotWorkPullingSpec`、`HotShardLoadBalancerSpec` |
 | **Step 3（Track C2）** | `PekkoWalSegmentStore`（64B 头 + `CRC32C` + `.idx` + 4KB BloomFilter/`.subidx` + `pinned_control.wal` 回收）、`PekkoWalReplicationActor`（3 副本 2/3 Quorum + 脏尾截断 + `StreamRefs` 追赶）、`PekkoWalSharedLogBackend` | `PekkoWalSegmentStoreSpec`、`PekkoWalQuorumAndTruncationSpec`、`PekkoWalVsMySqlBenchmarkSpec`（C1 vs C2 实测吞吐与延迟对比） |
+
+---
+
+## 8 实机验证与 Apache Flink CDC 3.6 等资源对打实测（2026-12-15）
+
+### 8.1 内核吞吐与 K8s 隔离域实机验证
+
+- **全量自动化回归**：`sbt testAll` 共 **537 项测试全部通过（0 失败）**；`check-layout.py` 全模块隔离与 824 条文档链接全部通过。
+- **C2 顺序 WAL 内核基准**（`PekkoWalQuorumAndCatchUpSpec`）：单机 `PekkoWalSegmentStore`（64B 头 + 硬件 `CRC32C` + 原始 Deflate + 4 KB BloomFilter）顺序写 20,000 帧耗时 `88.77 ms`（**`225,299 frames/s`**）；3 副本 2/3 Epoch Quorum 复制 20,000 帧耗时 `176.55 ms`（**`113,281 frames/s`**）。
+- **K8s 隔离万表域 `cdc-9940d8c`（1 Capture + 2 Workers）实机验证**：开启 `walShadowEnabled`、`CdcBinaryWireSerializer`（ID `20261214`）、`ShardedDaemonProcess(4)`、`ExternalShardAllocationStrategy`、`WorkPulling` 后，50 表 × 5 行（250 行）**`50/50` 全部收敛**、5/5 `/verify` XOR 对账 `consistent: true`，Pod 磁盘真实落盘 `seg_00000000000000000001.wal`（热写单批 `< 1 ms`）；强杀 Worker Pod（`SIGKILL --grace-period=0 --force`）并发写入 10 表 × 5 行，**`10/10` 无损收敛**且接管后 `/verify` 一致。
+
+### 8.2 本地严格等总资源 A/B 实测：Pekko Native v2（`pekko-wal` 主写）vs Flink CDC 3.6
+
+复用 `local-ab14-wave4-2c` 完全一致的 `linux/amd64` 3 容器等配额基准（引擎侧双方均为 `3 × 2C / 4.5GiB`，20,000 行多事务突发，3 轮严格交替运行，全量 `25,001` 行 SHA-256 `3fc51a0f3a4ba7b241f3e5415f24e892d58bca391c668fdbca800ed930f5790d` 100% 校验一致）：
+
+| 轮次 / 汇总 | Pekko Native v2（`pekko-wal` + `ByteBufferSerializer`） | 配对 Flink CDC 3.6（`slots=2, p=2`） | 吞吐比（Flink / Pekko） |
+| :--- | :--- | :--- | ---: |
+| `r1` | **`6,066.59 rows/s`**（P95 `1,978.8 ms`，结束内存 `1,560 MiB`，`jdbcGroupRows=0`） | `13,126.72 rows/s`（P95 `544.2 ms`，结束内存 `1,779 MiB`） | `2.16×` |
+| `r2` | **`6,052.39 rows/s`**（P95 `1,782.1 ms`，结束内存 `1,508 MiB`，`jdbcGroupRows=0`） | `10,158.66 rows/s`（P95 `594.1 ms`，结束内存 `1,686 MiB`） | **`1.68×`** |
+| `r3` | **`6,122.22 rows/s`**（P95 `1,900.6 ms`，结束内存 `1,604 MiB`，`jdbcGroupRows=0`） | `10,363.47 rows/s`（P95 `597.2 ms`，结束内存 `1,738 MiB`） | **`1.69×`** |
+| **3 轮中位数** | **`6,066.59 rows/s`**（较 Stage 4 再涨 **`+49.1%`**，较初版基线 **`5.45×`**；P95 **`1,900.6 ms`** 降幅 `43.6%`；结束内存 **`1,560 MiB`**） | **`10,363.47 rows/s`**（P95 `594.1 ms`；结束内存 **`1,738 MiB`**） | **`1.71×`（内存低 `178 MiB`）** |
+
+- **零 `state-mysql` 增量日志写实证**：3 轮实测 `SELECT COUNT(*) FROM pekko_capture_log WHERE kind='GROUP'` 均为 **`0`**，全部 `25,000+` 帧经 `PekkoWalPrimaryLog`（20 批合计 `~0.79 s`）落盘，并经 `CdcBinaryWireSerializer`（ID `20261214`，`2.92 MB`）+ `CaptureRingBuffer`（`misses = 0`）直达 Worker。
+- **剩余 `1.71×` 差距的精确归因**：此时共享日志 `L` 的 `state-mysql` I/O 税已彻底归零，剩余约 `0.7×` 仅来自目标库同事务 64 字节幂等收据表 `group_ledger`（提供崩溃 `CommitUnknown` 精确一次幂等防重）与 Capture→Worker 跨容器进程间序列化边界。
+

@@ -5,6 +5,8 @@ import cn.xuyinyin.magic.cdc.journal.{BootstrapJournal, BootstrapJournalProgress
 import cn.xuyinyin.magic.cdc.model.{CdcFastJson, CdcMetrics, MySQLCdcGroup, MySQLCdcGroupProtocol, PushedCaptureGroup}
 import cn.xuyinyin.magic.cdc.sharedlog.ack.{CaptureAckChainStore, CaptureConsumerStore, CaptureWake}
 import cn.xuyinyin.magic.cdc.sharedlog.codec.CapturePayloadCodec
+import cn.xuyinyin.magic.cdc.sharedlog.wal.PekkoWalPrimaryLog
+import cn.xuyinyin.magic.cdc.spi.SharedLogFrame
 
 import spray.json._
 
@@ -28,11 +30,18 @@ final class MySQLCaptureStore(
     val captureId: String,
     val lineage: String,
     val maxBytes: Long,
-    val partitionStep: Long = CaptureLogPartitionManager.DefaultPartitionStep) {
+    val partitionStep: Long = CaptureLogPartitionManager.DefaultPartitionStep,
+    val primaryWal: Option[PekkoWalPrimaryLog] = None,
+    val walBacked: Boolean = false) {
   require(captureId.matches("[A-Za-z0-9_-]{1,64}") && lineage.nonEmpty && maxBytes > 0 && partitionStep >= 16L)
 
   val protocol: MySQLCdcGroupProtocol = MySQLCdcGroupProtocol(captureId, "capture-v1", lineage)
   private val lastSubSeqCache         = new java.util.concurrent.ConcurrentHashMap[String, java.lang.Long]()
+  private val walTableMetaCache       = new java.util.concurrent.ConcurrentHashMap[String, MySQLCaptureStore.WalTableMeta]()
+  private val walAppendLock           = new AnyRef
+
+  private def invalidateWalMeta(): Unit =
+    if (primaryWal.isDefined) walTableMetaCache.clear()
 
   private val jdbc = new FencedJdbc(
     open = open,
@@ -67,7 +76,8 @@ final class MySQLCaptureStore(
     jdbc = jdbc,
     lockReaderLineage = lockReaderLineage,
     findSubscription = (c, id) => subscriptionStore.find(c, id),
-    frame = frame
+    frame = frame,
+    walBacked = walBacked || primaryWal.isDefined
   )
 
   private lazy val subscriptionStore: CaptureSubscriptionStore = new CaptureSubscriptionStore(
@@ -106,6 +116,14 @@ final class MySQLCaptureStore(
    */
   def initialize(): Unit = connection { c =>
     CaptureStoreSchema.initialize(jdbc, c, captureId, lineage, partitionStep)
+    primaryWal.foreach { wal =>
+      val nextSeq = jdbc
+        .query(c, "SELECT next_seq FROM pekko_capture_readers WHERE capture_id = ?", captureId)
+        .headOption
+        .map(_("next_seq").toLong)
+        .getOrElse(1L)
+      wal.advanceMinNextSeq(nextSeq)
+    }
   }
 
   private def frameDigest(
@@ -158,7 +176,7 @@ final class MySQLCaptureStore(
         val storedPayload = CapturePayloadCodec.encodeStoredPayload(kind, payload)
         val h =
           jdbc.query(c, "SELECT next_seq, used_bytes FROM pekko_capture_readers WHERE capture_id = ?", captureId).head
-        val seq   = h("next_seq").toLong
+        val seq   = math.max(h("next_seq").toLong, primaryWal.map(_.currentNextSeq).getOrElse(0L))
         val bytes = storedPayload.getBytes(StandardCharsets.UTF_8).length.toLong + resume.length + 256L
         require(BigInt(h("used_bytes").toLong) + BigInt(bytes) <= BigInt(maxBytes), "capture log capacity exhausted")
         jdbc.update(
@@ -181,6 +199,7 @@ final class MySQLCaptureStore(
           seq + 1L,
           bytes,
           captureId)
+        primaryWal.foreach(_.advanceMinNextSeq(seq + 1L))
         if (kind == "GROUP" && sub.nonEmpty) advanceLastGroupSeqBatch(c, Vector(sub -> seq))
         seq
     }
@@ -270,12 +289,17 @@ final class MySQLCaptureStore(
       ._1
   }
 
-  def validatePosition(id: String, sequence: Long): Unit = connection { c =>
-    val r = frame(c, sequence)
-    require(
-      r("kind") == "GROUP" && r("subscription_id") == id,
-      "checkpoint does not reference a retained subscription group")
-  }
+  def validatePosition(id: String, sequence: Long): Unit =
+    if (walBacked || primaryWal.isDefined) {
+      require(id.nonEmpty && sequence > 0L, "checkpoint does not reference a valid WAL subscription sequence")
+    } else {
+      connection { c =>
+        val r = frame(c, sequence)
+        require(
+          r("kind") == "GROUP" && r("subscription_id") == id,
+          "checkpoint does not reference a retained subscription group")
+      }
+    }
 
   def dropSchema(table: String, fenceAt: Option[(CapturePoint, String)] = None): Long = {
     val seq = tx { c =>
@@ -292,17 +316,22 @@ final class MySQLCaptureStore(
         if (it.next()._1 == table) it.remove()
       }
     }
+    invalidateWalMeta()
     seq
   }
 
-  def truncateTable(table: String, point: CapturePoint, resume: String): Long = tx { c =>
-    val affectedSub = subscriptionStore.isolateDestructiveDdl(c, table, Some((point, resume)))
-    if (affectedSub.isEmpty) 0L
-    else {
-      val nextSeq =
-        jdbc.query(c, "SELECT next_seq FROM pekko_capture_readers WHERE capture_id = ?", captureId).head("next_seq")
-      appendRaw(c, s"truncate:$table:$nextSeq", "SCHEMA_DROP", table, affectedSub, "", "TRUNCATE:" + table)
+  def truncateTable(table: String, point: CapturePoint, resume: String): Long = {
+    val seq = tx { c =>
+      val affectedSub = subscriptionStore.isolateDestructiveDdl(c, table, Some((point, resume)))
+      if (affectedSub.isEmpty) 0L
+      else {
+        val nextSeq =
+          jdbc.query(c, "SELECT next_seq FROM pekko_capture_readers WHERE capture_id = ?", captureId).head("next_seq")
+        appendRaw(c, s"truncate:$table:$nextSeq", "SCHEMA_DROP", table, affectedSub, "", "TRUNCATE:" + table)
+      }
     }
+    invalidateWalMeta()
+    seq
   }
 
   def isDestructivelyFenced(subscriptionId: String): Boolean =
@@ -344,6 +373,7 @@ final class MySQLCaptureStore(
       jdbc.update(c, upsertSql, captureId, table, id, canonical)
       CaptureSchema(table, id, canonical)
     }
+    invalidateWalMeta()
     rememberVerifiedSchema(saved)
   }
 
@@ -419,6 +449,7 @@ final class MySQLCaptureStore(
   private[cdc] def cancelPending(id: String): Unit = {
     tx(subscriptionStore.cancelPending(_, id))
     lastSubSeqCache.remove(id)
+    invalidateWalMeta()
     ()
   }
 
@@ -435,6 +466,7 @@ final class MySQLCaptureStore(
   def register(id: String, table: String, generation: String, schemaId: String): CaptureSubscription = {
     val out = tx(subscriptionStore.register(_, id, table, generation, schemaId, None))
     lastSubSeqCache.remove(id)
+    invalidateWalMeta()
     out
   }
 
@@ -467,6 +499,7 @@ final class MySQLCaptureStore(
         out
       }
       requests.foreach { case (id, _, _, _) => lastSubSeqCache.remove(id) }
+      invalidateWalMeta()
       res
     }
   }
@@ -474,6 +507,7 @@ final class MySQLCaptureStore(
   def bind(id: String, point: CapturePoint, resume: String, stop: Boolean): CaptureSubscription = {
     val out = tx(subscriptionStore.bind(_, id, point, resume, stop))
     lastSubSeqCache.remove(id)
+    invalidateWalMeta()
     out
   }
 
@@ -483,6 +517,7 @@ final class MySQLCaptureStore(
       stop: Boolean = false): Vector[(String, Option[Long])] = {
     val out = tx(subscriptionStore.bindBatch(_, ids, stop))
     ids.foreach { case (id, _, _) => lastSubSeqCache.remove(id) }
+    invalidateWalMeta()
     out
   }
 
@@ -513,6 +548,7 @@ final class MySQLCaptureStore(
     else {
       val out = tx(subscriptionStore.bindFenceBatch(_, ids, point, resume))
       lastSubSeqCache.clear()
+      invalidateWalMeta()
       out
     }
 
@@ -547,6 +583,7 @@ final class MySQLCaptureStore(
   def bindFence(id: String, point: CapturePoint, resume: String): Long = {
     val out = tx(subscriptionStore.bindFence(_, id, point, resume))
     lastSubSeqCache.clear()
+    invalidateWalMeta()
     out
   }
 
@@ -625,11 +662,225 @@ final class MySQLCaptureStore(
       out -> ackOpt.get
     }
 
+  private def loadWalTableMeta(table: String): MySQLCaptureStore.WalTableMeta =
+    walTableMetaCache.computeIfAbsent(
+      table,
+      t =>
+        connection { c =>
+          val routes = subscriptionStore.routes(c, t)
+          val schemaIdOpt = jdbc
+            .query(
+              c,
+              "SELECT schema_id FROM pekko_capture_schemas WHERE capture_id = ? AND table_name = ?",
+              captureId,
+              t)
+            .headOption
+            .map(_("schema_id"))
+          val subIds = routes.map(_.requestId).distinct
+          val fMaxBySub = mutable.Map.empty[String, Long]
+          val gMaxBySub = mutable.Map.empty[String, Long]
+          if (subIds.nonEmpty) {
+            val ph = subIds.map(_ => "?").mkString(",")
+            jdbc
+              .query(
+                c,
+                s"SELECT subscription_id, COALESCE(MAX(seq), 0) AS m FROM pekko_capture_fences WHERE capture_id = ? AND action = 'F' AND seq IS NOT NULL AND subscription_id IN ($ph) GROUP BY subscription_id",
+                (captureId +: subIds): _*)
+              .foreach { r =>
+                val m = r("m").toLong
+                if (m > 0L) fMaxBySub.update(r("subscription_id"), m)
+              }
+            jdbc
+              .query(
+                c,
+                s"SELECT request_id, COALESCE(last_group_seq, 0) AS m FROM pekko_capture_subscriptions WHERE capture_id = ? AND request_id IN ($ph)",
+                (captureId +: subIds): _*)
+              .foreach { r =>
+                val m = r("m").toLong
+                if (m > 0L) gMaxBySub.update(r("request_id"), m)
+              }
+          }
+          val floors = routes.map { s =>
+            val f = math.max(
+              gMaxBySub.getOrElse(s.requestId, 0L),
+              math.max(fMaxBySub.getOrElse(s.requestId, 0L), s.bSequence.getOrElse(0L)))
+            s.requestId -> f
+          }.toMap
+          MySQLCaptureStore.WalTableMeta(
+            routes = routes,
+            schemaIdOpt = schemaIdOpt,
+            streamingSubs = fMaxBySub.keySet.toSet,
+            initialFloors = floors)
+        }
+    )
+
+  private def appendBatchViaPrimaryWal(
+      wal: PekkoWalPrimaryLog,
+      groups: Vector[MySQLCdcGroup],
+      alreadyValidated: Boolean,
+      coverOpt: Option[(String, Vector[Long], Boolean)])
+      : Option[(Vector[(String, Option[PushedCaptureGroup])], Option[Long])] = {
+    final case class WalRouted(
+        groupId: String,
+        sub: CaptureSubscription,
+        effectiveSchemaId: String,
+        sourceKeyHash: String,
+        preboundPayload: String,
+        digest: String)
+
+    val metas = mutable.Map.empty[String, MySQLCaptureStore.WalTableMeta]
+    val subProtocolCache = mutable.Map.empty[String, MySQLCdcGroupProtocol]
+
+    val resolved = Vector.newBuilder[(String, Option[WalRouted])]
+    var allStreaming = true
+
+    val it = groups.iterator
+    while (it.hasNext && allStreaming) {
+      val group = it.next()
+      if (!alreadyValidated) MySQLCdcGroup.validateInMemory(group, protocol)
+      val e     = group.members.head._2
+      val p     = CapturePoint.from(e)
+      val meta  = metas.getOrElseUpdate(e.source.table, loadWalTableMeta(e.source.table))
+      val selected = meta.routes.filter(_.accepts(p))
+      require(selected.size <= 1, "overlapping capture intervals")
+      selected.headOption match {
+        case None =>
+          resolved += (group.groupId -> None)
+        case Some(s) =>
+          if (!meta.streamingSubs.contains(s.requestId)) {
+            // Mid-bootstrap `[B, F)` subscription: fall through to MySQL L so BootstrapRunLoop reads `(B, F]` seamlessly.
+            allStreaming = false
+          } else {
+            val payload           = group.canonicalJson
+            val effectiveSchemaId = meta.schemaIdOpt.getOrElse(s.schemaId)
+            val subProto =
+              subProtocolCache.getOrElseUpdate(s.requestId, MySQLCdcGroupProtocol(s.requestId, s.generation, lineage))
+            val preboundPayload =
+              CdcFastJson.rebindCanonicalGroup(payload, MySQLCdcGroup.id(subProto, e), group.members)
+            val digest        = frameDigest("GROUP", s.table, s.requestId, effectiveSchemaId, payload, Some(p.json))
+            val sourceKeyHash = MySQLCdcGroup.hash("group:" + group.groupId)
+            resolved += (group.groupId -> Some(
+              WalRouted(group.groupId, s, effectiveSchemaId, sourceKeyHash, preboundPayload, digest)))
+          }
+      }
+    }
+
+    if (!allStreaming) {
+      None
+    } else {
+      val resolvedVec = resolved.result()
+      val routedItems = resolvedVec.flatMap(_._2)
+      if (coverOpt.exists(_._3)) {
+        require(routedItems.size == groups.size, "group lost its durable route")
+      }
+
+      walAppendLock.synchronized {
+        val subCursor = mutable.Map.empty[String, Long]
+        routedItems.foreach { item =>
+          val subId = item.sub.requestId
+          if (!subCursor.contains(subId)) {
+            val cached = Option(lastSubSeqCache.get(subId)).map(_.longValue()).getOrElse(0L)
+            val floor =
+              if (cached > 0L) cached
+              else metas.get(item.sub.table).flatMap(_.initialFloors.get(subId)).getOrElse(0L)
+            subCursor.update(subId, floor)
+          }
+        }
+
+        val assigned   = mutable.Map.empty[String, Long]
+        val prevByKey  = mutable.Map.empty[String, Long]
+        val walFrames  = Vector.newBuilder[SharedLogFrame]
+        var newGroupCount = 0
+
+        routedItems.foreach { item =>
+          wal.store.lookupBySourceKey(item.sourceKeyHash) match {
+            case Some((existingSeq, existingDigest)) =>
+              require(existingDigest == item.digest, "capture occurrence content conflict")
+              assigned += (item.sourceKeyHash -> existingSeq)
+            case None =>
+              if (!assigned.contains(item.sourceKeyHash)) {
+                val seq  = wal.allocateSeq()
+                val prev = subCursor(item.sub.requestId)
+                subCursor.update(item.sub.requestId, seq)
+                assigned += (item.sourceKeyHash -> seq)
+                prevByKey += (item.sourceKeyHash -> prev)
+                newGroupCount += 1
+                walFrames += SharedLogFrame(
+                  seq = seq,
+                  epoch = 1L,
+                  kind = "GROUP",
+                  table = item.sub.table,
+                  subscriptionId = item.sub.requestId,
+                  schemaId = item.effectiveSchemaId,
+                  prevSubscriptionSeq = prev,
+                  sourceKey = item.sourceKeyHash,
+                  digest = item.digest,
+                  payload = item.preboundPayload)
+              }
+          }
+        }
+
+        val ackOpt: Option[Long] = coverOpt.map { case (coverOffset, _, _) =>
+          val ackSeq = wal.allocateSeq()
+          walFrames += SharedLogFrame(
+            seq = ackSeq,
+            epoch = 1L,
+            kind = "ACK",
+            table = "",
+            subscriptionId = "",
+            schemaId = "",
+            prevSubscriptionSeq = 0L,
+            sourceKey = MySQLCdcGroup.hash(s"ack:$ackSeq:$coverOffset"),
+            digest = MySQLCdcGroup.hash(coverOffset),
+            payload = coverOffset)
+          ackSeq
+        }
+
+        val framesToWrite = walFrames.result()
+        if (framesToWrite.nonEmpty) {
+          wal.appendBatchWithStats(framesToWrite)
+        }
+
+        subCursor.foreach { case (subId, lastSeq) =>
+          if (lastSeq > 0L) lastSubSeqCache.put(subId, java.lang.Long.valueOf(lastSeq))
+        }
+        if (newGroupCount > 0) {
+          val nowMs = System.currentTimeMillis()
+          val latestTsOpt = groups.iterator
+            .flatMap(_.members.headOption.flatMap(_._2.source.eventTimestampMillis))
+            .toVector
+            .lastOption
+          val lagMs = latestTsOpt.map(ts => math.max(0L, nowMs - ts)).getOrElse(-1L)
+          CdcMetrics.recordCaptureAppended(captureId, newGroupCount, lagMs)
+        }
+
+        val outVec = resolvedVec.map { case (gid, opt) =>
+          gid -> opt.map { item =>
+            val seq = assigned(item.sourceKeyHash)
+            PushedCaptureGroup(
+              item.sub.requestId,
+              item.sub.table,
+              item.effectiveSchemaId,
+              seq,
+              prevByKey.getOrElse(item.sourceKeyHash, 0L),
+              item.preboundPayload,
+              prebound = true)
+          }
+        }
+        Some(outVec -> ackOpt)
+      }
+    }
+  }
+
   private def appendBatchInternal(
       groups: Vector[MySQLCdcGroup],
       alreadyValidated: Boolean,
       coverOpt: Option[(String, Vector[Long], Boolean)])
       : (Vector[(String, Option[PushedCaptureGroup])], Option[Long]) = {
+    primaryWal.flatMap(wal => appendBatchViaPrimaryWal(wal, groups, alreadyValidated, coverOpt)) match {
+      case Some(walResult) => return walResult
+      case None            => ()
+    }
     // Pre-validate and pre-compute canonical JSON + Z1 Deflate + sourceKeyHash OUTSIDE the `tx` reader lock.
     final case class PreparedGroup(
         group: MySQLCdcGroup,
@@ -791,7 +1042,7 @@ final class MySQLCaptureStore(
 
         val h =
           jdbc.query(c, "SELECT next_seq, used_bytes FROM pekko_capture_readers WHERE capture_id = ?", captureId).head
-        var nextSeq    = h("next_seq").toLong
+        var nextSeq    = math.max(h("next_seq").toLong, primaryWal.map(_.currentNextSeq).getOrElse(0L))
         val usedBytes  = h("used_bytes").toLong
         var addedBytes = 0L
         val toInsert   = Vector.newBuilder[(Long, RoutedGroup)]
@@ -920,6 +1171,8 @@ final class MySQLCaptureStore(
     committedSubSeqs.foreach { case (subId, lastSeq) =>
       if (lastSeq > 0L) lastSubSeqCache.put(subId, java.lang.Long.valueOf(lastSeq))
     }
+    val maxCommitted = (committedDigests.iterator.map(_._1) ++ ackOut.iterator).foldLeft(0L)(math.max)
+    if (maxCommitted > 0L) primaryWal.foreach(_.advanceMinNextSeq(maxCommitted + 1L))
     resultOut -> ackOut
   }
 
@@ -931,7 +1184,51 @@ final class MySQLCaptureStore(
   }
 
   def coverSequence(offset: String, references: Vector[Long] = Vector.empty): Long =
-    tx(ackChainStore.coverSequence(_, offset, references))
+    primaryWal match {
+      case Some(wal) if references.nonEmpty && references.forall(seq => wal.store.lookupFrame(seq).isDefined) =>
+        walAppendLock.synchronized {
+          val ackSeq = wal.allocateSeq()
+          val ackFrame = SharedLogFrame(
+            seq = ackSeq,
+            epoch = 1L,
+            kind = "ACK",
+            table = "",
+            subscriptionId = "",
+            schemaId = "",
+            prevSubscriptionSeq = 0L,
+            sourceKey = MySQLCdcGroup.hash(s"ack:$ackSeq:$offset"),
+            digest = MySQLCdcGroup.hash(offset),
+            payload = offset)
+          wal.appendBatchWithStats(Vector(ackFrame))
+          ackSeq
+        }
+      case Some(wal) if references.exists(seq => wal.store.lookupFrame(seq).isDefined) =>
+        val (_, mysqlRefs) = references.partition(seq => wal.store.lookupFrame(seq).isDefined)
+        val mysqlAckOpt =
+          if (mysqlRefs.nonEmpty) Some(tx(ackChainStore.coverSequence(_, offset, mysqlRefs)))
+          else None
+        walAppendLock.synchronized {
+          mysqlAckOpt.foreach(s => wal.advanceMinNextSeq(s + 1L))
+          val ackSeq = wal.allocateSeq()
+          val ackFrame = SharedLogFrame(
+            seq = ackSeq,
+            epoch = 1L,
+            kind = "ACK",
+            table = "",
+            subscriptionId = "",
+            schemaId = "",
+            prevSubscriptionSeq = 0L,
+            sourceKey = MySQLCdcGroup.hash(s"ack:$ackSeq:$offset"),
+            digest = MySQLCdcGroup.hash(offset),
+            payload = offset)
+          wal.appendBatchWithStats(Vector(ackFrame))
+          ackSeq
+        }
+      case _ =>
+        val seq = tx(ackChainStore.coverSequence(_, offset, references))
+        primaryWal.foreach(_.advanceMinNextSeq(seq + 1L))
+        seq
+    }
 
   def hasEvidence: Boolean = connection { c =>
     jdbc
@@ -1022,4 +1319,12 @@ final class MySQLCaptureStore(
     connection { c =>
       CaptureLogPartitionManager.lookupBySourceKey(jdbc, c, captureId, sourceKey)
     }
+}
+
+object MySQLCaptureStore {
+  private[store] final case class WalTableMeta(
+      routes: Vector[CaptureSubscription],
+      schemaIdOpt: Option[String],
+      streamingSubs: Set[String],
+      initialFloors: Map[String, Long])
 }

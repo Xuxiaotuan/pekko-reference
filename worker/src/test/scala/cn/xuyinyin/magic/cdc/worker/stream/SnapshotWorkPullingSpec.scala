@@ -49,6 +49,9 @@ final class SnapshotWorkPullingSpec extends AnyFunSuite with Matchers with Befor
         key = key,
         executeChunk = work =>
           Future {
+            if (work.rangeIndex == 3L && flakyOnce.compareAndSet(0, 1)) {
+              throw new java.sql.SQLException("Table definition has changed, please retry transaction", "HY000", 1412)
+            }
             Thread.sleep(60L)
             counts.computeIfAbsent("slow-worker", _ => new AtomicInteger(0)).incrementAndGet()
             (s"digest-${work.rangeIndex}", 1000, 60L)

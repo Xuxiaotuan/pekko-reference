@@ -11,6 +11,7 @@ import cn.xuyinyin.magic.cdc.config.{CdcCaptureSettings, CdcPlatformSettings}
 import cn.xuyinyin.magic.cdc.jdbc.{CdcBlockingExecutors, CdcConnectionPool, CdcPoolSettings}
 import cn.xuyinyin.magic.cdc.model.{PushedCaptureGroup, SwallowedFailures}
 import cn.xuyinyin.magic.cdc.sharedlog.store.MySQLCaptureStore
+import cn.xuyinyin.magic.cdc.sharedlog.wal.PekkoWalPrimaryLog
 import cn.xuyinyin.magic.cdc.spi.SourceCaptureEngine
 import cn.xuyinyin.magic.cdc.telemetry.WormholeHeartbeatDatamarker
 
@@ -50,7 +51,8 @@ final class CdcCaptureRuntime(
     onGroupsAppended: Vector[PushedCaptureGroup] => Unit = _ => (),
     onRemotePauseTask: (String, String) => Unit = (_, _) => (),
     autoRouteEvaluatorOpt: Option[CdcAutoRouteEvaluator] = None,
-    onSubscriptionReady: String => Unit = _ => ()
+    onSubscriptionReady: String => Unit = _ => (),
+    primaryWalByCapture: Map[String, PekkoWalPrimaryLog] = Map.empty
   )(implicit ec: ExecutionContext)
     extends CaptureRuntimeControl with AutoCloseable {
   import CdcCaptureRuntime.Entry
@@ -469,7 +471,12 @@ final class CdcCaptureRuntime(
           config.id,
           Long.box(lease.ownerEpoch),
           Long.box(acquireMs))
-        val store = new MySQLCaptureStore(() => openState(config), config.id, config.sourceLineage, config.maxLogBytes)
+        val store = new MySQLCaptureStore(
+          () => openState(config),
+          config.id,
+          config.sourceLineage,
+          config.maxLogBytes,
+          primaryWal = primaryWalByCapture.get(config.id))
         var readerStarted                                 = false
         var startedReaderOpt: Option[SourceCaptureEngine] = None
         try {

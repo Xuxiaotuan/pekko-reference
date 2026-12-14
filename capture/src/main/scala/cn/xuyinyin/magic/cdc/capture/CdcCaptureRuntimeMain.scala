@@ -11,7 +11,7 @@ import cn.xuyinyin.magic.cdc.jdbc.{CdcConnectionPool, CdcJdbc, CdcPoolSettings}
 import cn.xuyinyin.magic.cdc.model.{CdcMetrics, CompressedPushBatch, PushedCaptureGroup}
 import cn.xuyinyin.magic.cdc.sharedlog.codec.CapturePayloadCodec
 import cn.xuyinyin.magic.cdc.sharedlog.ring.{CaptureRingBuffer, CaptureRingResponder}
-import cn.xuyinyin.magic.cdc.sharedlog.wal.PekkoWalSegmentStore
+import cn.xuyinyin.magic.cdc.sharedlog.wal.{PekkoWalPrimaryLog, PekkoWalSegmentStore}
 import cn.xuyinyin.magic.cdc.spi.SharedLogFrame
 
 import org.apache.pekko.http.scaladsl.model.{ContentTypes, HttpEntity, StatusCodes}
@@ -200,8 +200,25 @@ object CdcCaptureRuntimeMain {
     val qosCachePromise       = Promise[Option[org.apache.pekko.actor.typed.ActorRef[CdcQosStateCache.Command]]]()
     @volatile var evaluatorRef: CdcAutoRouteEvaluator = null
     val captureRingBuffer = new CaptureRingBuffer()
+    val sharedLogBackend: String =
+      if (config.hasPath("pekko.cdc.shared-log.backend")) config.getString("pekko.cdc.shared-log.backend").toLowerCase
+      else "mysql"
+    val primaryWalBaseDir: String =
+      if (config.hasPath("pekko.cdc.wal.dir")) config.getString("pekko.cdc.wal.dir")
+      else "/tmp/pekko-wal"
+    val primaryWalByCapture: Map[String, PekkoWalPrimaryLog] =
+      if (sharedLogBackend == "pekko-wal") {
+        settings.captures.map { cap =>
+          val dir = Paths.get(primaryWalBaseDir, cap.id)
+          logger.info("Pekko-Native v2 PRIMARY WAL backend enabled for capture={} at {}", cap.id, dir)
+          val segStore =
+            new PekkoWalSegmentStore(dir, maxSegmentBytes = 64L * 1024L * 1024L, maxFramesPerSegment = 100000)
+          cap.id -> new PekkoWalPrimaryLog(segStore)
+        }.toMap
+      } else Map.empty
     val walShadowDirOpt: Option[String] =
-      if (config.hasPath("pekko.cdc.wal.shadow-dir")) Option(config.getString("pekko.cdc.wal.shadow-dir")).filter(_.nonEmpty)
+      if (sharedLogBackend != "pekko-wal" && config.hasPath("pekko.cdc.wal.shadow-dir"))
+        Option(config.getString("pekko.cdc.wal.shadow-dir")).filter(_.nonEmpty)
       else None
     val walShadowStoreOpt: Option[PekkoWalSegmentStore] = walShadowDirOpt.map { dir =>
       logger.info("Pekko-Native v2 WAL shadow segment store enabled at {}", dir)
@@ -237,7 +254,9 @@ object CdcCaptureRuntimeMain {
         evaluatorRef = autoEvaluator
         if (clusterActive) {
           settings.captures.foreach { cap =>
-            sys.systemActorOf(CaptureRingResponder(cap.id, captureRingBuffer), s"cdc-ring-${cap.id}")
+            sys.systemActorOf(
+              CaptureRingResponder(cap.id, captureRingBuffer, primaryWalByCapture.get(cap.id)),
+              s"cdc-ring-${cap.id}")
           }
         }
         val onGroupsAppended: Vector[PushedCaptureGroup] => Unit = { groups =>
@@ -300,7 +319,8 @@ object CdcCaptureRuntimeMain {
           onGroupsAppended = onGroupsAppended,
           onRemotePauseTask = onRemotePauseTask,
           autoRouteEvaluatorOpt = Some(autoEvaluator),
-          onSubscriptionReady = onSubscriptionReady)(sys.executionContext)
+          onSubscriptionReady = onSubscriptionReady,
+          primaryWalByCapture = primaryWalByCapture)(sys.executionContext)
       },
       readyPromise = readyPromise,
       qosCachePromiseOpt = Some(qosCachePromise)
@@ -355,7 +375,21 @@ object CdcCaptureRuntimeMain {
         val avgMicros =
           if (walBatches > 0L) (walShadowNanos.get().toDouble / walBatches.toDouble) / 1000.0
           else 0.0
+        val primaryWalSummary = primaryWalByCapture.headOption.map { case (_, pw) =>
+          val (pf, pb, pAvgUs) = pw.stats
+          JsObject(
+            "enabled"        -> JsBoolean(true),
+            "dir"            -> JsString(primaryWalBaseDir),
+            "lastSeq"        -> JsNumber(pw.store.lastSeq),
+            "segmentCount"   -> JsNumber(pw.store.segmentCount),
+            "pinnedCount"    -> JsNumber(pw.store.pinnedCount),
+            "totalFrames"    -> JsNumber(pf),
+            "totalBatches"   -> JsNumber(pb),
+            "avgBatchMicros" -> JsNumber(BigDecimal(pAvgUs).setScale(2, BigDecimal.RoundingMode.HALF_UP))
+          )
+        }.getOrElse(JsObject("enabled" -> JsBoolean(false)))
         val body = JsObject(
+          "sharedLogBackend" -> JsString(sharedLogBackend),
           "binaryWire" -> JsObject(
             "serializerId"      -> JsNumber(CdcBinaryWireSerializer.SerializerId),
             "serializedCount"   -> JsNumber(serMsgs),
@@ -374,6 +408,7 @@ object CdcCaptureRuntimeMain {
             "hits"            -> JsNumber(hits),
             "misses"          -> JsNumber(misses)
           ),
+          "walPrimary" -> primaryWalSummary,
           "walShadow" -> JsObject(
             "enabled"         -> JsBoolean(walShadowStoreOpt.isDefined),
             "dir"             -> JsString(walShadowDirOpt.getOrElse("")),
@@ -435,6 +470,7 @@ object CdcCaptureRuntimeMain {
       CoordinatedShutdown.PhaseBeforeActorSystemTerminate,
       "stop-cdc-capture-master") { () =>
       readiness.close()
+      primaryWalByCapture.values.foreach(_.close())
       walShadowStoreOpt.foreach(_.close())
       controlService.close()
       auxMetricsServerOpt.foreach(_.stop(0))
