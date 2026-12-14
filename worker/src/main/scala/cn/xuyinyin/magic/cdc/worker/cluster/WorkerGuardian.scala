@@ -11,7 +11,12 @@ import cn.xuyinyin.magic.cdc.config.CdcPlatformSettings
 import cn.xuyinyin.magic.cdc.control.CdcClusterTelemetryStore
 import cn.xuyinyin.magic.cdc.worker.kernel.CdcBootstrapKernel
 import cn.xuyinyin.magic.cdc.worker.sink.mysql.LedgerRetentionTick
-import cn.xuyinyin.magic.cdc.worker.stream.{ShardedCdcWorkerService, SnapshotChunkWorker, TableCdcSharding}
+import cn.xuyinyin.magic.cdc.worker.stream.{
+  ShardedCdcWorkerService,
+  SnapshotChunkWorker,
+  SnapshotWorkPullingCoordinator,
+  TableCdcSharding
+}
 
 import org.apache.pekko.actor.typed.scaladsl.Behaviors
 import org.apache.pekko.actor.typed.{ActorRef, ActorSystem, Behavior, SupervisorStrategy}
@@ -84,6 +89,22 @@ object WorkerGuardian {
           SnapshotChunkWorker.groupRouterBehavior(),
           "SnapshotChunkGroupRouter"
         )
+        ctx.spawn(
+          SnapshotWorkPullingCoordinator.consumerBehavior(
+            workerId = nodeId.replaceAll("[^A-Za-z0-9_-]", "_"),
+            key = SnapshotWorkPullingCoordinator.serviceKey("default"),
+            executeChunk = work =>
+              workerService.executeSnapshotChunkLocal(
+                work.taskId,
+                work.windowId,
+                work.rangeIndex,
+                work.lower,
+                work.upper,
+                work.pageRows),
+            blockingEc = kernel.blockingEc
+          ),
+          "SnapshotWorkPullingConsumer"
+        )
 
         val (stateCacheOpt, slotCounterOpt, selfRoles) =
           if (clusterActive) {
@@ -124,6 +145,18 @@ object WorkerGuardian {
                 .flatten
                 .orElse(Some(30.minutes))
             }
+            val useExternalAllocation =
+              sysCfg.hasPath("pekko.cdc.sharding.external-allocation") &&
+                sysCfg.getBoolean("pekko.cdc.sharding.external-allocation")
+            val daemonPartitions =
+              if (sysCfg.hasPath("pekko.cdc.activator.daemon-partitions"))
+                math.max(1, sysCfg.getInt("pekko.cdc.activator.daemon-partitions"))
+              else 1
+            ctx.log.info(
+              "WorkerGuardian v2 switches: externalAllocation={} daemonPartitions={} workPulling=enabled",
+              Boolean.box(useExternalAllocation),
+              Int.box(daemonPartitions))
+
             TableCdcSharding.init(
               system = ctx.system,
               graphForTable = workerService.buildTableGraph,
@@ -134,47 +167,61 @@ object WorkerGuardian {
               graphEc = Some(kernel.activationEc),
               role = Some("worker"),
               onTransientRetry = workerService.recordTransientRetry,
-              onPermanentPause = workerService.recordPermanentPause
+              onPermanentPause = workerService.recordPermanentPause,
+              useExternalAllocation = useExternalAllocation
             )
 
-            // 4. ClusterSingleton Active-Task Reconciler (oldest worker pod)
-            val activatorBehavior: Behavior[ReconcilerCommand] =
-              Behaviors
-                .supervise[ReconcilerCommand] {
-                  Behaviors.setup { actCtx =>
-                    val reconcileGate = new ActivatorSweepGate
-                    val reconcileSkips    = new java.util.concurrent.atomic.AtomicLong(0L)
-                    Behaviors.withTimers { timers =>
-                      timers.startSingleTimer("initial-reconcile", ReconcileActiveTasksTick, 2.seconds)
-                      // The gate serializes queries. WakeWindow bounds outstanding asks across ticks.
-                      timers.startTimerAtFixedRate("periodic-reconcile", ReconcileActiveTasksTick, 1.second)
-                      Behaviors.receiveMessage { case ReconcileActiveTasksTick =>
-                        val log = actCtx.log
-                        if (!reconcileGate.trySchedule(kernel.blockingEc) {
-                          blocking(workerService.reconcileRunningTasks(log))
-                        }) {
-                          reconcileSkips.incrementAndGet()
-                          CdcMetrics.recordReconcileSkip()
-                          actCtx.log.warn(
-                            "ShardedTaskActivator previous pass still running; skipped this tick (skips={}). " +
-                              "A sustained skip means the sweep is no longer bounded by the catalog query alone.",
-                            Long.box(reconcileSkips.get()))
+            // 4. Active-Task Reconciler: ShardedDaemonProcess (when daemonPartitions > 1) or ClusterSingleton
+            if (daemonPartitions > 1) {
+              val daemonLog = ctx.log
+              ShardedDaemonTaskActivator.init(
+                system = ctx.system,
+                numberOfPartitions = daemonPartitions,
+                sweepInterval = 1.second,
+                blockingEc = kernel.blockingEc,
+                sweepPartition = { (partitionId, _) =>
+                  if (partitionId == 0) {
+                    blocking(workerService.reconcileRunningTasks(daemonLog))
+                    LedgerRetentionTick.run(settings, kernel.blockingEc)
+                  }
+                }
+              )
+            } else {
+              val activatorBehavior: Behavior[ReconcilerCommand] =
+                Behaviors
+                  .supervise[ReconcilerCommand] {
+                    Behaviors.setup { actCtx =>
+                      val reconcileGate  = new ActivatorSweepGate
+                      val reconcileSkips = new java.util.concurrent.atomic.AtomicLong(0L)
+                      Behaviors.withTimers { timers =>
+                        timers.startSingleTimer("initial-reconcile", ReconcileActiveTasksTick, 2.seconds)
+                        // The gate serializes queries. WakeWindow bounds outstanding asks across ticks.
+                        timers.startTimerAtFixedRate("periodic-reconcile", ReconcileActiveTasksTick, 1.second)
+                        Behaviors.receiveMessage { case ReconcileActiveTasksTick =>
+                          val log = actCtx.log
+                          if (!reconcileGate.trySchedule(kernel.blockingEc) {
+                            blocking(workerService.reconcileRunningTasks(log))
+                          }) {
+                            reconcileSkips.incrementAndGet()
+                            CdcMetrics.recordReconcileSkip()
+                            actCtx.log.warn(
+                              "ShardedTaskActivator previous pass still running; skipped this tick (skips={}). " +
+                                "A sustained skip means the sweep is no longer bounded by the catalog query alone.",
+                              Long.box(reconcileSkips.get()))
+                          }
+                          LedgerRetentionTick.run(settings, kernel.blockingEc)
+                          Behaviors.same
                         }
-                        // Ledger retention must not depend on traffic: on the apply path it only ran
-                        // while rows were arriving, so an idle deployment kept hours of ledger rows at a
-                        // 60-minute retention setting.
-                        LedgerRetentionTick.run(settings, kernel.blockingEc)
-                        Behaviors.same
                       }
                     }
                   }
-                }
-                .onFailure(SupervisorStrategy.restartWithBackoff(2.seconds, 30.seconds, 0.2))
+                  .onFailure(SupervisorStrategy.restartWithBackoff(2.seconds, 30.seconds, 0.2))
 
-            ClusterSingleton(ctx.system).init(
-              SingletonActor(activatorBehavior, "pekko-cdc-sharded-activator")
-                .withSettings(ClusterSingletonSettings(ctx.system).withRole("worker"))
-            )
+              ClusterSingleton(ctx.system).init(
+                SingletonActor(activatorBehavior, "pekko-cdc-sharded-activator")
+                  .withSettings(ClusterSingletonSettings(ctx.system).withRole("worker"))
+              )
+            }
 
             // 5. Actor-based Node Telemetry Reporter (zero Java ScheduledExecutorService)
             ctx.spawn(

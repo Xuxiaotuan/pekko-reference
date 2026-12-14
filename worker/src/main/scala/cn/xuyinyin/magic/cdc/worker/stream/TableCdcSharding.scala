@@ -4,6 +4,7 @@ import cn.xuyinyin.magic.cdc.cluster.TablePushProtocol
 
 import org.apache.pekko.Done
 import org.apache.pekko.actor.typed.{ActorRef, ActorSystem}
+import org.apache.pekko.cluster.sharding.external.ExternalShardAllocationStrategy
 import org.apache.pekko.cluster.sharding.typed.ShardingEnvelope
 import org.apache.pekko.cluster.sharding.typed.scaladsl.{ClusterSharding, Entity, EntityRef, EntityTypeKey}
 
@@ -35,7 +36,8 @@ object TableCdcSharding {
       onTransientRetry: (String, Int, String, String) => Unit = (_, _, _, _) => (),
       onPermanentPause: (String, String, String) => Unit = (_, _, _) => (),
       cooperativeSnapshot: Option[(String, () => Boolean) => Future[Done]] = None,
-      asyncGraphForTable: Option[String => Future[TableCdcGraph]] = None)
+      asyncGraphForTable: Option[String => Future[TableCdcGraph]] = None,
+      useExternalAllocation: Boolean = false)
       : ActorRef[ShardingEnvelope[TableActor.Command]] = {
     val sharding = ClusterSharding(system)
     val baseEntity = Entity(TypeKey) { entityContext =>
@@ -59,7 +61,11 @@ object TableCdcSharding {
         ))
     }.withStopMessage(TableActor.Passivate)
 
-    val configured = role.fold(baseEntity)(baseEntity.withRole)
+    val roleConfigured = role.fold(baseEntity)(baseEntity.withRole)
+    val configured =
+      if (useExternalAllocation)
+        roleConfigured.withAllocationStrategy(ExternalShardAllocationStrategy(system, TypeKey.name))
+      else roleConfigured
     sharding.init(configured)
   }
 

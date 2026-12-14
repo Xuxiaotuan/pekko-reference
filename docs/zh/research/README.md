@@ -1,5 +1,9 @@
 # Pekko CDC Formal Paper, Survey & P1-P8 Verification Suite
 
+## 2026-12-14 · Pekko-Native CDC v2 架构演进 RFC
+
+- [**RFC-001：Pekko-Native CDC v2 架构演进设计文档（`feat/pekko-native-v2`）**](2026-12-14-rfc-pekko-native-v2-architecture.md) · 涵盖 Track A（`ByteBufferSerializer` / `DurableStateBehavior` / `ShardedDaemonProcess`）、Track B（`WorkPullingProducerController` 拉模式快照 / `ExternalShardAllocationStrategy` 热表动态漂移）与 Track C2（`SharedLogBackend` SPI / `CaptureRingBuffer` / Pekko 三副本 Epoch Quorum 顺序段 WAL）。
+
 ## 2026-12-12 · 论文、开源实现与项目架构复核
 
 - [修改手册（16 项）](2026-12-12-pekko-cdc-implementation-guide.md) · 从论文位置、反例和推演到修改顺序、源码入口、验收与回退。

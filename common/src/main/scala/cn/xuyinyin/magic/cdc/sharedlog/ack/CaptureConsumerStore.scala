@@ -26,7 +26,8 @@ final private[cdc] class CaptureConsumerStore(
     jdbc: FencedJdbc,
     lockReaderLineage: Connection => Unit,
     findSubscription: (Connection, String) => Option[CaptureSubscription],
-    frame: (Connection, Long) => Map[String, String]) {
+    frame: (Connection, Long) => Map[String, String],
+    walBacked: Boolean = false) {
 
   private val logger = org.slf4j.LoggerFactory.getLogger(getClass)
 
@@ -218,7 +219,7 @@ final private[cdc] class CaptureConsumerStore(
         require(
           floor == r("observed_floor").toLong && checkpointId == r("checkpoint_id"),
           "consumer Journal revision conflict")
-      if (floor > 0 && kind == "WORKFLOW") {
+      if (!walBacked && floor > 0 && kind == "WORKFLOW") {
         val metaRow = jdbc
           .query(
             c,
@@ -239,12 +240,14 @@ final private[cdc] class CaptureConsumerStore(
           metaRow("kind") == "GROUP" && metaRow("subscription_id") == subscription,
           "consumer checkpoint frame conflict")
       }
-      require(
-        floor < jdbc
-          .query(c, "SELECT next_seq FROM pekko_capture_readers WHERE capture_id=?", captureId)
-          .head("next_seq")
-          .toLong || floor == 0,
-        "consumer checkpoint beyond L")
+      if (!walBacked) {
+        require(
+          floor < jdbc
+            .query(c, "SELECT next_seq FROM pekko_capture_readers WHERE capture_id=?", captureId)
+            .head("next_seq")
+            .toLong || floor == 0,
+          "consumer checkpoint beyond L")
+      }
       jdbc.update(
         c,
         "UPDATE pekko_capture_consumers_v1 SET observed_floor=?,journal_revision=?,checkpoint_id=? WHERE capture_id=? AND consumer_id=?",
@@ -311,7 +314,8 @@ final private[cdc] class CaptureConsumerStore(
         verifier.verifyOn(c, receipt, captureId, subscription, definition)
         val floor = receipt.state.deltaAfter
         require(
-          floor >= r("journal_floor").toLong && floor <= r("observed_floor").toLong && floor < head("next_seq").toLong,
+          floor >= r("journal_floor").toLong && floor <= r("observed_floor").toLong &&
+            (walBacked || floor < head("next_seq").toLong),
           "verified bootstrap Journal floor conflict")
         jdbc.update(
           c,

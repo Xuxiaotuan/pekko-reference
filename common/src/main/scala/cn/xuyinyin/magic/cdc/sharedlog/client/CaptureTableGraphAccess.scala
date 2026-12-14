@@ -28,7 +28,9 @@ import scala.util.{Failure, Success, Try}
 final private[cdc] class CaptureTableGraphAccess(
     store: MySQLCaptureStore,
     database: String,
-    pollIntervalMillis: Long = 100L) extends TableGraphCapture {
+    pollIntervalMillis: Long = 100L,
+    ringGapFetch: Option[(String, Long, Int) => Option[Vector[PushedCaptureGroup]]] = None)
+    extends TableGraphCapture {
   require(pollIntervalMillis > 0L, "pollIntervalMillis must be positive")
   private val logger              = org.slf4j.LoggerFactory.getLogger(getClass)
   private val MaxCachedReaders    = 16384
@@ -114,7 +116,8 @@ final private[cdc] class CaptureTableGraphAccess(
         reader.readBatch(subscriptionId, current, limit, sourceNodeId, executionId, seq, Some(consumerId)),
       (groups, seq) => reader.batchFromPushed(subscriptionId, groups, sourceNodeId, executionId, seq),
       onStart = () => bindReader(subscriptionId, reader),
-      onStop = () => releaseReader(subscriptionId, reader))
+      onStop = () => releaseReader(subscriptionId, reader),
+      fetchRingGap = ringGapFetch.map(fn => (afterSeq: Long, limit: Int) => fn(subscriptionId, afterSeq, limit)))
   }
 
   private[client] def batchSource(
@@ -122,7 +125,8 @@ final private[cdc] class CaptureTableGraphAccess(
       readDurable: (Long, Int, Long) => Option[CdcCapturedBatch],
       fromPush: (Vector[PushedCaptureGroup], Long) => CdcCapturedBatch,
       onStart: () => Unit = () => (),
-      onStop: () => Unit = () => ()
+      onStop: () => Unit = () => (),
+      fetchRingGap: Option[(Long, Int) => Option[Vector[PushedCaptureGroup]]] = None
     )(implicit ec: ExecutionContext): (Source[CdcCapturedBatch, NotUsed], Vector[PushedCaptureGroup] => Unit) = {
     val stage = new CaptureBatchStage(
       inbox,
@@ -134,7 +138,8 @@ final private[cdc] class CaptureTableGraphAccess(
       readDurable,
       fromPush,
       onStart,
-      onStop)
+      onStop,
+      fetchRingGap)
     (Source.fromGraph(stage), inbox.offer)
   }
 
@@ -163,8 +168,8 @@ final private[cdc] class CaptureTableGraphAccess(
 }
 
 /** The external offer handle must not retain a stopped stage or its queued payloads. */
-private[client] final class CapturePushInbox(subscriptionId: String) {
-  val queue = new LinkedBlockingQueue[PushedCaptureGroup](8192)
+private[sharedlog] final class CapturePushInbox(subscriptionId: String) {
+  val queue = new LinkedBlockingQueue[PushedCaptureGroup](32768)
   private var listener = Option.empty[AsyncCallback[Unit]]
   private var stopped = false
 
@@ -194,7 +199,7 @@ private[client] final class CapturePushInbox(subscriptionId: String) {
   }
 }
 
-private[client] final class CaptureBatchStage(
+private[sharedlog] final class CaptureBatchStage(
     inbox: CapturePushInbox,
     after: Long,
     sequence: Long,
@@ -204,7 +209,8 @@ private[client] final class CaptureBatchStage(
     readDurable: (Long, Int, Long) => Option[CdcCapturedBatch],
     fromPush: (Vector[PushedCaptureGroup], Long) => CdcCapturedBatch,
     onStart: () => Unit = () => (),
-    onStop: () => Unit = () => ()
+    onStop: () => Unit = () => (),
+    fetchRingGap: Option[(Long, Int) => Option[Vector[PushedCaptureGroup]]] = None
   )(implicit ec: ExecutionContext) extends GraphStage[SourceShape[CdcCapturedBatch]] {
   require(interval > Duration.Zero)
   private val out = Outlet[CdcCapturedBatch]("capture.out")
@@ -306,10 +312,20 @@ private[client] final class CaptureBatchStage(
       reading = true
       val submitted = System.nanoTime()
       Future {
-        val direct = groups.nonEmpty
-        val result = if (direct) {
+        val ringHitGroups =
+          if (groups.isEmpty) fetchRingGap.flatMap(fn => fn(cursor, limit))
+          else None
+        val direct = groups.nonEmpty || ringHitGroups.isDefined
+        val result = if (groups.nonEmpty) {
           val trace = groups.reverseIterator.flatMap(_.traceparent).nextOption().orElse(Some(CdcTraceContext.newTraceparent()))
           Some(groups.last.sequence -> fromPush(groups, seq).copy(traceparent = trace))
+        } else if (ringHitGroups.isDefined) {
+          val recovered = ringHitGroups.get
+          if (recovered.isEmpty) None
+          else {
+            val trace = recovered.reverseIterator.flatMap(_.traceparent).nextOption().orElse(Some(CdcTraceContext.newTraceparent()))
+            Some(recovered.last.sequence -> fromPush(recovered, seq).copy(traceparent = trace))
+          }
         } else CaptureReads.observe(reason, submitted)(readDurable(cursor, limit, seq)).map { batch =>
           val traced = if (gap) batch.copy(traceparent = Some(CdcTraceContext.newTraceparent())) else batch
           batch.cursor.value.parseJson.asJsObject.long("sequence") -> traced
