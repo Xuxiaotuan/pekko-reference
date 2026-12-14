@@ -78,7 +78,7 @@ final private[mysql] class SharedCaptureCallbackRouter(
     if (stagedGroups.nonEmpty) {
       val batch = stagedGroups.values.toVector
       stagedGroups.clear()
-      val appended = store.appendBatchWithMeta(batch.map(_.group))
+      val appended = store.appendBatchWithMeta(batch.map(_.group), alreadyValidated = true)
       val traceTp  = Some(CdcTraceContext.newTraceparent())
       val pushed   = Vector.newBuilder[PushedCaptureGroup]
       batch.zip(appended).foreach { case (staged, (_, metaOpt)) =>
@@ -175,25 +175,13 @@ final private[mysql] class SharedCaptureCallbackRouter(
       markDone()
     } else {
       val targetSub = matchedRoutes.head
-      val normalizedOffset = record
-        .sourceOffset()
-        .asScala
-        .filterNot { case (k, _) => k.startsWith("transaction_data_collection_order_") }
-        .toMap
-        .asJava
-      val normalizedRecord = new SourceRecord(
-        record.sourcePartition(),
-        normalizedOffset,
-        record.topic(),
-        record.kafkaPartition(),
-        record.keySchema(),
-        record.key(),
-        record.valueSchema(),
-        record.value(),
-        record.timestamp(),
-        record.headers())
+      val hasPkMigrationHeader =
+        record.headers() != null &&
+          (record.headers().lastWithName("__debezium.newkey") != null ||
+            record.headers().lastWithName("__debezium.oldkey") != null)
+      val pendingPkHalf = assemblers.get(table).exists(_.hasPendingDelete)
 
-      MySQLSourceRecordDecoder.decode(normalizedRecord, source.connectorId) match {
+      MySQLSourceRecordDecoder.decode(record, source.connectorId) match {
         case Left(err) if onSubscriptionDecodeError.isDefined =>
           quarantinedSubs += targetSub.requestId
           assemblers.remove(table).foreach(_.close())
@@ -207,34 +195,56 @@ final private[mysql] class SharedCaptureCallbackRouter(
           markDone()
         case Right(Some(envelope)) =>
           val groupId = MySQLCdcGroup.id(store.protocol, envelope)
-
-          val assembler = assemblers.getOrElseUpdate(
-            table,
-            new MySQLCdcGroupAssembler(
-              source.copy(table = table, groupProtocol = Some(store.protocol)),
-              (groups, _, _) =>
-                groups.foreach { g =>
-                  val parsed = MySQLCdcGroup.parse(g, store.protocol)
-                  stagedGroups.put(parsed.groupId, StagedGroup(parsed, mutable.ArrayBuffer.empty))
-                },
-              _ => ()
-            ))
-
           val onGroupDurable: Long => Unit = { seq =>
             callback.references += seq
             markDone()
           }
 
-          assembler.accept(
-            Vector(normalizedRecord),
-            new CdcBatchCommitHandle {
-              override def markProcessedAndFinished(): Unit = {
-                val staged = stagedGroups.getOrElse(
-                  groupId,
-                  throw new IllegalStateException("staged capture group missing: " + groupId))
-                staged.onDurable += onGroupDurable
-              }
-            })
+          if (!hasPkMigrationHeader && !pendingPkHalf) {
+            val singleGroup = MySQLCdcGroup(groupId, Vector(("single." + envelope.op.code) -> envelope))
+            val staged      = stagedGroups.getOrElseUpdate(groupId, StagedGroup(singleGroup, mutable.ArrayBuffer.empty))
+            staged.onDurable += onGroupDurable
+          } else {
+            val normalizedOffset = record
+              .sourceOffset()
+              .asScala
+              .filterNot { case (k, _) => k.startsWith("transaction_data_collection_order_") }
+              .toMap
+              .asJava
+            val normalizedRecord = new SourceRecord(
+              record.sourcePartition(),
+              normalizedOffset,
+              record.topic(),
+              record.kafkaPartition(),
+              record.keySchema(),
+              record.key(),
+              record.valueSchema(),
+              record.value(),
+              record.timestamp(),
+              record.headers())
+            val assembler = assemblers.getOrElseUpdate(
+              table,
+              new MySQLCdcGroupAssembler(
+                source.copy(table = table, groupProtocol = Some(store.protocol)),
+                (groups, _, _) =>
+                  groups.foreach { g =>
+                    val parsed = MySQLCdcGroup.parse(g, store.protocol)
+                    stagedGroups.put(parsed.groupId, StagedGroup(parsed, mutable.ArrayBuffer.empty))
+                  },
+                _ => ()
+              ))
+
+            assembler.accept(
+              Vector(normalizedRecord),
+              new CdcBatchCommitHandle {
+                override def markProcessedAndFinished(): Unit = {
+                  val staged = stagedGroups.getOrElse(
+                    groupId,
+                    throw new IllegalStateException("staged capture group missing: " + groupId))
+                  staged.onDurable += onGroupDurable
+                }
+              })
+          }
       }
     }
   }

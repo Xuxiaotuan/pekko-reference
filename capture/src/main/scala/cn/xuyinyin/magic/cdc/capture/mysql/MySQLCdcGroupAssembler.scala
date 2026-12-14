@@ -94,6 +94,8 @@ final private[magic] class MySQLCdcGroupAssembler(
     if (!inside.get()) clearRetained()
   }
 
+  private[mysql] def hasPendingDelete: Boolean = pendingDelete.nonEmpty
+
   // --- Step 1: Record Validation & Header Extraction ---
 
   private def nextCallbackId(): Long = {

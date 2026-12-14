@@ -195,8 +195,11 @@ final private[store] class CaptureLogQuerySupport(
     require(limit > 0 && limit <= 1000, "invalid pending page size")
     val sql =
       """SELECT s.request_id,s.generation,
-        | COALESCE((SELECT MAX(l.seq) FROM pekko_capture_log l
-        |   WHERE l.capture_id=s.capture_id AND l.subscription_id=s.request_id AND l.kind='GROUP'),0) AS latest,
+        | CASE
+        |   WHEN s.last_group_seq IS NOT NULL THEN s.last_group_seq
+        |   ELSE COALESCE((SELECT MAX(l.seq) FROM pekko_capture_log l
+        |     WHERE l.capture_id=s.capture_id AND l.subscription_id=s.request_id AND l.kind='GROUP'),0)
+        | END AS latest,
         | COALESCE((SELECT MIN(GREATEST(w.observed_floor,w.journal_floor))
         |   FROM pekko_capture_consumers_v1 w WHERE w.capture_id=s.capture_id
         |   AND w.subscription_id=s.request_id AND w.consumer_kind='WORKFLOW'),-1) AS workflow_floor

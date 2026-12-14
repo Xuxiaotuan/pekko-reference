@@ -38,19 +38,28 @@ final class BootstrapReplaySink(open: MySQLCdcApplyConfig => Connection = Bootst
         config: MySQLCdcApplyConfig,
         bootstrap: String,
         b: SourceBatch): Unit = {
-      val identity = b.cursor.upperBound.parseJson.asJsObject.fields
-      val schema = identity
-        .get("schemaFingerprint")
-        .collect { case JsString(value) => value }
-        .filter(_.matches("[a-f0-9]{64}"))
-        .getOrElse(throw new IllegalArgumentException("bootstrap replay schema missing"))
-      val sourceSchemaOpt = identity
-        .get("sourceSchemaFingerprint")
-        .collect { case JsString(value) => value }
-        .filter(_.matches("[a-f0-9]{64}"))
-      val protocol =
-        MySQLCdcGroupProtocol.parse(
-          identity.getOrElse("groupProtocol", throw new IllegalArgumentException("bootstrap replay protocol missing")))
+      val (schema, sourceSchemaOpt, protocol) =
+        try {
+          val cached = TargetTableMetadata.cachedIdentity(b.cursor.upperBound)
+          val proto = cached.identity.groupProtocol.getOrElse(
+            throw new IllegalArgumentException("bootstrap replay protocol missing"))
+          (cached.identity.schemaFingerprint, cached.sourceSchemaFingerprint, proto)
+        } catch {
+          case _: IllegalStateException =>
+            val identity = b.cursor.upperBound.parseJson.asJsObject.fields
+            val s = identity
+              .get("schemaFingerprint")
+              .collect { case JsString(value) => value }
+              .filter(_.matches("[a-f0-9]{64}"))
+              .getOrElse(throw new IllegalArgumentException("bootstrap replay schema missing"))
+            val srcOpt = identity
+              .get("sourceSchemaFingerprint")
+              .collect { case JsString(value) => value }
+              .filter(_.matches("[a-f0-9]{64}"))
+            val p = MySQLCdcGroupProtocol.parse(
+              identity.getOrElse("groupProtocol", throw new IllegalArgumentException("bootstrap replay protocol missing")))
+            (s, srcOpt, p)
+        }
       require(protocol.replicationId == bootstrap, "bootstrap replay subscription changed")
       val dbProd = Option(c.getMetaData.getDatabaseProductName).getOrElse("").toLowerCase(Locale.ROOT)
       val lockClause =

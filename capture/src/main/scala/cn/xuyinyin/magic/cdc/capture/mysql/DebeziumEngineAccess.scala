@@ -86,7 +86,12 @@ private[magic] object RealDebeziumEngineAccess {
         format: String,
         params: Array[AnyRef],
         error: Throwable): FilterReply = {
-      val loggerName = Option(logger).map(_.getName).getOrElse("")
+      // Logback invokes TurboFilters BEFORE checking effective logger level (`logger.isEnabledFor`
+      // re-enters `callTurboFilters`, so compare against `logger.getEffectiveLevel` directly!).
+      if (logger == null || (level != null && !level.isGreaterOrEqual(logger.getEffectiveLevel))) {
+        return FilterReply.NEUTRAL
+      }
+      val loggerName = logger.getName
       if (loggerName != "io.debezium" && !loggerName.startsWith("io.debezium.")) {
         return FilterReply.NEUTRAL
       }

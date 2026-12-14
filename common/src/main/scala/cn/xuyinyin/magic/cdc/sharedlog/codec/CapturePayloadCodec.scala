@@ -18,7 +18,13 @@ import java.util.zip.{Deflater, DeflaterOutputStream, Inflater, InflaterInputStr
 object CapturePayloadCodec {
 
   private val Prefix          = "Z1:"
-  private val MinCompressSize = 512
+  private val MinCompressSize = 1024
+
+  private val DeflaterLocal: ThreadLocal[Deflater] =
+    ThreadLocal.withInitial(() => new Deflater(Deflater.BEST_SPEED))
+
+  private val InflaterLocal: ThreadLocal[Inflater] =
+    ThreadLocal.withInitial(() => new Inflater())
 
   def encodeStoredPayload(kind: String, logicalPayload: String): String = {
     if (kind != "GROUP" || logicalPayload.length < MinCompressSize) logicalPayload
@@ -40,78 +46,82 @@ object CapturePayloadCodec {
 
   def packPushBatch(groups: Vector[PushedCaptureGroup]): Array[Byte] = {
     val baos     = new ByteArrayOutputStream(math.max(256, groups.size * 128))
-    val deflater = new Deflater(Deflater.BEST_SPEED)
+    val deflater = DeflaterLocal.get()
+    deflater.reset()
+    val dos = new DataOutputStream(new DeflaterOutputStream(baos, deflater))
     try {
-      val dos = new DataOutputStream(new DeflaterOutputStream(baos, deflater))
-      try {
-        dos.writeInt(groups.size)
-        groups.foreach { g =>
-          dos.writeUTF(g.subscriptionId)
-          dos.writeUTF(g.table)
-          dos.writeUTF(g.schemaId)
-          dos.writeLong(g.sequence)
-          dos.writeLong(g.prevSubscriptionSeq)
-          dos.writeBoolean(g.prebound)
-          dos.writeUTF(g.traceparent.getOrElse(""))
-          val bytes = g.payload.getBytes(UTF_8)
-          dos.writeInt(bytes.length)
-          dos.write(bytes)
-        }
-      } finally dos.close()
-      baos.toByteArray
-    } finally deflater.end()
+      dos.writeInt(groups.size)
+      groups.foreach { g =>
+        dos.writeUTF(g.subscriptionId)
+        dos.writeUTF(g.table)
+        dos.writeUTF(g.schemaId)
+        dos.writeLong(g.sequence)
+        dos.writeLong(g.prevSubscriptionSeq)
+        dos.writeBoolean(g.prebound)
+        dos.writeUTF(g.traceparent.getOrElse(""))
+        val bytes = g.payload.getBytes(UTF_8)
+        dos.writeInt(bytes.length)
+        dos.write(bytes)
+      }
+    } finally dos.close()
+    deflater.reset()
+    baos.toByteArray
   }
 
   def unpackPushBatch(compressedBytes: Array[Byte]): Vector[PushedCaptureGroup] = {
     if (compressedBytes == null || compressedBytes.isEmpty) Vector.empty
     else {
-      val inflater = new Inflater()
+      val inflater = InflaterLocal.get()
+      inflater.reset()
+      val dis = new DataInputStream(new InflaterInputStream(new ByteArrayInputStream(compressedBytes), inflater))
       try {
-        val dis = new DataInputStream(new InflaterInputStream(new ByteArrayInputStream(compressedBytes), inflater))
-        try {
-          val n   = dis.readInt()
-          val out = Vector.newBuilder[PushedCaptureGroup]
-          out.sizeHint(n)
-          var i = 0
-          while (i < n) {
-            val subId    = dis.readUTF()
-            val table    = dis.readUTF()
-            val schemaId = dis.readUTF()
-            val seq      = dis.readLong()
-            val prevSeq  = dis.readLong()
-            val prebound = dis.readBoolean()
-            val rawTp    = dis.readUTF()
-            val tpOpt    = if (rawTp.nonEmpty) Some(rawTp) else None
-            val len      = dis.readInt()
-            val buf      = new Array[Byte](len)
-            dis.readFully(buf)
-            out += PushedCaptureGroup(subId, table, schemaId, seq, prevSeq, new String(buf, UTF_8), prebound, tpOpt)
-            i += 1
-          }
-          out.result()
-        } finally dis.close()
-      } finally inflater.end()
+        val n   = dis.readInt()
+        val out = Vector.newBuilder[PushedCaptureGroup]
+        out.sizeHint(n)
+        var i = 0
+        while (i < n) {
+          val subId    = dis.readUTF()
+          val table    = dis.readUTF()
+          val schemaId = dis.readUTF()
+          val seq      = dis.readLong()
+          val prevSeq  = dis.readLong()
+          val prebound = dis.readBoolean()
+          val rawTp    = dis.readUTF()
+          val tpOpt    = if (rawTp.nonEmpty) Some(rawTp) else None
+          val len      = dis.readInt()
+          val buf      = new Array[Byte](len)
+          dis.readFully(buf)
+          out += PushedCaptureGroup(subId, table, schemaId, seq, prevSeq, new String(buf, UTF_8), prebound, tpOpt)
+          i += 1
+        }
+        out.result()
+      } finally {
+        dis.close()
+        inflater.reset()
+      }
     }
   }
 
   private def deflateBytes(raw: Array[Byte]): Array[Byte] = {
-    val deflater = new Deflater(Deflater.BEST_SPEED)
-    try {
-      val baos = new ByteArrayOutputStream(raw.length / 2 + 32)
-      val dos  = new DeflaterOutputStream(baos, deflater)
-      try dos.write(raw)
-      finally dos.close()
-      baos.toByteArray
-    } finally deflater.end()
+    val deflater = DeflaterLocal.get()
+    deflater.reset()
+    val baos = new ByteArrayOutputStream(raw.length / 2 + 32)
+    val dos  = new DeflaterOutputStream(baos, deflater)
+    try dos.write(raw)
+    finally dos.close()
+    deflater.reset()
+    baos.toByteArray
   }
 
   private def inflateBytes(compressed: Array[Byte]): Array[Byte] = {
-    val inflater = new Inflater()
-    try {
-      val bais = new ByteArrayInputStream(compressed)
-      val iis  = new InflaterInputStream(bais, inflater)
-      try iis.readAllBytes()
-      finally iis.close()
-    } finally inflater.end()
+    val inflater = InflaterLocal.get()
+    inflater.reset()
+    val bais = new ByteArrayInputStream(compressed)
+    val iis  = new InflaterInputStream(bais, inflater)
+    try iis.readAllBytes()
+    finally {
+      iis.close()
+      inflater.reset()
+    }
   }
 }

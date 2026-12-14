@@ -7,8 +7,10 @@ import cn.xuyinyin.magic.cdc.model.{
   BatchCommitResult,
   BatchShapeDiagnostics,
   CdcCapturedBatch,
+  CdcFastJson,
   Committed,
-  MySQLCdcGroup
+  MySQLCdcGroup,
+  MySQLCdcGroupProtocol
 }
 import cn.xuyinyin.magic.cdc.spi.{SinkApplyEngine, TargetSchemaEvolver}
 import cn.xuyinyin.magic.cdc.worker.causality.CausalitySlotDetector
@@ -100,8 +102,39 @@ final class ContiguousFrontierTracker(initialResolvedSeq: Long = -1L) {
  */
 object SubSpanBatchPipeline {
   sealed private trait Segment
-  final private case class SingleLaneRun(lane: Int, rawGroups: Vector[String])       extends Segment
-  final private case class DualLaneBarrier(laneA: Int, laneB: Int, rawGroup: String) extends Segment
+  final private case class SingleLaneRun(
+      lane: Int,
+      rawGroups: Vector[String],
+      parsedGroups: Option[Vector[MySQLCdcGroup]])
+      extends Segment
+  final private case class DualLaneBarrier(
+      laneA: Int,
+      laneB: Int,
+      rawGroup: String,
+      parsedGroup: Option[MySQLCdcGroup])
+      extends Segment
+
+  private val MaxCachedIdentityProtocols = 4096
+  private val protocolByIdentityCache    = new ConcurrentHashMap[String, Option[CdcGroupProtocol]]()
+
+  private def resolveProtocolFromUpperBound(upperBound: String): Option[CdcGroupProtocol] =
+    if (upperBound == null || upperBound.isEmpty || upperBound == "{}") None
+    else {
+      val cached = protocolByIdentityCache.get(upperBound)
+      if (cached != null) cached
+      else {
+        val parsed = scala.util
+          .Try {
+            val fields = CdcFastJson.parseJsValue(upperBound).asJsObject.fields
+            fields.get("groupProtocol").map(MySQLCdcGroupProtocol.parse)
+          }
+          .toOption
+          .flatten
+        if (protocolByIdentityCache.size() >= MaxCachedIdentityProtocols) protocolByIdentityCache.clear()
+        protocolByIdentityCache.put(upperBound, parsed)
+        parsed
+      }
+    }
 }
 
 final class SubSpanBatchPipeline(
@@ -226,8 +259,20 @@ final class SubSpanBatchPipeline(
     else 0
   }
 
+  private def classifyParsedGroupLanes(group: MySQLCdcGroup): (Int, Int) = {
+    val members = group.members
+    if (members.size == 1) {
+      val ln = laneForKey(members.head._2.key)
+      (ln, ln)
+    } else {
+      val lnA = laneForKey(members.head._2.key)
+      val lnB = laneForKey(members.last._2.key)
+      (lnA, lnB)
+    }
+  }
+
   private def classifyGroupLanes(rawGroup: String): (Int, Int) = {
-    val obj     = rawGroup.parseJson.asJsObject.fields
+    val obj     = CdcFastJson.parseJsValue(rawGroup).asJsObject.fields
     val members = obj("members").asInstanceOf[JsArray].elements
     if (members.size == 1) {
       val env = members.head.asJsObject.fields("envelope").asJsObject.fields
@@ -243,30 +288,66 @@ final class SubSpanBatchPipeline(
     }
   }
 
+  private def resolveBatchProtocol(batch: CdcCapturedBatch): Option[CdcGroupProtocol] =
+    explicitProtocol
+      .orElse(batch.peekParsedGroups.map(_._1))
+      .orElse(SubSpanBatchPipeline.resolveProtocolFromUpperBound(batch.cursor.upperBound))
+
   /**
    * Decomposes `rows` into maximal parallel per-lane segments while preserving exact causal order
    * across any cross-lane `pk.d + pk.c` primary-key migration.
    */
-  private def planSegments(rows: Vector[String]): Vector[Segment] = {
-    val openByLane = Array.fill(subSpanParallelism)(mutable.ArrayBuffer.empty[String])
-    val segments   = Vector.newBuilder[Segment]
+  private def planSegments(
+      rows: Vector[String],
+      parsedOpt: Option[Vector[MySQLCdcGroup]]): Vector[Segment] = {
+    val openRawByLane = Array.fill(subSpanParallelism)(mutable.ArrayBuffer.empty[String])
+    val openParsedByLane =
+      if (parsedOpt.isDefined) Array.fill(subSpanParallelism)(mutable.ArrayBuffer.empty[MySQLCdcGroup])
+      else Array.empty[mutable.ArrayBuffer[MySQLCdcGroup]]
+    val segments = Vector.newBuilder[Segment]
 
     def flushLane(ln: Int): Unit =
-      if (openByLane(ln).nonEmpty) {
-        segments += SingleLaneRun(ln, openByLane(ln).toVector)
-        openByLane(ln).clear()
+      if (openRawByLane(ln).nonEmpty) {
+        val segParsed =
+          if (parsedOpt.isDefined) {
+            val v = openParsedByLane(ln).toVector
+            openParsedByLane(ln).clear()
+            Some(v)
+          } else None
+        segments += SingleLaneRun(ln, openRawByLane(ln).toVector, segParsed)
+        openRawByLane(ln).clear()
       }
 
-    rows.foreach { raw =>
-      val (lnA, lnB) = classifyGroupLanes(raw)
-      if (lnA == lnB) {
-        openByLane(lnA) += raw
-      } else {
-        // Flush ONLY the 2 involved lanes `(lnA, lnB)`; all other `K - 2` lanes keep accumulating uninterrupted!
-        flushLane(math.min(lnA, lnB))
-        flushLane(math.max(lnA, lnB))
-        segments += DualLaneBarrier(lnA, lnB, raw)
-      }
+    parsedOpt match {
+      case Some(parsedGroups) =>
+        var idx = 0
+        val n   = rows.size
+        while (idx < n) {
+          val raw        = rows(idx)
+          val grp        = parsedGroups(idx)
+          val (lnA, lnB) = classifyParsedGroupLanes(grp)
+          if (lnA == lnB) {
+            openRawByLane(lnA) += raw
+            openParsedByLane(lnA) += grp
+          } else {
+            flushLane(math.min(lnA, lnB))
+            flushLane(math.max(lnA, lnB))
+            segments += DualLaneBarrier(lnA, lnB, raw, Some(grp))
+          }
+          idx += 1
+        }
+      case None =>
+        rows.foreach { raw =>
+          val (lnA, lnB) = classifyGroupLanes(raw)
+          if (lnA == lnB) {
+            openRawByLane(lnA) += raw
+          } else {
+            // Flush ONLY the 2 involved lanes `(lnA, lnB)`; all other `K - 2` lanes keep accumulating uninterrupted!
+            flushLane(math.min(lnA, lnB))
+            flushLane(math.max(lnA, lnB))
+            segments += DualLaneBarrier(lnA, lnB, raw, None)
+          }
+        }
     }
     var ln = 0
     while (ln < subSpanParallelism) {
@@ -276,14 +357,13 @@ final class SubSpanBatchPipeline(
     segments.result()
   }
 
-  private def countTotalEvents(batch: CdcCapturedBatch): Long =
-    explicitProtocol match {
-      case Some(proto) =>
-        batch.rows.iterator.map(CdcGroup.parse(_, proto).members.size.toLong).sum
+  private def countTotalEvents(batch: CdcCapturedBatch, parsedOpt: Option[Vector[MySQLCdcGroup]]): Long =
+    parsedOpt match {
+      case Some(groups) => groups.iterator.map(_.members.size.toLong).sum
       case None =>
         batch.rows.iterator.map { r =>
           scala.util
-            .Try(r.parseJson.asJsObject.fields("members").asInstanceOf[JsArray].elements.size.toLong)
+            .Try(CdcFastJson.parseJsValue(r).asJsObject.fields("members").asInstanceOf[JsArray].elements.size.toLong)
             .getOrElse(1L)
         }.sum
     }
@@ -307,9 +387,15 @@ final class SubSpanBatchPipeline(
       } else if (causalityOpt.isDefined) {
         // Multi-unique-key causal slot mode (`P5`): schedules each group along sorted `(PK ∪ UK)` conflict slots!
         val detector    = causalityOpt.get
-        val totalEvents = countTotalEvents(batch)
+        val protoOpt    = resolveBatchProtocol(batch)
+        val parsedOpt   = protoOpt.flatMap(p => scala.util.Try(batch.parsedGroups(p)).toOption)
+        val totalEvents = countTotalEvents(batch, parsedOpt)
         val groupFuts = batch.rows.zipWithIndex.map { case (rawGroup, gIdx) =>
-          val subBatch = batch.copy(batchId = s"${batch.batchId}-uk$gIdx", rows = Vector(rawGroup))
+          val baseSub = batch.copy(batchId = s"${batch.batchId}-uk$gIdx", rows = Vector(rawGroup))
+          val subBatch = (protoOpt, parsedOpt) match {
+            case (Some(p), Some(gs)) => baseSub.withParsedGroups(p, Vector(gs(gIdx)))
+            case _                   => baseSub
+          }
           detector.enqueueCausal(rawGroup) {
             guardNotPoisoned(epochFlag)(write(subBatch))
           }(ec)
@@ -328,31 +414,46 @@ final class SubSpanBatchPipeline(
           else AlreadyCommitted(mergedCkpt)
         }(ec)
       } else if (batch.rows.size == 1) {
-        val (lnA, lnB) = classifyGroupLanes(batch.rows.head)
+        val protoOpt  = resolveBatchProtocol(batch)
+        val parsedOpt = protoOpt.flatMap(p => scala.util.Try(batch.parsedGroups(p)).toOption)
+        val (lnA, lnB) = parsedOpt match {
+          case Some(gs) => classifyParsedGroupLanes(gs.head)
+          case None     => classifyGroupLanes(batch.rows.head)
+        }
         enqueueOnDualLanes(lnA, lnB, epochFlag) {
           write(batch)
         }
       } else {
-        val segments    = planSegments(batch.rows)
-        val totalEvents = countTotalEvents(batch)
+        val protoOpt    = resolveBatchProtocol(batch)
+        val parsedOpt   = protoOpt.flatMap(p => scala.util.Try(batch.parsedGroups(p)).toOption)
+        val segments    = planSegments(batch.rows, parsedOpt)
+        val totalEvents = countTotalEvents(batch, parsedOpt)
         BatchShapeDiagnostics.onCommitPlan(
           batch.rows.size,
           segments.size,
           segments
             .map {
-              case SingleLaneRun(ln, _)          => ln
-              case DualLaneBarrier(lnA, lnB, _)  => math.min(lnA, lnB)
+              case SingleLaneRun(ln, _, _)         => ln
+              case DualLaneBarrier(lnA, lnB, _, _) => math.min(lnA, lnB)
             }
             .distinct
             .size)
         val segFutures = segments.zipWithIndex.map {
-          case (SingleLaneRun(ln, segRows), segIdx) =>
-            val subBatch = batch.copy(batchId = s"${batch.batchId}-s$segIdx-l$ln", rows = segRows)
+          case (SingleLaneRun(ln, segRows, segParsedOpt), segIdx) =>
+            val baseSub = batch.copy(batchId = s"${batch.batchId}-s$segIdx-l$ln", rows = segRows)
+            val subBatch = (protoOpt, segParsedOpt) match {
+              case (Some(p), Some(gs)) => baseSub.withParsedGroups(p, gs)
+              case _                   => baseSub
+            }
             enqueueOnLane(ln, epochFlag) {
               write(subBatch)
             }
-          case (DualLaneBarrier(lnA, lnB, rawGroup), segIdx) =>
-            val subBatch = batch.copy(batchId = s"${batch.batchId}-s$segIdx-pk-$lnA-$lnB", rows = Vector(rawGroup))
+          case (DualLaneBarrier(lnA, lnB, rawGroup, parsedGrpOpt), segIdx) =>
+            val baseSub = batch.copy(batchId = s"${batch.batchId}-s$segIdx-pk-$lnA-$lnB", rows = Vector(rawGroup))
+            val subBatch = (protoOpt, parsedGrpOpt) match {
+              case (Some(p), Some(g)) => baseSub.withParsedGroups(p, Vector(g))
+              case _                  => baseSub
+            }
             enqueueOnDualLanes(lnA, lnB, epochFlag) {
               write(subBatch)
             }

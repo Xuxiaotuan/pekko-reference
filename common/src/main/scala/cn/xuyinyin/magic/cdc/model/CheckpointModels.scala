@@ -23,7 +23,24 @@ final case class SourceBatch(
     cursor: SourceCursor,
     rows: Vector[String],
     // Reader-session capability, deliberately absent from durable BatchCheckpoint/SourceCursor.
-    acknowledgementId: Option[String] = None)
+    acknowledgementId: Option[String] = None) {
+  @transient private var cachedParsed: (MySQLCdcGroupProtocol, Vector[String], Vector[MySQLCdcGroup]) = _
+
+  def withParsedGroups(protocol: MySQLCdcGroupProtocol, groups: Vector[MySQLCdcGroup]): this.type = {
+    if (groups.size == rows.size) cachedParsed = (protocol, rows, groups)
+    this
+  }
+
+  def parsedGroups(protocol: MySQLCdcGroupProtocol): Vector[MySQLCdcGroup] = {
+    val c = cachedParsed
+    if ((c ne null) && c._1 == protocol && (c._2 eq rows)) c._3
+    else {
+      val parsed = rows.map(MySQLCdcGroup.parse(_, protocol))
+      cachedParsed = (protocol, rows, parsed)
+      parsed
+    }
+  }
+}
 
 final case class BatchCheckpoint(
     sourceNodeId: String,

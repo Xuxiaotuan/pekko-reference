@@ -24,6 +24,8 @@ class CdcPlatformSettingsSpec extends STSpec {
       read("sub-span-parallelism=1, apply-parallelism=4") shouldBe Bucketed(4)
       read("""write-strategy={mode="serial", parallelism=1}""") shouldBe Serial
       read("""write-strategy={mode="sub-span", parallelism=8}""").pipelineWindow shouldBe 4
+      read("""write-strategy={mode="sub-span", parallelism=2, pipeline-window=4}""").pipelineWindow shouldBe 4
+      read("""write-strategy={mode="sub-span", parallelism=4, pipeline-window=6}""").pipelineWindow shouldBe 6
       val bucketed = read("""write-strategy={mode="bucketed", parallelism=4}""")
       bucketed.lanes shouldBe 1
       bucketed.buckets shouldBe 4
@@ -38,6 +40,9 @@ class CdcPlatformSettingsSpec extends STSpec {
         "sub-span-parallelism=4, apply-parallelism=4",
         """write-strategy={mode="serial", parallelism=1}, apply-parallelism=1""",
         """write-strategy={mode="serial", parallelism=2}""",
+        """write-strategy={mode="serial", parallelism=1, pipeline-window=4}""",
+        """write-strategy={mode="sub-span", parallelism=4, pipeline-window=9}""",
+        """write-strategy={mode="bucketed", parallelism=4, pipeline-window=2}""",
         """write-strategy={mode="bucketed", parallelism=17}""")) {
         intercept[IllegalArgumentException](CdcPlatformSettings.load(materialConfig(fields)))
       }

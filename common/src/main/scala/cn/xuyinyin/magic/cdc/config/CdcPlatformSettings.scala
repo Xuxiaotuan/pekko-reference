@@ -178,6 +178,7 @@ object CdcPlatformSettings {
         if (!c.hasPath("exclusive-sdk-accounts") || !c.getBoolean(
             "exclusive-sdk-accounts") || sdkUser == control.username)
           throw new CdcPlatformException("INVALID_EXCLUSIVE_SDK_ACCOUNT")
+        val tableBatchSize = number(c, "batch-size", 512)
         val source = MySQLCdcSourceConfig(
           id,
           c.getString("host"),
@@ -187,8 +188,8 @@ object CdcPlatformSettings {
           c.getString("username"),
           c.getString("password"),
           c.getLong("server-id"),
-          number(c, "batch-size", 128),
-          100)
+          number(c, "capture-batch-size", math.max(tableBatchSize, 2048)),
+          number(c, "capture-poll-interval-ms", 15))
         if (!id.matches("[A-Za-z0-9_-]{1,64}") || !source.database.matches(
             "[A-Za-z_][A-Za-z0-9_]*") || source.host.isEmpty ||
           source.port < 1 || source.port > 65535 || source.serverId <= 0 || source.serverId > 4294967295L || source.username.isEmpty || source.password.isEmpty)
@@ -219,7 +220,7 @@ object CdcPlatformSettings {
           BootstrapLimits(
             chunkRows = number(c, "chunk-rows", 32),
             pageRows = number(c, "page-rows", 8),
-            groupBatch = number(c, "batch-size", 128),
+            groupBatch = tableBatchSize,
             snapshotParallelism = number(c, "snapshot-parallelism", 1),
             fastSnapshot = if (c.hasPath("fast-snapshot")) c.getBoolean("fast-snapshot") else false,
             ledgerRetentionMinutes = number(c, "ledger-retention-minutes", 0),

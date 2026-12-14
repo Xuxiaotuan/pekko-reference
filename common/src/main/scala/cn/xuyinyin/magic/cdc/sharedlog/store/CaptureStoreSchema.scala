@@ -40,15 +40,16 @@ private[cdc] object CaptureStoreSchema {
       |  PRIMARY KEY(capture_id, table_name)
       |)""".stripMargin,
     """CREATE TABLE IF NOT EXISTS pekko_capture_subscriptions(
-      |  capture_id VARCHAR(64),
-      |  request_id VARCHAR(128),
-      |  table_name VARCHAR(128) NOT NULL,
-      |  generation VARCHAR(128) NOT NULL,
-      |  status     VARCHAR(32) NOT NULL,
-      |  schema_id  CHAR(64) NOT NULL,
-      |  b_point    TEXT NULL,
-      |  k_point    TEXT NULL,
-      |  b_seq      BIGINT NULL,
+      |  capture_id     VARCHAR(64),
+      |  request_id     VARCHAR(128),
+      |  table_name     VARCHAR(128) NOT NULL,
+      |  generation     VARCHAR(128) NOT NULL,
+      |  status         VARCHAR(32) NOT NULL,
+      |  schema_id      CHAR(64) NOT NULL,
+      |  b_point        TEXT NULL,
+      |  k_point        TEXT NULL,
+      |  b_seq          BIGINT NULL,
+      |  last_group_seq BIGINT NULL,
       |  PRIMARY KEY(capture_id, request_id),
       |  INDEX table_route(capture_id, table_name)
       |)""".stripMargin,
@@ -132,12 +133,68 @@ private[cdc] object CaptureStoreSchema {
       finally rs.close()
       found
     }
-    if (!exists) {
+      if (!exists) {
       try jdbc.update(conn, s"CREATE INDEX $name ON $table($columns)")
       catch {
         // MySQL has no `CREATE INDEX IF NOT EXISTS`; a concurrent/losing creator is success if the
         // index is visible now. Any other SQL failure still propagates.
         case e: SQLException => if (!exists) throw e
+      }
+    }
+  }
+
+  private def ensureColumn(
+      jdbc: FencedJdbc,
+      conn: Connection,
+      table: String,
+      column: String,
+      definition: String): Unit = {
+    def exists: Boolean = {
+      val rs    = conn.getMetaData.getColumns(conn.getCatalog, null, table, null)
+      var found = false
+      try
+        while (rs.next())
+          if (Option(rs.getString("COLUMN_NAME")).exists(_.equalsIgnoreCase(column))) found = true
+      finally rs.close()
+      found
+    }
+    if (!exists) {
+      try jdbc.update(conn, s"ALTER TABLE $table ADD COLUMN $column $definition")
+      catch {
+        case e: SQLException => if (!exists) throw e
+      }
+    }
+  }
+
+  private def backfillLastGroupSeq(jdbc: FencedJdbc, conn: Connection, captureId: String): Unit = {
+    val hasNull = jdbc
+      .query(
+        conn,
+        "SELECT 1 FROM pekko_capture_subscriptions WHERE capture_id = ? AND last_group_seq IS NULL LIMIT 1",
+        captureId)
+      .nonEmpty
+    if (hasNull) {
+      val maxBySub = jdbc
+        .query(
+          conn,
+          "SELECT subscription_id, MAX(seq) AS m FROM pekko_capture_log WHERE capture_id = ? AND kind = 'GROUP' GROUP BY subscription_id",
+          captureId)
+        .flatMap(r => Option(r("m")).map(v => r("subscription_id") -> v.toLong))
+        .filter(_._2 > 0L)
+      jdbc.update(
+        conn,
+        "UPDATE pekko_capture_subscriptions SET last_group_seq = 0 WHERE capture_id = ? AND last_group_seq IS NULL",
+        captureId)
+      maxBySub.grouped(256).foreach { chunk =>
+        val cases = chunk
+          .map(_ => "WHEN ? THEN CASE WHEN COALESCE(last_group_seq, 0) < ? THEN ? ELSE last_group_seq END")
+          .mkString(" ")
+        val ids = chunk.map(_ => "?").mkString(",")
+        val sql =
+          s"UPDATE pekko_capture_subscriptions SET last_group_seq = CASE request_id $cases ELSE last_group_seq END WHERE capture_id = ? AND request_id IN ($ids)"
+        val args: Seq[Any] =
+          chunk.flatMap { case (subId, m) => Vector[Any](subId, m, m) } ++ Vector[Any](captureId) ++ chunk.map(_._1)
+        jdbc.update(conn, sql, args: _*)
       }
     }
   }
@@ -168,6 +225,7 @@ private[cdc] object CaptureStoreSchema {
     val mySql  = CaptureLogPartitionManager.isMySql(conn)
     val suffix = if (mySql) TableEngineSuffix else ""
     DdlStatements.foreach(ddl => jdbc.update(conn, ddl + suffix))
+    ensureColumn(jdbc, conn, "pekko_capture_subscriptions", "last_group_seq", "BIGINT NULL")
     // `CREATE TABLE IF NOT EXISTS` leaves existing deployments untouched, so the quota sweep's
     // floor aggregation needs the index added explicitly. Without it every sweep scans all consumers.
     ensureIndex(
@@ -180,6 +238,7 @@ private[cdc] object CaptureStoreSchema {
       require(jdbc.query(conn, VerifyInnoDbSql).head("total") == "9", "capture state requires InnoDB")
       CaptureLogPartitionManager.ensureMySqlPartitioned(jdbc, conn, partitionStep)
     }
+    backfillLastGroupSeq(jdbc, conn, captureId)
 
     val insertIgnoreReader =
       if (mySql) "INSERT IGNORE INTO pekko_capture_readers VALUES(?,?,1,0,NULL)"

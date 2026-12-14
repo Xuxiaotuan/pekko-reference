@@ -117,6 +117,23 @@ final class MySQLCaptureStore(
       point: Option[String]): String =
     CdcFastJson.computeFrameDigest(kind, table, sub, schema, payload, point)
 
+  private def advanceLastGroupSeqBatch(c: Connection, updates: Iterable[(String, Long)]): Unit = {
+    val nonEmpty = updates.iterator.filter { case (subId, seq) => subId.nonEmpty && seq > 0L }.toVector
+    if (nonEmpty.nonEmpty) {
+      nonEmpty.grouped(256).foreach { chunk =>
+        val cases = chunk
+          .map(_ => "WHEN ? THEN CASE WHEN COALESCE(last_group_seq, 0) < ? THEN ? ELSE last_group_seq END")
+          .mkString(" ")
+        val ids = chunk.map(_ => "?").mkString(",")
+        val sql =
+          s"UPDATE pekko_capture_subscriptions SET last_group_seq = CASE request_id $cases ELSE last_group_seq END WHERE capture_id = ? AND request_id IN ($ids)"
+        val args: Seq[Any] =
+          chunk.flatMap { case (subId, m) => Vector[Any](subId, m, m) } ++ Vector[Any](captureId) ++ chunk.map(_._1)
+        jdbc.update(c, sql, args: _*)
+      }
+    }
+  }
+
   private def appendRaw(
       c: Connection,
       key: String,
@@ -132,7 +149,10 @@ final class MySQLCaptureStore(
     CaptureLogPartitionManager.lookupBySourceKey(jdbc, c, captureId, keyHash) match {
       case Some((seq, existingDigest)) =>
         require(existingDigest == digest, "capture occurrence content conflict")
-        if (kind == "GROUP") require(frame(c, seq)("payload") == payload, "capture occurrence payload conflict")
+        if (kind == "GROUP") {
+          require(frame(c, seq)("payload") == payload, "capture occurrence payload conflict")
+          if (sub.nonEmpty) advanceLastGroupSeqBatch(c, Vector(sub -> seq))
+        }
         seq
       case None =>
         val storedPayload = CapturePayloadCodec.encodeStoredPayload(kind, payload)
@@ -161,6 +181,7 @@ final class MySQLCaptureStore(
           seq + 1L,
           bytes,
           captureId)
+        if (kind == "GROUP" && sub.nonEmpty) advanceLastGroupSeqBatch(c, Vector(sub -> seq))
         seq
     }
   }
@@ -547,7 +568,9 @@ final class MySQLCaptureStore(
    * @return vector pairing each `groupId` with `Some(PushedCaptureGroup)` when matched by an active
    *         subscription `[B, K]` interval, or `None` when outside active routing intervals
    */
-  def appendBatchWithMeta(groups: Vector[MySQLCdcGroup]): Vector[(String, Option[PushedCaptureGroup])] =
+  def appendBatchWithMeta(
+      groups: Vector[MySQLCdcGroup],
+      alreadyValidated: Boolean = false): Vector[(String, Option[PushedCaptureGroup])] =
     if (groups.isEmpty) Vector.empty
     else {
       // Pre-validate and pre-compute canonical JSON + Z1 Deflate + sourceKeyHash OUTSIDE the `tx` reader lock.
@@ -561,13 +584,13 @@ final class MySQLCaptureStore(
           bytes: Long)
 
       val preparedGroups: Vector[PreparedGroup] = groups.map { group =>
-        MySQLCdcGroup.validateInMemory(group, protocol)
+        if (!alreadyValidated) MySQLCdcGroup.validateInMemory(group, protocol)
         val e             = group.members.head._2
         val p             = CapturePoint.from(e)
         val payload       = group.canonicalJson
         val storedPayload = CapturePayloadCodec.encodeStoredPayload("GROUP", payload)
         val sourceKeyHash = MySQLCdcGroup.hash("group:" + group.groupId)
-        val bytes         = storedPayload.getBytes(StandardCharsets.UTF_8).length.toLong + 256L
+        val bytes         = CdcFastJson.utf8ByteLength(storedPayload) + 256L
         PreparedGroup(group, e, p, sourceKeyHash, payload, storedPayload, bytes)
       }
 
@@ -608,8 +631,9 @@ final class MySQLCaptureStore(
                 .getOrElse(s.schemaId))
             val subProto =
               subProtocolCache.getOrElseUpdate(s.requestId, MySQLCdcGroupProtocol(s.requestId, s.generation, lineage))
-            val preboundPayload = MySQLCdcGroup(MySQLCdcGroup.id(subProto, e), prep.group.members).canonicalJson
-            val digest          = frameDigest("GROUP", s.table, s.requestId, effectiveSchemaId, prep.payload, Some(p.json))
+            val preboundPayload =
+              CdcFastJson.rebindCanonicalGroup(prep.payload, MySQLCdcGroup.id(subProto, e), prep.group.members)
+            val digest = frameDigest("GROUP", s.table, s.requestId, effectiveSchemaId, prep.payload, Some(p.json))
             RoutedGroup(
               prep.group.groupId,
               s,
@@ -634,12 +658,28 @@ final class MySQLCaptureStore(
           val maxFenceBySub = mutable.Map.empty[String, Long]
           uncachedSubs.grouped(256).foreach { subs =>
             val ph = subs.map(_ => "?").mkString(",")
+            val missingLastGroup = Vector.newBuilder[String]
             jdbc
               .query(
                 c,
-                s"SELECT subscription_id, COALESCE(MAX(seq), 0) AS m FROM pekko_capture_log WHERE capture_id = ? AND kind = 'GROUP' AND subscription_id IN ($ph) GROUP BY subscription_id",
+                s"SELECT request_id, last_group_seq FROM pekko_capture_subscriptions WHERE capture_id = ? AND request_id IN ($ph)",
                 (captureId +: subs): _*)
-              .foreach(r => maxGroupBySub.update(r("subscription_id"), r("m").toLong))
+              .foreach { r =>
+                Option(r("last_group_seq")) match {
+                  case Some(v) => maxGroupBySub.update(r("request_id"), v.toLong)
+                  case None    => missingLastGroup += r("request_id")
+                }
+              }
+            val fallbackSubs = missingLastGroup.result()
+            if (fallbackSubs.nonEmpty) {
+              val fph = fallbackSubs.map(_ => "?").mkString(",")
+              jdbc
+                .query(
+                  c,
+                  s"SELECT subscription_id, COALESCE(MAX(seq), 0) AS m FROM pekko_capture_log WHERE capture_id = ? AND kind = 'GROUP' AND subscription_id IN ($fph) GROUP BY subscription_id",
+                  (captureId +: fallbackSubs): _*)
+                .foreach(r => maxGroupBySub.update(r("subscription_id"), r("m").toLong))
+            }
             jdbc
               .query(
                 c,
@@ -713,7 +753,7 @@ final class MySQLCaptureStore(
 
           val newRows = toInsert.result()
           if (newRows.nonEmpty) {
-            newRows.grouped(128).foreach { chunk =>
+            newRows.grouped(512).foreach { chunk =>
               val valuesSql = chunk.map(_ => "(?,?,?,?,?,?,?,?,?,?,?)").mkString(",")
               val ps        = c.prepareStatement(s"INSERT INTO pekko_capture_log VALUES $valuesSql")
               ps.setQueryTimeout(30)
@@ -735,6 +775,13 @@ final class MySQLCaptureStore(
                 ps.executeUpdate()
               } finally ps.close()
             }
+            val maxNewSeqBySub = mutable.LinkedHashMap.empty[String, Long]
+            newRows.foreach { case (seq, item) =>
+              val subId = item.sub.requestId
+              val prev  = maxNewSeqBySub.getOrElse(subId, 0L)
+              if (seq > prev) maxNewSeqBySub.update(subId, seq)
+            }
+            advanceLastGroupSeqBatch(c, maxNewSeqBySub)
             jdbc.update(
               c,
               "UPDATE pekko_capture_readers SET next_seq = ?, used_bytes = used_bytes + ? WHERE capture_id = ?",

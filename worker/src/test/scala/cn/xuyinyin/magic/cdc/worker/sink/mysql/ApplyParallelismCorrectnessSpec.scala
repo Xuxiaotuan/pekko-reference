@@ -400,5 +400,77 @@ class ApplyParallelismCorrectnessSpec extends AnyWordSpec with Matchers {
         sharded shouldBe single
       }
     }
+
+    "compile multi-row INSERT VALUES, single-PK DELETE IN, and honor strictOrder duplicate-PK split with pre-parsed batches" in {
+      withTarget("(id BIGINT PRIMARY KEY, label VARCHAR(64))") { (config, _, url) =>
+        val preparedSqls = scala.collection.mutable.ArrayBuffer.empty[String]
+        val countingSink = new MySQLCdcApplyEngine {
+          override protected[sink] def openConnection(cfg: MySQLCdcApplyConfig): Connection = {
+            val real = DriverManager.getConnection(url, "sa", "")
+            java.lang.reflect.Proxy
+              .newProxyInstance(
+                classOf[Connection].getClassLoader,
+                Array(classOf[Connection]),
+                new java.lang.reflect.InvocationHandler {
+                  override def invoke(proxy: AnyRef, method: java.lang.reflect.Method, args: Array[AnyRef]): AnyRef = {
+                    if (method.getName == "prepareStatement" && args != null && args.nonEmpty) {
+                      preparedSqls.synchronized { preparedSqls += args(0).toString }
+                    }
+                    try method.invoke(real, (if (args == null) Array.empty[AnyRef] else args): _*)
+                    catch { case e: java.lang.reflect.InvocationTargetException => throw e.getCause }
+                  }
+                }
+              )
+              .asInstanceOf[Connection]
+          }
+        }
+
+        val serialCfg = config.copy(applyParallelism = 1, preserveCrossKeyOrder = true)
+        val codec     = new BootstrapRowCodec(singleKeySchema)
+        val connector = "capture_" + serialCfg.table
+        val boot      = "boot_" + serialCfg.table
+        val identity  = identityJson(codec, connector, boot, singleColumns, Vector("id"))
+        val protocol  = MySQLCdcGroupProtocol(boot, "g1", "source-lineage")
+
+        // 10 disjoint inserts + 1 same-key update on id=5 (forces chunk boundary under strictOrder) + 3 single-PK deletes
+        val insGroups = (1 to 10).toVector.map { n =>
+          val row = JsObject("id" -> JsNumber(n), "label" -> JsString(s"v1-$n"))
+          val env = envelope(connector, CdcOperation.Create, JsObject("id" -> JsNumber(n)), None, Some(row), 900L + n)
+          MySQLCdcGroup(MySQLCdcGroup.id(protocol, env), Vector("single.c" -> env))
+        }
+        val upd5 = {
+          val before = JsObject("id" -> JsNumber(5), "label" -> JsString("v1-5"))
+          val after  = JsObject("id" -> JsNumber(5), "label" -> JsString("v2-5"))
+          val env    = envelope(connector, CdcOperation.Update, JsObject("id" -> JsNumber(5)), Some(before), Some(after), 950L)
+          MySQLCdcGroup(MySQLCdcGroup.id(protocol, env), Vector("single.u" -> env))
+        }
+        val delGroups = Vector(2, 4, 8).zipWithIndex.map { case (n, idx) =>
+          val before = JsObject("id" -> JsNumber(n), "label" -> JsString(s"v1-$n"))
+          val env    = envelope(connector, CdcOperation.Delete, JsObject("id" -> JsNumber(n)), Some(before), None, 960L + idx)
+          MySQLCdcGroup(MySQLCdcGroup.id(protocol, env), Vector("single.d" -> env))
+        }
+        val allGroups = insGroups :+ upd5 :++ delGroups
+        val preParsedBatch = batchOf(serialCfg.table, identity, allGroups).withParsedGroups(protocol, allGroups)
+
+        Await.result(
+          countingSink.commitBatchConfigured(serialCfg, boot, "exec-1", preParsedBatch, preParsedBatch.rows, _ => ()),
+          10.seconds
+        ) shouldBe a[Committed]
+
+        countRows(url, serialCfg.table) shouldBe 7
+        val checkConn = DriverManager.getConnection(url, "sa", "")
+        try {
+          val rs = checkConn.createStatement().executeQuery(s"SELECT label FROM `${serialCfg.table}` WHERE id = 5")
+          rs.next() shouldBe true
+          rs.getString(1) shouldBe "v2-5"
+        } finally checkConn.close()
+
+        val sqlSnapshot = preparedSqls.toVector
+        // Multi-row ledger insert (14 tuples in 1 statement), multi-row upsert (10 tuples + 1 tuple), and multi-key DELETE IN (3 keys)
+        sqlSnapshot.exists(s => s.startsWith("INSERT INTO pekko_sync_cdc_group_ledger") && s.contains("),(?,?)")) shouldBe true
+        sqlSnapshot.exists(s => s.contains("ON DUPLICATE KEY UPDATE") && s.contains("), (")) shouldBe true
+        sqlSnapshot.exists(s => s.startsWith("DELETE FROM") && s.contains(" IN (?, ?, ?)")) shouldBe true
+      }
+    }
   }
 }

@@ -128,6 +128,67 @@ class CaptureQuotaQuerySpec extends STSpec {
       update(url)("UPDATE pekko_capture_subscriptions SET generation='gen-2' WHERE request_id='c'")
       store.pendingStreamPage("b", 2)._1 shouldBe Set("c")
     }
+
+    "maintain last_group_seq on appendBatchWithMeta and backfill pre-existing deployments without scanning capture_log on sweep" in {
+      import cn.xuyinyin.magic.cdc.model.{CdcOperation, MySQLCdcEnvelope, MySQLCdcGroup, MySQLCdcSourcePosition}
+      import spray.json._
+
+      val (store, statements, url) = newStore()
+      val schema = store.rememberSchema(
+        "orders",
+        """{"primaryKeyColumnNames":["id"],"columns":[{"name":"id","jdbcType":-5,"typeName":"BIGINT"}]}""")
+      store.register("sub-live", "orders", "gen-live", schema.id)
+      store.bind("sub-live", CapturePoint("binlog.000001", 10L, 0), """{"pos":10}""", stop = false)
+
+      def mkGroup(pos: Long, id: Long): MySQLCdcGroup = {
+        val env = MySQLCdcEnvelope(
+          1,
+          CdcOperation.Create,
+          JsObject("id" -> JsNumber(id)),
+          None,
+          Some(JsObject("id" -> JsNumber(id))),
+          MySQLCdcSourcePosition(CaptureId, "shop", "orders", snapshot = false, Some("binlog.000001"), Some(pos), Some(0), None)
+        )
+        MySQLCdcGroup(MySQLCdcGroup.id(store.protocol, env), Vector("single.c" -> env))
+      }
+
+      val appended = store.appendBatchWithMeta(Vector(mkGroup(20L, 1L), mkGroup(21L, 2L), mkGroup(22L, 3L)))
+      val maxSeq   = appended.flatMap(_._2.map(_.sequence)).max
+
+      val conn = DriverManager.getConnection(url, "sa", "")
+      try {
+        val rs = conn
+          .createStatement()
+          .executeQuery("SELECT last_group_seq FROM pekko_capture_subscriptions WHERE request_id='sub-live'")
+        rs.next() shouldBe true
+        rs.getLong(1) shouldBe maxSeq
+
+        // Simulate a pre-upgrade schema lacking `last_group_seq`: initialize() must re-add and backfill it!
+        conn.createStatement().execute("ALTER TABLE pekko_capture_subscriptions DROP COLUMN last_group_seq")
+      } finally conn.close()
+
+      store.initialize()
+
+      val verifyConn = DriverManager.getConnection(url, "sa", "")
+      try {
+        val rs = verifyConn
+          .createStatement()
+          .executeQuery("SELECT last_group_seq FROM pekko_capture_subscriptions WHERE request_id='sub-live'")
+        rs.next() shouldBe true
+        rs.getLong(1) shouldBe maxSeq
+
+        // Even if GROUP rows in pekko_capture_log are purged, pendingStreamPage reads `s.last_group_seq` directly!
+        verifyConn.createStatement().execute("DELETE FROM pekko_capture_log WHERE kind='GROUP'")
+      } finally verifyConn.close()
+
+      consumer(url, "f" * 64, "sub-live", maxSeq - 1L)
+      statements.set(0)
+      store.pendingStreamPage("", 10)._1 shouldBe Set("sub-live")
+      statements.get() shouldBe 2
+
+      update(url)("UPDATE pekko_capture_consumers_v1 SET observed_floor=? WHERE subscription_id='sub-live'", maxSeq)
+      store.pendingStreamPage("", 10)._1 shouldBe empty
+    }
   }
 
   "overQuotaSubscriptions" should {

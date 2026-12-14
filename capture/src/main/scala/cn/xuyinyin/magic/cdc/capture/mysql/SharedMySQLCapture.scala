@@ -352,9 +352,9 @@ class SharedMySQLCapture(
         require(records.nonEmpty && pending.size < 8, "retained callback budget exceeded")
 
         val bytes = records.iterator
-          .map(r => Option(r.value()).fold(0L)(_.toString.getBytes(UTF_8).length.toLong))
+          .map(r => estimateRecordValueBytes(r.value()))
           .sum
-        require(pending.map(_.bytes).sum + bytes <= 16L * 1024 * 1024, "retained callback bytes exceeded")
+        require(pending.map(_.bytes).sum + bytes <= 32L * 1024 * 1024, "retained callback bytes exceeded")
 
         val callbackEntry = Pending(
           nextCallback,
@@ -382,6 +382,23 @@ class SharedMySQLCapture(
           throw problem
       } finally inside.set(false)
     }
+
+  private def estimateRecordValueBytes(v: AnyRef): Long = v match {
+    case null                                   => 0L
+    case cs: CharSequence                       => cs.length.toLong * 2L
+    case bytes: Array[Byte]                     => bytes.length.toLong
+    case buf: java.nio.ByteBuffer               => buf.remaining().toLong
+    case st: org.apache.kafka.connect.data.Struct =>
+      var sum = 32L
+      val it  = st.schema().fields().iterator()
+      while (it.hasNext) {
+        val f = it.next()
+        sum += estimateRecordValueBytes(st.getWithoutDefault(f.name()))
+      }
+      sum
+    case _: Number | _: java.lang.Boolean       => 8L
+    case other                                  => other.toString.length.toLong * 2L
+  }
 
   /** Advances `D` strictly along the contiguous prefix of callbacks whose records are all durably covered in `L`. */
   private def acknowledgeCoveredCallbacks(): Unit =

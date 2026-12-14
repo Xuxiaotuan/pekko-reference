@@ -314,6 +314,61 @@ object CdcFastJson {
   }
 
   /**
+   * Computes exact UTF-8 encoded byte length of `s` without allocating a `byte[]`.
+   */
+  def utf8ByteLength(s: String): Long = {
+    var bytes = 0L
+    var i     = 0
+    val len   = s.length
+    while (i < len) {
+      val c = s.charAt(i)
+      if (c <= 0x007f) {
+        bytes += 1L
+        i += 1
+      } else if (c <= 0x07ff) {
+        bytes += 2L
+        i += 1
+      } else if (Character.isHighSurrogate(c) && (i + 1) < len && Character.isLowSurrogate(s.charAt(i + 1))) {
+        bytes += 4L
+        i += 2
+      } else {
+        bytes += 3L
+        i += 1
+      }
+    }
+    bytes
+  }
+
+  /**
+   * Rebinds an already-canonical `MySQLCdcGroup` JSON string to `newGroupId` without re-sorting or
+   * re-serializing its `MySQLCdcEnvelope` member payload on the single-member hot path.
+   */
+  def rebindCanonicalGroup(
+      canonicalGroupJson: String,
+      newGroupId: String,
+      members: Vector[(String, MySQLCdcEnvelope)]): String =
+    if (members.length == 1 && newGroupId.length == 64) {
+      val role         = members.head._1
+      val suffix       = ""","role":"""" + role + """"}],"version":1}"""
+      val eventIdEnd   = canonicalGroupJson.length - suffix.length
+      val eventIdStart = eventIdEnd - 64
+      if (eventIdStart > 88 &&
+        canonicalGroupJson.startsWith("""{"groupId":"""") &&
+        canonicalGroupJson.charAt(76) == '"' &&
+        canonicalGroupJson.regionMatches(eventIdStart - 12, ""","eventId":"""", 0, 12) &&
+        canonicalGroupJson.endsWith(suffix)) {
+        val newEventId = computeEventId(newGroupId, role)
+        val sb         = new java.lang.StringBuilder(canonicalGroupJson.length)
+        sb.append("""{"groupId":"""")
+        sb.append(newGroupId)
+        sb.append(canonicalGroupJson, 76, eventIdStart)
+        sb.append(newEventId)
+        sb.append(suffix)
+        sb.toString
+      } else encodeCanonicalGroup(newGroupId, members)
+    } else encodeCanonicalGroup(newGroupId, members)
+
+  /**
    * Parses a JSON string into a `JsValue` using Jackson's streaming pull parser (3-5x faster and
    * far fewer allocations than `spray-json`'s Parboiled1 parser, with strict duplicate-key detection).
    */

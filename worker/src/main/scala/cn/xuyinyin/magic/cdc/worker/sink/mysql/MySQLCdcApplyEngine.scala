@@ -147,7 +147,8 @@ class MySQLCdcApplyEngine {
       val identity = TargetTableMetadata.parseBatchIdentity(batch)
       val groups = identity.groupProtocol.map { protocol =>
         require(transformedRows == batch.rows, "CDC group transformations are not supported")
-        transformedRows.map(MySQLCdcGroup.parse(_, protocol))
+        if (transformedRows eq batch.rows) batch.parsedGroups(protocol)
+        else transformedRows.map(MySQLCdcGroup.parse(_, protocol))
       }
       val envelopes = groups.map(_.flatMap(_.members.map(_._2))).getOrElse(transformedRows.map(parseEnvelope))
       var connection: Connection = null
@@ -244,7 +245,7 @@ class MySQLCdcApplyEngine {
       val validateStart = System.nanoTime()
       validateGroupLedgerCached(connRef, target.name, cacheKey)
       BatchShapeDiagnostics.onSegment("ledgerValidate", (System.nanoTime() - validateStart) / 1000000L)
-      val canonicalIdentity = MySQLCdcGroup.canonical(batch.cursor.upperBound.parseJson)
+      val canonicalIdentity = TargetTableMetadata.canonicalStreamIdentity(batch.cursor.upperBound)
       val quotedTargetTable = JsString(target.name).compactPrint
       val expectedByGroup: Vector[(MySQLCdcGroup, String, Vector[PlannedEvent])] = plannedList.map {
         case (group, events) =>
@@ -592,19 +593,29 @@ class MySQLCdcApplyEngine {
     buckets.iterator.map(_.result()).filter(_.nonEmpty).toVector
   }
 
-  private def upsertSql(target: TargetTable, columns: Vector[TargetColumn]): String = {
+  private def upsertSql(target: TargetTable, columns: Vector[TargetColumn], rowCount: Int = 1): String = {
     val pkLower = target.primaryKeys.map(_.lowerName).toSet
     val nonKey  = columns.filterNot(c => pkLower.contains(c.lowerName))
     val assignments =
       if (nonKey.nonEmpty) nonKey.map(c => s"${target.quoted(c.name)}=VALUES(${target.quoted(c.name)})")
       else
         Vector(s"${target.quoted(target.primaryKeys.head.name)}=VALUES(${target.quoted(target.primaryKeys.head.name)})")
+    val rowTuple = s"(${Vector.fill(columns.size)("?").mkString(", ")})"
+    val values   = if (rowCount <= 1) rowTuple else Array.fill(rowCount)(rowTuple).mkString(", ")
     s"INSERT INTO ${target.quoted(target.name)} (${columns.map(c => target.quoted(c.name)).mkString(", ")}) " +
-    s"VALUES (${Vector.fill(columns.size)("?").mkString(", ")}) ON DUPLICATE KEY UPDATE ${assignments.mkString(", ")}"
+    s"VALUES $values ON DUPLICATE KEY UPDATE ${assignments.mkString(", ")}"
   }
 
   private def deleteSql(target: TargetTable): String =
     s"DELETE FROM ${target.quoted(target.name)} WHERE ${target.primaryKeys.map(pk => s"${target.quoted(pk.name)} = ?").mkString(" AND ")}"
+
+  private def multiDeleteInSql(target: TargetTable, keyCount: Int): String = {
+    val pk = target.quoted(target.primaryKey.name)
+    s"DELETE FROM ${target.quoted(target.name)} WHERE $pk IN (${Array.fill(keyCount)("?").mkString(", ")})"
+  }
+
+  private def canonicalPrimaryKeySignature(event: PlannedEvent, target: TargetTable): String =
+    primaryKeyValues(event, target).map(canonicalKeyPart).mkString("|")
 
   private def applyEventsBatched(
       statements: JdbcStatementScope,
@@ -615,24 +626,60 @@ class MySQLCdcApplyEngine {
     while (i < n) {
       events(i) match {
         case Upsert(firstCols) =>
-          val sql       = upsertSql(target, firstCols.map(_._1))
-          val statement = statements.prepare(sql)
-          var j         = i
-          var sameSql   = true
-          while (j < n && sameSql && events(j).isInstanceOf[Upsert]) {
+          val cols        = firstCols.map(_._1)
+          val singleSql   = upsertSql(target, cols, 1)
+          val maxRows     = math.max(1, math.min(256, 4096 / math.max(1, cols.size)))
+          val seenKeys    = scala.collection.mutable.HashSet.empty[String]
+          var j           = i
+          var sameColsAndDisjointKeys = true
+          while (j < n && (j - i) < maxRows && sameColsAndDisjointKeys && events(j).isInstanceOf[Upsert]) {
             val u    = events(j).asInstanceOf[Upsert]
-            val uSql = if (j == i) sql else upsertSql(target, u.values.map(_._1))
-            if (uSql != sql) {
-              sameSql = false
+            val uSql = if (j == i) singleSql else upsertSql(target, u.values.map(_._1), 1)
+            if (uSql != singleSql) {
+              sameColsAndDisjointKeys = false
             } else {
-              u.values.zipWithIndex.foreach { case ((_, v), idx) =>
-                MySQLRowValueBinder.setParameter(statement, idx + 1, v)
+              val pkSig = canonicalPrimaryKeySignature(u, target)
+              if (!seenKeys.add(pkSig)) {
+                sameColsAndDisjointKeys = false
+              } else {
+                j += 1
               }
-              statement.addBatch()
-              j += 1
             }
           }
-          statement.executeBatch()
+          val rowCount  = j - i
+          val batchSql  = if (rowCount == 1) singleSql else upsertSql(target, cols, rowCount)
+          val statement = statements.prepare(batchSql)
+          var paramIdx  = 1
+          var k         = i
+          while (k < j) {
+            val u = events(k).asInstanceOf[Upsert]
+            var c = 0
+            val m = u.values.size
+            while (c < m) {
+              MySQLRowValueBinder.setParameter(statement, paramIdx, u.values(c)._2)
+              paramIdx += 1
+              c += 1
+            }
+            k += 1
+          }
+          statement.executeUpdate()
+          i = j
+        case Delete(_) if target.primaryKeys.size == 1 =>
+          var j = i
+          while (j < n && (j - i) < 256 && events(j).isInstanceOf[Delete]) {
+            j += 1
+          }
+          val keyCount  = j - i
+          val statement = statements.prepare(if (keyCount == 1) deleteSql(target) else multiDeleteInSql(target, keyCount))
+          var paramIdx  = 1
+          var k         = i
+          while (k < j) {
+            val d = events(k).asInstanceOf[Delete]
+            MySQLRowValueBinder.setParameter(statement, paramIdx, d.keys.head)
+            paramIdx += 1
+            k += 1
+          }
+          statement.executeUpdate()
           i = j
         case Delete(_) =>
           val statement = statements.prepare(deleteSql(target))

@@ -17,8 +17,34 @@ final case class CdcCapturedBatch(
     cursor: CdcCaptureCursor,
     rows: Vector[String],
     traceparent: Option[String] = None) {
-  def toSourceBatch: SourceBatch =
-    SourceBatch(sourceNodeId, partitionId, batchSequence, batchId, cursor.toSourceCursor, rows)
+  @transient private var cachedParsed: (MySQLCdcGroupProtocol, Vector[String], Vector[MySQLCdcGroup]) = _
+
+  def withParsedGroups(protocol: MySQLCdcGroupProtocol, groups: Vector[MySQLCdcGroup]): this.type = {
+    if (groups.size == rows.size) cachedParsed = (protocol, rows, groups)
+    this
+  }
+
+  def peekParsedGroups: Option[(MySQLCdcGroupProtocol, Vector[MySQLCdcGroup])] = {
+    val c = cachedParsed
+    if ((c ne null) && (c._2 eq rows)) Some((c._1, c._3)) else None
+  }
+
+  def parsedGroups(protocol: MySQLCdcGroupProtocol): Vector[MySQLCdcGroup] = {
+    val c = cachedParsed
+    if ((c ne null) && c._1 == protocol && (c._2 eq rows)) c._3
+    else {
+      val parsed = rows.map(MySQLCdcGroup.parse(_, protocol))
+      cachedParsed = (protocol, rows, parsed)
+      parsed
+    }
+  }
+
+  def toSourceBatch: SourceBatch = {
+    val sb = SourceBatch(sourceNodeId, partitionId, batchSequence, batchId, cursor.toSourceCursor, rows)
+    val c  = cachedParsed
+    if ((c ne null) && (c._2 eq rows)) sb.withParsedGroups(c._1, c._3)
+    else sb
+  }
 }
 
 /**

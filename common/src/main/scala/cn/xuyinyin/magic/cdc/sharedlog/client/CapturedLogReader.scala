@@ -70,15 +70,21 @@ final class CapturedLogReader(store: MySQLCaptureStore, database: String) {
     val (sub, protocol) = cachedSub(id)
     val batchSchemaId   = pushed.head.schemaId
     require(pushed.forall(_.schemaId == batchSchemaId), "mixed-schema pushed batch must be split at schema boundary")
-    val idJson = identityForSchema(id, sub, batchSchemaId)
-    val groups = pushed.map { p =>
-      if (p.prebound) {
-        p.payload
+    val idJson      = identityForSchema(id, sub, batchSchemaId)
+    val allPrebound = pushed.forall(_.prebound)
+    val (groups, parsedOpt) =
+      if (allPrebound) {
+        (pushed.map(_.payload), None)
       } else {
-        val parsed = MySQLCdcGroup.parse(p.payload, store.protocol)
-        MySQLCdcGroup(MySQLCdcGroup.id(protocol, parsed.members.head._2), parsed.members).canonicalJson
+        val groupObjs = pushed.map { p =>
+          if (p.prebound) MySQLCdcGroup.parse(p.payload, protocol)
+          else {
+            val parsed = MySQLCdcGroup.parse(p.payload, store.protocol)
+            MySQLCdcGroup(MySQLCdcGroup.id(protocol, parsed.members.head._2), parsed.members)
+          }
+        }
+        (groupObjs.map(_.canonicalJson), Some(groupObjs))
       }
-    }
     val cursor = CdcCaptureCursor(
       kind,
       MySQLCdcGroup.canonical(
@@ -91,7 +97,8 @@ final class CapturedLogReader(store: MySQLCaptureStore, database: String) {
       idJson)
     val part    = s"mysql-cdc:${store.captureId}"
     val batchId = MySQLCdcGroup.hash(s"$executionId|$sourceNodeId|$part|$sequence")
-    CdcCapturedBatch(sourceNodeId, part, sequence, batchId, cursor, groups)
+    val out     = CdcCapturedBatch(sourceNodeId, part, sequence, batchId, cursor, groups)
+    parsedOpt.fold(out)(out.withParsedGroups(protocol, _))
   }
 
   def identity(id: String): String = {
@@ -134,10 +141,11 @@ final class CapturedLogReader(store: MySQLCaptureStore, database: String) {
       // Split cleanly at schema boundaries so OnlineDdlTableGraphEvolver evolves target DDL right before the new-schema batch!
       val batchSchemaId = allEntries.head.schemaId
       val entries       = allEntries.takeWhile(_.schemaId == batchSchemaId)
-      val idJson        = identityForSchema(id, sub, batchSchemaId)
-      val groups = entries.map { r =>
-        MySQLCdcGroup(MySQLCdcGroup.id(protocol, r.group.members.head._2), r.group.members).canonicalJson
+      val idJson = identityForSchema(id, sub, batchSchemaId)
+      val groupObjs = entries.map { r =>
+        MySQLCdcGroup(MySQLCdcGroup.id(protocol, r.group.members.head._2), r.group.members)
       }
+      val groups = groupObjs.map(_.canonicalJson)
       val cursor = CdcCaptureCursor(
         kind,
         MySQLCdcGroup.canonical(
@@ -150,7 +158,7 @@ final class CapturedLogReader(store: MySQLCaptureStore, database: String) {
         idJson)
       val part    = s"mysql-cdc:${store.captureId}"
       val batchId = MySQLCdcGroup.hash(s"$executionId|$sourceNodeId|$part|$sequence")
-      Some(CdcCapturedBatch(sourceNodeId, part, sequence, batchId, cursor, groups))
+      Some(CdcCapturedBatch(sourceNodeId, part, sequence, batchId, cursor, groups).withParsedGroups(protocol, groupObjs))
     }
   }
 }

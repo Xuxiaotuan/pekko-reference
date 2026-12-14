@@ -1,7 +1,8 @@
 package cn.xuyinyin.magic.cdc.worker.sink.mysql
 
-import cn.xuyinyin.magic.cdc.model.{MySQLCdcGroupProtocol, SnapshotBoundary, SourceBatch}
+import cn.xuyinyin.magic.cdc.model.{CdcFastJson, MySQLCdcGroup, MySQLCdcGroupProtocol, SnapshotBoundary, SourceBatch}
 
+import java.util.concurrent.ConcurrentHashMap
 import scala.util.control.NonFatal
 
 import spray.json._
@@ -220,10 +221,40 @@ private[cdc] object TargetTableMetadata {
     identity
   }
 
-  def parseIdentity(json: String): StreamIdentity = {
-    val fields =
-      try json.parseJson.asJsObject.fields
-      catch { case NonFatal(_) => throw new IllegalStateException("CDC stream identity is malformed") }
+  final private[mysql] case class CachedStreamIdentity(
+      identity: StreamIdentity,
+      canonicalJson: String,
+      sourceSchemaFingerprint: Option[String])
+
+  private val MaxCachedIdentities = 4096
+  private val identityCache       = new ConcurrentHashMap[String, CachedStreamIdentity]()
+
+  private[mysql] def cachedIdentity(json: String): CachedStreamIdentity = {
+    val existing = identityCache.get(json)
+    if (existing != null) existing
+    else {
+      val jsObj =
+        try CdcFastJson.parseJsValue(json).asJsObject
+        catch { case NonFatal(_) => throw new IllegalStateException("CDC stream identity is malformed") }
+      val id = parseIdentityFields(jsObj.fields)
+      val sourceSchemaOpt = jsObj.fields
+        .get("sourceSchemaFingerprint")
+        .collect { case JsString(v) if v.matches("[a-f0-9]{64}") => v }
+      val canonical = MySQLCdcGroup.canonical(jsObj)
+      val entry     = CachedStreamIdentity(id, canonical, sourceSchemaOpt)
+      if (identityCache.size() >= MaxCachedIdentities) identityCache.clear()
+      identityCache.put(json, entry)
+      entry
+    }
+  }
+
+  private[mysql] def canonicalStreamIdentity(json: String): String =
+    cachedIdentity(json).canonicalJson
+
+  def parseIdentity(json: String): StreamIdentity =
+    cachedIdentity(json).identity
+
+  private def parseIdentityFields(fields: Map[String, JsValue]): StreamIdentity = {
 
     val grouped = fields.get("version").contains(JsNumber(2))
     val baseExpected =

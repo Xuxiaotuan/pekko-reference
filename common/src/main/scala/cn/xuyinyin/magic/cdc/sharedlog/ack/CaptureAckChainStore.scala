@@ -123,7 +123,7 @@ final private[cdc] class CaptureAckChainStore(
       JsObject("sequence" -> JsNumber(seq), "digest" -> JsString(digest))
 
     val parentSql =
-      "SELECT * FROM pekko_capture_log WHERE capture_id = ? AND kind = 'ACK' ORDER BY seq DESC LIMIT 1"
+      "SELECT seq, digest FROM pekko_capture_log WHERE capture_id = ? AND kind = 'ACK' ORDER BY seq DESC LIMIT 1"
     val parent = jdbc
       .query(conn, parentSql, captureId)
       .headOption
@@ -131,7 +131,7 @@ final private[cdc] class CaptureAckChainStore(
         jdbc
           .query(
             conn,
-            "SELECT * FROM pekko_capture_log_pinned WHERE capture_id = ? AND kind = 'ACK' ORDER BY seq DESC LIMIT 1",
+            "SELECT seq, digest FROM pekko_capture_log_pinned WHERE capture_id = ? AND kind = 'ACK' ORDER BY seq DESC LIMIT 1",
             captureId)
           .headOption)
     val distinctRefs = references.distinct.sorted
@@ -157,18 +157,26 @@ final private[cdc] class CaptureAckChainStore(
       appendRaw(conn, "ack:" + payload, "ACK", MySQLCdcGroup.hash(canonicalOffset), "", "", payload, None, offset)
 
     if (distinctRefs.nonEmpty) {
-      distinctRefs.grouped(256).foreach { chunk =>
-        val placeholders = chunk.map(_ => "?").mkString(",")
-        val updateFenceSql =
-          s"UPDATE pekko_capture_fences SET covered_seq = COALESCE(covered_seq, ?) WHERE capture_id = ? AND seq IN ($placeholders)"
-        val ps = conn.prepareStatement(updateFenceSql)
-        ps.setQueryTimeout(10)
-        try {
-          ps.setLong(1, ack)
-          ps.setString(2, captureId)
-          chunk.zipWithIndex.foreach { case (s, i) => ps.setLong(i + 3, s) }
-          ps.executeUpdate()
-        } finally ps.close()
+      val hasUncoveredFences = jdbc
+        .query(
+          conn,
+          "SELECT 1 FROM pekko_capture_fences WHERE capture_id = ? AND seq IS NOT NULL AND covered_seq IS NULL LIMIT 1",
+          captureId)
+        .nonEmpty
+      if (hasUncoveredFences) {
+        distinctRefs.grouped(256).foreach { chunk =>
+          val placeholders = chunk.map(_ => "?").mkString(",")
+          val updateFenceSql =
+            s"UPDATE pekko_capture_fences SET covered_seq = COALESCE(covered_seq, ?) WHERE capture_id = ? AND seq IN ($placeholders)"
+          val ps = conn.prepareStatement(updateFenceSql)
+          ps.setQueryTimeout(10)
+          try {
+            ps.setLong(1, ack)
+            ps.setString(2, captureId)
+            chunk.zipWithIndex.foreach { case (s, i) => ps.setLong(i + 3, s) }
+            ps.executeUpdate()
+          } finally ps.close()
+        }
       }
     }
     jdbc.update(conn, "UPDATE pekko_capture_readers SET frontier = ? WHERE capture_id = ?", offset, captureId)

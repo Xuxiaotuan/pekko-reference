@@ -159,6 +159,12 @@ class CaptureLogPartitionAndFastCodecSpec extends STSpec {
       val parsed = MySQLCdcGroup.parse(group.canonicalJson, protocol)
       parsed shouldBe group
 
+      val reboundProtocol = MySQLCdcGroupProtocol("sub-rebound-99", "gen-99", protocol.sourceLineage)
+      val reboundGid      = MySQLCdcGroup.id(reboundProtocol, env)
+      val reboundJson     = CdcFastJson.rebindCanonicalGroup(group.canonicalJson, reboundGid, group.members)
+      reboundJson shouldBe MySQLCdcGroup(reboundGid, group.members).canonicalJson
+      CdcFastJson.utf8ByteLength(reboundJson) shouldBe reboundJson.getBytes(java.nio.charset.StandardCharsets.UTF_8).length.toLong
+
       // Duplicate JSON keys must be rejected by strict Jackson streaming parser
       intercept[Exception] {
         CdcFastJson.parseJsValue("""{"a":1,"a":2}""")

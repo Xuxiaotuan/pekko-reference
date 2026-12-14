@@ -36,5 +36,33 @@ class DebeziumDependencySpec extends STSpec {
       Class.forName("io.debezium.storage.jdbc.offset.JdbcOffsetBackingStore") should not be null
       Class.forName("io.debezium.storage.jdbc.history.JdbcSchemaHistory") should not be null
     }
+    "deny secrets on enabled io.debezium logs without stringifying disabled TRACE/DEBUG arguments" in {
+      import ch.qos.logback.classic.{Level, Logger => LogbackLogger}
+      import org.slf4j.LoggerFactory
+      val props = new java.util.Properties()
+      props.setProperty("database.password", "super-secret-pw-99")
+      val boundary = RealDebeziumEngineAccess.installLogBoundary(props)
+      try {
+        val dbzLogger = LoggerFactory.getLogger("io.debezium.connector.mysql.TestTrace")
+        dbzLogger match {
+          case lb: LogbackLogger =>
+            val prevLevel = lb.getLevel
+            lb.setLevel(Level.INFO)
+            try {
+              var toStringCalls = 0
+              val expensiveArg = new AnyRef {
+                override def toString: String = {
+                  toStringCalls += 1
+                  "super-secret-pw-99"
+                }
+              }
+              dbzLogger.trace("per-row trace {}", expensiveArg)
+              dbzLogger.debug("per-row debug {}", expensiveArg)
+              toStringCalls shouldBe 0
+            } finally lb.setLevel(prevLevel)
+          case _ => ()
+        }
+      } finally boundary.close()
+    }
   }
 }

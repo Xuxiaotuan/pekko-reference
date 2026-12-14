@@ -288,8 +288,8 @@ final private[cdc] class CaptureSubscriptionStore(
         if (!schemaReady) throw new AdmissionRejected(id, new IllegalArgumentException("schema not ready"))
 
         val insertSql =
-          """INSERT INTO pekko_capture_subscriptions(capture_id, request_id, table_name, generation, status, schema_id)
-            |VALUES(?, ?, ?, ?, 'B_PENDING', ?)""".stripMargin
+          """INSERT INTO pekko_capture_subscriptions(capture_id, request_id, table_name, generation, status, schema_id, last_group_seq)
+            |VALUES(?, ?, ?, ?, 'B_PENDING', ?, 0)""".stripMargin
         jdbc.update(conn, insertSql, captureId, id, table, generation, schemaId)
         protectGcAdmission(conn, "subscription:" + id, "RECOVERY")
 

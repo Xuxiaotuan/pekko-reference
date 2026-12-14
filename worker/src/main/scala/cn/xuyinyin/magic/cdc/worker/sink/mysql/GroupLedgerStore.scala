@@ -3,6 +3,7 @@ package cn.xuyinyin.magic.cdc.worker.sink.mysql
 import cn.xuyinyin.magic.cdc.model.{
   BatchCheckpoint,
   CdcExecutionException,
+  CdcFastJson,
   ExecutionFailure,
   MySQLCdcGroup,
   SourceCursor
@@ -73,7 +74,7 @@ private[cdc] object GroupLedgerStore {
   private[mysql] def guardInterval(c: Connection, scope: String, subscription: String,
       cursor: SourceCursor, replay: Boolean): Option[(String, Long)] = {
     import spray.json._
-    val fields = cursor.value.parseJson.asJsObject.fields
+    val fields = CdcFastJson.parseJsValue(cursor.value).asJsObject.fields
     if (replay && !fields.contains("firstSequence")) {
       checkFloor(c, scope, 0L)
       None
@@ -105,15 +106,19 @@ private[cdc] object GroupLedgerStore {
   private[cdc] def recordPositions(c: Connection, scope: String, upper: Long, ids: Vector[String]): Unit =
     if (ids.nonEmpty) {
       require(!c.getAutoCommit && upper > 0L, "invalid ledger position")
-      using(c.prepareStatement("INSERT INTO pekko_sync_cdc_ledger_positions(group_id,scope_id,upper_seq) VALUES (?,?,?)")) { q =>
-        ids.foreach { id =>
-          q.setString(1, id)
-          q.setString(2, scope)
-          q.setLong(3, upper)
-          q.addBatch()
+      ids.grouped(256).foreach { chunk =>
+        val values = Array.fill(chunk.size)("(?,?,?)").mkString(",")
+        val sql    = s"INSERT INTO pekko_sync_cdc_ledger_positions(group_id,scope_id,upper_seq) VALUES $values"
+        using(c.prepareStatement(sql)) { q =>
+          var idx = 1
+          chunk.foreach { id =>
+            q.setString(idx, id); idx += 1
+            q.setString(idx, scope); idx += 1
+            q.setLong(idx, upper); idx += 1
+          }
+          q.executeUpdate()
+          ()
         }
-        q.executeBatch()
-        ()
       }
     }
 
@@ -190,21 +195,24 @@ private[cdc] object GroupLedgerStore {
       }
     }
 
-  /** Single multi-row `INSERT` for the given groups; no de-duplication read. */
+  /** Single multi-row `INSERT` per 256-row chunk for the given groups; no de-duplication read. */
   private def insertGroupLedgerRows(
       connection: Connection,
       entries: Vector[(MySQLCdcGroup, String, Vector[PlannedEvent])]
     ): Unit =
     if (entries.nonEmpty) {
-      val sql = "INSERT INTO pekko_sync_cdc_group_ledger(group_id, evidence) VALUES (?, ?)"
-      using(connection.prepareStatement(sql)) { insert =>
-        entries.foreach { case (group, evidence, _) =>
-          insert.setString(1, group.groupId)
-          insert.setString(2, evidence)
-          insert.addBatch()
+      entries.grouped(256).foreach { chunk =>
+        val values = Array.fill(chunk.size)("(?,?)").mkString(",")
+        val sql    = s"INSERT INTO pekko_sync_cdc_group_ledger(group_id, evidence) VALUES $values"
+        using(connection.prepareStatement(sql)) { insert =>
+          var idx = 1
+          chunk.foreach { case (group, evidence, _) =>
+            insert.setString(idx, group.groupId); idx += 1
+            insert.setString(idx, evidence); idx += 1
+          }
+          insert.executeUpdate()
+          ()
         }
-        insert.executeBatch()
-        ()
       }
     }
 
