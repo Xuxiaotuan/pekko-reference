@@ -37,3 +37,17 @@ CREATE TABLE IF NOT EXISTS snapshot (
     meta_payload BLOB,
     PRIMARY KEY (persistence_id, sequence_number)
 );
+
+CREATE TABLE IF NOT EXISTS durable_state (
+    global_offset BIGINT NOT NULL AUTO_INCREMENT,
+    persistence_id VARCHAR(255) NOT NULL,
+    revision BIGINT NOT NULL,
+    state_payload BLOB NOT NULL,
+    state_serial_id INTEGER NOT NULL,
+    state_serial_manifest VARCHAR(255),
+    tag VARCHAR(255),
+    state_timestamp BIGINT NOT NULL,
+    PRIMARY KEY (persistence_id),
+    UNIQUE KEY durable_state_global_offset_idx (global_offset),
+    KEY durable_state_tag_idx (tag)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
