@@ -136,6 +136,85 @@ class TableCdcGraphSpec extends AnyWordSpec with Matchers {
       system.terminate()
       Await.result(system.whenTerminated, 5.seconds)
     }
+
+    "coalesce Journal and ACK writes across partial single-row batches instead of flushing every small batch" in {
+      implicit val system: ActorSystem[Nothing] =
+        ActorSystem[Nothing](Behaviors.empty, "coalesce-partial-test", localConfig())
+      implicit val ec: ExecutionContext = system.executionContext
+      implicit val materializer         = SystemMaterializer(system).materializer
+      try {
+        val acks    = new AtomicInteger(0)
+        val batches = (0 until 5).toVector.map { idx =>
+          CdcCapturedBatch(
+            "source-1",
+            "mysql-cdc:capture",
+            idx.toLong,
+            s"batch-$idx",
+            CdcCaptureCursor(
+              "mysql.capture.groups.v1",
+              JsObject("sequence" -> JsNumber(idx + 1), "version" -> JsNumber(1)).compactPrint,
+              "{}"),
+            Vector(s"""{"id":${idx + 1}}""")) // 1 row < batchSize / 4 (128 / 4 = 32)
+        }
+        val capture = new SharedMySQLCapture(
+          MySQLCdcSourceConfig("cap", "127.0.0.1", 3306, "db", "source_rows", "u", "p", 1, 1, 1),
+          MySQLCdcStateConfig("jdbc:mysql://127.0.0.1/db", "u", "p", "offsets", "history", 0),
+          new MySQLCaptureStore(() => null, "cap", "lineage", 1024L)) {
+          override def tableSource(
+              subscriptionId: String,
+              sourceNodeId: String,
+              executionId: String,
+              after: Long,
+              sequence: Long,
+              batchSize: Int,
+              consumerId: String
+            )(implicit ec: ExecutionContext): Source[CdcCapturedBatch, NotUsed] =
+            Source(batches)
+          override def acknowledgeTableBatch(
+              subscriptionId: String,
+              sourceNodeId: String,
+              consumerId: String,
+              b: CdcCapturedBatch,
+              journalRevision: Long
+            )(implicit ec: ExecutionContext): Future[Done] = {
+            acks.incrementAndGet()
+            Future.successful(Done)
+          }
+        }
+        val journal = new RecordingJournal
+        val sink = new TableGraphSink {
+          override def commit(
+              subscriptionId: String,
+              executionId: String,
+              b: CdcCapturedBatch
+            )(implicit ec: ExecutionContext): Future[cn.xuyinyin.magic.cdc.model.BatchCommitResult] =
+            Future.successful(
+              Committed(
+                BatchCheckpoint(
+                  b.sourceNodeId,
+                  b.partitionId,
+                  b.batchSequence,
+                  b.batchId,
+                  b.toSourceBatch.cursor,
+                  b.rows.size,
+                  b.rows.size)))
+        }
+        val graph = new TableCdcGraph(
+          capture,
+          TableGraphSettings("sub-1", "source-1", "execution-1", "c" * 64, batchSize = 128, coalesceAckBatches = 4),
+          sink,
+          journal)
+        val run = graph.materialize()
+        Await.result(run.completion, 5.seconds) shouldBe Done
+        // batch-0 flushes immediately (`first = true`), batches 1..4 coalesce to 1 flush (`batchesSinceAck >= 4`): 2 ACKs total, 3 coalesced saves.
+        acks.get() shouldBe 2
+        run.runtimeStats().coalescedJournalSaves shouldBe 3L
+        journal.latest.map(_.batchId) shouldBe Some("batch-4")
+      } finally {
+        system.terminate()
+        Await.result(system.whenTerminated, 5.seconds)
+      }
+    }
   }
 
   private def checkIdleGraph(failSecond: Boolean): Unit = {

@@ -160,4 +160,45 @@ final class BindBatchSpec extends AnyWordSpec with Matchers {
       r1.bSequence shouldBe None
     }
   }
+
+  "registerFenceBatch and bindFenceBatch" should {
+    "register and bind multiple F fences atomically in one batch while preserving incremental verifyRouteTable checks" in {
+      val (store, url) = fixture()
+      val offset       = """{"file":"mysql-bin.000001","pos":250}"""
+      store.cover(offset)
+      twoPending(store)
+      store.bindBatch(Vector(("r1", point(100), "{}"), ("r2", point(100), "{}")))
+
+      val ctx1 = """{"bootstrap":"r1","schema":"s1","window":"F"}"""
+      val ctx2 = """{"bootstrap":"r2","schema":"s2","window":"F"}"""
+      val registered = store.registerFenceBatch(
+        Vector(("r1_F", "r1", "F", ctx1), ("r2_F", "r2", "F", ctx2)))
+      registered.map(_.id) shouldBe Vector("r1_F", "r2_F")
+      registered.forall(_.sequence.isEmpty) shouldBe true
+
+      val items = Vector(
+        FenceBatchMarker.Item("r1_F", "r1", "t1", "g1"),
+        FenceBatchMarker.Item("r2_F", "r2", "t2", "g1"))
+      val op      = FenceBatchMarker.id(store.captureId, items)
+      val encoded = FenceBatchMarker.encode(items)
+      FenceBatchMarker.validated(store.captureId, op, "_f_batch", encoded) shouldBe items
+
+      val bound = store.bindFenceBatch(Vector("r1_F", "r2_F"), point(200), """{"pos":200}""")
+      bound.map(_._1) shouldBe Vector("r1_F", "r2_F")
+      bound.map(_._2).distinct.size shouldBe 2
+      store.cover(offset, bound.map(_._2))
+      store.fence("r1_F").get.covered shouldBe true
+      store.fence("r2_F").get.covered shouldBe true
+
+      // Incremental verifyRouteTable cache hits on repeated calls and still fails closed when a barrier is tampered.
+      store.verifyOffset(offset)
+      store.verifyOffset(offset)
+      scala.util.Using.resource(DriverManager.getConnection(url, "sa", "")) { c =>
+        scala.util.Using.resource(c.createStatement()) { st =>
+          st.executeUpdate("UPDATE pekko_capture_log SET digest='tampered' WHERE kind='BARRIER' AND subscription_id='r2'")
+        }
+      }
+      intercept[IllegalArgumentException](store.verifyOffset(offset)).getMessage should include("corrupted")
+    }
+  }
 }

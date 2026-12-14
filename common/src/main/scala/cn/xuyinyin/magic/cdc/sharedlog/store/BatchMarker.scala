@@ -70,3 +70,79 @@ object BatchMarker {
   private def invalid(what: String): IllegalArgumentException =
     new IllegalArgumentException(s"invalid subscription batch payload: $what")
 }
+
+/**
+ * Payload of an `F_BATCH` control marker: up to 256 bootstrap endpoint fences (`F`), carried in one control row.
+ *
+ * Each item names `(fenceId, subscriptionId, table, generation)` so a batch of non-empty tables finishing their
+ * snapshots together share one `pekko_capture_control` insert and one binlog transaction `END` binding.
+ */
+object FenceBatchMarker {
+
+  val MaxItems: Int        = 256
+  val MaxPayloadBytes: Int = MaxItems * (4 * 128 * 6 + 96) + 2
+
+  final case class Item(fenceId: String, subscriptionId: String, table: String, generation: String)
+
+  def validated(captureId: String, operationId: String, table: String, payload: String): Vector[Item] = {
+    require(table == "_f_batch", "invalid fence batch table")
+    require(
+      payload.length <= MaxPayloadBytes && payload.getBytes(java.nio.charset.StandardCharsets.UTF_8).length <= MaxPayloadBytes,
+      "fence batch payload too large")
+    val items = decode(payload)
+    check(items)
+    require(operationId == id(captureId, items), "fence batch operation mismatch")
+    items
+  }
+
+  def id(captureId: String, items: Vector[Item]): String = {
+    check(items)
+    val canonical = items.map(i => s"${i.fenceId}|${i.subscriptionId}|${i.table}|${i.generation}").mkString("\n")
+    MySQLCdcGroup.hash(s"f_batch:$captureId:$canonical")
+  }
+
+  def encode(items: Vector[Item]): String = {
+    check(items)
+    JsArray(
+      items.map { item =>
+        JsObject(
+          "fenceId"        -> JsString(item.fenceId),
+          "subscriptionId" -> JsString(item.subscriptionId),
+          "table"          -> JsString(item.table),
+          "generation"     -> JsString(item.generation))
+      }
+    ).compactPrint
+  }
+
+  private def check(items: Vector[Item]): Unit = {
+    require(items.nonEmpty && items.size <= MaxItems, "invalid fence batch size")
+    require(items.map(_.fenceId).distinct.size == items.size, "duplicate fence batch request")
+    items.foreach { item =>
+      require(
+        Vector(item.fenceId, item.subscriptionId, item.table, item.generation).forall(s =>
+          s.nonEmpty && s.length <= 128 && !s.exists(ch => ch == '|' || ch == '\n' || ch == '\r')),
+        "invalid fence batch field")
+    }
+  }
+
+  def decode(payload: String): Vector[Item] =
+    payload.parseJson match {
+      case JsArray(values) =>
+        values.map {
+          case JsObject(fields) =>
+            require(
+              fields.keySet == Set("fenceId", "subscriptionId", "table", "generation"),
+              "unexpected fence batch fields")
+            val fenceId        = fields.get("fenceId").collect { case JsString(v) => v }.getOrElse(throw invalid("fenceId"))
+            val subscriptionId = fields.get("subscriptionId").collect { case JsString(v) => v }.getOrElse(throw invalid("subscriptionId"))
+            val table          = fields.get("table").collect { case JsString(v) => v }.getOrElse(throw invalid("table"))
+            val generation     = fields.get("generation").collect { case JsString(v) => v }.getOrElse(throw invalid("generation"))
+            Item(fenceId, subscriptionId, table, generation)
+          case _ => throw invalid("item")
+        }
+      case _ => throw invalid("payload")
+    }
+
+  private def invalid(what: String): IllegalArgumentException =
+    new IllegalArgumentException(s"invalid fence batch payload: $what")
+}

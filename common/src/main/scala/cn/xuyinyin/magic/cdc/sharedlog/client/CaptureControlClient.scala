@@ -59,6 +59,13 @@ trait CaptureControlClient extends TableGraphCapture with AutoCloseable {
   def unsubscribe(id: String): Unit
   def requestFence(id: String, subscriptionId: String, action: String, context: String): CaptureFence
 
+  /**
+   * Registers and emits a batch of `F` endpoint fences in a single control row (`F_BATCH`) when supported by the
+   * source `pekko_capture_control.generation` column (`MEDIUMTEXT`), falling back to individual `requestFence` calls.
+   */
+  def requestFenceBatch(requests: Vector[(String, String, String, String)]): Vector[CaptureFence] =
+    requests.map { case (id, subId, action, ctx) => requestFence(id, subId, action, ctx) }
+
   def requestClose(): Future[CaptureReleaseEvidence]
   def refreshRelease(): Future[CaptureReleaseEvidence]
   def releaseEvidence: CaptureReleaseEvidence
@@ -78,6 +85,7 @@ final class SharedLogCaptureClient(
   private val attemptId        = UUID.randomUUID().toString
   private val closed           = new AtomicBoolean(false)
   private val error            = new AtomicReference[Throwable](null)
+  @volatile private var fenceBatchSupportedOpt: Option[Boolean] = None
   private[client] val tableGraphAccess = new CaptureTableGraphAccess(store, source.database, pollIntervalMillis)
 
   override def tableSourceWithPush(
@@ -158,6 +166,66 @@ final class SharedLogCaptureClient(
       writeControl(store.markerId(sub.requestId, stop = true), "STOP", sub.table, sub.generation)
     }
   }
+
+  private def supportsFenceBatch(): Boolean =
+    fenceBatchSupportedOpt match {
+      case Some(v) => v
+      case None =>
+        val conn = openSourceConnection()
+        val ok =
+          try {
+            val st = conn.createStatement()
+            try {
+              st.setQueryTimeout(5)
+              val rs = st.executeQuery("SELECT generation FROM pekko_capture_control WHERE 1 = 0")
+              try rs.getMetaData.getPrecision(1) >= cn.xuyinyin.magic.cdc.sharedlog.store.FenceBatchMarker.MaxPayloadBytes
+              finally rs.close()
+            } finally st.close()
+          } catch {
+            case NonFatal(_) => false
+          } finally {
+            try conn.close()
+            catch { case NonFatal(_) => () } // swallowed: closing a read-only metadata probe connection; falls back to individual markers on failure
+          }
+        fenceBatchSupportedOpt = Some(ok)
+        ok
+    }
+
+  override def requestFenceBatch(requests: Vector[(String, String, String, String)]): Vector[CaptureFence] =
+    synchronized {
+      ensureActive()
+      if (requests.isEmpty) Vector.empty
+      else if (requests.size == 1 || !requests.forall(_._3 == "F") || !supportsFenceBatch()) {
+        requests.map { case (id, subId, action, ctx) => requestFence(id, subId, action, ctx) }
+      } else {
+        requests
+          .grouped(cn.xuyinyin.magic.cdc.sharedlog.store.FenceBatchMarker.MaxItems)
+          .flatMap { chunk =>
+            val registered = store.registerFenceBatch(chunk)
+            val unbound    = registered.filter(_.sequence.isEmpty)
+            if (unbound.size == 1) {
+              val f   = unbound.head
+              val sub = store.subscription(f.subscriptionId).get
+              writeControl(store.fenceOperation(f.id), f.action, sub.table, sub.generation)
+            } else if (unbound.size > 1) {
+              val subsById = store.subscriptionsById(unbound.map(_.subscriptionId))
+              val items = unbound.map { f =>
+                val sub = subsById(f.subscriptionId)
+                cn.xuyinyin.magic.cdc.sharedlog.store.FenceBatchMarker.Item(
+                  f.id,
+                  f.subscriptionId,
+                  sub.table,
+                  sub.generation)
+              }
+              val op      = cn.xuyinyin.magic.cdc.sharedlog.store.FenceBatchMarker.id(store.captureId, items)
+              val payload = cn.xuyinyin.magic.cdc.sharedlog.store.FenceBatchMarker.encode(items)
+              writeControl(op, "F_BATCH", "_f_batch", payload)
+            }
+            registered
+          }
+          .toVector
+      }
+    }
 
   override def requestFence(id: String, subscriptionId: String, action: String, context: String): CaptureFence =
     synchronized {

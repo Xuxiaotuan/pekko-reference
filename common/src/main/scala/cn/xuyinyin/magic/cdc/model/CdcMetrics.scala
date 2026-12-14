@@ -115,21 +115,43 @@ object CdcMetrics {
   private val sinkCommitCount      = new AtomicLong(0L)
   private val sinkCommitSumNanos   = new AtomicLong(0L)
 
-  private val tableRowsApplied    = new ConcurrentHashMap[String, AtomicLong]()
-  private val tableLastLagMs      = new ConcurrentHashMap[String, AtomicLong]()
-  private val captureLogUsedBytes = new ConcurrentHashMap[String, AtomicLong]()
-  private val captureLogMaxBytes  = new ConcurrentHashMap[String, AtomicLong]()
-  private val captureGcFreedBytes = new ConcurrentHashMap[String, AtomicLong]()
-  private val captureGroupsTotal  = new ConcurrentHashMap[String, AtomicLong]()
-  private val captureBinlogLagMs  = new ConcurrentHashMap[String, AtomicLong]()
+  private val MaxTrackedSubscriptions = 16384
+  private val tableRowsApplied        = new ConcurrentHashMap[String, AtomicLong]()
+  private val tableLastLagMs          = new ConcurrentHashMap[String, AtomicLong]()
+  private val captureLogUsedBytes     = new ConcurrentHashMap[String, AtomicLong]()
+  private val captureLogMaxBytes      = new ConcurrentHashMap[String, AtomicLong]()
+  private val captureGcFreedBytes     = new ConcurrentHashMap[String, AtomicLong]()
+  private val captureGroupsTotal      = new ConcurrentHashMap[String, AtomicLong]()
+  private val captureBinlogLagMs      = new ConcurrentHashMap[String, AtomicLong]()
+
+  private def boundedCounter(map: ConcurrentHashMap[String, AtomicLong], key: String): AtomicLong = {
+    val existing = map.get(key)
+    if (existing != null) existing
+    else {
+      if (map.size() >= MaxTrackedSubscriptions) {
+        val it = map.keySet().iterator()
+        if (it.hasNext) map.remove(it.next())
+      }
+      map.computeIfAbsent(key, _ => new AtomicLong(0L))
+    }
+  }
+
+  def removeSubscriptionMetrics(subscriptionId: String): Unit = {
+    tableRowsApplied.remove(subscriptionId)
+    tableLastLagMs.remove(subscriptionId)
+    ()
+  }
+
+  private[cdc] def trackedSubscriptionMetricsCount: Int =
+    math.max(tableRowsApplied.size(), tableLastLagMs.size())
 
   def recordRowsApplied(subscriptionId: String, rows: Int, lagMs: Long = -1L): Unit = {
     if (rows > 0) {
       rowsAppliedTotal.addAndGet(rows.toLong)
-      tableRowsApplied.computeIfAbsent(subscriptionId, _ => new AtomicLong(0L)).addAndGet(rows.toLong)
+      boundedCounter(tableRowsApplied, subscriptionId).addAndGet(rows.toLong)
     }
     if (lagMs >= 0L) {
-      tableLastLagMs.computeIfAbsent(subscriptionId, _ => new AtomicLong(0L)).set(lagMs)
+      boundedCounter(tableLastLagMs, subscriptionId).set(lagMs)
     }
   }
 

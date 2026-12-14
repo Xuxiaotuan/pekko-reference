@@ -97,11 +97,26 @@ final class ShardedCdcWorkerService(
     }(kernel.blockingEc)
   }
 
+  private val wakeRecordCache = new java.util.concurrent.ConcurrentHashMap[String, (Long, cn.xuyinyin.magic.cdc.config.CdcTaskRecord)]()
+  private val WakeRecordCacheTtlMs = 2000L
+
+  private def cachedOrLoadRecord(taskId: String): Option[cn.xuyinyin.magic.cdc.config.CdcTaskRecord] = {
+    val now    = System.currentTimeMillis()
+    val cached = wakeRecordCache.remove(taskId)
+    if (cached != null && (now - cached._1) <= WakeRecordCacheTtlMs) Some(cached._2)
+    else store.getRecord(taskId)
+  }
+
   private[worker] def canAutoRecoverOnPush(taskId: String): Future[Boolean] =
     Future(scala.concurrent.blocking {
-      store.get(taskId).exists { t =>
-        DesiredState.fromWire(t.desiredState).contains(DesiredState.Running) &&
-        TaskPhase.fromWire(t.phase).contains(TaskPhase.Streaming)
+      store.getRecord(taskId).exists { rec =>
+        val ok = DesiredState.fromWire(rec.view.desiredState).contains(DesiredState.Running) &&
+          TaskPhase.fromWire(rec.view.phase).contains(TaskPhase.Streaming)
+        if (ok) {
+          if (wakeRecordCache.size() >= 4096) wakeRecordCache.clear()
+          wakeRecordCache.put(taskId, (System.currentTimeMillis(), rec))
+        }
+        ok
       }
     })(kernel.blockingEc)
 
@@ -110,7 +125,7 @@ final class ShardedCdcWorkerService(
   private def markEntityClosed(taskId: String): Unit = hotness.closed(taskId)
 
   private[worker] def buildTableGraph(taskId: String): TableCdcGraph = {
-    val record = store.getRecord(taskId).getOrElse(throw new CdcPlatformException("NOT_FOUND"))
+    val record = cachedOrLoadRecord(taskId).getOrElse(throw new CdcPlatformException("NOT_FOUND"))
     markEntityHot(taskId)
     logger.info(
       "Sharded TableActor activating on this Worker node taskId={} table={} target={}",

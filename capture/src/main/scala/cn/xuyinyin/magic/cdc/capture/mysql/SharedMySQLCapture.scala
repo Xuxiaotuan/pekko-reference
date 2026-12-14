@@ -529,6 +529,45 @@ class SharedMySQLCapture(
    * Registers and emits an idempotent snapshot/cutover fence (`LOW`, `HIGH`, or `F`) on the source
    * database control table so `BootstrapRunner` can align lockless snapshot reads with binlog positions.
    */
+  override def requestFenceBatch(requests: Vector[(String, String, String, String)]): Vector[CaptureFence] =
+    commandLock.synchronized {
+      active()
+      assertOwner()
+      if (requests.isEmpty) Vector.empty
+      else if (requests.size == 1 || !requests.forall(_._3 == "F") || !batchMarkersEnabled || !withSourceConnection(
+          SharedCaptureStartupSupport.supportsFenceBatchMarkers)) {
+        requests.map { case (id, subId, action, ctx) => requestFence(id, subId, action, ctx) }
+      } else {
+        requireAdmission()
+        requests
+          .grouped(cn.xuyinyin.magic.cdc.sharedlog.store.FenceBatchMarker.MaxItems)
+          .flatMap { chunk =>
+            val registered = store.registerFenceBatch(chunk)
+            val unbound    = registered.filter(_.sequence.isEmpty)
+            if (unbound.size == 1) {
+              val f   = unbound.head
+              val sub = store.subscription(f.subscriptionId).get
+              writeControl(store.fenceOperation(f.id), f.action, sub.table, sub.generation)
+            } else if (unbound.size > 1) {
+              val subsById = store.subscriptionsById(unbound.map(_.subscriptionId))
+              val items = unbound.map { f =>
+                val sub = subsById(f.subscriptionId)
+                cn.xuyinyin.magic.cdc.sharedlog.store.FenceBatchMarker.Item(
+                  f.id,
+                  f.subscriptionId,
+                  sub.table,
+                  sub.generation)
+              }
+              val op      = cn.xuyinyin.magic.cdc.sharedlog.store.FenceBatchMarker.id(store.captureId, items)
+              val payload = cn.xuyinyin.magic.cdc.sharedlog.store.FenceBatchMarker.encode(items)
+              writeControl(op, "F_BATCH", "_f_batch", payload)
+            }
+            registered
+          }
+          .toVector
+      }
+    }
+
   def requestFence(id: String, subscriptionId: String, action: String, context: String): CaptureFence =
     commandLock.synchronized {
       active()

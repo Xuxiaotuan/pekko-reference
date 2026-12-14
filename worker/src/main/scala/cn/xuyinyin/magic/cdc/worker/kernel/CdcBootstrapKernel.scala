@@ -62,10 +62,10 @@ final class CdcBootstrapKernel(
   // is unchanged.
   private val statePoolCapacity        = jdbcConnections.statePoolSize
   private val streamApplyConnections   = math.max(1, math.min(6, statePoolCapacity / 2))
-  private val graphActivationLimit     = math.max(1, math.min(3, statePoolCapacity / 4))
+  private val graphActivationLimit     = math.max(2, math.min(6, statePoolCapacity / 2))
   private val streamApplyAdmission     = new AsyncInFlightAdmission("cdc-stream-apply", streamApplyConnections)
   private val graphActivation = new GraphActivationGuard(
-    new InFlightAdmission("cdc-graph-activation", graphActivationLimit, waitMillis = 500L))
+    new InFlightAdmission("cdc-graph-activation", graphActivationLimit, waitMillis = 2000L))
 
   // Only the three admitted graph builds need this pool. Queueing a build here (instead of on the
   // shared pool) keeps the activation wait out of the streaming source polls and out of bootstrap.

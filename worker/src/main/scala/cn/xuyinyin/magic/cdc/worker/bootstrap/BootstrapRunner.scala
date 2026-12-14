@@ -330,8 +330,22 @@ final class BootstrapRunner(
 
   private[bootstrap] def activationFence(fenceId: Option[String], sub: CaptureSubscription): CaptureFence = {
     val fid = fenceId.getOrElse(throw new IllegalArgumentException("bootstrap activation fence missing"))
-    val f   = logStore.fence(fid).getOrElse(throw new IllegalArgumentException("bootstrap activation fence not found"))
-    BootstrapActivationFence.verify(id, table, generation, source.codec.schemaId, windowContext("F"), sub, f)
+    val cur = state
+    val allowEmptyAtB = BootstrapActivationFence.isDirectEmptyCutover(cur, id)
+    val f =
+      if (allowEmptyAtB && fid == id + "_B")
+        BootstrapActivationFence.syntheticEmptyFence(id, windowContext("F"), sub)
+      else
+        logStore.fence(fid).getOrElse(throw new IllegalArgumentException("bootstrap activation fence not found"))
+    BootstrapActivationFence.verify(
+      id,
+      table,
+      generation,
+      source.codec.schemaId,
+      windowContext("F"),
+      sub,
+      f,
+      allowEmptyCutoverAtB = allowEmptyAtB)
     f
   }
 
@@ -397,16 +411,29 @@ final class BootstrapRunner(
       update(_.copy(phase = BootstrapPhase.Scanning, upper = upper, planned = true, nextLower = None))
       emit("BASELINE_PLANNED_AFTER_RESET", "upper" -> upper.map(JsString(_)).getOrElse(JsNull))
     } else if (s.window.isEmpty && s.planned && s.nextLower == s.upper) {
-      if (source.postgresCtid) source.validatePostgresCtid(s.upper)
-      emit("BEFORE_F")
-      val f = requestCoveredFence(id + "_F", "F", windowContext("F"))
-      emit("F_READY", "sequence" -> JsNumber(f.sequence.get))
-      update(
-        _.copy(
-          phase = BootstrapPhase.Replaying,
-          fence = Some(f.id),
-          deltaAfter = logStore.subscription(id).get.bSequence.get))
-      ()
+      if (!source.postgresCtid && s.upper.isEmpty && s.index == 0L && s.completionRoot.isEmpty) {
+        val sub  = logStore.subscription(id).get
+        val bSeq = sub.bSequence.get
+        mark("F_READY")
+        emit("F_READY", "sequence" -> JsNumber(bSeq), "directEmptyCutover" -> JsBoolean(true))
+        update(
+          _.copy(
+            phase = BootstrapPhase.Activating,
+            fence = Some(id + "_B"),
+            deltaAfter = bSeq))
+        ()
+      } else {
+        if (source.postgresCtid) source.validatePostgresCtid(s.upper)
+        emit("BEFORE_F")
+        val f = requestCoveredFence(id + "_F", "F", windowContext("F"))
+        emit("F_READY", "sequence" -> JsNumber(f.sequence.get))
+        update(
+          _.copy(
+            phase = BootstrapPhase.Replaying,
+            fence = Some(f.id),
+            deltaAfter = logStore.subscription(id).get.bSequence.get))
+        ()
+      }
     } else if (s.window.isEmpty && s.planned && s.nextLower != s.upper && limits.fastSnapshot) {
       BootstrapSnapshotStrategy.executeFastParallel(this, s)
     } else {
@@ -419,8 +446,10 @@ final class BootstrapRunner(
     val entries =
       if (tail) logStore.readForConsumer(id, s.deltaAfter, limits.groupBatch, retentionConsumer)
       else {
-        val f = activationFence(s.fence, logStore.subscription(id).get)
-        logStore.readThroughForConsumer(id, s.deltaAfter, f.id, limits.groupBatch, retentionConsumer)
+        val sub = logStore.subscription(id).get
+        val f   = activationFence(s.fence, sub)
+        if (f.id == id + "_B") Vector.empty
+        else logStore.readThroughForConsumer(id, s.deltaAfter, f.id, limits.groupBatch, retentionConsumer)
       }
     if (entries.nonEmpty) {
       val b = log
@@ -555,28 +584,41 @@ final class BootstrapRunner(
   private def scheduledScan(): Boolean = {
     val s = state
     if (s.window.isEmpty && s.planned && s.nextLower == s.upper) {
-      val name = id + "_F"
-      logStore.fence(name) match {
-        case None =>
-          if (source.postgresCtid) source.validatePostgresCtid(s.upper)
-          emit("BEFORE_F")
-          capture.requestFence(name, id, "F", windowContext("F"))
-          true
-        case Some(f) if f.covered =>
-          if (source.postgresCtid) source.validatePostgresCtid(s.upper)
-          emit("F_READY", "sequence" -> JsNumber(f.sequence.get))
-          update(
-            _.copy(
-              phase = BootstrapPhase.Replaying,
-              fence = Some(f.id),
-              deltaAfter = logStore.subscription(id).get.bSequence.get))
-          true
-        case Some(_) =>
-          // The fence row exists but capture has not covered it. Re-send the frame (rate limited) instead
-          // of answering `false` forever; see `resendFence`. Returning `false` keeps the kernel's 250 ms
-          // backoff, so an un-coverable fence costs four small writes per second, not a hot loop.
-          resendFence(name)
-          false
+      if (!source.postgresCtid && s.upper.isEmpty && s.index == 0L && s.completionRoot.isEmpty) {
+        val sub  = logStore.subscription(id).get
+        val bSeq = sub.bSequence.get
+        mark("F_READY")
+        emit("F_READY", "sequence" -> JsNumber(bSeq), "directEmptyCutover" -> JsBoolean(true))
+        update(
+          _.copy(
+            phase = BootstrapPhase.Activating,
+            fence = Some(id + "_B"),
+            deltaAfter = bSeq))
+        true
+      } else {
+        val name = id + "_F"
+        logStore.fence(name) match {
+          case None =>
+            if (source.postgresCtid) source.validatePostgresCtid(s.upper)
+            emit("BEFORE_F")
+            capture.requestFence(name, id, "F", windowContext("F"))
+            true
+          case Some(f) if f.covered =>
+            if (source.postgresCtid) source.validatePostgresCtid(s.upper)
+            emit("F_READY", "sequence" -> JsNumber(f.sequence.get))
+            update(
+              _.copy(
+                phase = BootstrapPhase.Replaying,
+                fence = Some(f.id),
+                deltaAfter = logStore.subscription(id).get.bSequence.get))
+            true
+          case Some(_) =>
+            // The fence row exists but capture has not covered it. Re-send the frame (rate limited) instead
+            // of answering `false` forever; see `resendFence`. Returning `false` keeps the kernel's 250 ms
+            // backoff, so an un-coverable fence costs four small writes per second, not a hot loop.
+            resendFence(name)
+            false
+        }
       }
     } else {
       scanStep()

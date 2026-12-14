@@ -1,9 +1,24 @@
 package cn.xuyinyin.magic.cdc.capture.mysql
 
-import cn.xuyinyin.magic.cdc.sharedlog.store.{BatchMarker, CapturePoint, CaptureSubscription}
+import cn.xuyinyin.magic.cdc.sharedlog.store.{
+  BatchMarker,
+  CaptureFence,
+  CapturePoint,
+  CaptureSubscription,
+  FenceBatchMarker,
+  MySQLCaptureStore
+}
+import cn.xuyinyin.magic.cdc.config.MySQLCdcSourceConfig
+import cn.xuyinyin.magic.cdc.model.PushedCaptureGroup
 import cn.xuyinyin.magic.testkit.STSpec
+import org.apache.kafka.connect.data.{Schema, SchemaBuilder, Struct}
+import org.apache.kafka.connect.source.SourceRecord
 
+import java.sql.DriverManager
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
 import scala.collection.mutable
+import scala.jdk.CollectionConverters._
 
 class BatchMarkerReaderSpec extends STSpec {
   private val items = Vector(("a", "orders", "g1"), ("b", "users", "g2"))
@@ -110,6 +125,159 @@ class BatchMarkerReaderSpec extends STSpec {
           rows => { binds += 1; rows.map(_._1 -> Some(1L)) })
       }
       assert(binds == 0)
+    }
+  }
+
+  "F_BATCH and cross-transaction callback batching" should {
+    "validate and bind an entire F_BATCH marker in one transaction END" in {
+      val fItems = Vector(
+        FenceBatchMarker.Item("a_F", "a", "orders", "g1"),
+        FenceBatchMarker.Item("b_F", "b", "users", "g2"))
+      val fOp = FenceBatchMarker.id("capture", fItems)
+      val readySubs = intents.map { case (k, v) => k -> v.copy(status = "CAPTURE_READY", b = Some(point), bSequence = Some(1L)) }
+      val fenceMap: Map[String, (CaptureFence, CaptureSubscription)] = fItems.map { item =>
+        item.fenceId -> (CaptureFence(item.fenceId, item.subscriptionId, "F", "{}", None, None, covered = false) -> readySubs(item.subscriptionId))
+      }.toMap
+
+      val parsed = SharedCaptureCallbackRouter.readFenceBatch(
+        "capture",
+        fOp,
+        "_f_batch",
+        FenceBatchMarker.encode(fItems),
+        ids => fenceMap.filter { case (k, _) => ids.contains(k) })
+      parsed shouldBe fItems
+
+      val rowRefs = mutable.Set.empty[Long]
+      val endRefs = mutable.Set.empty[Long]
+      val marker = SharedCaptureCallbackRouter.Marker(
+        fOp,
+        "_f_batch",
+        FenceBatchMarker.encode(fItems),
+        "F_BATCH",
+        CapturePoint("bin.000001", 200L, 0),
+        _ => (),
+        rowReferences = rowRefs,
+        fenceItems = parsed)
+      val bound = SharedCaptureCallbackRouter.finishFenceBatch(
+        marker,
+        "cursor-f",
+        endRefs,
+        ids => fenceMap.filter { case (k, _) => ids.contains(k) },
+        (ids, _, _) => ids.zipWithIndex.map { case (fid, idx) => fid -> (21L + idx) })
+      bound shouldBe Vector("a_F" -> 21L, "b_F" -> 22L)
+      rowRefs shouldBe Set(21L, 22L)
+      endRefs shouldBe Set(21L, 22L)
+    }
+
+    "coalesce ordinary business BEGIN/END transactions into a single durable append + push batch" in {
+      val dbName = "tx_coalesce_" + UUID.randomUUID().toString.replace("-", "")
+      val url    = s"jdbc:h2:mem:$dbName;MODE=MySQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1"
+      val pushPackets = new AtomicInteger(0)
+      val pushedGroups = mutable.ArrayBuffer.empty[PushedCaptureGroup]
+      val store = new MySQLCaptureStore(() => DriverManager.getConnection(url, "sa", ""), "cap-tx", "uuid-tx", 1048576L)
+      store.initialize()
+      val schema = store.rememberSchema(
+        "rows",
+        """{"columns":[{"name":"id","jdbcType":-5,"typeName":"BIGINT"}],"primaryKeyColumnNames":["id"]}""")
+      store.register("sub-rows", "rows", "g1", schema.id)
+      store.bind("sub-rows", CapturePoint("mysql-bin.000003", 50L, 0), "{}", stop = false)
+
+      val srcCfg = MySQLCdcSourceConfig("orders", "localhost", 3306, "db", "rows", "u", "p", 1L, 16, 100)
+      val router = new SharedCaptureCallbackRouter(
+        srcCfg,
+        store,
+        _ => false,
+        (_, _) => (),
+        groups => {
+          pushPackets.incrementAndGet()
+          pushedGroups ++= groups
+        })
+
+      val txSchema = SchemaBuilder
+        .struct()
+        .name("io.debezium.connector.common.TransactionMetadataValue")
+        .field("status", Schema.STRING_SCHEMA)
+        .field("id", Schema.STRING_SCHEMA)
+        .build()
+      val keySchema = SchemaBuilder.struct().name("db.rows.Key").field("id", Schema.INT64_SCHEMA).build()
+      val imgSchema = SchemaBuilder.struct().name("db.rows.Value").optional().field("id", Schema.INT64_SCHEMA).build()
+      val srcSchema = SchemaBuilder
+        .struct()
+        .name("io.debezium.connector.mysql.Source")
+        .field("db", Schema.STRING_SCHEMA)
+        .field("table", Schema.STRING_SCHEMA)
+        .field("snapshot", Schema.STRING_SCHEMA)
+        .field("file", Schema.STRING_SCHEMA)
+        .field("pos", Schema.INT64_SCHEMA)
+        .field("row", Schema.INT32_SCHEMA)
+        .field("ts_ms", Schema.INT64_SCHEMA)
+        .build()
+      val envSchema = SchemaBuilder
+        .struct()
+        .name("db.rows.Envelope")
+        .field("op", Schema.STRING_SCHEMA)
+        .field("source", srcSchema)
+        .field("before", imgSchema)
+        .field("after", imgSchema)
+        .build()
+      val part = Map[String, AnyRef]("server" -> "orders").asJava
+
+      def txRecord(status: String, txId: String, pos: Long): SourceRecord =
+        new SourceRecord(
+          part,
+          Map[String, AnyRef]("file" -> "mysql-bin.000003", "pos" -> Long.box(pos)).asJava,
+          "orders.transaction",
+          null,
+          null,
+          txSchema,
+          new Struct(txSchema).put("status", status).put("id", txId))
+
+      def rowRecord(id: Long, pos: Long): SourceRecord = {
+        val v = new Struct(envSchema)
+          .put("op", "c")
+          .put(
+            "source",
+            new Struct(srcSchema)
+              .put("db", "db")
+              .put("table", "rows")
+              .put("snapshot", "false")
+              .put("file", "mysql-bin.000003")
+              .put("pos", pos)
+              .put("row", 0)
+              .put("ts_ms", 1700000000000L))
+          .put("before", null)
+          .put("after", new Struct(imgSchema).put("id", id))
+        new SourceRecord(
+          part,
+          Map[String, AnyRef]("file" -> "mysql-bin.000003", "pos" -> Long.box(pos)).asJava,
+          "orders.db.rows",
+          keySchema,
+          new Struct(keySchema).put("id", id),
+          envSchema,
+          v)
+      }
+
+      val records = Vector(
+        txRecord("BEGIN", "tx-1", 100L),
+        rowRecord(1L, 110L),
+        txRecord("END", "tx-1", 120L),
+        txRecord("BEGIN", "tx-2", 130L),
+        rowRecord(2L, 140L),
+        txRecord("END", "tx-2", 150L))
+      val pending = SharedCaptureCallbackRouter.Pending(
+        1L,
+        """{"file":"mysql-bin.000003","pos":150}""",
+        new CdcBatchCommitHandle { override def markProcessedAndFinished(): Unit = () },
+        records.size,
+        256L,
+        mutable.Set.empty[Long])
+      router.routeCallbackBatch(records, pending)
+
+      pending.remaining shouldBe 0
+      pushPackets.get() shouldBe 1
+      pushedGroups.size shouldBe 2
+      pushedGroups(1).prevSubscriptionSeq shouldBe pushedGroups(0).sequence
+      router.closeAndClear()
     }
   }
 }

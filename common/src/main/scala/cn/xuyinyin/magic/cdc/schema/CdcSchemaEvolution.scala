@@ -280,27 +280,38 @@ final case class SchemaEvolutionAudit(
  * Inspects target column metadata before executing ADD/DROP DDL so crash-retry after
  * an already-applied MySQL implicit-commit DDL remains idempotent.
  */
+object CdcSchemaEvolutionExecutor {
+  private val initializedTargets = java.util.concurrent.ConcurrentHashMap.newKeySet[String]()
+}
+
 final class CdcSchemaEvolutionExecutor(open: () => Connection) {
 
   private val jdbc = new BootstrapJdbc(open, 2)
   import jdbc._
 
   def initialize(): Unit = connection { c =>
-    val mysql   = c.getMetaData.getDatabaseProductName.toLowerCase(Locale.ROOT).contains("mysql")
-    val ddlType = if (mysql) "LONGTEXT" else "TEXT"
-    val suffix  = if (mysql) " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin" else ""
-    update(
-      c,
-      "CREATE TABLE IF NOT EXISTS pekko_cdc_schema_evolutions_v1(" +
-        "evolution_id VARCHAR(64) PRIMARY KEY," +
-        "capture_id VARCHAR(64) NOT NULL," +
-        "table_name VARCHAR(128) NOT NULL," +
-        "from_schema_id CHAR(64) NOT NULL," +
-        "to_schema_id CHAR(64) NOT NULL," +
-        s"ddl_json $ddlType NOT NULL," +
-        "status VARCHAR(24) NOT NULL," +
-        "applied_at BIGINT NOT NULL," +
-        "UNIQUE(capture_id,table_name,from_schema_id,to_schema_id))" + suffix)
+    val dbKey = s"${Option(c.getMetaData.getURL).getOrElse("")}|${Option(c.getCatalog).getOrElse("")}|${Option(c.getSchema).getOrElse("")}"
+    if (!CdcSchemaEvolutionExecutor.initializedTargets.contains(dbKey)) {
+      val mysql   = c.getMetaData.getDatabaseProductName.toLowerCase(Locale.ROOT).contains("mysql")
+      val ddlType = if (mysql) "LONGTEXT" else "TEXT"
+      val suffix  = if (mysql) " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin" else ""
+      update(
+        c,
+        "CREATE TABLE IF NOT EXISTS pekko_cdc_schema_evolutions_v1(" +
+          "evolution_id VARCHAR(64) PRIMARY KEY," +
+          "capture_id VARCHAR(64) NOT NULL," +
+          "table_name VARCHAR(128) NOT NULL," +
+          "from_schema_id CHAR(64) NOT NULL," +
+          "to_schema_id CHAR(64) NOT NULL," +
+          s"ddl_json $ddlType NOT NULL," +
+          "status VARCHAR(24) NOT NULL," +
+          "applied_at BIGINT NOT NULL," +
+          "UNIQUE(capture_id,table_name,from_schema_id,to_schema_id))" + suffix)
+      if (dbKey.nonEmpty && CdcSchemaEvolutionExecutor.initializedTargets.size() < 1024) {
+        CdcSchemaEvolutionExecutor.initializedTargets.add(dbKey)
+        ()
+      }
+    }
   }
 
   def applyPlan(

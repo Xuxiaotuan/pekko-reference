@@ -423,18 +423,42 @@ final private[cdc] class CdcTableSessionFactory(
         )
       )(ExecutionContext.parasitic)
       val consumerId = CaptureConsumerIdentity.bootstrap(capture.store.captureId, id, task.generation)
+      val gcVerifyLock    = new AnyRef
+      var lastGcVerifyNs  = 0L
+      var acksSinceVerify = 0
+      var deferredReceipt = Option.empty[BootstrapJournal.PersistedProgress]
+      def publishVerifiedFloors(receipt: BootstrapJournal.PersistedProgress): Unit =
+        progressVerifier.foreach { verifier =>
+          capture.store
+            .projectBootstrapVerified(consumerId, id, task.generation, runner.state.definition, receipt, verifier)
+          ledgerScope.foreach { scope =>
+            scala.util.Using.resource(openTargetConn()) { c =>
+              GroupLedgerStore.publishFloor(c, scope, receipt.state.deltaAfter)
+            }
+          }
+        }
       val graphJournal = new BootstrapJournalTableGraph(
         access,
-        receipt =>
-          progressVerifier.foreach { verifier =>
-            capture.store
-              .projectBootstrapVerified(consumerId, id, task.generation, runner.state.definition, receipt, verifier)
-            ledgerScope.foreach { scope =>
-              scala.util.Using.resource(openTargetConn()) { c =>
-                GroupLedgerStore.publishFloor(c, scope, receipt.state.deltaAfter)
-              }
+        receipt => {
+          val nowNs = System.nanoTime()
+          val toPublish = gcVerifyLock.synchronized {
+            acksSinceVerify += 1
+            val due =
+              lastGcVerifyNs == 0L ||
+                acksSinceVerify >= 8 ||
+                (nowNs - lastGcVerifyNs) >= 1000000000L
+            if (due) {
+              lastGcVerifyNs = nowNs
+              acksSinceVerify = 0
+              deferredReceipt = None
+              Some(receipt)
+            } else {
+              deferredReceipt = Some(receipt)
+              None
             }
-          })
+          }
+          toPublish.foreach(publishVerifiedFloors)
+        })
       implicit val materializer: Materializer = SystemMaterializer(system).materializer
       val currentState                        = runner.state
       val activeExecId                        = if (currentState.executionId.nonEmpty) currentState.executionId else id
@@ -472,7 +496,22 @@ final private[cdc] class CdcTableSessionFactory(
         graphJournal,
         graphBlockingEc,
         pipelinedSchemaEvolver,
-        onClosed = onGraphClosed,
+        onClosed = () => {
+          val remaining = gcVerifyLock.synchronized {
+            val r = deferredReceipt
+            deferredReceipt = None
+            r
+          }
+          try remaining.foreach(publishVerifiedFloors)
+          catch {
+            case scala.util.control.NonFatal(error) =>
+              SwallowedFailures.run(
+                "worker.session-factory.flush-deferred-gc-floor",
+                "deferred verified GC/ledger floor was not published on stream close; next resume will project it"
+              )(throw error)(org.slf4j.LoggerFactory.getLogger(getClass))
+          }
+          onGraphClosed()
+        },
         releaseJournal = () => JournalGuardian.release(journal))
       CdcTableSession(TableCdcGraphRuntime.fromSnapshot(runner, Some(graph)), journal, target, runner)
     } catch {

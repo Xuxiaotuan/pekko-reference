@@ -348,15 +348,47 @@ final class CdcCaptureRuntime(
    * `acquireLease`, which re-verifies the source lock and drained transactions inside its own
    * transaction. This only avoids paying that cost on every probe.
    */
+  private val standbyWarmupAt = new java.util.concurrent.ConcurrentHashMap[String, java.lang.Long]()
+  private val StandbyWarmupIntervalMs = 20000L
+
+  private def maybeWarmStandbyAsync(config: CdcCaptureSettings, now: Long): Unit = {
+    val prev = standbyWarmupAt.get(config.id)
+    if ((prev == null || (now - prev.longValue()) >= StandbyWarmupIntervalMs) &&
+      standbyWarmupAt.put(config.id, java.lang.Long.valueOf(now)) == prev) {
+      Future {
+        try {
+          scala.util.Using.resource(openState(config)) { c =>
+            val st = c.createStatement()
+            try { st.setQueryTimeout(3); st.executeQuery("SELECT 1").close() }
+            finally st.close()
+          }
+          scala.util.Using.resource(openControl(config)) { c =>
+            val st = c.createStatement()
+            try { st.setQueryTimeout(3); st.executeQuery("SELECT 1").close() }
+            finally st.close()
+          }
+          scala.util.Using.resource(openSource(config)) { c =>
+            val st = c.createStatement()
+            try { st.setQueryTimeout(3); st.executeQuery("SELECT 1").close() }
+            finally st.close()
+          }
+        } catch {
+          case NonFatal(_) => () // swallowed: best-effort standby pool pre-warming; never blocks takeover
+        }
+      }(domainBlockingEc)
+      ()
+    }
+  }
+
   def ownershipProbe(captureId: String, acquireGraceMs: Long): CaptureOwnership = {
     val locallyOwned = synchronized { entries.contains(captureId) }
     if (draining.get()) CaptureOwnership.Draining
     else if (locallyOwned) CaptureOwnership.ActiveLocally
     else {
-      val config  = captureConfig(captureId)
-      val now     = System.currentTimeMillis()
+      val config   = captureConfig(captureId)
+      val now      = System.currentTimeMillis()
       val snapshot = leases.currentCapture(captureId)
-      CaptureOwnershipClassifier.classify(
+      val decision = CaptureOwnershipClassifier.classify(
         locallyActive = false,
         state = snapshot.map(_.state),
         updatedAt = snapshot.map(_.updatedAt),
@@ -364,6 +396,8 @@ final class CdcCaptureRuntime(
         now = now,
         sourceLockFree = () => snapshot.exists(s => ownerSessionGone(config, s.lease.ownerAttempt)),
         acquireGraceMillis = acquireGraceMs)
+      if (decision == CaptureOwnership.HeldByLiveOwner) maybeWarmStandbyAsync(config, now)
+      decision
     }
   }
 

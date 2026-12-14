@@ -6,6 +6,29 @@ import cn.xuyinyin.magic.cdc.sharedlog.store.{CaptureFence, CaptureSubscription}
 
 /** Validate the exact F boundary before using it for replay, audit or activation. */
 private[cdc] object BootstrapActivationFence {
+  def isDirectEmptyCutover(progress: BootstrapProgress, subscriptionId: String): Boolean =
+    progress.planned &&
+      progress.window.isEmpty &&
+      progress.upper.isEmpty &&
+      progress.nextLower.isEmpty &&
+      progress.index == 0L &&
+      progress.completionRoot.isEmpty &&
+      progress.fence.contains(subscriptionId + "_B")
+
+  def syntheticEmptyFence(subscriptionId: String, context: String, subscription: CaptureSubscription): CaptureFence = {
+    require(subscription.b.nonEmpty && subscription.bSequence.nonEmpty, "subscription B missing for empty cutover")
+    require(subscription.k.isEmpty, "subscription already stopped before empty cutover")
+    CaptureFence(
+      id = subscriptionId + "_B",
+      subscriptionId = subscriptionId,
+      action = "F",
+      context = context,
+      point = subscription.b,
+      sequence = subscription.bSequence,
+      covered = true,
+      obsolete = false)
+  }
+
   def verify(
       id: String,
       table: String,
@@ -13,19 +36,29 @@ private[cdc] object BootstrapActivationFence {
       schema: String,
       context: String,
       subscription: CaptureSubscription,
-      fence: CaptureFence): Unit = {
+      fence: CaptureFence,
+      allowEmptyCutoverAtB: Boolean = false): Unit = {
     require(
       subscription.requestId == id && subscription.table == table && subscription.generation == generation &&
         subscription.schemaId == schema,
       "bootstrap subscription identity changed")
-    require(
-      fence.id == id + "_F" && fence.subscriptionId == id && fence.action == "F" &&
-        fence.context == context && fence.covered && !fence.obsolete,
-      "bootstrap activation fence identity changed")
-    require(
-      subscription.b.nonEmpty && subscription.bSequence.nonEmpty && fence.point.nonEmpty && fence.sequence.nonEmpty &&
-        fence.sequence.get > subscription.bSequence.get && fence.point.get.after(subscription.b.get),
-      "bootstrap activation fence must follow subscription B")
+    if (allowEmptyCutoverAtB && fence.id == id + "_B") {
+      require(
+        fence.subscriptionId == id && fence.action == "F" &&
+          fence.context == context && fence.covered && !fence.obsolete &&
+          subscription.b.nonEmpty && subscription.bSequence.nonEmpty &&
+          fence.point == subscription.b && fence.sequence == subscription.bSequence,
+        "bootstrap empty-table direct cutover fence conflict")
+    } else {
+      require(
+        fence.id == id + "_F" && fence.subscriptionId == id && fence.action == "F" &&
+          fence.context == context && fence.covered && !fence.obsolete,
+        "bootstrap activation fence identity changed")
+      require(
+        subscription.b.nonEmpty && subscription.bSequence.nonEmpty && fence.point.nonEmpty && fence.sequence.nonEmpty &&
+          fence.sequence.get > subscription.bSequence.get && fence.point.get.after(subscription.b.get),
+        "bootstrap activation fence must follow subscription B")
+    }
   }
 }
 

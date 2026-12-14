@@ -134,12 +134,18 @@ private[mysql] object SharedCaptureStartupSupport {
     update(conn, ddl)
   }
 
-  def supportsBatchMarkers(conn: Connection): Boolean = {
+  def supportsBatchMarkers(conn: Connection): Boolean =
+    supportsPayloadPrecision(conn, BatchMarker.MaxPayloadBytes)
+
+  def supportsFenceBatchMarkers(conn: Connection): Boolean =
+    supportsPayloadPrecision(conn, cn.xuyinyin.magic.cdc.sharedlog.store.FenceBatchMarker.MaxPayloadBytes)
+
+  private def supportsPayloadPrecision(conn: Connection, minBytes: Int): Boolean = {
     val st = conn.createStatement()
     try {
       st.setQueryTimeout(5)
       val rs = st.executeQuery("SELECT generation FROM pekko_capture_control WHERE 1 = 0")
-      try rs.getMetaData.getPrecision(1) >= BatchMarker.MaxPayloadBytes
+      try rs.getMetaData.getPrecision(1) >= minBytes
       finally rs.close()
     } catch {
       // A missing table or column is the same decision as a too-small column: stay on single markers.

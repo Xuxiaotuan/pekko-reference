@@ -142,7 +142,7 @@ final private[bootstrap] class BootstrapAuditor(runner: BootstrapRunner) {
     val sub   = logStore.subscription(id).get
     val f     = activationFence(s.fence, sub)
     var after = sub.bSequence.get
-    var more  = true
+    var more  = f.id != id + "_B"
     while (more) {
       val entries = logStore.readThroughForConsumer(id, after, f.id, limits.groupBatch, retentionConsumer)
       more = entries.nonEmpty
@@ -186,7 +186,9 @@ final private[bootstrap] class BootstrapAuditor(runner: BootstrapRunner) {
         }
         None
       } else if (finite) {
-        val entries = logStore.readThroughForConsumer(id, after, f.id, limits.groupBatch, retentionConsumer)
+        val entries =
+          if (f.id == id + "_B") Vector.empty
+          else logStore.readThroughForConsumer(id, after, f.id, limits.groupBatch, retentionConsumer)
         if (entries.nonEmpty) {
           val b = log.readBatch(id, after, entries.size, "source", accepted.executionId, 0, Some(retentionConsumer)).get
           b.rows.foreach(g => target.verifyGroup(g, b.cursor.upperBound))

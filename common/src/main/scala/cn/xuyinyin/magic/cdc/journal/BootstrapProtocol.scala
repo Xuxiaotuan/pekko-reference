@@ -25,7 +25,7 @@ object BootstrapPhases {
   private val edges = Map(
     "RECOVERY_PENDING" -> Set.empty[String],
     "QUEUED"           -> Set("SCANNING"),
-    "SCANNING"         -> Set("REPLAYING", "SCANNING"),
+    "SCANNING"         -> Set("REPLAYING", "ACTIVATING", "SCANNING"),
     "REPLAYING"        -> Set("ACTIVATING"),
     "ACTIVATING"       -> Set("STREAMING"),
     "STREAMING"        -> Set.empty[String],

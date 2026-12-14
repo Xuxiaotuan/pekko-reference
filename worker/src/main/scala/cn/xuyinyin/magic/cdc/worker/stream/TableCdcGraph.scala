@@ -240,7 +240,7 @@ final class TableCdcGraph(
     def arm(): Unit = {
       timerId += 1
       val expected = timerId
-      alarm = Some(scheduler.scheduleOnce(500.millis) {
+      alarm = Some(scheduler.scheduleOnce(150.millis) {
         flushLock.synchronized {
           if (!closed && timerId == expected) {
             flush().failed.foreach(error => abort.future.foreach(_.abort(error))(ec))(ec)
@@ -272,8 +272,7 @@ final class TableCdcGraph(
           CdcMetrics.recordJournalWriteCoalesced()
         }
         pending = Some((batch, checkpoint))
-        val immediate = first || batchesSinceAck >= coalesceEvery ||
-          batch.rows.size < math.max(2, activeSettings.batchSize / 4)
+        val immediate = first || batchesSinceAck >= coalesceEvery
         first = false
         if (immediate) flush()
         else {

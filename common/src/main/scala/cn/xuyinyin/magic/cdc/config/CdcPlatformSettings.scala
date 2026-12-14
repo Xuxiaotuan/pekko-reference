@@ -223,7 +223,7 @@ object CdcPlatformSettings {
             snapshotParallelism = number(c, "snapshot-parallelism", 1),
             fastSnapshot = if (c.hasPath("fast-snapshot")) c.getBoolean("fast-snapshot") else false,
             ledgerRetentionMinutes = number(c, "ledger-retention-minutes", 0),
-            coalesceAckBatches = number(c, "coalesce-ack-batches", 1),
+            coalesceAckBatches = number(c, "coalesce-ack-batches", 8),
             writeStrategy = IncrementalWriteStrategy.load(c)),
           if (c.hasPath("source-observer-username")) Some(c.getString("source-observer-username")) else None,
           if (c.hasPath("source-observer-password")) Some(c.getString("source-observer-password")) else None,

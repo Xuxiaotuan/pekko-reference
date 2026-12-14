@@ -184,5 +184,37 @@ class CaptureTableGraphAccessSpec extends AnyWordSpec with BeforeAndAfterAll {
       val batches = Await.result(done, 2.seconds)
       assert(batches.flatMap(_.rows) == Seq("11"))
     }
+
+    "evict per-subscription reader entries on stream stop and bound CdcMetrics per-subscription maps" in {
+      val name = "reader_evict_" + java.util.UUID.randomUUID().toString.replace("-", "")
+      val url  = s"jdbc:h2:mem:$name;MODE=MySQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1"
+      val realStore = new MySQLCaptureStore(
+        () => java.sql.DriverManager.getConnection(url, "sa", ""),
+        "cap-" + name,
+        "uuid",
+        100000L)
+      realStore.initialize()
+      val schema = realStore.rememberSchema(
+        "t",
+        """{"columns":[{"name":"id","jdbcType":-5,"typeName":"BIGINT"}],"primaryKeyColumnNames":["id"]}""")
+      realStore.register("sub-evict", "t", "g1", schema.id)
+      realStore.bind("sub-evict", cn.xuyinyin.magic.cdc.sharedlog.store.CapturePoint("mysql-bin.000001", 100L, 0), "{}", stop = false)
+      val acc = new SharedLogCaptureClient(config.copy(database = "db"), realStore, pollIntervalMillis = 100L).tableGraphAccess
+      val cid = "a" * 64
+      val (src, _) = acc.tableSourceWithPush("sub-evict", "bootstrap", "exec-1", 0L, 0L, 8, cid)
+      val (kill, done) = src.viaMat(KillSwitches.single)(Keep.right).toMat(Sink.ignore)(Keep.both).run()
+      org.scalatest.concurrent.Eventually.eventually {
+        assert(acc.cachedReaderCount == 1)
+      }
+      kill.shutdown()
+      Await.result(done, 2.seconds)
+      org.scalatest.concurrent.Eventually.eventually {
+        assert(acc.cachedReaderCount == 0)
+      }
+
+      CdcMetrics.recordRowsApplied("sub-metric-temp", 5, lagMs = 12L)
+      CdcMetrics.removeSubscriptionMetrics("sub-metric-temp")
+      assert(!CdcMetrics.renderPrometheus().contains("sub-metric-temp"))
+    }
   }
 }

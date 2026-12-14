@@ -18,7 +18,7 @@ import java.util.zip.{Deflater, DeflaterOutputStream, Inflater, InflaterInputStr
 object CapturePayloadCodec {
 
   private val Prefix          = "Z1:"
-  private val MinCompressSize = 256
+  private val MinCompressSize = 512
 
   def encodeStoredPayload(kind: String, logicalPayload: String): String = {
     if (kind != "GROUP" || logicalPayload.length < MinCompressSize) logicalPayload

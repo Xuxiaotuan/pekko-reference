@@ -30,8 +30,38 @@ final private[cdc] class CaptureTableGraphAccess(
     database: String,
     pollIntervalMillis: Long = 100L) extends TableGraphCapture {
   require(pollIntervalMillis > 0L, "pollIntervalMillis must be positive")
-  private val logger       = org.slf4j.LoggerFactory.getLogger(getClass)
-  private val readersBySub = new ConcurrentHashMap[String, CapturedLogReader]()
+  private val logger              = org.slf4j.LoggerFactory.getLogger(getClass)
+  private val MaxCachedReaders    = 16384
+  private val readersBySub        = new ConcurrentHashMap[String, CapturedLogReader]()
+  private val activeStreamsBySub  = new ConcurrentHashMap[String, java.util.concurrent.atomic.AtomicInteger]()
+
+  private[client] def cachedReaderCount: Int = readersBySub.size()
+
+  private def bindReader(subscriptionId: String, reader: CapturedLogReader): Unit = {
+    if (readersBySub.size() >= MaxCachedReaders && !readersBySub.containsKey(subscriptionId)) {
+      val it = readersBySub.keySet().iterator()
+      while (readersBySub.size() >= MaxCachedReaders && it.hasNext) {
+        val candidate = it.next()
+        val active    = activeStreamsBySub.get(candidate)
+        if (active == null || active.get() <= 0) readersBySub.remove(candidate)
+      }
+    }
+    activeStreamsBySub
+      .computeIfAbsent(subscriptionId, _ => new java.util.concurrent.atomic.AtomicInteger(0))
+      .incrementAndGet()
+    readersBySub.put(subscriptionId, reader)
+    ()
+  }
+
+  private def releaseReader(subscriptionId: String, reader: CapturedLogReader): Unit = {
+    val counter = activeStreamsBySub.get(subscriptionId)
+    val left    = if (counter == null) 0 else counter.decrementAndGet()
+    if (left <= 0) {
+      if (counter != null) activeStreamsBySub.remove(subscriptionId, counter)
+      readersBySub.remove(subscriptionId, reader)
+    }
+    ()
+  }
 
   override def tableSource(
       subscriptionId: String,
@@ -59,7 +89,6 @@ final private[cdc] class CaptureTableGraphAccess(
     val consumerKind = if (sourceNodeId == "bootstrap") "BOOTSTRAP" else "WORKFLOW"
     store.registerConsumer(consumerId, consumerKind, subscriptionId, sourceNodeId, after)
     val reader = new CapturedLogReader(store, database)
-    readersBySub.put(subscriptionId, reader)
     // Optional bounded accumulation window. The push queue is drained the instant one group arrives, so a
     // low-rate single-table stream (one transaction every few dozen milliseconds) degenerates to exactly one
     // group per batch, and the `K`-lane sink pipeline never gets a second group to overlap with. A small
@@ -75,18 +104,37 @@ final private[cdc] class CaptureTableGraphAccess(
         Long.box(pushLingerMs),
         Int.box(batchSize))
 
-    batchSource(new CapturePushInbox(subscriptionId), after, sequence, batchSize, pushLingerMs.millis,
-      (current, limit, seq) => reader.readBatch(
-        subscriptionId, current, limit, sourceNodeId, executionId, seq, Some(consumerId)),
-      (groups, seq) => reader.batchFromPushed(subscriptionId, groups, sourceNodeId, executionId, seq))
+    batchSource(
+      new CapturePushInbox(subscriptionId),
+      after,
+      sequence,
+      batchSize,
+      pushLingerMs.millis,
+      (current, limit, seq) =>
+        reader.readBatch(subscriptionId, current, limit, sourceNodeId, executionId, seq, Some(consumerId)),
+      (groups, seq) => reader.batchFromPushed(subscriptionId, groups, sourceNodeId, executionId, seq),
+      onStart = () => bindReader(subscriptionId, reader),
+      onStop = () => releaseReader(subscriptionId, reader))
   }
 
   private[client] def batchSource(
       inbox: CapturePushInbox, after: Long, sequence: Long, batchSize: Int, linger: FiniteDuration,
       readDurable: (Long, Int, Long) => Option[CdcCapturedBatch],
-      fromPush: (Vector[PushedCaptureGroup], Long) => CdcCapturedBatch
+      fromPush: (Vector[PushedCaptureGroup], Long) => CdcCapturedBatch,
+      onStart: () => Unit = () => (),
+      onStop: () => Unit = () => ()
     )(implicit ec: ExecutionContext): (Source[CdcCapturedBatch, NotUsed], Vector[PushedCaptureGroup] => Unit) = {
-    val stage = new CaptureBatchStage(inbox, after, sequence, batchSize, pollIntervalMillis.millis, linger, readDurable, fromPush)
+    val stage = new CaptureBatchStage(
+      inbox,
+      after,
+      sequence,
+      batchSize,
+      pollIntervalMillis.millis,
+      linger,
+      readDurable,
+      fromPush,
+      onStart,
+      onStop)
     (Source.fromGraph(stage), inbox.offer)
   }
 
@@ -98,7 +146,8 @@ final private[cdc] class CaptureTableGraphAccess(
       journalRevision: Long
     )(implicit ec: ExecutionContext): Future[Done] = Future {
     require(consumerId.matches("[a-f0-9]{64}") && journalRevision >= 0)
-    val reader       = readersBySub.computeIfAbsent(subscriptionId, _ => new CapturedLogReader(store, database))
+    val cachedReader = readersBySub.get(subscriptionId)
+    val reader       = if (cachedReader != null) cachedReader else new CapturedLogReader(store, database)
     val floor        = reader.resumePosition(subscriptionId, batch.cursor)
     val consumerKind = if (sourceNodeId == "bootstrap") "BOOTSTRAP" else "WORKFLOW"
     store.projectConsumerJournal(
@@ -153,7 +202,9 @@ private[client] final class CaptureBatchStage(
     interval: FiniteDuration,
     linger: FiniteDuration,
     readDurable: (Long, Int, Long) => Option[CdcCapturedBatch],
-    fromPush: (Vector[PushedCaptureGroup], Long) => CdcCapturedBatch
+    fromPush: (Vector[PushedCaptureGroup], Long) => CdcCapturedBatch,
+    onStart: () => Unit = () => (),
+    onStop: () => Unit = () => ()
   )(implicit ec: ExecutionContext) extends GraphStage[SourceShape[CdcCapturedBatch]] {
   require(interval > Duration.Zero)
   private val out = Outlet[CdcCapturedBatch]("capture.out")
@@ -202,6 +253,7 @@ private[client] final class CaptureBatchStage(
     setHandler(out, this)
     override def preStart(): Unit = {
       inbox.attach(wake)
+      onStart()
       attached = true
       CaptureReads.active.incrementAndGet()
     }
@@ -209,7 +261,10 @@ private[client] final class CaptureBatchStage(
       cancelTimer(idleTimer)
       cancelTimer(lingerTimer)
       inbox.close(wake)
-      if (attached) CaptureReads.active.decrementAndGet()
+      if (attached) {
+        onStop()
+        CaptureReads.active.decrementAndGet()
+      }
     }
     override def onPull(): Unit = pump()
     override protected def onTimer(key: Any): Unit = pump(key == lingerTimer)

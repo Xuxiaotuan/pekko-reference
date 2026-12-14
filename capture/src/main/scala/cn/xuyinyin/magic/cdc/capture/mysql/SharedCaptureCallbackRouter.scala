@@ -3,7 +3,14 @@ package cn.xuyinyin.magic.cdc.capture.mysql
 import cn.xuyinyin.magic.cdc.config.MySQLCdcSourceConfig
 import cn.xuyinyin.magic.cdc.model.{CdcMetrics, MySQLCdcGroup, PushedCaptureGroup}
 import cn.xuyinyin.magic.cdc.telemetry.WormholeHeartbeatDatamarker
-import cn.xuyinyin.magic.cdc.sharedlog.store.{BatchMarker, CapturePoint, CaptureSubscription, MySQLCaptureStore}
+import cn.xuyinyin.magic.cdc.sharedlog.store.{
+  BatchMarker,
+  CaptureFence,
+  CapturePoint,
+  CaptureSubscription,
+  FenceBatchMarker,
+  MySQLCaptureStore
+}
 import cn.xuyinyin.magic.cdc.telemetry.CdcTraceContext
 
 import org.apache.kafka.connect.data.Struct
@@ -123,9 +130,12 @@ final private[mysql] class SharedCaptureCallbackRouter(
       callback.references ++= refs
       markDone()
     } else if (schemaName == "io.debezium.connector.common.TransactionMetadataValue") {
-      flushStagedGroups()
-      routeCache.clear()
-      processTransactionMetadata(record, callback, structOpt.get, markDone)
+      val meta = structOpt.get
+      if (meta.getString("status") == "END" && markers.contains(meta.getString("id"))) {
+        flushStagedGroups()
+        routeCache.clear()
+      }
+      processTransactionMetadata(record, callback, meta, markDone)
     } else {
       val value = structOpt.get
       val src   = value.getStruct("source")
@@ -255,6 +265,16 @@ final private[mysql] class SharedCaptureCallbackRouter(
                 if (sequence.isDefined) "B_BOUND" else "MARKER_IGNORED_CANCELED",
                 JsObject("requestId" -> JsString(id), "point" -> marker.point.json.parseJson))
             }
+          } else if (marker.action == "F_BATCH") {
+            val boundFences = SharedCaptureCallbackRouter.finishFenceBatch(
+              marker,
+              MySQLDebeziumConnector.cursorValue(record),
+              callback.references,
+              store.fencesById,
+              (ids, pt, cur) => store.bindFenceBatch(ids, pt, cur))
+            boundFences.foreach { case (fid, _) =>
+              observe("F_BOUND", JsObject("requestId" -> JsString(fid), "point" -> marker.point.json.parseJson))
+            }
           } else {
             val isSubscriptionBarrier = marker.action == "SUBSCRIBE" || marker.action == "STOP"
             val barrierSeqOpt =
@@ -310,7 +330,7 @@ final private[mysql] class SharedCaptureCallbackRouter(
     val tableName   = afterStruct.getString("table_name")
     val generation  = afterStruct.getString("generation")
     require(
-      Set("SUBSCRIBE", "SUBSCRIBE_BATCH", "STOP", "LOW", "HIGH", "F", "WAKE", "HEARTBEAT", "V_BEGIN", "V_END")
+      Set("SUBSCRIBE", "SUBSCRIBE_BATCH", "F_BATCH", "STOP", "LOW", "HIGH", "F", "WAKE", "HEARTBEAT", "V_BEGIN", "V_END")
         .contains(action),
       "unknown control action")
 
@@ -334,6 +354,27 @@ final private[mysql] class SharedCaptureCallbackRouter(
           markDone()
         },
         items = items,
+        rowReferences = callback.references
+      )
+    } else if (action == "F_BATCH") {
+      val fenceItems = SharedCaptureCallbackRouter.readFenceBatch(
+        store.captureId,
+        operationId,
+        tableName,
+        generation,
+        store.fencesById)
+      val txId = value.getStruct("transaction").getString("id")
+      markers.getOrElseUpdate(txId, mutable.ArrayBuffer.empty) += Marker(
+        id = operationId,
+        table = tableName,
+        generation = generation,
+        action = action,
+        point = CapturePoint.from(envelope),
+        done = seq => {
+          if (seq > 0) callback.references += seq
+          markDone()
+        },
+        fenceItems = fenceItems,
         rowReferences = callback.references
       )
     } else if (action == "HEARTBEAT") {
@@ -397,7 +438,54 @@ private[mysql] object SharedCaptureCallbackRouter {
       point: CapturePoint,
       done: Long => Unit,
       items: Vector[(String, String, String)] = Vector.empty,
-      rowReferences: mutable.Set[Long] = mutable.Set.empty[Long])
+      rowReferences: mutable.Set[Long] = mutable.Set.empty[Long],
+      fenceItems: Vector[FenceBatchMarker.Item] = Vector.empty)
+
+  def readFenceBatch(
+      captureId: String,
+      operationId: String,
+      tableName: String,
+      payload: String,
+      lookup: Vector[String] => Map[String, (CaptureFence, CaptureSubscription)]): Vector[FenceBatchMarker.Item] = {
+    val items   = FenceBatchMarker.validated(captureId, operationId, tableName, payload)
+    val found   = lookup(items.map(_.fenceId))
+    items.foreach { item =>
+      val (fence, sub) = found.getOrElse(item.fenceId, throw new IllegalArgumentException("fence batch without intent"))
+      require(
+        fence.action == "F" &&
+          fence.subscriptionId == item.subscriptionId &&
+          sub.requestId == item.subscriptionId &&
+          sub.table == item.table &&
+          sub.generation == item.generation,
+        "fence batch intent conflict")
+    }
+    items
+  }
+
+  def finishFenceBatch(
+      marker: Marker,
+      cursor: String,
+      endReferences: mutable.Set[Long],
+      lookup: Vector[String] => Map[String, (CaptureFence, CaptureSubscription)],
+      bind: (Vector[String], CapturePoint, String) => Vector[(String, Long)]): Vector[(String, Long)] = {
+    val found = lookup(marker.fenceItems.map(_.fenceId))
+    marker.fenceItems.foreach { item =>
+      val (fence, sub) = found.getOrElse(item.fenceId, throw new IllegalArgumentException("fence batch without intent"))
+      require(
+        fence.action == "F" &&
+          fence.subscriptionId == item.subscriptionId &&
+          sub.requestId == item.subscriptionId &&
+          sub.table == item.table &&
+          sub.generation == item.generation,
+        "fence batch intent conflict")
+    }
+    val bound     = bind(marker.fenceItems.map(_.fenceId), marker.point, cursor)
+    val sequences = bound.map(_._2)
+    marker.rowReferences ++= sequences
+    endReferences ++= sequences
+    marker.done(0L)
+    bound
+  }
 
   def readBatch(
       captureId: String,

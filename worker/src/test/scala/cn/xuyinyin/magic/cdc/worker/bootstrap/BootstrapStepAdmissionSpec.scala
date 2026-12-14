@@ -24,6 +24,11 @@ import scala.concurrent.duration._
 import spray.json._
 
 /** Real Runner + real in-memory Actor Journal; JDBC must remain unopened at these gates. */
+object EmptyCutoverH2Locks {
+  def getLock(name: String, timeout: Int): Int = { val _ = (name, timeout); 1 }
+  def releaseLock(name: String): Int           = { val _ = name; 1 }
+}
+
 class BootstrapStepAdmissionSpec extends AnyWordSpec with Matchers {
   "the BootstrapRunner constructor contract" should {
     "group cohesive domain records without redundant positional parameter sprawl while retaining CdcReplaySink" in {
@@ -50,6 +55,151 @@ class BootstrapStepAdmissionSpec extends AnyWordSpec with Matchers {
       intercept[IllegalArgumentException](check(f = fence.copy(point = Some(b))))
       intercept[IllegalArgumentException](check(f = fence.copy(sequence = Some(2))))
       intercept[IllegalArgumentException](check(f = fence.copy(covered = false)))
+    }
+
+    "allow F = B zero-round-trip direct cutover strictly for 0-row empty tables and reach STREAMING without writing id_F" in {
+      val b       = CapturePoint("mysql-bin.000001", 10, 0)
+      val sub     = CaptureSubscription("task", "orders", "g1", "CAPTURE_READY", "schema", Some(b), None, Some(2))
+      val context = "{\"bootstrap\":\"task\",\"schema\":\"schema\",\"window\":\"F\"}"
+      val syn     = BootstrapActivationFence.syntheticEmptyFence("task", context, sub)
+      syn.id shouldBe "task_B"
+      syn.point shouldBe Some(b)
+      syn.sequence shouldBe Some(2L)
+      noException should be thrownBy BootstrapActivationFence.verify(
+        "task",
+        "orders",
+        "g1",
+        "schema",
+        context,
+        sub,
+        syn,
+        allowEmptyCutoverAtB = true)
+      // Must fail closed if allowEmptyCutoverAtB is false (non-empty table must never use F = B).
+      intercept[IllegalArgumentException] {
+        BootstrapActivationFence.verify("task", "orders", "g1", "schema", context, sub, syn, allowEmptyCutoverAtB = false)
+      }
+
+      // End-to-end BootstrapRunner on an empty H2 table: must reach STREAMING with 0 `requestFence` calls!
+      val dbName = "empty_cutover_" + java.util.UUID.randomUUID().toString.replace("-", "")
+      val url    = s"jdbc:h2:mem:$dbName;MODE=MySQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1"
+      def openH2(): Connection = java.sql.DriverManager.getConnection(url, "sa", "")
+      val keep = openH2()
+      val kit = ActorTestKit(
+        "empty-cutover-" + System.nanoTime(),
+        ConfigFactory
+          .parseString("""pekko.persistence.journal.plugin="pekko.persistence.journal.inmem"
+pekko.persistence.snapshot-store.plugin="pekko.persistence.snapshot-store.local"
+pekko.persistence.snapshot-store.local.dir="target/bootstrap-step-snapshots"""")
+          .withFallback(ConfigFactory.load("application-test")))
+      try {
+        implicit val ec: scala.concurrent.ExecutionContext             = kit.system.executionContext
+        implicit val scheduler: org.apache.pekko.actor.typed.Scheduler = kit.system.scheduler
+        val targetUrl = s"jdbc:h2:mem:${dbName}_tgt;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1"
+        def openTargetH2(): Connection = java.sql.DriverManager.getConnection(targetUrl, "sa", "")
+        val keepTarget = openTargetH2()
+        val st = keep.createStatement()
+        try {
+          st.execute("CREATE ALIAS GET_LOCK FOR 'cn.xuyinyin.magic.cdc.worker.bootstrap.EmptyCutoverH2Locks.getLock'")
+          st.execute("CREATE ALIAS RELEASE_LOCK FOR 'cn.xuyinyin.magic.cdc.worker.bootstrap.EmptyCutoverH2Locks.releaseLock'")
+          st.execute("CREATE TABLE orders (id BIGINT PRIMARY KEY, v VARCHAR(32) NOT NULL)")
+          st.execute("CREATE TABLE pekko_bootstrap_done (bootstrap_id VARCHAR(128), ordinal BIGINT, window_id VARCHAR(128), parent_root CHAR(64) NOT NULL, root CHAR(64) NOT NULL, PRIMARY KEY(bootstrap_id, ordinal))")
+        } finally st.close()
+        val stTgt = keepTarget.createStatement()
+        try {
+          stTgt.execute("""CREATE TABLE "orders_target" ("id" BIGINT PRIMARY KEY, "v" VARCHAR(32) NOT NULL)""")
+          stTgt.execute(
+            "CREATE TABLE pekko_sync_cdc_group_ledger(group_id CHAR(64) PRIMARY KEY, evidence TEXT NOT NULL, committed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL)")
+        } finally stTgt.close()
+
+        val schemaJson =
+          """{"columns":[{"name":"id","jdbcType":-5,"typeName":"BIGINT"},{"name":"v","jdbcType":12,"typeName":"VARCHAR"}],"primaryKeyColumnNames":["id"]}"""
+        val store = new MySQLCaptureStore(() => openH2(), "cap-empty", "uuid-empty", 1048576L)
+        store.initialize()
+        val remembered = store.rememberSchema("orders", schemaJson)
+        store.register("task-empty", "orders", "g1", remembered.id)
+        store.bind("task-empty", CapturePoint("mysql-bin.000001", 100L, 0), """{"pos":100}""", stop = false)
+
+        val fenceRequests = new AtomicInteger(0)
+        val client = new cn.xuyinyin.magic.cdc.sharedlog.client.SharedLogCaptureClient(
+          MySQLCdcSourceConfig("cap-empty", "localhost", 3306, "public", "orders", "sa", "", 1L, 32, 100),
+          store,
+          Some(() => openH2()))
+        val countingCapture = new cn.xuyinyin.magic.cdc.sharedlog.client.CaptureControlClient {
+          override def store: MySQLCaptureStore = client.store
+          override def bootstrapReady: Boolean = true
+          override def startupEvidence: CaptureStartupEvidence = client.startupEvidence
+          override def cachedStartupEvidence: CaptureStartupEvidence = client.cachedStartupEvidence
+          override def streamingConnected: Option[Boolean] = Some(true)
+          override def failure: Option[Throwable] = None
+          override def subscribe(id: String, table: String, generation: String): CaptureSubscription =
+            client.subscribe(id, table, generation)
+          override def cancelPending(id: String): Unit = client.cancelPending(id)
+          override def unsubscribe(id: String): Unit = client.unsubscribe(id)
+          override def requestFence(id: String, subscriptionId: String, action: String, context: String): CaptureFence = {
+            fenceRequests.incrementAndGet()
+            client.requestFence(id, subscriptionId, action, context)
+          }
+          override def requestClose() = client.requestClose()
+          override def refreshRelease() = client.refreshRelease()
+          override def releaseEvidence = client.releaseEvidence
+          override def close(): Unit = client.close()
+          override def tableSource(sub: String, node: String, exec: String, after: Long, seq: Long, bs: Int, cid: String)(
+              implicit ec: scala.concurrent.ExecutionContext) =
+            client.tableSource(sub, node, exec, after, seq, bs, cid)
+          override def acknowledgeTableBatch(
+              sub: String,
+              node: String,
+              cid: String,
+              b: CdcCapturedBatch,
+              rev: Long)(implicit ec: scala.concurrent.ExecutionContext) =
+            client.acknowledgeTableBatch(sub, node, cid, b, rev)
+        }
+
+        val codec   = new BootstrapRowCodec(remembered.definition)
+        val target  = new BootstrapTarget(() => openTargetH2(), "orders_target", codec, "task-empty", dialect = "postgres")
+        val spool   = new BootstrapStore(() => openH2(), "task-empty", 1048576L)
+        val snap    = new BootstrapSnapshot(() => openH2(), "orders", codec, 64, 1048576L)
+        val journal = new BootstrapJournalAccess(
+          kit.spawn(BootstrapJournal("empty-j-" + System.nanoTime(), validateReceipt = (_, _, _) => Future.successful(true))))
+        val sink = new CdcReplaySink {
+          override def commitBatch(sub: String, exec: String, b: CdcCapturedBatch, log: String => Unit)(
+              implicit ec: scala.concurrent.ExecutionContext): Future[Unit] =
+            Future.successful(())
+        }
+        val observedEvents = scala.collection.mutable.ArrayBuffer.empty[(String, JsObject)]
+        val runner = new BootstrapRunner(
+          BootstrapRunner.SubscriptionSpec("task-empty", "g1", "orders-empty-def", "public"),
+          BootstrapRunner.StorageDeps(countingCapture, store, spool, target, journal, snap, sink, () => openH2()),
+          BootstrapRunner.ExecutionOptions(
+            new BootstrapAdmission(),
+            observe = (k, v) => observedEvents.synchronized(observedEvents += (k -> v)))
+        )(scala.concurrent.ExecutionContext.parasitic)
+
+        target.claim()
+        val defHash = cn.xuyinyin.magic.cdc.model.MySQLCdcGroup.hash(runner.boundDefinition)
+        Await.result(journal.update(_.copy(definition = defHash, executionId = "exec-empty")), 5.seconds)
+        runner.stepPrepared = true
+
+        var cont = Some(runner.state)
+        var guard = 0
+        while (runner.state.phase != "STREAMING" && runner.state.phase != "PAUSED" && guard < 12) {
+          val res = runner.step(() => false, cont)
+          cont = Some(res.progress)
+          guard += 1
+        }
+        withClue(s"state=${runner.state} events=${observedEvents.map { case (k, v) => k + ":" + v.compactPrint }.mkString("; ")}") {
+          runner.state.phase shouldBe "STREAMING"
+        }
+        runner.state.fence shouldBe Some("task-empty_B")
+        runner.state.deltaAfter shouldBe store.subscription("task-empty").get.bSequence.get
+        fenceRequests.get() shouldBe 0
+        store.fence("task-empty_F") shouldBe None
+        target.activation should not be empty
+        keepTarget.close()
+      } finally {
+        kit.shutdownTestKit()
+        keep.close()
+      }
     }
   }
   private def fixture(

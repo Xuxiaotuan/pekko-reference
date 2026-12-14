@@ -162,9 +162,19 @@ class MySQLCdcApplyEngine {
         BatchShapeDiagnostics.onSegment("resolveTarget", (System.nanoTime() - resolveStart) / 1000000L)
         TargetTableMetadata.validateCompatibility(identity, target)
 
+        val strictOrder = config.preserveCrossKeyOrder ||
+          !target.primaryKeys.forall(pk => Set(Types.TINYINT, Types.SMALLINT, Types.INTEGER, Types.BIGINT)(pk.jdbcType))
+        val shardableGroups = groups.exists { gs =>
+          config.applyParallelism > 1 && !strictOrder && gs.size >= 16 && gs.forall(_.members.size == 1)
+        }
         val planStart = System.nanoTime()
-        val plannedGroups = groups.map(_.map(g => g -> g.members.map { case (_, env) => plan(env, identity, target) }))
-        val planned       = if (groups.isEmpty) envelopes.map(env => plan(env, identity, target)) else Vector.empty
+        val plannedGroups = groups.map { gs =>
+          if (shardableGroups)
+            gs.map(g => g -> g.members.map { case (_, env) => plan(env, identity, target) })
+          else
+            gs.map(g => g -> Vector.empty[PlannedEvent])
+        }
+        val planned = if (groups.isEmpty) envelopes.map(env => plan(env, identity, target)) else Vector.empty
         BatchShapeDiagnostics.onSegment("plan1", (System.nanoTime() - planStart) / 1000000L)
         val checkpoint = BatchCheckpoint(
           batch.sourceNodeId,
@@ -264,7 +274,7 @@ class MySQLCdcApplyEngine {
         !target.primaryKeys.forall(pk => Set(Types.TINYINT, Types.SMALLINT, Types.INTEGER, Types.BIGINT)(pk.jdbcType))
       val shardable =
         config.applyParallelism > 1 && !strictOrder &&
-          expectedByGroup.size >= 16 && expectedByGroup.forall(_._3.size == 1)
+          expectedByGroup.size >= 16 && expectedByGroup.forall(_._1.members.size == 1)
 
       /** Report what the batch actually covered. `appliedGroups` counts newly claimed groups only, so a replay
         * reports `AlreadyCommitted` even though the batch was re-delivered - which is the distinction the caller
@@ -312,7 +322,13 @@ class MySQLCdcApplyEngine {
                   config.coalescePhase,
                   config.preserveCrossKeyOrder)
                 CdcMetrics.recordZSetCoalesced(stats.coalescedSaved, stats.zeroAnnihilatedKeys)
-                if (foldedEnvs.nonEmpty) applyEventsBatched(statements, target, foldedEnvs.map(e => plan(e, identity, target)))
+                if (foldedEnvs.nonEmpty) {
+                  val eventsToApply =
+                    if (stats.coalescedSaved == 0 && stats.zeroAnnihilatedKeys == 0 && foldedEnvs.size == toApply.size)
+                      toApply.flatMap(_._3)
+                    else foldedEnvs.map(e => plan(e, identity, target))
+                  applyEventsBatched(statements, target, eventsToApply)
+                }
               }
               commitOrUnknown(bucketConn, batch.batchId, "target-parallel-bucket-commit")
               // Report what this bucket actually claimed, not its size; a replay claims nothing and must not

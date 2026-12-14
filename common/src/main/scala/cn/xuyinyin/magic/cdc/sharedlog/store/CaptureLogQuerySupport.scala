@@ -28,6 +28,16 @@ final private[store] class CaptureLogQuerySupport(
   private def connection[A](f: Connection => A): A = jdbc.connection(f)
   private def tx[A](f: Connection => A): A         = jdbc.transactionWithGuard(lockReaderLineage)(f)
 
+  private val MaxCachedVerifiedRoutes = 32768
+  private val verifiedRouteCache      = new java.util.concurrent.ConcurrentHashMap[String, String]()
+  private val verifiedBarrierCache    = new java.util.concurrent.ConcurrentHashMap[String, String]()
+
+  private def subFingerprint(r: Map[String, String]): String =
+    s"${r("request_id")}|${r("table_name")}|${r("schema_id")}|${r("generation")}|${r("status")}|${Option(r("b_point")).getOrElse("")}|${Option(r("k_point")).getOrElse("")}|${Option(r("b_seq")).getOrElse("")}"
+
+  private def barrierFingerprint(r: Map[String, String]): String =
+    s"${r("seq")}|${r("source_key")}|${r("request_id")}|${r("table_name")}|${r("schema_id")}|${Option(r("digest")).getOrElse("")}|${Option(r("point_json")).getOrElse("")}"
+
   def frontier: Option[String] = connection { c =>
     jdbc
       .query(c, "SELECT frontier FROM pekko_capture_readers WHERE capture_id = ?", captureId)
@@ -72,10 +82,45 @@ final private[store] class CaptureLogQuerySupport(
       val key = row("source_key")
       require(frames.put(key, row).forall(_ == row), "conflicting subscription barriers")
     }
+    if (verifiedRouteCache.size() > MaxCachedVerifiedRoutes) verifiedRouteCache.clear()
+    if (verifiedBarrierCache.size() > MaxCachedVerifiedRoutes * 2) verifiedBarrierCache.clear()
+
+    def verifiedBarrierFrame(key: String, row: Map[String, String]): (Long, Map[String, String]) = {
+      val bfp        = barrierFingerprint(row)
+      val normalized = row.updated("subscription_id", row("request_id"))
+      val cached     = verifiedBarrierCache.get(key)
+      if (cached != null && cached == bfp) {
+        row("seq").toLong -> normalized.updated("payload", CapturePayloadCodec.decodeStoredPayload(row("payload")))
+      } else {
+        val checked = checkedFrame(normalized)
+        verifiedBarrierCache.put(key, bfp)
+        row("seq").toLong -> checked
+      }
+    }
+
     subs.foreach { sub =>
-      subscriptionStore.checkedWith(sub) { key =>
-        val row = frames.getOrElse(key, throw new IllegalArgumentException("subscription barrier missing"))
-        row("seq").toLong -> checkedFrame(row.updated("subscription_id", row("request_id")))
+      val reqId  = sub("request_id")
+      val subFp  = subFingerprint(sub)
+      val bKeyOpt = Option(sub("b_point")).map(_ => MySQLCdcGroup.hash("B:" + reqId))
+      val kKeyOpt = Option(sub("k_point")).map(_ => MySQLCdcGroup.hash("K:" + reqId))
+      val cachedHit =
+        verifiedRouteCache.get(reqId) == subFp &&
+          bKeyOpt.forall(k => frames.get(k).exists(r => verifiedBarrierCache.get(k) == barrierFingerprint(r))) &&
+          kKeyOpt.forall(k => frames.get(k).exists(r => verifiedBarrierCache.get(k) == barrierFingerprint(r)))
+      if (!cachedHit) {
+        subscriptionStore.checkedWith(sub) { key =>
+          val row = frames.getOrElse(key, throw new IllegalArgumentException("subscription barrier missing"))
+          verifiedBarrierFrame(key, row)
+        }
+        verifiedRouteCache.put(reqId, subFp)
+      }
+    }
+
+    // Any orphan barrier whose subscription had no matching b_point/k_point reference must still be checked.
+    frames.foreach { case (key, row) =>
+      if (verifiedBarrierCache.get(key) != barrierFingerprint(row)) {
+        verifiedBarrierFrame(key, row)
+        ()
       }
     }
   }

@@ -630,6 +630,34 @@ final private[cdc] class CaptureSubscriptionStore(
         f -> sub
       }
 
+  def registerFenceBatch(
+      conn: Connection,
+      requests: Vector[(String, String, String, String)]): Vector[CaptureFence] = {
+    require(requests.size <= FenceBatchMarker.MaxItems, "fence batch exceeds limit")
+    require(requests.map(_._1).distinct.size == requests.size, "duplicate fence batch request")
+    requests.map { case (id, subscriptionId, action, context) =>
+      registerFence(conn, id, subscriptionId, action, context)
+    }
+  }
+
+  def fencesById(conn: Connection, ids: Vector[String]): Map[String, (CaptureFence, CaptureSubscription)] = {
+    require(ids.size <= FenceBatchMarker.MaxItems, "fence batch exceeds limit")
+    ids.flatMap { fid =>
+      fenceOn(conn, fid).flatMap { f =>
+        find(conn, f.subscriptionId).map(sub => fid -> (f -> sub))
+      }
+    }.toMap
+  }
+
+  def bindFenceBatch(
+      conn: Connection,
+      ids: Vector[String],
+      point: CapturePoint,
+      resume: String): Vector[(String, Long)] = {
+    require(ids.size <= FenceBatchMarker.MaxItems, "fence batch exceeds limit")
+    ids.map(id => id -> bindFence(conn, id, point, resume))
+  }
+
   def bindFence(conn: Connection, id: String, point: CapturePoint, resume: String): Long = {
     val f   = fenceOn(conn, id).getOrElse(throw new IllegalArgumentException("unknown bootstrap fence"))
     val sub = find(conn, f.subscriptionId).get

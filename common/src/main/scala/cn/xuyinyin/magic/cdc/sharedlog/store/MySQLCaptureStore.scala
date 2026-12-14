@@ -449,6 +449,22 @@ final class MySQLCaptureStore(
   def registerFence(id: String, subscriptionId: String, action: String, context: String): CaptureFence =
     tx(subscriptionStore.registerFence(_, id, subscriptionId, action, context))
 
+  def registerFenceBatch(requests: Vector[(String, String, String, String)]): Vector[CaptureFence] =
+    if (requests.isEmpty) Vector.empty
+    else tx(subscriptionStore.registerFenceBatch(_, requests))
+
+  def fencesById(ids: Vector[String]): Map[String, (CaptureFence, CaptureSubscription)] =
+    if (ids.isEmpty) Map.empty
+    else connection(subscriptionStore.fencesById(_, ids))
+
+  def bindFenceBatch(ids: Vector[String], point: CapturePoint, resume: String): Vector[(String, Long)] =
+    if (ids.isEmpty) Vector.empty
+    else {
+      val out = tx(subscriptionStore.bindFenceBatch(_, ids, point, resume))
+      lastSubSeqCache.clear()
+      out
+    }
+
   def fence(id: String): Option[CaptureFence] =
     connection(subscriptionStore.fenceOn(_, id))
 
