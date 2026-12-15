@@ -1,6 +1,8 @@
 # Configuration & Account Isolation Reference
 
-This reference matches the exact HOCON schema enforced by [`CdcPlatformSettings.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/config/CdcPlatformSettings.scala) and [`MySQLCdcStateConfig.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/config/MySQLCdcStateConfig.scala).
+This reference matches the exact HOCON schema enforced by [`CdcPlatformSettings.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/config/CdcPlatformSettings.scala), [`CdcV2FeatureFlags.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/config/CdcV2FeatureFlags.scala), and [`MySQLCdcStateConfig.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/config/MySQLCdcStateConfig.scala).
+
+Related guides: [Architecture & Sequence Flows](architecture.md) · [Consistency & Recovery Contract](consistency.md) · [Support Matrix & DDL](support-matrix.md) · [v0.9 Freeze Manifest](../releases/v0.9-freeze.md)
 
 ---
 
@@ -24,7 +26,9 @@ mysql -h "$CDC_STATE_HOST" -P "$CDC_STATE_PORT" -u "$CDC_ADMIN_USER" -p "$CDC_ST
   < common/src/main/resources/db/mysql/pekko-persistence-schema.sql
 
 # 2. Target transactional group deduplication ledger (T: pekko_sync_cdc_group_ledger)
-mysql -h "$CDC_STATE_HOST" -P "$CDC_STATE_PORT" -u "$CDC_ADMIN_USER" -p "$CDC_STATE_DATABASE" \
+#    In the frozen 3-DB topology, run this on the dedicated Target MySQL instance ($CDC_TARGET_HOST),
+#    never falling back to the State MySQL instance.
+mysql -h "$CDC_TARGET_HOST" -P "$CDC_TARGET_PORT" -u "$CDC_ADMIN_USER" -p "$CDC_TARGET_DATABASE" \
   < common/src/main/resources/db/mysql/pekko-sync-cdc-group-ledger-schema.sql
 ```
 
@@ -37,8 +41,8 @@ The ledger's primary key is a random SHA-256 digest, so every inserted row lands
 Retention is therefore a **throughput** setting, not housekeeping. A deployment that also puts an immutability trigger on the ledger makes `ledger-retention-minutes` physically impossible to honour, and the ledger grows without bound. Apply the retention migration when retention is enabled:
 
 ```bash
-# keeps BEFORE UPDATE (evidence is never rewritten) and removes BEFORE DELETE
-mysql -h "$CDC_STATE_HOST" -P "$CDC_STATE_PORT" -u "$CDC_ADMIN_USER" -p "$CDC_STATE_DATABASE" \
+# keeps BEFORE UPDATE (evidence is never rewritten) and removes BEFORE DELETE (run on Target DB)
+mysql -h "$CDC_TARGET_HOST" -P "$CDC_TARGET_PORT" -u "$CDC_ADMIN_USER" -p "$CDC_TARGET_DATABASE" \
   < common/src/main/resources/db/mysql/pekko-sync-cdc-group-ledger-retention.sql
 ```
 
@@ -48,24 +52,65 @@ The worker reports this state rather than failing silently: `cdc_ledger_rows`, `
 
 ---
 
-## 2. Full HOCON Configuration Reference
+## 2. Converged Profiles & Frozen v0.9 Defaults
+
+### 2.1 Operational Profiles (`pekko.cdc.profile`)
+
+[`CdcV2FeatureFlags.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/config/CdcV2FeatureFlags.scala) converges runtime switches onto three named operational profiles (`pekko.cdc.profile`, overridable via `CDC_PROFILE`). Explicit individual `pekko.cdc.*` keys always override base profile defaults. Both `pekko-cdc-capture` and `pekko-cdc-worker` MUST run the same effective profile.
+
+| Effective Parameter | `stable` (Default / v0.9 Freeze) | `performance` | `experimental` |
+| :--- | :--- | :--- | :--- |
+| `pekko.cdc.shared-log.backend` | `mysql` | `mysql` | `pekko-wal` |
+| `pekko.cdc.journal.backend` | `event-sourced` | `durable-state` | `durable-state` |
+| `pekko.cdc.wal.sync-on-append` | `false` (unused) | `false` (unused) | `true` |
+| `pekko.cdc.wal.quorum-size` | `2` (unused) | `2` (unused) | `2` |
+| `pekko.cdc.wal.allow-quorum-downgrade` | `false` | `false` | `false` |
+| `pekko.cdc.snapshot.work-pulling` | `false` | `true` | `true` |
+| `pekko.cdc.sharding.external-allocation` | `false` | `true` | `true` |
+| `pekko.cdc.activator.daemon-partitions` | `1` | `4` | `4` |
+| `pekko.cdc.cdc-platform.idle-passivate-after` | `180s` (`3m`) | `180s` (`3m`) | `180s` (`3m`) |
+
+### 2.2 Frozen v0.9 Key Runtime Defaults & Template Overrides
+
+| Setting | Code Default | K8s Template Value (`support/deploy/kubernetes/cdc-runtime/`) | Override & Operational Caveat |
+| :--- | :--- | :--- | :--- |
+| Idle passivation (`TableActor` & Sharding) | `180s` (`3m`) in `CdcV2FeatureFlags` | `3m` (`pekko.cluster.sharding.passivation.default-idle-strategy.idle-entity.timeout`) | Overridable via `${?CDC_IDLE_PASSIVATE_AFTER}`. Supersedes older `30m` references. Record both Sharding and application-level values in reports. |
+| `fast-snapshot` | `false` (`BootstrapLimits`) | `true` (`snapshot-parallelism = 8`) | Non-empty tables run parallel PK chunks + `(B, F]` replay; `false` runs windowed `LOW/HIGH` spool fold; empty MySQL tables use `directEmptyCutover` (`F = B`). |
+| `chunk-rows` / `page-rows` / `batch-size` | `32` / `8` / `128` | `10000` / `2000` / `500` | Local Compose templates use `1000` / `500` / `512`; never compare runs with mixed chunk/batch shapes. |
+| `write-strategy` | `{ mode = "serial", parallelism = 1 }` | `{ mode = "sub-span", parallelism = 4 }` | Non-integral PKs fall back to `serial`; `bucketed` falls back to `serial` on PostgreSQL or secondary unique keys. |
+| `coalesce-ack-batches` | `1` | `8` (plus `150 ms` idle flush timer) | First batch, every 8th batch, idle timer, or graceful drain flushes `J -> Table ACK`. |
+| `source-fence-v2` | `false` | `false` (`exclusive-sdk-accounts = true`) | **Restriction**: when `false`, v2 source-observer fencing is NOT active and MUST NOT be claimed in release sign-offs. |
+| `offset-flush-interval-ms` | `1000` | `1000` | Debezium `D` flush is periodic, not synchronous per callback; never assume `D` is persisted within 1 s without reading the offset table on a separate connection. |
+| `max-log-bytes` / `max-spool-bytes` | `128 MiB` / `64 MiB` | `1 GiB` (`1073741824`) / `512 MiB` (`536870912`) | Logical capacity budgets (not a hard upper bound on all InnoDB/OS disk usage). |
+| `ledger-retention-minutes` / `partitionStep` | `0` / `100000` | `60` / `100000` (fixed code constant `DefaultPartitionStep`) | Target ledger trim and `L` partition drop are independent; never infer `L.seq` from source row count. |
+
+### 2.3 Mandatory Evidence Requirement (Effective Config & Image Digest)
+
+Every benchmark, fault-injection, or release verification report MUST record:
+1. Sanitized effective configuration from `GET /api/v1/cdc-config` (plus redacted Kustomize manifest `rendered-redacted.yaml` with zero credentials) for both Capture and Worker roles.
+2. Exact Git commit SHA and immutable container image digests (`pekko-cdc-capture@sha256:...` and `pekko-cdc-worker@sha256:...`). Mutable tags such as `dev`, `latest`, or `stable` are prohibited as candidate identifiers.
+
+---
+
+## 3. Full HOCON Configuration Reference
 
 Production ConfigMap examples live in [`support/deploy/kubernetes/cdc-runtime/`](../../support/deploy/kubernetes/cdc-runtime) (`application-cdc-runtime.conf` for Capture pods and `application-cdc-worker.conf` for Worker pods).
 
 ```hocon
 include classpath("application-prod.conf")
 
-# 1. Worker HTTP Control API binding (exposed on pekko-cdc-worker)
+# 1. Capture HTTP Control API & Runtime Console binding (exposed on pekko-cdc-capture)
 pekko.cdc-standalone.http {
   host = "0.0.0.0" # Loopback (127.0.0.1 / localhost) is enforced in non-cluster standalone mode
   port = 8080
 }
 
-# 2. Cluster Bootstrap, Direct Artery Fast-Path Push & Capture Prometheus Exporter
+# 2. Profile, Cluster Bootstrap, Direct Artery Fast-Path Push & Worker Prometheus Exporter
 pekko.cdc {
+  profile = "stable"               # "stable" | "performance" | "experimental" (override via CDC_PROFILE)
   cluster-bootstrap.enabled = true
   cluster-push.enabled = true      # Push compressed group batches over Artery TCP after appending to L
-  metrics.port = 9090              # Capture-role Prometheus /metrics HTTP port (set 0 to disable)
+  metrics.port = 9090              # Worker-role Prometheus /metrics HTTP port (Capture exposes :8080/metrics)
 }
 
 # 3. State & Control Database JDBC Endpoint
@@ -155,7 +200,7 @@ pekko.cdc.cdc-platform {
 
 ---
 
-## 2b. Cluster Downing Strategy (Split-Brain Resolver)
+## 3b. Cluster Downing Strategy (Split-Brain Resolver)
 
 `application-prod.conf` enables Pekko's `SplitBrainResolver` with `keep-majority` and
 `stable-after = 20s`. Both are overridable without rebuilding:
@@ -182,7 +227,7 @@ i.e. the lease handoff does not wait for SBR. Confirm with
 
 ---
 
-## 3. Database Account Isolation Matrix
+## 4. Database Account Isolation Matrix
 
 `CdcPlatformSettings` validates account separation prior to opening any connection pool, rejecting misconfigurations with `INVALID_EXCLUSIVE_SDK_ACCOUNT` or `INVALID_OBSERVER_ACCOUNT`:
 
@@ -193,7 +238,7 @@ i.e. the lease handoff does not wait for SBR. Confirm with
 | `state-jdbc.username` | `worker` & `capture` control plane (task catalog, leases, target tables & deduplication ledger) | Requires auxiliary table creation, target business table DML/DDL (when online DDL is enabled), and `pekko_sync_cdc_group_ledger` read/write |
 | `source-observer-username` (optional) | Bounded release observer | Configured as a username/password pair; mandatory and distinct from `source.username` when `source-fence-v2 = true`; requires `PROCESS` privilege to verify drained sessions and `innodb_trx` |
 
-## 4. PostgreSQL Physical Snapshot
+## 5. PostgreSQL Physical Snapshot
 
 For a fresh PostgreSQL capture, set `source-dialect = "postgres"`, `fast-snapshot = true`, and `postgres-ctid-snapshot = true` on both roles. Capture uses the `test_decoding` output plugin with logical WAL and records the decoder in its capture profile. Use a fresh capture identity and logical slot when enabling this on a deployment with an existing WAL profile.
 

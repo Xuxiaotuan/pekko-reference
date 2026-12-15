@@ -3,7 +3,7 @@
 **Distributed, Actor-Sharded Resident Change Data Capture Engine for Multi-Table OLTP Replication**
 Built on **Scala 2.13 · Java 17 · Apache Pekko 1.1.3 · Debezium 3.6** · Licensed under **[Apache-2.0](LICENSE)**
 
-**[简体中文 README](docs/zh/README.md)** · [Architecture & SPI Guide](docs/guide/architecture.md) · [Configuration Reference](docs/guide/configuration.md) · [Deployment Guide](docs/guide/deployment.md) · [Design Deep-Dive Series (EN)](docs/articles/README.md) · [内核设计系列 (中文)](docs/zh/articles/README.md) · [Changelog](CHANGELOG.md)
+**[简体中文 README](docs/zh/README.md)** · [Architecture & SPI Guide](docs/guide/architecture.md) · [Consistency Contract](docs/guide/consistency.md) · [Support Matrix](docs/guide/support-matrix.md) · [Configuration Reference](docs/guide/configuration.md) · [Deployment Guide](docs/guide/deployment.md) · [Operations Runbook](docs/guide/operations.md) · [v0.9 Freeze](docs/releases/v0.9-freeze.md) · [Design Deep-Dive Series (EN)](docs/articles/README.md) · [内核设计系列 (中文)](docs/zh/articles/README.md) · [Changelog](CHANGELOG.md)
 
 ---
 
@@ -16,7 +16,7 @@ Traditional stream-compute CDC pipelines model synchronization jobs as monolithi
 ![Pekko CDC Sharded Actor Architecture & Four State Domains](docs/assets/arch-overview.svg)
 
 - **One Binlog Connection per Upstream Instance (`LocalCaptureDomains` + `SharedMySQLCapture`)**: Each capture pod runs a local lease contender (`FencedJdbc` epoch fencing + `2 s` TTL); the active owner reads the upstream replication stream once, pairs cross-callback primary-key updates (`Link_buf`) into atomic transaction groups via a zero-AST Jackson streaming codec (`CdcFastJson`), fuses single-callback `GROUP` appends + `last_group_seq` + cryptographic `ACK` frames into one `state-mysql` transaction (`appendBatchAndCover`), reclaims historical segments in $O(1)$ via `RANGE (seq)` `DROP PARTITION` after rescuing control frames, and pushes fast-path batches directly over **Pekko Artery TCP (`1,000 / 1,000` direct-push hit rate on both cold-waking and resident 1,000-table bursts)**.
-- **Per-Table Sharded Entities with Zero Cold-Table Heap (`TableActor`)**: Each subscribed table runs as an isolated 9-state functional `TableActor` entity across headless `pekko-cdc-worker` pods—supporting non-blocking `createStreamingAsync` materialization with pre-seeded cold-wake push frames (`initialPushed`), `pause / resume / resync / cancel` lifecycle controls, isolated exponential-backoff self-healing, fail-closed online DDL evolution, and automatic 30-minute idle passivation (`Passivate` -> **`0 B` JVM heap**).
+- **Per-Table Sharded Entities with Zero Cold-Table Heap (`TableActor`)**: Each subscribed table runs as an isolated 9-state functional `TableActor` entity across headless `pekko-cdc-worker` pods—supporting non-blocking `createStreamingAsync` materialization with pre-seeded cold-wake push frames (`initialPushed`), `pause / resume / resync / cancel` lifecycle controls, isolated exponential-backoff self-healing, fail-closed online DDL evolution, and automatic 3-minute idle passivation (`180s` default, overridable via `CDC_IDLE_PASSIVATE_AFTER`, `Passivate` -> **`0 B` JVM heap**).
 - **Lockless Parallel Snapshot, `F = B` Empty-Table Fast Cutover & `(B, F]` Convergence (`SnapshotChunkWorker`)**: Non-empty tables are split across wave-aligned composite/unsigned primary-key tuple boundaries without `FLUSH TABLES WITH READ LOCK` and streamed directly into target tables (`3.582 - 8.706 s` median on 128,000 rows vs. Flink `p=4` `12.79 - 12.84 s`), while empty tables take a zero-row `F = B` direct cutover combined with `SUBSCRIBE_BATCH / F_BATCH` batched markers—powering **100% cold-start and live `SAME_CUT` 128-bit XOR-hash verification across `19,996` MySQL table pairs with `0` discrepancies**.
 - **Effectively-Once Without Distributed XA (`D / L / J / T`)**: Target multi-row `INSERT VALUES` / `DELETE IN` DML and a 64-byte SHA-256 optimistic savepoint group receipt (`pekko_sync_cdc_group_ledger`) commit atomically in the same local target transaction (`T`, trimmed safely under dual `TTL + scope_floor` guards verified in a 65-minute 770-round MySQL 8.0.36 soak), enabling **81.1%+ journal write coalescing (`J`, with optional `DurableStateBootstrapJournal`)**, $K=4$ `SubSpanBatchPipeline` + `parsePreboundCanonical` intra-table concurrency, and pluggable **`pekko-wal`** primary shared log (**`6,066.59 rows/s` median / `6,122.22 rows/s` peak** on 2-core equal-resource burst — `1.71x` vs. Flink CDC with `178 MiB` lower RAM), plus deterministic recovery from ambiguous network drops (`SQLState 08S01 -> CommitUnknown`).
 
@@ -32,12 +32,12 @@ Visualizes active vs. idle `Capture` pods (`CaptureDomainActor` lease epoch & wa
 ![Pekko CDC Cluster Topology Console](docs/assets/ui-cluster-topology.png)
 
 ### 2. Per-Table Closed-Loop Four-Domain DAG (`Layer 2`)
-Drills into any table subscription to inspect its live closed-loop pipeline (`Source Binlog -> CaptureDomainActor -> SharedLog L / Artery Fast-Path -> TableActor -> Atomic Target T -> Coalesced Journal J -> Consumer ACK -> Offset Release D`):
+Drills into any table subscription to inspect both decoupled loops: upstream capture (`Source Binlog -> CaptureDomainActor -> SharedLog L + Source ACK -> Offset D [async flush]`) and downstream table execution (`SharedLog L / Artery Fast-Path -> TableActor -> Atomic Target T -> Coalesced Journal J -> Table ACK -> L GC Watermark`):
 
 ![Pekko CDC Per-Table Closed-Loop Pipeline DAG](docs/assets/ui-table-pipeline-dag.png)
 
 ### 3. Live Pekko Typed Actor & Mailbox Introspection (`Artery TCP`)
-Queries materialized `TableActor` entities across Worker pods over Pekko Artery TCP (`/api/v1/cdc-tasks/{id}/actor-detail`) to inspect live incarnation `#UID`, FSM behavior state, dispatcher, 30-minute passivation countdown, Artery push counters, and child actor supervision hierarchy—without waking cold passivated entities:
+Queries materialized `TableActor` entities across Worker pods over Pekko Artery TCP (`/api/v1/cdc-tasks/{id}/actor-detail`) to inspect live incarnation `#UID`, FSM behavior state, dispatcher, 3-minute idle passivation countdown (default `180s`, overridable via `CDC_IDLE_PASSIVATE_AFTER`), Artery push counters, and child actor supervision hierarchy—without waking cold passivated entities:
 
 ![Pekko CDC Live Typed Actor & Mailbox Introspection](docs/assets/ui-actor-introspection.png)
 
@@ -47,7 +47,10 @@ Queries materialized `TableActor` entities across Worker pods over Pekko Artery 
 
 ![Unit of Fate Comparison: Flink CDC vs Pekko CDC](docs/assets/pekko-vs-flink-architecture.svg)
 
-### Empirical Head-to-Head vs. Flink CDC 3.6 & 10k-Table Scale Summary (updated 2026-12-15, `b33fd88`)
+### Empirical Head-to-Head vs. Flink CDC 3.6 & 10k-Table Scale Summary (historical baselines bound to `b33fd88` / `6fe4c32`, 2026-12-09 to 12-15)
+
+> [!NOTE]
+> All benchmark and failover figures below are bound to their recorded historical Git commits (`b33fd88`, `6fe4c32`, and the 2026-12-09 to 2026-12-15 logs) and do **not** represent live 3-database cluster measurements of the `v0.9` freeze candidate (`ff0e1f2` + freeze wave). See [`docs/releases/v0.9-freeze.md`](docs/releases/v0.9-freeze.md) for current candidate status (`pending_live_execution`).
 
 Two complementary benchmark harnesses anchor every claim below:
 1. **Strictly Equal Total-Resource Local Container Benchmark (`36` alternating runs, 2026-12-14 to 12-15)**: Both engines capped to **3 containers at `1,536 MiB` RAM each** (`1 Capture + 1 Worker + 1 state-mysql` vs. `1 JM + 1 TM + 1 SQL Gateway`) against identical source/target MySQL containers (`1` seed + `5,000` warm-up + `20,000`-row burst; all `36` runs verified exact `25,001`-row SHA-256 parity).
@@ -200,10 +203,14 @@ python3 support/scripts/check-layout.py
 
 ## Documentation
 
-### Engineering Reference Guides ([`docs/guide/`](docs/guide))
-- **[Architecture & SPI Extension Guide](docs/guide/architecture.md)** — Sub-package map, `cdc.spi` extension contracts, `D / L / J / T` database schema inventory, and REST / Actor introspection APIs.
-- **[Configuration & Account Isolation](docs/guide/configuration.md)** — Complete `pekko.cdc.*` HOCON reference, MySQL binlog prerequisites, and least-privilege database account isolation rules.
-- **[Deployment & Operations](docs/guide/deployment.md)** — Local dual-role execution, Docker Compose topology, `cdc-ctl.sh` batch/lifecycle ops, [Grafana Dashboard](support/grafana/pekko-cdc-overview.json), and Kubernetes Kustomize deployment (`LocalCaptureDomains` + `Worker HPA`).
+### Engineering Reference Guides ([`docs/guide/`](docs/guide)) & Release Contracts ([`docs/releases/`](docs/releases))
+- **[Architecture & SPI Extension Guide](docs/guide/architecture.md)** — Two-role deployment boundaries, `orders_06` 3-path bootstrap sequence diagram, sub-package map, `cdc.spi` extension contracts, `D / L / J / T` database schema inventory, and REST / Actor introspection APIs.
+- **[Consistency, Ownership, GC Retention & Recovery Contract](docs/guide/consistency.md)** — Identity & progress dictionary, Source ACK & Debezium `D` protocol, `T -> J -> Table ACK` contract (including `41–43` commit-hole handling), A2.4 `LEAST(observed_floor, journal_floor)` GC proof, and `M01–M09` failure handoff matrix.
+- **[Support Matrix, DDL Policy & Reconciliation Contract](docs/guide/support-matrix.md)** — Evidence grades, MySQL 8.0 PK & data-type boundary matrix, fail-closed online DDL whitelist/rejections, task conflict/resubscribe rules, and 4-class reconciliation & immutable failure archival.
+- **[Configuration & Account Isolation](docs/guide/configuration.md)** — Converged `pekko.cdc.profile` matrix (`stable` / `performance` / `experimental`), 3-minute passivation & frozen v0.9 defaults, complete `pekko.cdc.*` HOCON reference, MySQL binlog prerequisites, and least-privilege database account isolation rules.
+- **[Deployment Guide](docs/guide/deployment.md)** — Local dual-role execution, Docker Compose topology, `cdc-ctl.sh` batch/lifecycle ops, [Grafana Dashboard](support/grafana/pekko-cdc-overview.json), and Kubernetes Kustomize deployment (`LocalCaptureDomains` + `Worker HPA`).
+- **[Operations & Reliability Runbook](docs/guide/operations.md)** — Day-2 runbooks, observability dashboards, failure diagnostics, and operational recovery procedures.
+- **[v0.9 Architecture Freeze Manifest](docs/releases/v0.9-freeze.md)** & **[Evidence Index](docs/releases/evidence-index.csv)** — Frozen candidate manifest (`ff0e1f2`), 3-database preflight/handover checklists, `M01–M11` / `S01–S03` / `E01–E02` / `H01–H03` / `V01–V04` index, and A5 freeze gate sign-off table.
 
 ### Technical Design Deep-Dive Series (5 Articles)
 

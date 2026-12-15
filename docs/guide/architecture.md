@@ -1,12 +1,199 @@
 # Architecture, Package Hierarchy & SPI Extension Guide
 
-This guide documents Pekko CDC's five-module acyclic compile boundary (`common`, `storage`, `capture`, `worker`, and optional `iceberg`), cohesive sub-package hierarchy, `cdc.spi` extension points for new database and lakehouse dialects, Pekko-Native CDC v2 switches (`CdcV2FeatureFlags`), the four persistent state domains (`D / L / J / T`), and the REST & Artery introspection control plane.
+This guide documents Pekko CDC's two-role deployment topology, end-to-end subscription and initialization flows, five-module acyclic compile boundary (`common`, `storage`, `capture`, `worker`, and optional `iceberg`), cohesive sub-package hierarchy, `cdc.spi` extension points, the four persistent state domains (`D / L / J / T`), and the REST & Artery introspection control plane.
+
+Related freeze contracts: [Consistency & Recovery Contract](consistency.md) · [Support Matrix & Compatibility](support-matrix.md) · [Configuration Reference](configuration.md) · [v0.9 Freeze Manifest](../releases/v0.9-freeze.md)
 
 ![Pekko CDC Sharded Actor Architecture & Four State Domains](../assets/arch-overview.svg)
 
 ---
 
-## 1. Module Isolation & Dependency Graph
+## 1. Deployment Roles, Data Flow & Single-Writer Boundaries
+
+Pekko CDC deploys strictly **two runtime roles** (`role=capture` and `role=worker`). There is **no third coordinator or broker role**; cluster coordination combines Pekko Cluster Bootstrap / Sharding with durable fencing in the State DB.
+
+```mermaid
+flowchart TB
+  subgraph SRC["Source MySQL (Dedicated Instance, @@server_uuid = U_src)"]
+    SRC_TBL["Business Tables (e.g. orders_06)<br/>InnoDB · binlog_format=ROW · binlog_row_image=FULL"]
+    SRC_CTRL["pekko_capture_control<br/>SUBSCRIBE / STOP / LOW / HIGH / F / WAKE"]
+  end
+
+  subgraph CAP["Role 1: pekko-cdc-capture (CaptureMain -> CdcCaptureRuntimeMain -> CaptureGuardian)"]
+    CAP_API["Control HTTP API (:8080)<br/>CdcTaskRoutes · /api/v1/* · /ui · /ready · /metrics"]
+    CAP_DOM["LocalCaptureDomains<br/>Per-pod CaptureDomainActor (1 Active Owner via Lease + GET_LOCK)"]
+    CAP_READ["SharedMySQLCapture<br/>Debezium 3.6.1 · Pending Callback Barrier · Group Assembler"]
+    CAP_GC["CaptureGarbageCollector<br/>ACK Folding · RANGE(seq) DROP PARTITION · GROUP GC · Quota Breaker"]
+    CAP_PROXY["WorkerTableShardProxy<br/>Artery TCP PushCompressedBatch (best-effort fast path)"]
+  end
+
+  subgraph STATE["State MySQL (Dedicated Instance, @@server_uuid = U_state != U_src)"]
+    CTRL_DB["Control & Lease Tables<br/>pekko_cdc_tasks_v1 · pekko_cdc_capture_subscription_v1<br/>pekko_cdc_capture_owner_v1 · pekko_cdc_cluster_nodes_v1"]
+    D_STORE["Domain D: Debezium Offsets & History<br/>capture_offsets_* · capture_history_*"]
+    L_STORE["Domain L: Shared Log & GC Watermarks<br/>pekko_capture_log RANGE(seq) · pekko_capture_log_pinned<br/>pekko_capture_subscriptions · pekko_capture_fences<br/>pekko_capture_consumers_v1 · pekko_capture_ack_checkpoints_v1"]
+    J_STORE["Domain J: Per-Table Journal<br/>event_journal · event_tag · snapshot"]
+  end
+
+  subgraph WRK["Role 2: pekko-cdc-worker (WorkerMain -> CdcRuntime -> WorkerGuardian · 0 Debezium / 0 HTTP JARs)"]
+    WRK_ACT["ShardedTaskActivator (ClusterSingleton)<br/>Reconciles desired tasks -> TableCdcSharding"]
+    WRK_SNAP["SnapshotChunkWorkerPool / Router<br/>Lockless PK Range Scans (fast-snapshot=true)"]
+    WRK_TBL["TableActor (ClusterSharding · 100 Shards · 3m Passivation)"]
+    WRK_BOOT["BootstrapRunner & BootstrapSnapshotStrategy<br/>B -> Snapshot -> F -> Replay(B, F] -> Audit -> STREAMING"]
+    WRK_GRAPH["TableCdcGraph (ensureSchema -> Sink -> J -> Table ACK)<br/>SubSpanBatchPipeline / MySQLCdcApplyEngine"]
+  end
+
+  subgraph TGT["Target MySQL (Dedicated Instance, @@server_uuid = U_tgt != U_state)"]
+    T_STORE["Domain T: Target Mirrors & Deduplication Ledger<br/>Target Tables · pekko_sync_cdc_group_ledger<br/>pekko_sync_cdc_ledger_floor · pekko_bootstrap_targets"]
+  end
+
+  CAP_API -->|"Task CRUD / desired_state"| CTRL_DB
+  CAP_DOM -->|"Lease election & heartbeat"| CTRL_DB
+  CAP_DOM --> CAP_READ
+  CAP_DOM --> CAP_GC
+  CAP_READ -->|"1 Binlog connection (ROW/FULL)"| SRC_TBL
+  CAP_READ -->|"Idempotent marker writes"| SRC_CTRL
+  CAP_READ -->|"GROUP / SCHEMA / BARRIER / ACK"| L_STORE
+  CAP_READ -->|"Async flush after L cover (D)"| D_STORE
+  CAP_READ -->|"Fast-path batch push"| CAP_PROXY
+  CAP_GC -->|"3-tier GC under owner lease"| L_STORE
+
+  CAP_PROXY -.->|"Artery TCP Push (hint; L is fallback)"| WRK_TBL
+  WRK_ACT -->|"Poll active catalog"| CTRL_DB
+  WRK_ACT -->|"Wake / schedule"| WRK_TBL
+  WRK_TBL --> WRK_BOOT
+  WRK_TBL --> WRK_GRAPH
+  WRK_BOOT -->|"Read-only RR chunks"| SRC_TBL
+  WRK_SNAP -->|"Parallel RR chunks"| SRC_TBL
+  WRK_BOOT -->|"Request B / LOW / HIGH / F / STOP"| CAP_API
+  WRK_BOOT -->|"Direct snapshot / (B,F] replay"| T_STORE
+  WRK_BOOT -->|"BootstrapProgress events"| J_STORE
+  WRK_GRAPH -->|"Durable pull fallback & Table ACK"| L_STORE
+  WRK_GRAPH -->|"Atomic DML + Group Ledger"| T_STORE
+  WRK_GRAPH -->|"Coalesced checkpoints & verified receipts"| J_STORE
+```
+
+> [!IMPORTANT]
+> `GET /ready` on `pekko-cdc-capture` (`:8080`) checks process startup, Pekko cluster membership, and a lightweight query to the State DB. It is a **control-plane liveness/readiness helper only**—it does NOT prove that `SharedMySQLCapture` has reached `ADMISSION_READY` or that downstream Worker tables have caught up. Inspect `/api/v1/cdc-captures`, `/api/v1/cdc-tasks/{taskId}`, and Prometheus metrics (`:8080/metrics` on Capture, `:9090/metrics` on Worker) to judge data-plane health.
+
+### 1.1 Durable Store Single-Writer & Cross-Role Failure Matrix
+
+Every persistent store maps to a single authoritative writer (or strictly partitioned single-writer keyspace):
+
+| Durable Store / Table | Physical Instance | Single Authoritative Writer | Fencing / Atomicity Mechanism | Cross-Role Failure Impact |
+| :--- | :--- | :--- | :--- | :--- |
+| `pekko_capture_control` | Source DB | Active `SharedMySQLCapture` (`role=capture`) | Capture owner lease + State DB `GET_LOCK`; idempotent marker keys | Capture down pauses new `B / LOW / HIGH / F / K` markers; running Workers continue draining already-appended `L` frames |
+| `capture_offsets_*` & `capture_history_*` (`D`) | State DB | Active `SharedMySQLCapture` (`role=capture`, via Debezium JDBC storage) | Exclusive `sdk-state-username`; advances only along contiguous `L`-covered callback prefix | Lagging `D` flush causes benign replay from older `D` on Capture restart (deduplicated in `L`); Workers unaffected |
+| `pekko_capture_log` (`RANGE(seq)`), `pekko_capture_log_pinned`, `pekko_capture_subscriptions`, `pekko_capture_fences`, `pekko_capture_ack_checkpoints_v1` (`L`) | State DB | Active `SharedMySQLCapture` & `CaptureGarbageCollector` (`role=capture`) | Reader head lock (`pekko_capture_readers FOR UPDATE`) + owner `GET_LOCK` + `FencedJdbc` | Capture crash halts new `L` appends until standby Capture elects; Workers keep reading/applying existing `L` and fail closed on missing frames |
+| `pekko_capture_consumers_v1` (`L` GC watermarks) | State DB | Per-subscription owning `Worker` (`TableCdcGraph` / `BootstrapRunner`) for `observed_floor` & `journal_floor`; Capture GC deletes rows ONLY for terminal `CANCELED` subscriptions | `projectConsumerJournal` enforces monotonic floor; `projectBootstrapVerified` runs in `REPEATABLE READ` + `event_journal ... LIMIT 2 FOR SHARE` | Worker crash stops advancing its subscription's floor, pinning `L` GC safely (up to `per-table-max-log-bytes` quota breaker) without affecting sibling tables |
+| `pekko_cdc_tasks_v1` & `pekko_cdc_capture_subscription_v1` | State DB | Control API (`role=capture`) owns desired intent & catalog mutations; Capture projects `capture_readiness`; Worker updates execution phase/failure status per `task_id` | Row-level `FOR UPDATE` + `control_revision` + `definition_hash` uniqueness | Control API outage blocks new submissions/pause/cancel; active Worker streams keep replicating |
+| `pekko_cdc_capture_owner_v1` | State DB | `LocalCaptureDomains` (`role=capture`) | Monotonic `owner_epoch` + `owner_attempt` + TTL lease + `GET_LOCK` | Capture pod kill triggers standby election (~hundreds of ms) + Debezium restart (seconds) |
+| `event_journal`, `event_tag`, `snapshot` (`J`) | State DB | Single active sharded `TableActor` / `BootstrapJournal` entity per `(captureId, subscriptionId)` (`role=worker`) | Pekko Cluster Sharding single-entity guarantee + `BootstrapProgress.revision` CAS + `BootstrapJournalProgressVerifier` | Worker pod crash triggers shard rebalance onto surviving Worker; recovery resumes from last durable `J` event (`deltaAfter`) |
+| Target business tables, `pekko_sync_cdc_group_ledger`, `pekko_sync_cdc_ledger_floor`, `pekko_bootstrap_targets` (`T`) | Target DB | Owning `Worker` (`BootstrapRunner` / `MySQLCdcApplyEngine` / `SubSpanBatchPipeline`) per target table | Per-table `pekko_bootstrap_targets` claim (`FOR UPDATE`) + same-tx `GroupLedgerStore` SHA-256 receipts + `pekko_sync_cdc_ledger_floor FOR SHARE` | Target outage pauses affected table(s) with bounded backoff (`CommitUnknown` / `Transient`); Capture keeps writing `L` independently |
+
+---
+
+## 2. End-to-End Subscription & Initialization Sequence (`orders_06`)
+
+The diagram below traces a full subscription lifecycle for `orders_06` across both independent acknowledgement loops (**Source ACK -> `D`** vs. **`T -> J -> Table ACK`**) and all three initialization branches implemented in [`BootstrapRunner.scala`](../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/bootstrap/BootstrapRunner.scala) and [`BootstrapSnapshotStrategy.scala`](../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/bootstrap/mysql/BootstrapSnapshotStrategy.scala).
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant API as Client / Capture HTTP
+  participant CAP as Capture (SharedMySQLCapture)
+  participant SRC as Source DB (orders_06 + control)
+  participant D as Debezium D (Offsets)
+  participant L as Shared Log L (State DB)
+  participant WRK as Worker (TableActor / Bootstrap / Graph)
+  participant T as Target DB T (Mirror + Ledger)
+  participant J as Journal J (EventSourced)
+
+  Note over API,J: Phase 1 - Task Admission & Lower Boundary B
+  API->>L: POST /api/v1/cdc-tasks (orders_06, gen=g1) -> taskId + B_PENDING intent
+  CAP->>SRC: Verify schema & write SUBSCRIBE marker (pekko_capture_control)
+  SRC-->>CAP: Binlog stream delivers SUBSCRIBE + TX END
+  CAP->>L: Bind subscription B (CAPTURE_READY) + append BARRIER & ACK frame
+
+  rect rgb(235, 245, 255)
+    Note over CAP,D: Swimlane A - Source ACK -> D (Decoupled from Workers)
+    CAP->>CAP: Contiguous prefix of Pending callbacks covered in L
+    CAP->>D: handle.markProcessedAndFinished() (RAW_ACK_BEGIN -> RAW_ACK_RETURNED)
+    D-->>D: Periodic JDBC flush (offset-flush-interval-ms = 1000)
+  end
+
+  WRK->>L: registerConsumer(BOOTSTRAP) + claim target in T
+  WRK->>SRC: source.maximum() -> frozen upper PK (or None if empty)
+
+  Note over WRK,J: Phase 2 - Three Initialization Branches
+  alt Branch (a): Non-Empty Fast Parallel Snapshot (fast-snapshot = true, K8s default)
+    WRK->>T: registerDirectPlan(revision, upper, PK ranges)
+    WRK->>SRC: Parallel RR chunk scans via SnapshotChunkWorker pool / local pool
+    SRC-->>WRK: Disjoint PK chunk pages
+    WRK->>T: Direct chunk writes (withDirectWriter) -> foldCompletionRoot + sealDirectPlan
+    WRK->>J: Persist Scanning completion (nextLower == upper, completionRoot)
+    WRK->>CAP: requestFence(id_F, action="F")
+    CAP->>SRC: Write physical F marker -> binlog END -> cover in L
+    WRK->>L: Read bounded (B, F] GROUP frames
+    WRK->>T: Replay (B, F] (FULL-image right-overwrite + Group Ledger)
+    WRK->>J: Advance Replaying -> Activating (deltaAfter = F.seq)
+  else Branch (b): Non-Empty Windowed Spool Fold (fast-snapshot = false)
+    loop For each PK window [lower, upper]
+      WRK->>CAP: requestFence(w_L, action="LOW") -> covered in L
+      WRK->>SRC: RR scan window into RAW spool pages
+      WRK->>CAP: requestFence(w_H, action="HIGH") -> covered in L
+      WRK->>L: Read (LOW, HIGH] GROUP frames -> BootstrapFold (Z-Set) -> SEALED manifest
+      WRK->>T: Apply verified FINAL pages + record completionRoot in J
+    end
+    WRK->>CAP: requestFence(id_F, action="F") -> covered in L
+    WRK->>L: Read bounded (B, F] GROUP frames -> Replay to T -> Activating (deltaAfter = F.seq)
+  else Branch (c): Direct Empty Cutover (directEmptyCutover, non-CTID empty table)
+    Note over WRK,L: upper == None, index == 0, completionRoot == "" -> NO physical F marker emitted
+    WRK->>J: Emit F_READY(directEmptyCutover=true), reuse B (id_B) as logical boundary F = B
+    WRK->>J: Transition directly to Activating (fence = id_B, deltaAfter = B.seq)
+  end
+
+  Note over WRK,J: Phase 3 - Activation & Streaming Materialization
+  WRK->>T: target.activate(auditProof)
+  WRK->>J: Persist phase = STREAMING
+  WRK->>WRK: Materialize TableCdcGraph from durable J (deltaAfter)
+
+  rect rgb(240, 252, 240)
+    Note over CAP,J: Swimlane B - Incremental Streaming (T -> J -> Table ACK)
+    SRC-->>CAP: Live DML binlog events for orders_06
+    CAP->>L: appendBatchAndCover (single-callback fast path) + Artery push hint
+    CAP->>D: Source ACK (independent of Worker)
+    CAP-->>WRK: Artery PushCompressedBatch (or pull fallback from L)
+    WRK->>T: ensureSchema -> atomic DML + pekko_sync_cdc_group_ledger commit
+    WRK->>J: Coalesced persist (coalesce-ack-batches=8 or 150ms idle timer) -> revision
+    WRK->>L: acknowledgeTableBatch -> observed_floor (pekko_capture_consumers_v1)
+    WRK->>L: afterAck -> projectBootstrapVerified (RR + LIMIT 2 FOR SHARE -> journal_floor)
+  end
+
+  Note over API,J: Phase 4 - Cancellation & Ownership Release
+  API->>L: POST /api/v1/cdc-tasks/{taskId}/cancel
+  alt Subscription still B_PENDING
+    WRK->>CAP: cancelPending(id) (no STOP marker required)
+  else Subscription CAPTURE_READY
+    WRK->>CAP: unsubscribe(id) -> write STOP marker -> bind upper boundary K in L
+    WRK->>L: Drain remaining groups through K -> apply to T -> persist J
+  end
+  WRK->>J: Persist phase = CANCELED
+  WRK->>T: target.releaseOwnership()
+```
+
+### 2.1 Logical Boundary `F` vs. Physical Fence Markers
+
+Test suites MUST NOT demand the same physical control-table markers across all three initialization paths:
+
+| Initialization Branch | Trigger Condition | Physical Markers Written to `pekko_capture_control` | Logical Activation Boundary `F` |
+| :--- | :--- | :--- | :--- |
+| **Fast Parallel Snapshot** (`fast-snapshot = true`) | Non-empty table (`source.maximum().isDefined`) | `SUBSCRIBE` (`B`), `F` (`id_F`), plus `STOP` (`K`) on cancel | Covered physical fence `id_F` (`(B, F]` replayed) |
+| **Windowed Spool Fold** (`fast-snapshot = false`) | Non-empty table (`source.maximum().isDefined`) | `SUBSCRIBE` (`B`), per-window `LOW` (`w_L`) and `HIGH` (`w_H`), `F` (`id_F`), plus `STOP` (`K`) on cancel | Covered physical fence `id_F` (`(B, F]` replayed) |
+| **Direct Empty Cutover** (`directEmptyCutover`) | Empty MySQL table (`!postgresCtid && upper.isEmpty && index == 0 && completionRoot.isEmpty`) | `SUBSCRIBE` (`B`) only (plus `STOP` (`K`) on cancel); **zero** `LOW`, `HIGH`, or physical `F` markers | Synthetic activation fence reusing `id_B` (`F.seq = B.seq`, empty `(B, F]` replay) |
+
+---
+
+## 3. Module Isolation & Dependency Graph
 
 [`build.sbt`](../../build.sbt) enforces strict compile-time separation between upstream binlog capture and downstream table execution:
 
@@ -30,9 +217,9 @@ flowchart BT
 
 ---
 
-## 2. Sub-Package Map & Key Source Files
+## 4. Sub-Package Map & Key Source Files
 
-### 2.1 `common/` — Core Domain Models, Pure SPIs, Wire Codecs & Journal (`J`)
+### 4.1 `common/` — Core Domain Models, Pure SPIs, Wire Codecs & Journal (`J`)
 
 | Package | Key Classes | Responsibility |
 | :--- | :--- | :--- |
@@ -44,7 +231,7 @@ flowchart BT
 | `cdc.schema` | [`CdcTableSchema.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/schema/CdcTableSchema.scala), [`CdcSchemaEvolution.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/schema/CdcSchemaEvolution.scala) | Canonical table schema AST and lossless online DDL compatibility planner |
 | `cdc.cluster` | [`CdcBinaryWireSerializer.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/cluster/CdcBinaryWireSerializer.scala), [`TablePushProtocol.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/cluster/TablePushProtocol.scala), [`CaptureRingProtocol.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/cluster/CaptureRingProtocol.scala), [`WalWireProtocol.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/cluster/WalWireProtocol.scala), [`CdcRuntimeLeaseStore.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/cluster/CdcRuntimeLeaseStore.scala) | Zero-copy Artery `ByteBufferSerializer` (ID `20261214`), sharded push/lifecycle/InspectActor protocols, DData CRDT caches (`CdcNodeTelemetrySink`), and capture lease fencing |
 
-### 2.1b `storage/` — Shared Log (`L` / `pekko-wal`), Control Stores & Live XOR Verify
+### 4.2 `storage/` — Shared Log (`L` / `pekko-wal`), Control Stores & Live XOR Verify
 
 | Package | Key Classes | Responsibility |
 | :--- | :--- | :--- |
@@ -57,7 +244,7 @@ flowchart BT
 | `cdc.control` | [`CdcTaskStore.scala`](../../storage/src/main/scala/cn/xuyinyin/magic/cdc/control/CdcTaskStore.scala), [`CdcTaskBatchStore.scala`](../../storage/src/main/scala/cn/xuyinyin/magic/cdc/control/CdcTaskBatchStore.scala), [`CdcClusterTelemetryStore.scala`](../../storage/src/main/scala/cn/xuyinyin/magic/cdc/control/CdcClusterTelemetryStore.scala), [`CdcSourceCatalogDiscovery.scala`](../../storage/src/main/scala/cn/xuyinyin/magic/cdc/control/CdcSourceCatalogDiscovery.scala), [`CdcMetricsRegistry.scala`](../../storage/src/main/scala/cn/xuyinyin/magic/cdc/control/CdcMetricsRegistry.scala) | Durable task/batch catalog, cluster-wide node heartbeat & telemetry aggregation (`pekko_cdc_cluster_nodes_v1`), and upstream catalog PK discovery |
 | `cdc.verify` | [`LiveXorHashVerifier.scala`](../../storage/src/main/scala/cn/xuyinyin/magic/cdc/verify/LiveXorHashVerifier.scala), [`CdcXorHash128.scala`](../../storage/src/main/scala/cn/xuyinyin/magic/cdc/verify/CdcXorHash128.scala) | Same-cut online 128-bit homomorphic XOR-Hash verifier supporting both MySQL and WAL verification cuts |
 
-### 2.2 `capture/` — Upstream Binlog Capture, Cluster Control Plane & Runtime UI
+### 4.3 `capture/` — Upstream Binlog Capture, Cluster Control Plane & Runtime UI
 
 | Package | Key Classes | Responsibility |
 | :--- | :--- | :--- |
@@ -68,7 +255,7 @@ flowchart BT
 | `cdc.capture.gc` | [`CaptureLogPhysicalReclaimer.scala`](../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/gc/CaptureLogPhysicalReclaimer.scala) | Fragmentation-triggered online InnoDB tablespace reclamation (`ALTER TABLE ... ENGINE=InnoDB`) |
 | `cdc.capture.mysql` | [`SharedMySQLCapture.scala`](../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/mysql/SharedMySQLCapture.scala), [`MySQLCdcGroupAssembler.scala`](../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/mysql/MySQLCdcGroupAssembler.scala), [`MySQLSourceRecordDecoder.scala`](../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/mysql/MySQLSourceRecordDecoder.scala), [`DebeziumEngineAccess.scala`](../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/mysql/DebeziumEngineAccess.scala) | MySQL implementation of `SourceCaptureEngine`: `GET_LOCK` fencing, `Link_buf` callback barrier, and PK-update pairing |
 
-### 2.3 `worker/` — Headless Sharded Execution Engine, Distributed Snapshot & Target Sink
+### 4.4 `worker/` — Headless Sharded Execution Engine, Distributed Snapshot & Target Sink
 
 | Package | Key Classes | Responsibility |
 | :--- | :--- | :--- |
@@ -82,7 +269,7 @@ flowchart BT
 
 ---
 
-## 3. Extending Pekko CDC (`cdc.spi`)
+## 5. Extending Pekko CDC (`cdc.spi`)
 
 To add a new upstream source or downstream target dialect without modifying the Pekko Cluster Sharding or stream-execution kernel:
 
@@ -96,9 +283,9 @@ To add a new upstream source or downstream target dialect without modifying the 
 
 ---
 
-## 4. State Domains & REST Control Endpoints
+## 6. State Domains & REST Control Endpoints
 
-### 4.1 Persistent Tables Across `D / L / J / T`
+### 6.1 Persistent Tables Across `D / L / J / T`
 
 | Domain | Physical Tables | Instance | Provisioning | Role |
 | :--- | :--- | :--- | :--- | :--- |
@@ -109,7 +296,7 @@ To add a new upstream source or downstream target dialect without modifying the 
 | **`J`** | `event_journal`, `event_tag`, `snapshot` | State DB | Pre-created via `pekko-persistence-schema.sql` | Per-table event-sourced state machine journal |
 | **`T`** | Target tables + `pekko_sync_cdc_group_ledger` + `pekko_bootstrap_targets` | Target DB | Ledger pre-created via `pekko-sync-cdc-group-ledger-schema.sql` | Atomic target DML + transaction-group deduplication ledger |
 
-### 4.2 Cluster REST API & Runtime Web UI (`pekko-cdc-capture`, Port `8080`)
+### 6.2 Cluster REST API & Runtime Web UI (`pekko-cdc-capture`, Port `8080`)
 
 | Endpoint | Description |
 | :--- | :--- |
