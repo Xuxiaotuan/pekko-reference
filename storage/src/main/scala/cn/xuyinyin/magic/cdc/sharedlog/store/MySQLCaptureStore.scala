@@ -605,11 +605,14 @@ final class MySQLCaptureStore(
   private val walLatestSeqLookup: String => Long = subId =>
     primaryWal.map(_.latestKnownSeq(subId)).getOrElse(0L)
 
-  def pendingStreamPage(after: String, limit: Int): (Set[String], Option[String]) =
-    querySupport.pendingPage(after, limit, walLatestSeqLookup)
+  def pendingStreamPage(
+      after: String,
+      limit: Int,
+      buckets: Set[Int] = Set.empty): (Set[String], Option[String]) =
+    querySupport.pendingPage(after, limit, walLatestSeqLookup, buckets)
 
-  def subscriptionsWithPendingStreamWork(): Set[String] =
-    querySupport.subscriptionsWithPendingStreamWork(walLatestSeqLookup)
+  def subscriptionsWithPendingStreamWork(buckets: Set[Int] = Set.empty): Set[String] =
+    querySupport.subscriptionsWithPendingStreamWork(walLatestSeqLookup, buckets)
 
   def reclaimConsumedGroups(maxDeleteRows: Int = 5000): (Int, Long, Long) = {
     require(maxDeleteRows > 0 && maxDeleteRows <= 20000, "invalid GC batch size")

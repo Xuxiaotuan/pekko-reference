@@ -107,8 +107,6 @@ pekko.persistence.snapshot-store.local.dir="target/bootstrap-step-snapshots"""")
         val stTgt = keepTarget.createStatement()
         try {
           stTgt.execute("""CREATE TABLE "orders_target" ("id" BIGINT PRIMARY KEY, "v" VARCHAR(32) NOT NULL)""")
-          stTgt.execute(
-            "CREATE TABLE pekko_sync_cdc_group_ledger(group_id CHAR(64) PRIMARY KEY, evidence TEXT NOT NULL, committed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL)")
         } finally stTgt.close()
 
         val schemaJson =

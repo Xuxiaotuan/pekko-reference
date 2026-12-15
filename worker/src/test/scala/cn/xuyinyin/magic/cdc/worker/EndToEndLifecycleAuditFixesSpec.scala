@@ -142,7 +142,8 @@ final class EndToEndLifecycleAuditFixesSpec extends AnyWordSpec with Matchers {
       afterFields("status") shouldBe JsString("PAID")
       afterFields("flags") shouldBe JsString("VIP,URGENT")
       afterFields("fiscal_year") shouldBe JsNumber(2026)
-      afterFields("bitmask") shouldBe JsString(Base64.getEncoder.encodeToString(Array[Byte](0x0A, 0x0F)))
+      // Debezium io.debezium.data.Bits emits little-endian [0x0A, 0x0F], normalized to big-endian [0x0F, 0x0A]
+      afterFields("bitmask") shouldBe JsString(Base64.getEncoder.encodeToString(Array[Byte](0x0F, 0x0A)))
     }
 
     "pair composite primary-key DELETE + CREATE updates across callbacks without throwing (#9)" in {

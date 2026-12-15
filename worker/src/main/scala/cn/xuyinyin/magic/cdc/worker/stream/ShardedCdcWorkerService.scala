@@ -281,11 +281,16 @@ final class ShardedCdcWorkerService(
       val rawFallback = store
         .listAwaitingWake(now - ShardedCdcWorkerService.StaleAfterMillis, pageSize, state.wakeWindow.cursor, ownedBuckets)
       val fallback = rawFallback.filter(t => owns(t.taskId))
+      val ownedBucketSet = ownedBuckets.map(_.toSet).getOrElse(Set.empty[Int])
       val pending = if (state.unservedStreamTasks.nonEmpty) state.unservedStreamTasks else {
         settings.captures.flatMap { capture =>
           try {
             val (page, next) =
-              kernel.pendingStreamPage(capture.id, state.pendingCursors.getOrElse(capture.id, ""), pageSize)
+              kernel.pendingStreamPage(
+                capture.id,
+                state.pendingCursors.getOrElse(capture.id, ""),
+                pageSize,
+                ownedBucketSet)
             state.pendingCursors = state.pendingCursors.updated(capture.id, next.getOrElse(""))
             page.filter(owns)
           } catch {

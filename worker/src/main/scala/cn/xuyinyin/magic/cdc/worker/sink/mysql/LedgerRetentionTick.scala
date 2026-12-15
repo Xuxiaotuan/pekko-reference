@@ -1,6 +1,7 @@
 package cn.xuyinyin.magic.cdc.worker.sink.mysql
 
 import cn.xuyinyin.magic.cdc.config.{CdcPlatformSettings, CdcTargetEndpointSettings}
+import cn.xuyinyin.magic.cdc.worker.sink.postgres.PostgresSinkApplyEngine
 
 import org.slf4j.LoggerFactory
 
@@ -33,10 +34,13 @@ private[cdc] object LedgerRetentionTick {
   private def open(config: MySQLCdcApplyConfig): Connection =
     DriverManager.getConnection(MySQLCdcApplyEngine.jdbcUrl(config), config.username, config.password)
 
+  private def openPostgres(endpoint: CdcTargetEndpointSettings): Connection =
+    DriverManager.getConnection(endpoint.jdbcUrl, endpoint.username, endpoint.password)
+
   /**
-   * Schedules retention for every configured MySQL target. Only MySQL endpoints are touched: the
-   * retention SQL and the `pekko_sync_cdc_group_ledger` table shape are MySQL-specific, and a Postgres
-   * target fails closed at apply time anyway.
+   * Schedules retention for every configured MySQL and PostgreSQL target endpoint.
+   * MySQL targets delegate to [[LedgerRetentionGuard]]; PostgreSQL targets delegate to
+   * [[PostgresSinkApplyEngine.maybeTrimAsync]] using PostgreSQL-compatible bounded row-value deletion.
    */
   def run(settings: CdcPlatformSettings, ec: ExecutionContext): Unit =
     try {
@@ -44,7 +48,9 @@ private[cdc] object LedgerRetentionTick {
         settings.captures.headOption match {
           case Some(primary) if primary.bootstrapLimits.ledgerRetentionMinutes > 0 =>
             val defaults = Vector(primary.stateLineage -> None)
-            val named = settings.targets.collect { case e if e.dialect == "mysql" => e.id -> Some(e) }
+            val named = settings.targets.collect {
+              case e if e.dialect == "mysql" || e.dialect == "postgres" => e.id -> Some(e)
+            }
             (defaults ++ named).distinctBy(_._1)
           case _ => Vector.empty
         }
@@ -53,6 +59,13 @@ private[cdc] object LedgerRetentionTick {
         case (_, None) =>
           primary.foreach { capture =>
             LedgerRetentionGuard.maybeTrimAsync(CdcTargetConfig.forTarget(capture, PlaceholderTable), open)(ec)
+          }
+        case (_, Some(endpoint)) if endpoint.dialect == "postgres" =>
+          primary.foreach { capture =>
+            PostgresSinkApplyEngine.maybeTrimAsync(
+              endpoint,
+              capture.bootstrapLimits.ledgerRetentionMinutes,
+              openPostgres)(ec)
           }
         case (_, Some(endpoint)) =>
           primary.foreach { capture =>

@@ -1,6 +1,7 @@
 package cn.xuyinyin.magic.cdc.worker.sink.postgres
 
 import cn.xuyinyin.magic.cdc.algebra.{CdcZSetBatchFolder, CoalescePhase}
+import cn.xuyinyin.magic.cdc.config.CdcTargetEndpointSettings
 import cn.xuyinyin.magic.cdc.model.CdcDomainAliases.{CdcEnvelope, CdcGroup, CdcGroupProtocol}
 import cn.xuyinyin.magic.cdc.model.{
   AlreadyCommitted,
@@ -14,6 +15,8 @@ import cn.xuyinyin.magic.cdc.model.{
   ExecutionFailure
 }
 import cn.xuyinyin.magic.cdc.spi.SinkApplyEngine
+import cn.xuyinyin.magic.cdc.worker.sink.mysql.GroupLedgerStore
+import org.slf4j.LoggerFactory
 import spray.json._
 
 import java.math.{BigDecimal => JBigDecimal}
@@ -38,7 +41,8 @@ final case class PostgresSinkConfig(
     ledgerTable: String = "pekko_sync_cdc_group_ledger",
     coalescePhase: CoalescePhase = CoalescePhase.Streaming,
     preserveCrossKeyOrder: Boolean = false,
-    requireOwnership: Boolean = false) {
+    requireOwnership: Boolean = false,
+    ledgerScope: Option[String] = None) {
   require(targetTable.matches("[A-Za-z_][A-Za-z0-9_]*"), s"invalid PostgreSQL target table: $targetTable")
   require(ledgerTable.matches("[A-Za-z_][A-Za-z0-9_]*"), s"invalid PostgreSQL ledger table: $ledgerTable")
   require(
@@ -49,11 +53,35 @@ final case class PostgresSinkConfig(
 
 object PostgresSinkApplyEngine {
 
+  private val logger = LoggerFactory.getLogger(getClass)
+
+  private val TrimIntervalMs = 60000L
+  private val TrimBatchLimit = 5000
+  private val TrimMaxBatches = 8
+
+  private val lastTrimAt   = new ConcurrentHashMap[String, java.lang.Long]()
+  private val trimInFlight = ConcurrentHashMap.newKeySet[String]()
+  private val indexReady   = ConcurrentHashMap.newKeySet[String]()
+  private val lastBlocked  = new ConcurrentHashMap[String, java.lang.Boolean]()
+
+  private[cdc] def clearRetentionState(): Unit = {
+    lastTrimAt.clear()
+    trimInFlight.clear()
+    indexReady.clear()
+    lastBlocked.clear()
+  }
+
+  private def isH2(conn: Connection): Boolean =
+    try Option(conn.getMetaData.getDatabaseProductName).exists(_.equalsIgnoreCase("H2"))
+    catch { case NonFatal(_) => false }
+
   /**
-   * Initializes the PostgreSQL transaction-group deduplication ledger if it does not already exist.
+   * Initializes the PostgreSQL transaction-group deduplication ledger and verified-floor
+   * retention fence tables if they do not already exist.
    */
   def ensureLedgerSchema(conn: Connection, ledgerTable: String = "pekko_sync_cdc_group_ledger"): Unit = {
-    val ddl =
+    require(ledgerTable.matches("[A-Za-z_][A-Za-z0-9_]*"), s"invalid PostgreSQL ledger table: $ledgerTable")
+    val ddls = Vector(
       s"""CREATE TABLE IF NOT EXISTS "$ledgerTable" (
          |  subscription_id VARCHAR(128) NOT NULL,
          |  group_id        VARCHAR(128) NOT NULL,
@@ -61,10 +89,334 @@ object PostgresSinkApplyEngine {
          |  evidence        TEXT         NOT NULL,
          |  committed_at    BIGINT       NOT NULL,
          |  PRIMARY KEY (subscription_id, group_id)
-         |)""".stripMargin
+         |)""".stripMargin,
+      s"""CREATE INDEX IF NOT EXISTS "idx_${ledgerTable}_committed_at" ON "$ledgerTable" (committed_at)""",
+      """CREATE TABLE IF NOT EXISTS "pekko_sync_cdc_ledger_floor" (
+        |  scope_id    VARCHAR(128) PRIMARY KEY,
+        |  applied_seq BIGINT       NOT NULL DEFAULT 0
+        |)""".stripMargin,
+      s"""CREATE TABLE IF NOT EXISTS "pekko_sync_cdc_ledger_positions" (
+         |  subscription_id VARCHAR(128) NOT NULL,
+         |  group_id        VARCHAR(128) NOT NULL,
+         |  scope_id        VARCHAR(128) NOT NULL,
+         |  upper_seq       BIGINT       NOT NULL,
+         |  PRIMARY KEY (subscription_id, group_id),
+         |  FOREIGN KEY (subscription_id, group_id) REFERENCES "$ledgerTable" (subscription_id, group_id) ON DELETE CASCADE,
+         |  FOREIGN KEY (scope_id) REFERENCES "pekko_sync_cdc_ledger_floor" (scope_id)
+         |)""".stripMargin,
+      """CREATE INDEX IF NOT EXISTS "idx_pg_ledger_pos_scope_upper" ON "pekko_sync_cdc_ledger_positions" (scope_id, upper_seq)"""
+    )
     val stmt = conn.createStatement()
-    try stmt.execute(ddl)
+    try ddls.foreach(stmt.execute)
     finally stmt.close()
+  }
+
+  private def ledgerRetentionMigrated(conn: Connection): Boolean = {
+    def available(sql: String): Boolean =
+      try {
+        val ps = conn.prepareStatement(sql)
+        try {
+          val rs = ps.executeQuery()
+          try true
+          finally rs.close()
+        } finally ps.close()
+      } catch {
+        case e: SQLException if e.getSQLState == "42P01" || e.getSQLState == "42S02" => false
+      }
+    val floor = available("""SELECT scope_id, applied_seq FROM "pekko_sync_cdc_ledger_floor" WHERE 1=0""")
+    val positions =
+      available("""SELECT subscription_id, group_id, scope_id, upper_seq FROM "pekko_sync_cdc_ledger_positions" WHERE 1=0""")
+    require(floor == positions, "incomplete PostgreSQL target ledger migration")
+    floor
+  }
+
+  def registerLedgerScope(conn: Connection, scopeId: String): Option[String] =
+    if (!ledgerRetentionMigrated(conn)) None
+    else {
+      require(conn.getAutoCommit, "PostgreSQL ledger scope registration requires a dedicated auto-commit connection")
+      if (isH2(conn)) {
+        val ps = conn.prepareStatement(
+          """MERGE INTO "pekko_sync_cdc_ledger_floor" (scope_id, applied_seq) KEY (scope_id)
+            |VALUES (?, COALESCE((SELECT applied_seq FROM "pekko_sync_cdc_ledger_floor" WHERE scope_id = ?), 0))""".stripMargin)
+        try {
+          ps.setString(1, scopeId)
+          ps.setString(2, scopeId)
+          ps.executeUpdate()
+        } finally ps.close()
+      } else {
+        val ps = conn.prepareStatement(
+          """INSERT INTO "pekko_sync_cdc_ledger_floor" (scope_id, applied_seq) VALUES (?, 0)
+            |ON CONFLICT (scope_id) DO NOTHING""".stripMargin)
+        try {
+          ps.setString(1, scopeId)
+          ps.executeUpdate()
+        } finally ps.close()
+      }
+      Some(scopeId)
+    }
+
+  def publishLedgerFloor(conn: Connection, scopeId: String, through: Long): Unit = {
+    require(conn.getAutoCommit && through >= 0L, "invalid PostgreSQL ledger floor publication")
+    val ps = conn.prepareStatement(
+      """UPDATE "pekko_sync_cdc_ledger_floor"
+        |SET applied_seq = CASE WHEN applied_seq < ? THEN ? ELSE applied_seq END
+        |WHERE scope_id = ?""".stripMargin)
+    val updated =
+      try {
+        ps.setLong(1, through)
+        ps.setLong(2, through)
+        ps.setString(3, scopeId)
+        ps.executeUpdate()
+      } finally ps.close()
+    if (updated == 0) {
+      val read = conn.prepareStatement("""SELECT applied_seq FROM "pekko_sync_cdc_ledger_floor" WHERE scope_id = ?""")
+      try {
+        read.setString(1, scopeId)
+        val rs = read.executeQuery()
+        try require(rs.next() && rs.getLong(1) >= through, "missing PostgreSQL target ledger floor")
+        finally rs.close()
+      } finally read.close()
+    }
+  }
+
+  def checkLedgerFloor(conn: Connection, scopeId: String, firstSeq: Long): Unit = {
+    require(!conn.getAutoCommit, "PostgreSQL ledger floor guard must run inside the target transaction")
+    val lock = if (isH2(conn)) " FOR UPDATE" else " FOR SHARE"
+    val ps   = conn.prepareStatement("""SELECT applied_seq FROM "pekko_sync_cdc_ledger_floor" WHERE scope_id = ?""" + lock)
+    try {
+      ps.setString(1, scopeId)
+      val rs = ps.executeQuery()
+      try {
+        require(rs.next(), "missing PostgreSQL target ledger floor")
+        val through = rs.getLong(1)
+        require(through == 0L || firstSeq > through, "replay overlaps retired PostgreSQL target ledger history")
+      } finally rs.close()
+    } finally ps.close()
+  }
+
+  def recordLedgerPositions(
+      conn: Connection,
+      subscriptionId: String,
+      scopeId: String,
+      upperSeq: Long,
+      groupIds: Vector[String]): Unit =
+    if (groupIds.nonEmpty) {
+      require(!conn.getAutoCommit && upperSeq > 0L, "invalid PostgreSQL ledger position")
+      val sql =
+        """INSERT INTO "pekko_sync_cdc_ledger_positions" (subscription_id, group_id, scope_id, upper_seq)
+          |VALUES (?, ?, ?, ?)""".stripMargin
+      val ps = conn.prepareStatement(sql)
+      try {
+        groupIds.foreach { gid =>
+          ps.setString(1, subscriptionId)
+          ps.setString(2, gid)
+          ps.setString(3, scopeId)
+          ps.setLong(4, upperSeq)
+          ps.addBatch()
+        }
+        ps.executeBatch()
+        ()
+      } finally ps.close()
+    }
+
+  /**
+   * Trims expired PostgreSQL group-ledger rows whose recorded `upper_seq <= applied_seq` floor
+   * in bounded batches using portable row-value `WHERE (subscription_id, group_id) IN (SELECT ... LIMIT ?)`,
+   * which executes cleanly on both native PostgreSQL and H2 PostgreSQL mode.
+   */
+  def trimExpiredGroupLedger(
+      trimConn: Connection,
+      retentionMinutes: Int,
+      ledgerTable: String = "pekko_sync_cdc_group_ledger",
+      indexAlreadyVerified: Boolean = false,
+      nowMillis: Long = System.currentTimeMillis(),
+      batchLimit: Int = TrimBatchLimit,
+      maxBatches: Int = TrimMaxBatches): GroupLedgerStore.LedgerTrimOutcome = {
+    require(ledgerTable.matches("[A-Za-z_][A-Za-z0-9_]*"), s"invalid PostgreSQL ledger table: $ledgerTable")
+    require(batchLimit > 0 && maxBatches > 0, "invalid PostgreSQL ledger trim bounds")
+    if (retentionMinutes <= 0)
+      return GroupLedgerStore.LedgerTrimOutcome(indexAlreadyVerified, 0L, None, failed = false)
+    try {
+      if (!ledgerRetentionMigrated(trimConn)) {
+        val probe = trimConn.prepareStatement(s"""SELECT group_id FROM "$ledgerTable" WHERE 1=0""")
+        try probe.executeQuery().close()
+        finally probe.close()
+        return GroupLedgerStore.LedgerTrimOutcome(
+          indexAlreadyVerified,
+          0L,
+          Some("target ledger migration required"),
+          failed = false)
+      }
+    } catch {
+      case NonFatal(error) =>
+        return GroupLedgerStore.LedgerTrimOutcome(indexAlreadyVerified, 0L, Some(error.toString), failed = true)
+    }
+
+    var idxReady = indexAlreadyVerified
+    if (!idxReady) {
+      try {
+        val st = trimConn.createStatement()
+        try st.execute(s"""CREATE INDEX IF NOT EXISTS "idx_${ledgerTable}_committed_at" ON "$ledgerTable" (committed_at)""")
+        finally st.close()
+        idxReady = true
+      } catch {
+        case NonFatal(error) =>
+          return GroupLedgerStore.LedgerTrimOutcome(false, 0L, Some(error.toString), failed = true)
+      }
+    }
+
+    val cutoffMillis = nowMillis - retentionMinutes.toLong * 60000L
+    val deleteSql =
+      s"""DELETE FROM "$ledgerTable"
+         |WHERE (subscription_id, group_id) IN (
+         |  SELECT l.subscription_id, l.group_id
+         |  FROM "$ledgerTable" l
+         |  JOIN "pekko_sync_cdc_ledger_positions" p
+         |    ON p.subscription_id = l.subscription_id AND p.group_id = l.group_id
+         |  JOIN "pekko_sync_cdc_ledger_floor" f
+         |    ON f.scope_id = p.scope_id
+         |  WHERE l.committed_at < ?
+         |    AND p.upper_seq <= f.applied_seq
+         |  LIMIT ?
+         |)""".stripMargin
+
+    var total   = 0L
+    var batches = 0
+    var blocked = Option.empty[String]
+    var failed  = false
+    var more    = true
+    while (more && batches < maxBatches && blocked.isEmpty && !failed) {
+      batches += 1
+      try {
+        val del = trimConn.prepareStatement(deleteSql)
+        val removed =
+          try {
+            del.setLong(1, cutoffMillis)
+            del.setInt(2, batchLimit)
+            del.executeUpdate().toLong
+          } finally del.close()
+        total += removed
+        if (removed < batchLimit.toLong) more = false
+      } catch {
+        case error: SQLException =>
+          val message = Option(error.getMessage).getOrElse(error.toString)
+          if (error.getSQLState != "P0001" && error.getSQLState != "45000" &&
+            !message.toLowerCase(Locale.ROOT).contains("immutable")) {
+            failed = true
+          }
+          blocked = Some(message)
+        case NonFatal(error) =>
+          failed = true
+          blocked = Some(error.toString)
+      }
+    }
+    GroupLedgerStore.LedgerTrimOutcome(idxReady, total, blocked, failed)
+  }
+
+  def ledgerGrowth(
+      conn: Connection,
+      retentionMinutes: Int,
+      ledgerTable: String = "pekko_sync_cdc_group_ledger",
+      nowMillis: Long = System.currentTimeMillis()): Option[GroupLedgerStore.LedgerGrowth] =
+    try {
+      require(ledgerTable.matches("[A-Za-z_][A-Za-z0-9_]*"), s"invalid PostgreSQL ledger table: $ledgerTable")
+      val cutoffMillis = nowMillis - retentionMinutes.toLong * 60000L
+      val ps = conn.prepareStatement(
+        s"""SELECT COUNT(*) AS n,
+           |       COALESCE(SUM(CASE WHEN committed_at < ? THEN 1 ELSE 0 END), 0) AS overdue,
+           |       COALESCE(MIN(committed_at), ?) AS oldest_ms
+           |FROM "$ledgerTable"""".stripMargin)
+      try {
+        ps.setLong(1, cutoffMillis)
+        ps.setLong(2, nowMillis)
+        val rs = ps.executeQuery()
+        try {
+          if (!rs.next()) None
+          else {
+            val oldestMs = rs.getLong("oldest_ms")
+            Some(
+              GroupLedgerStore.LedgerGrowth(
+                rs.getLong("n"),
+                rs.getLong("overdue"),
+                math.max(0L, (nowMillis - oldestMs) / 1000L)))
+          }
+        } finally rs.close()
+      } finally ps.close()
+    } catch {
+      case NonFatal(_) => None
+    }
+
+  /**
+   * Schedules at most one asynchronous PostgreSQL retention pass per target endpoint per [[TrimIntervalMs]].
+   */
+  private[cdc] def maybeTrimAsync(
+      endpoint: CdcTargetEndpointSettings,
+      retentionMinutes: Int,
+      open: CdcTargetEndpointSettings => Connection)(implicit ec: ExecutionContext): Unit =
+    if (retentionMinutes > 0) {
+      val dbKey = s"pg:${endpoint.id}"
+      val now   = System.currentTimeMillis()
+      val prev  = lastTrimAt.get(dbKey)
+      if ((prev == null || (now - prev.longValue()) >= TrimIntervalMs) && trimInFlight.add(dbKey)) {
+        lastTrimAt.put(dbKey, java.lang.Long.valueOf(now))
+        Future(scala.concurrent.blocking {
+          var trimConn: Connection = null
+          try {
+            trimConn = open(endpoint)
+            trimConn.setAutoCommit(true)
+            val outcome = trimExpiredGroupLedger(
+              trimConn,
+              retentionMinutes = retentionMinutes,
+              indexAlreadyVerified = indexReady.contains(dbKey))
+            CdcMetrics.recordLedgerTrim(outcome.deleted, outcome.blockedReason.isDefined)
+            if (outcome.indexReady) indexReady.add(dbKey)
+            reportRetention(dbKey, retentionMinutes, outcome, trimConn)
+          } catch {
+            case NonFatal(error) =>
+              CdcMetrics.recordLedgerTrim(0L, failed = true)
+              reportRetention(
+                dbKey,
+                retentionMinutes,
+                GroupLedgerStore.LedgerTrimOutcome(indexReady = false, deleted = 0L, Some(error.toString), failed = true),
+                null)
+          } finally {
+            trimInFlight.remove(dbKey)
+            if (trimConn != null) {
+              try trimConn.close()
+              catch { case NonFatal(_) => () } // swallowed: closing the PG retention connection; any trim failure is already reported
+            }
+          }
+        })(ec)
+        ()
+      }
+    }
+
+  private def reportRetention(
+      dbKey: String,
+      retentionMinutes: Int,
+      outcome: GroupLedgerStore.LedgerTrimOutcome,
+      trimConn: Connection): Unit = {
+    val blocked    = outcome.blockedReason
+    val wasBlocked = lastBlocked.get(dbKey)
+    if (blocked.isDefined && !java.lang.Boolean.TRUE.equals(wasBlocked)) {
+      lastBlocked.put(dbKey, java.lang.Boolean.TRUE)
+      logger.warn(
+        "CDC PostgreSQL group ledger retention is not working: target={} retentionMinutes={} error={}. " +
+          "Preserve receipts. Check the ledger floor migration, ownership and storage capacity before enabling cleanup.",
+        dbKey,
+        Int.box(retentionMinutes),
+        blocked.getOrElse(""))
+    } else if (blocked.isEmpty && java.lang.Boolean.TRUE.equals(wasBlocked)) {
+      lastBlocked.remove(dbKey)
+      logger.info(
+        "CDC PostgreSQL group ledger retention recovered target={} deletedRows={}",
+        dbKey,
+        Long.box(outcome.deleted))
+    }
+    if (trimConn != null) {
+      ledgerGrowth(trimConn, retentionMinutes)
+        .foreach(g => CdcMetrics.recordLedgerGrowth(g.rowCount, g.overdueRows, g.oldestAgeSeconds))
+    }
   }
 
   /**
@@ -190,6 +542,28 @@ final class PostgresSinkApplyEngine(
             }
           }
         }
+        val trackedPosition = config.ledgerScope.flatMap { scope =>
+          val replay = config.coalescePhase == CoalescePhase.Replaying
+          val fields = batch.cursor.value.parseJson.asJsObject.fields
+          val firstOpt = fields.get("firstSequence").collect { case JsNumber(n) => n.toLongExact }
+          val upperOpt = fields.get("sequence").collect { case JsNumber(n) => n.toLongExact }
+          firstOpt match {
+            case Some(first) =>
+              val upper = upperOpt.getOrElse(first)
+              require(first > 0L && first <= upper, "invalid PostgreSQL target ledger interval")
+              PostgresSinkApplyEngine.checkLedgerFloor(conn, scope, first)
+              if (replay) None else Some(scope -> upper)
+            case None =>
+              upperOpt match {
+                case Some(upper) if upper > 0L =>
+                  PostgresSinkApplyEngine.checkLedgerFloor(conn, scope, if (replay) 0L else upper)
+                  if (replay) None else Some(scope -> upper)
+                case _ =>
+                  PostgresSinkApplyEngine.checkLedgerFloor(conn, scope, 0L)
+                  None
+              }
+          }
+        }
         val identityCanonical = CdcGroup.canonical(batch.cursor.upperBound.parseJson)
         val existing          = loadExistingLedgerHashes(conn, subscriptionId, groups.map(_.groupId))
         val seenInBatch       = mutable.HashMap.empty[String, String]
@@ -222,6 +596,9 @@ final class PostgresSinkApplyEngine(
           AlreadyCommitted(checkpoint)
         } else {
           insertLedgerBatch(conn, subscriptionId, toApply)
+          trackedPosition.foreach { case (scope, upper) =>
+            PostgresSinkApplyEngine.recordLedgerPositions(conn, subscriptionId, scope, upper, toApply.map(_._1.groupId))
+          }
           val orderedEnvelopes = toApply.flatMap(_._1.members.map(_._2))
           if (config.preserveCrossKeyOrder)
             orderedEnvelopes.foreach(event => applyEnvelopesBatched(conn, Vector(event)))

@@ -26,6 +26,8 @@ val h2Version                 = "2.3.232"
 val jacksonVersion            = "2.21.2"
 val jacksonAnnotationsVersion = "2.21"
 val sprayJsonVersion          = "1.3.6"
+val icebergVersion            = "1.6.1"
+val hadoopVersion             = "3.3.6"
 
 // Logging & Testing
 val logbackVersion       = "1.4.12"
@@ -220,7 +222,30 @@ lazy val cdcSinkIceberg = Project(id = "pekko-cdc-sink-iceberg", base = file("ic
   )
   .settings(
     commonSettings,
-    name := "pekko-cdc-sink-iceberg"
+    name := "pekko-cdc-sink-iceberg",
+    libraryDependencies ++= Seq(
+      "org.apache.iceberg" % "iceberg-core"    % icebergVersion,
+      "org.apache.iceberg" % "iceberg-data"    % icebergVersion,
+      "org.apache.iceberg" % "iceberg-parquet" % icebergVersion,
+      ("org.apache.hadoop" % "hadoop-common"   % hadoopVersion)
+        .exclude("org.slf4j", "slf4j-reload4j")
+        .exclude("ch.qos.reload4j", "reload4j")
+        .exclude("log4j", "log4j")
+        .exclude("org.slf4j", "slf4j-log4j12")
+        .exclude("com.fasterxml.jackson.core", "jackson-databind")
+        .exclude("com.fasterxml.jackson.core", "jackson-core")
+        .exclude("com.fasterxml.jackson.core", "jackson-annotations")
+        .exclude("org.apache.avro", "avro"),
+      ("org.apache.hadoop" % "hadoop-mapreduce-client-core" % hadoopVersion)
+        .exclude("org.slf4j", "slf4j-reload4j")
+        .exclude("ch.qos.reload4j", "reload4j")
+        .exclude("log4j", "log4j")
+        .exclude("org.slf4j", "slf4j-log4j12")
+        .exclude("com.fasterxml.jackson.core", "jackson-databind")
+        .exclude("com.fasterxml.jackson.core", "jackson-core")
+        .exclude("com.fasterxml.jackson.core", "jackson-annotations")
+        .exclude("org.apache.avro", "avro")
+    )
   )
 
 // ===========================================================================

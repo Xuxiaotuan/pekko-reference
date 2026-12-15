@@ -107,8 +107,12 @@ final class CdcBootstrapKernel(
   /** Execution context for graph construction and materialization; never the actor dispatcher. */
   def activationEc: ExecutionContext = graphActivationEc
 
-  def pendingStreamPage(captureId: String, after: String, limit: Int): (Set[String], Option[String]) =
-    captureRegistry.handle(captureId).store.pendingStreamPage(after, limit)
+  def pendingStreamPage(
+      captureId: String,
+      after: String,
+      limit: Int,
+      buckets: Set[Int] = Set.empty): (Set[String], Option[String]) =
+    captureRegistry.handle(captureId).store.pendingStreamPage(after, limit, buckets)
 
   def start(): Unit = captureRegistry.start()
 

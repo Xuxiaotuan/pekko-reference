@@ -1,6 +1,15 @@
 package cn.xuyinyin.magic.cdc.worker.sink.postgres
 
 import cn.xuyinyin.magic.cdc.algebra.CoalescePhase
+import cn.xuyinyin.magic.cdc.config.{
+  BootstrapLimits,
+  CdcCaptureSettings,
+  CdcPlatformLimits,
+  CdcPlatformSettings,
+  CdcTargetEndpointSettings,
+  MySQLCdcSourceConfig,
+  MySQLCdcStateConfig
+}
 import cn.xuyinyin.magic.cdc.model.CdcDomainAliases.{CdcEnvelope, CdcGroup, CdcGroupProtocol, CdcSourcePosition}
 import cn.xuyinyin.magic.cdc.model.{
   AlreadyCommitted,
@@ -13,6 +22,7 @@ import cn.xuyinyin.magic.cdc.model.{
   ExecutionFailure,
   TableGraphCapture
 }
+import cn.xuyinyin.magic.cdc.worker.sink.mysql.LedgerRetentionTick
 import cn.xuyinyin.magic.cdc.worker.stream.{TableCdcGraph, TableGraphJournal, TableGraphSettings}
 import cn.xuyinyin.magic.testkit.STSpec
 import com.typesafe.config.ConfigFactory
@@ -471,6 +481,217 @@ class PostgresSinkApplyEngineSpec extends STSpec {
         finally rs.close()
         out.result() shouldBe Vector(100L -> "alice", 101L -> "bob", 102L -> "carol")
       } finally verify.close()
+    }
+
+    "trim PostgreSQL ledger rows below the verified floor while preserving rows above the floor and fencing late replays" in {
+      implicit val ec: ExecutionContext = ExecutionContext.global
+      val open                          = newPgModeDb()
+      val scopeId                       = "pg-scope-orders"
+      val subId                         = "sub-pg-trim"
+      val init                          = open()
+      try {
+        PostgresSinkApplyEngine.ensureLedgerSchema(init)
+        init.setAutoCommit(true)
+        PostgresSinkApplyEngine.registerLedgerScope(init, scopeId) shouldBe Some(scopeId)
+        init
+          .createStatement()
+          .execute("""CREATE TABLE "trim_orders" ("id" BIGINT PRIMARY KEY, "customer" VARCHAR(64) NOT NULL)""")
+      } finally init.close()
+
+      val sink = new PostgresSinkApplyEngine(
+        open,
+        PostgresSinkConfig("trim_orders", Vector("id"), ledgerScope = Some(scopeId)),
+        Some(protocol))
+
+      val g1 = singleGroup(CdcOperation.Create, 1L, None, Some(JsObject("id" -> JsNumber(1), "customer" -> JsString("a"))), 100L)
+      val g2 = singleGroup(CdcOperation.Create, 2L, None, Some(JsObject("id" -> JsNumber(2), "customer" -> JsString("b"))), 200L)
+      val g3 = singleGroup(CdcOperation.Create, 3L, None, Some(JsObject("id" -> JsNumber(3), "customer" -> JsString("c"))), 300L)
+      val g4 = singleGroup(CdcOperation.Create, 4L, None, Some(JsObject("id" -> JsNumber(4), "customer" -> JsString("d"))), 400L)
+
+      val b1 = CdcCapturedBatch("pg-1", subId, 1L, "b-1",
+        CdcCaptureCursor("mysql.binlog.groups.v1", """{"firstSequence":1,"sequence":10}""", """{"sequence":10}"""),
+        Vector(g1.canonicalJson))
+      val b2 = CdcCapturedBatch("pg-1", subId, 2L, "b-2",
+        CdcCaptureCursor("mysql.binlog.groups.v1", """{"firstSequence":11,"sequence":20}""", """{"sequence":20}"""),
+        Vector(g2.canonicalJson))
+      val b3 = CdcCapturedBatch("pg-1", subId, 3L, "b-3",
+        CdcCaptureCursor("mysql.binlog.groups.v1", """{"firstSequence":21,"sequence":30}""", """{"sequence":30}"""),
+        Vector(g3.canonicalJson))
+      val b4 = CdcCapturedBatch("pg-1", subId, 4L, "b-4",
+        CdcCaptureCursor("mysql.binlog.groups.v1", """{"firstSequence":31,"sequence":40}""", """{"sequence":40}"""),
+        Vector(g4.canonicalJson))
+
+      Await.result(sink.commit(subId, "exec-1", b1), 5.seconds) shouldBe a[Committed]
+      Await.result(sink.commit(subId, "exec-1", b2), 5.seconds) shouldBe a[Committed]
+      Await.result(sink.commit(subId, "exec-1", b3), 5.seconds) shouldBe a[Committed]
+      Await.result(sink.commit(subId, "exec-1", b4), 5.seconds) shouldBe a[Committed]
+
+      val nowMs     = System.currentTimeMillis()
+      val expiredMs = nowMs - 120L * 60000L
+      val freshMs   = nowMs - 5L * 60000L
+
+      val conn = open()
+      try {
+        conn.setAutoCommit(true)
+        // Age g1 (seq=10), g2 (seq=20), and g3 (seq=30) past 60m retention; keep g4 (seq=40) fresh;
+        // also insert a legacy unmapped receipt older than retention (must NEVER be deleted).
+        val upd = conn.prepareStatement(
+          """UPDATE "pekko_sync_cdc_group_ledger" SET committed_at = ? WHERE subscription_id = ? AND group_id = ?""")
+        try {
+          Vector(g1.groupId -> expiredMs, g2.groupId -> expiredMs, g3.groupId -> expiredMs, g4.groupId -> freshMs)
+            .foreach { case (gid, ts) =>
+              upd.setLong(1, ts)
+              upd.setString(2, subId)
+              upd.setString(3, gid)
+              upd.executeUpdate()
+            }
+        } finally upd.close()
+
+        val insLegacy = conn.prepareStatement(
+          """INSERT INTO "pekko_sync_cdc_group_ledger"
+            |(subscription_id, group_id, evidence_sha256, evidence, committed_at)
+            |VALUES (?, 'legacy-unmapped', ?, '{}', ?)""".stripMargin)
+        try {
+          insLegacy.setString(1, subId)
+          insLegacy.setString(2, "0" * 64)
+          insLegacy.setLong(3, expiredMs)
+          insLegacy.executeUpdate()
+        } finally insLegacy.close()
+
+        def remainingGroupIds(): Set[String] = {
+          val rs  = conn.createStatement().executeQuery("""SELECT group_id FROM "pekko_sync_cdc_group_ledger"""")
+          val out = Set.newBuilder[String]
+          try while (rs.next()) out += rs.getString(1)
+          finally rs.close()
+          out.result()
+        }
+
+        def remainingPositionCount(): Int = {
+          val rs = conn.createStatement().executeQuery("""SELECT COUNT(*) FROM "pekko_sync_cdc_ledger_positions"""")
+          try { rs.next(); rs.getInt(1) }
+          finally rs.close()
+        }
+
+        // Before publishing a verified floor (applied_seq = 0), nothing may be trimmed!
+        val beforeFloor = PostgresSinkApplyEngine.trimExpiredGroupLedger(conn, retentionMinutes = 60, nowMillis = nowMs)
+        beforeFloor.deleted shouldBe 0L
+        beforeFloor.blockedReason shouldBe empty
+        beforeFloor.failed shouldBe false
+        remainingGroupIds().size shouldBe 5
+
+        // Publish verified floor = 20 (attempting to regress to 10 must be ignored).
+        // Expected: g1 (seq 10 <= 20, expired) and g2 (seq 20 <= 20, expired) are trimmed;
+        // g3 (seq 30 > 20, expired), g4 (seq 40 > 20, fresh), and legacy-unmapped are preserved!
+        PostgresSinkApplyEngine.publishLedgerFloor(conn, scopeId, 20L)
+        PostgresSinkApplyEngine.publishLedgerFloor(conn, scopeId, 10L)
+
+        val trimmed = PostgresSinkApplyEngine.trimExpiredGroupLedger(
+          conn,
+          retentionMinutes = 60,
+          nowMillis = nowMs,
+          batchLimit = 1,
+          maxBatches = 8)
+        trimmed.deleted shouldBe 2L
+        trimmed.blockedReason shouldBe empty
+        trimmed.failed shouldBe false
+        trimmed.indexReady shouldBe true
+
+        remainingGroupIds() shouldBe Set(g3.groupId, g4.groupId, "legacy-unmapped")
+        remainingPositionCount() shouldBe 2 // g1 & g2 cascaded out of positions
+
+        // Growth telemetry accurately counts 3 remaining rows, 2 overdue (g3 + legacy-unmapped)
+        val growth = PostgresSinkApplyEngine.ledgerGrowth(conn, retentionMinutes = 60, nowMillis = nowMs).get
+        growth.rowCount shouldBe 3L
+        growth.overdueRows shouldBe 2L
+        growth.oldestAgeSeconds should be >= 7000L
+
+        // Late replay overlapping retired floor (firstSequence = 15 <= 20) must be fenced!
+        conn.setAutoCommit(false)
+        intercept[IllegalArgumentException] {
+          PostgresSinkApplyEngine.checkLedgerFloor(conn, scopeId, 15L)
+        }
+        PostgresSinkApplyEngine.checkLedgerFloor(conn, scopeId, 21L)
+        conn.rollback()
+        conn.setAutoCommit(true)
+
+        // Advance floor to 40: g3 (expired, seq 30 <= 40) is trimmed; g4 (fresh, seq 40 <= 40) & legacy remain!
+        PostgresSinkApplyEngine.publishLedgerFloor(conn, scopeId, 40L)
+        val secondPass = PostgresSinkApplyEngine.trimExpiredGroupLedger(conn, retentionMinutes = 60, nowMillis = nowMs)
+        secondPass.deleted shouldBe 1L
+        remainingGroupIds() shouldBe Set(g4.groupId, "legacy-unmapped")
+
+        // Fail-closed on partial or missing migration
+        conn.createStatement().execute("""DROP TABLE "pekko_sync_cdc_ledger_positions"""")
+        PostgresSinkApplyEngine.trimExpiredGroupLedger(conn, retentionMinutes = 60, nowMillis = nowMs).failed shouldBe true
+        conn.createStatement().execute("""DROP TABLE "pekko_sync_cdc_ledger_floor"""")
+        val unmigrated = PostgresSinkApplyEngine.trimExpiredGroupLedger(conn, retentionMinutes = 60, nowMillis = nowMs)
+        unmigrated.failed shouldBe false
+        unmigrated.blockedReason shouldBe Some("target ledger migration required")
+      } finally conn.close()
+    }
+
+    "drive PostgreSQL ledger retention end-to-end from LedgerRetentionTick" in {
+      implicit val ec: ExecutionContext = ExecutionContext.global
+      PostgresSinkApplyEngine.clearRetentionState()
+
+      val dbName = "pg_tick_spec_" + UUID.randomUUID().toString.replace("-", "")
+      val pgUrl  = s"jdbc:h2:mem:$dbName;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DEFAULT_NULL_ORDERING=HIGH;DB_CLOSE_DELAY=-1"
+      val conn   = DriverManager.getConnection(pgUrl, "sa", "")
+      try {
+        conn.setAutoCommit(true)
+        PostgresSinkApplyEngine.ensureLedgerSchema(conn)
+        PostgresSinkApplyEngine.registerLedgerScope(conn, "tick-scope")
+        PostgresSinkApplyEngine.publishLedgerFloor(conn, "tick-scope", 10L)
+
+        val oldTs = System.currentTimeMillis() - 180L * 60000L
+        val insL = conn.prepareStatement(
+          """INSERT INTO "pekko_sync_cdc_group_ledger"
+            |(subscription_id, group_id, evidence_sha256, evidence, committed_at)
+            |VALUES ('sub-tick', ?, ?, '{}', ?)""".stripMargin)
+        try {
+          Vector("gid-below-floor", "gid-above-floor").foreach { gid =>
+            insL.setString(1, gid)
+            insL.setString(2, "a" * 64)
+            insL.setLong(3, oldTs)
+            insL.executeUpdate()
+          }
+        } finally insL.close()
+
+        conn.setAutoCommit(false)
+        PostgresSinkApplyEngine.recordLedgerPositions(conn, "sub-tick", "tick-scope", 10L, Vector("gid-below-floor"))
+        PostgresSinkApplyEngine.recordLedgerPositions(conn, "sub-tick", "tick-scope", 11L, Vector("gid-above-floor"))
+        conn.commit()
+        conn.setAutoCommit(true)
+
+        val source = MySQLCdcSourceConfig(
+          "first", "127.0.0.1", 14375, "source", "pekko_capture_control",
+          "source_sdk", "source-secret", 4810, 128, 100)
+        val state = MySQLCdcStateConfig("jdbc:mysql://127.0.0.1:1/state", "control", "secret", "offsets", "history", 0)
+        val capture = CdcCaptureSettings(
+          "first", source, state.copy(username = "sdk", password = "sdk-secret"), state,
+          "11111111-1111-1111-1111-111111111111",
+          "22222222-2222-2222-2222-222222222222",
+          bootstrapLimits = BootstrapLimits(ledgerRetentionMinutes = 60))
+        val pgTarget = CdcTargetEndpointSettings("pg-warehouse-tick", "postgres", pgUrl, "sa", "")
+        val platformSettings = CdcPlatformSettings(Vector(capture), CdcPlatformLimits(), targets = Vector(pgTarget))
+
+        LedgerRetentionTick.run(platformSettings, ec)
+
+        val deadline = System.currentTimeMillis() + 5000L
+        var ids      = Set.empty[String]
+        while (System.currentTimeMillis() < deadline && ids != Set("gid-above-floor")) {
+          val rs  = conn.createStatement().executeQuery("""SELECT group_id FROM "pekko_sync_cdc_group_ledger"""")
+          val buf = Set.newBuilder[String]
+          try while (rs.next()) buf += rs.getString(1)
+          finally rs.close()
+          ids = buf.result()
+          if (ids != Set("gid-above-floor")) Thread.sleep(25L)
+        }
+        ids shouldBe Set("gid-above-floor")
+      } finally {
+        conn.close()
+        PostgresSinkApplyEngine.clearRetentionState()
+      }
     }
   }
 }

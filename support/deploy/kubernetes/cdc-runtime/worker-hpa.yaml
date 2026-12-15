@@ -9,7 +9,14 @@ spec:
     kind: Deployment
     name: pekko-cdc-worker
   minReplicas: 2
-  maxReplicas: 8
+  # State-DB connection budget formula:
+  #   total_connections = (maxReplicas * 24) + 20 (Capture) + 15 (admin/monitoring reserve)
+  #   - 24 connections/Worker: state(12) + capture-log(6) + journal(2) + control/material(4)
+  #   - Default maxReplicas: 4 -> 4 * 24 + 20 + 15 = 131 connections, fitting stock MySQL
+  #     default max_connections = 151 with a 20-connection safety margin.
+  #   - Raise maxReplicas to 8 only after increasing State-DB max_connections >= 300
+  #     (8 * 24 + 20 + 15 = 227 connections).
+  maxReplicas: 4
   behavior:
     scaleDown: {stabilizationWindowSeconds: 300}
     scaleUp: {stabilizationWindowSeconds: 60}

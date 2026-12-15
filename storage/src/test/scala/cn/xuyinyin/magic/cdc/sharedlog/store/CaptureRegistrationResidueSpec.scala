@@ -33,7 +33,8 @@ final class CaptureRegistrationResidueSpec extends AnyWordSpec with Matchers {
         st.execute(
           "CREATE TABLE pekko_capture_subscriptions(capture_id VARCHAR(64), request_id VARCHAR(128), " +
             "table_name VARCHAR(128), generation VARCHAR(128), status VARCHAR(32), schema_id VARCHAR(128), " +
-            "b_point VARCHAR(256), k_point VARCHAR(256), b_seq BIGINT, last_group_seq BIGINT)")
+            "b_point VARCHAR(256), k_point VARCHAR(256), b_seq BIGINT, last_group_seq BIGINT, " +
+            "activation_bucket SMALLINT NOT NULL DEFAULT -1)")
         st.execute("CREATE TABLE pekko_capture_schemas(capture_id VARCHAR(64), table_name VARCHAR(128), schema_id VARCHAR(128))")
         st.execute("CREATE TABLE pekko_cdc_tasks_v1(task_id VARCHAR(128), desired_state VARCHAR(32), phase VARCHAR(32))")
       } finally st.close()

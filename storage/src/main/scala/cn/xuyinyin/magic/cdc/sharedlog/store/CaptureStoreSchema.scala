@@ -1,5 +1,6 @@
 package cn.xuyinyin.magic.cdc.sharedlog.store
 
+import cn.xuyinyin.magic.cdc.control.CdcTaskStore
 import cn.xuyinyin.magic.cdc.jdbc.FencedJdbc
 
 import java.sql.{Connection, SQLException}
@@ -40,18 +41,20 @@ private[cdc] object CaptureStoreSchema {
       |  PRIMARY KEY(capture_id, table_name)
       |)""".stripMargin,
     """CREATE TABLE IF NOT EXISTS pekko_capture_subscriptions(
-      |  capture_id     VARCHAR(64),
-      |  request_id     VARCHAR(128),
-      |  table_name     VARCHAR(128) NOT NULL,
-      |  generation     VARCHAR(128) NOT NULL,
-      |  status         VARCHAR(32) NOT NULL,
-      |  schema_id      CHAR(64) NOT NULL,
-      |  b_point        TEXT NULL,
-      |  k_point        TEXT NULL,
-      |  b_seq          BIGINT NULL,
-      |  last_group_seq BIGINT NULL,
+      |  capture_id        VARCHAR(64),
+      |  request_id        VARCHAR(128),
+      |  table_name        VARCHAR(128) NOT NULL,
+      |  generation        VARCHAR(128) NOT NULL,
+      |  status            VARCHAR(32) NOT NULL,
+      |  schema_id         CHAR(64) NOT NULL,
+      |  b_point           TEXT NULL,
+      |  k_point           TEXT NULL,
+      |  b_seq             BIGINT NULL,
+      |  last_group_seq    BIGINT NULL,
+      |  activation_bucket SMALLINT NOT NULL DEFAULT -1,
       |  PRIMARY KEY(capture_id, request_id),
-      |  INDEX table_route(capture_id, table_name)
+      |  INDEX table_route(capture_id, table_name),
+      |  INDEX sub_stream_bucket_v1(capture_id, status, activation_bucket, request_id)
       |)""".stripMargin,
     """CREATE TABLE IF NOT EXISTS pekko_capture_gc_state_v1(
       |  capture_id       VARCHAR(64) PRIMARY KEY,
@@ -199,6 +202,24 @@ private[cdc] object CaptureStoreSchema {
     }
   }
 
+  private def backfillActivationBucket(jdbc: FencedJdbc, conn: Connection, captureId: String): Unit = {
+    val unbucketed = jdbc
+      .query(
+        conn,
+        "SELECT request_id FROM pekko_capture_subscriptions WHERE capture_id = ? AND activation_bucket < 0 ORDER BY request_id",
+        captureId)
+      .map(_("request_id"))
+    unbucketed.grouped(200).foreach { batch =>
+      val cases = batch.map(_ => "WHEN ? THEN ?").mkString(" ")
+      val ids   = batch.map(_ => "?").mkString(", ")
+      val sql =
+        s"UPDATE pekko_capture_subscriptions SET activation_bucket = CASE request_id $cases ELSE activation_bucket END WHERE capture_id = ? AND request_id IN ($ids)"
+      val params: Vector[Any] =
+        batch.flatMap(id => Vector[Any](id, CdcTaskStore.activationBucketOf(id))) ++ Vector[Any](captureId) ++ batch
+      jdbc.update(conn, sql, params: _*)
+    }
+  }
+
   private val VerifyInnoDbSql: String =
     """SELECT COUNT(*) AS total
       |FROM information_schema.tables
@@ -226,6 +247,13 @@ private[cdc] object CaptureStoreSchema {
     val suffix = if (mySql) TableEngineSuffix else ""
     DdlStatements.foreach(ddl => jdbc.update(conn, ddl + suffix))
     ensureColumn(jdbc, conn, "pekko_capture_subscriptions", "last_group_seq", "BIGINT NULL")
+    ensureColumn(jdbc, conn, "pekko_capture_subscriptions", "activation_bucket", "SMALLINT NOT NULL DEFAULT -1")
+    ensureIndex(
+      jdbc,
+      conn,
+      "pekko_capture_subscriptions",
+      "sub_stream_bucket_v1",
+      "capture_id, status, activation_bucket, request_id")
     // `CREATE TABLE IF NOT EXISTS` leaves existing deployments untouched, so the quota sweep's
     // floor aggregation needs the index added explicitly. Without it every sweep scans all consumers.
     ensureIndex(
@@ -239,6 +267,7 @@ private[cdc] object CaptureStoreSchema {
       CaptureLogPartitionManager.ensureMySqlPartitioned(jdbc, conn, partitionStep)
     }
     backfillLastGroupSeq(jdbc, conn, captureId)
+    backfillActivationBucket(jdbc, conn, captureId)
 
     val insertIgnoreReader =
       if (mySql) "INSERT IGNORE INTO pekko_capture_readers VALUES(?,?,1,0,NULL)"

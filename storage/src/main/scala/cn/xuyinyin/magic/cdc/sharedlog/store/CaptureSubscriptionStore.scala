@@ -1,5 +1,6 @@
 package cn.xuyinyin.magic.cdc.sharedlog.store
 
+import cn.xuyinyin.magic.cdc.control.CdcTaskStore
 import cn.xuyinyin.magic.cdc.jdbc.FencedJdbc
 import cn.xuyinyin.magic.cdc.model.MySQLCdcGroup
 import cn.xuyinyin.magic.cdc.sharedlog.ack.CaptureWake
@@ -287,10 +288,11 @@ final private[cdc] class CaptureSubscriptionStore(
           .exists(_("schema_id") == schemaId)
         if (!schemaReady) throw new AdmissionRejected(id, new IllegalArgumentException("schema not ready"))
 
+        val activationBucket = CdcTaskStore.activationBucketOf(id)
         val insertSql =
-          """INSERT INTO pekko_capture_subscriptions(capture_id, request_id, table_name, generation, status, schema_id, last_group_seq)
-            |VALUES(?, ?, ?, ?, 'B_PENDING', ?, 0)""".stripMargin
-        jdbc.update(conn, insertSql, captureId, id, table, generation, schemaId)
+          """INSERT INTO pekko_capture_subscriptions(capture_id, request_id, table_name, generation, status, schema_id, last_group_seq, activation_bucket)
+            |VALUES(?, ?, ?, ?, 'B_PENDING', ?, 0, ?)""".stripMargin
+        jdbc.update(conn, insertSql, captureId, id, table, generation, schemaId, activationBucket)
         protectGcAdmission(conn, "subscription:" + id, "RECOVERY")
 
         anchor.foreach { case (offset, sequence, digest) =>

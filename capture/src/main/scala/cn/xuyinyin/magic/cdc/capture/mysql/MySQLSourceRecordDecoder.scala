@@ -134,7 +134,20 @@ object MySQLSourceRecordDecoder {
           }
         case Some(DbzBits) =>
           requireType(schema, Schema.Type.BYTES, path)
-          primitive(schema, value, path)
+          // Debezium `io.debezium.data.Bits` encodes bitsets in little-endian byte order (`BitSet.toByteArray`,
+          // LSB first), whereas MySQL JDBC `setBytes` and `MySQLRowValueBinder.multiBitValue` expect big-endian
+          // byte order. Normalize multi-byte bitmaps to big-endian here so `BIT(9..64)` incremental updates
+          // never swap bytes or fail high-bit width validation.
+          val littleEndian = value match {
+            case bytes: Array[Byte] => bytes
+            case buf: ByteBuffer =>
+              val dup = buf.duplicate()
+              val arr = new Array[Byte](dup.remaining())
+              dup.get(arr)
+              arr
+            case _ => wrong(path, schema, value)
+          }
+          JsString(Base64.getEncoder.encodeToString(littleEndian.reverse))
         case Some(ConnectDateName)      => connectDate(schema, value, path)
         case Some(ConnectTimeName)      => connectTime(schema, value, path)
         case Some(ConnectTimestampName) => connectTimestamp(schema, value, path)

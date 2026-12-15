@@ -1,5 +1,6 @@
 package cn.xuyinyin.magic.cdc.sharedlog.store
 
+import cn.xuyinyin.magic.cdc.control.CdcTaskStore
 import cn.xuyinyin.magic.cdc.jdbc.FencedJdbc
 import cn.xuyinyin.magic.cdc.model.{CdcExecutionException, CdcFastJson, ExecutionFailure, MySQLCdcGroup, MySQLCdcGroupProtocol}
 import cn.xuyinyin.magic.cdc.sharedlog.ack.CaptureAckChainStore
@@ -190,40 +191,60 @@ final private[store] class CaptureLogQuerySupport(
   /**
    * Page the directory before examining consumers and groups. A streaming table
    * can still use its BOOTSTRAP consumer; only this generation can speak for it.
+   *
+   * When `buckets` is non-empty, pushes the logical partition slice directly into SQL via
+   * `sub_stream_bucket_v1(capture_id, status, activation_bucket, request_id)` (retaining legacy
+   * `-1` rows until backfill completes and filtering them in memory alongside WAL-only candidates)
+   * so `P` daemon partitions achieve a `1.0x` total scan instead of `P x`.
    */
-  def pendingPage(after: String, limit: Int, extraLatestSeq: String => Long = _ => 0L): (Set[String], Option[String]) =
+  def pendingPage(
+      after: String,
+      limit: Int,
+      extraLatestSeq: String => Long = _ => 0L,
+      buckets: Set[Int] = Set.empty): (Set[String], Option[String]) =
     connection { c =>
       require(limit > 0 && limit <= 1000, "invalid pending page size")
+      val sortedBuckets = buckets.toVector.sorted
+      val (bucketClause, bucketParams) =
+        if (sortedBuckets.isEmpty) ("", Vector.empty[Any])
+        else {
+          val placeholders = sortedBuckets.map(_ => "?").mkString(",")
+          (s" AND (s.activation_bucket IN ($placeholders) OR s.activation_bucket = -1)", sortedBuckets.map(Int.box))
+        }
       val sql =
-        """SELECT s.request_id,s.generation,
-          | CASE
-          |   WHEN s.last_group_seq IS NOT NULL THEN s.last_group_seq
-          |   ELSE COALESCE((SELECT MAX(l.seq) FROM pekko_capture_log l
-          |     WHERE l.capture_id=s.capture_id AND l.subscription_id=s.request_id AND l.kind='GROUP'),0)
-          | END AS latest,
-          | COALESCE((SELECT MIN(GREATEST(w.observed_floor,w.journal_floor))
-          |   FROM pekko_capture_consumers_v1 w WHERE w.capture_id=s.capture_id
-          |   AND w.subscription_id=s.request_id AND w.consumer_kind='WORKFLOW'),-1) AS workflow_floor
-          |FROM pekko_capture_subscriptions s
-          |WHERE s.capture_id=? AND s.status='CAPTURE_READY' AND s.request_id>?
-          |ORDER BY s.request_id LIMIT ?""".stripMargin
-      val rows = jdbc.query(c, sql, captureId, after, limit)
-      val consumers = rows.map { r =>
+        s"""SELECT s.request_id,s.generation,
+           | CASE
+           |   WHEN s.last_group_seq IS NOT NULL THEN s.last_group_seq
+           |   ELSE COALESCE((SELECT MAX(l.seq) FROM pekko_capture_log l
+           |     WHERE l.capture_id=s.capture_id AND l.subscription_id=s.request_id AND l.kind='GROUP'),0)
+           | END AS latest,
+           | COALESCE((SELECT MIN(GREATEST(w.observed_floor,w.journal_floor))
+           |   FROM pekko_capture_consumers_v1 w WHERE w.capture_id=s.capture_id
+           |   AND w.subscription_id=s.request_id AND w.consumer_kind='WORKFLOW'),-1) AS workflow_floor
+           |FROM pekko_capture_subscriptions s
+           |WHERE s.capture_id=? AND s.status='CAPTURE_READY'$bucketClause AND s.request_id>?
+           |ORDER BY s.request_id LIMIT ?""".stripMargin
+      val params: Vector[Any] = (Vector[Any](captureId) ++ bucketParams) :+ after :+ limit
+      val rows = jdbc.query(c, sql, params: _*)
+      val ownedRows =
+        if (buckets.isEmpty) rows
+        else rows.filter(r => buckets.contains(CdcTaskStore.activationBucketOf(r("request_id"))))
+      val consumers = ownedRows.map { r =>
         val id = r("request_id")
         id -> cn.xuyinyin.magic.cdc.sharedlog.ack.CaptureConsumerIdentity.bootstrap(captureId, id, r("generation"))
       }.toMap
       val floors = if (consumers.isEmpty) Map.empty[String, Long] else {
         val ids = consumers.values.toVector
-        val params = ids.map(_ => "?").mkString(",")
+        val consumerPlaceholders = ids.map(_ => "?").mkString(",")
         jdbc.query(c,
           s"SELECT subscription_id,consumer_id,observed_floor FROM pekko_capture_consumers_v1 " +
-            s"WHERE capture_id=? AND consumer_kind='BOOTSTRAP' AND consumer_id IN ($params)",
+            s"WHERE capture_id=? AND consumer_kind='BOOTSTRAP' AND consumer_id IN ($consumerPlaceholders)",
           (captureId +: ids): _*).iterator.collect {
             case r if consumers.get(r("subscription_id")).contains(r("consumer_id")) =>
               r("subscription_id") -> r("observed_floor").toLong
           }.toMap
       }
-      val pending = rows.iterator.filter { r =>
+      val pending = ownedRows.iterator.filter { r =>
         val subId     = r("request_id")
         val workflow  = r("workflow_floor").toLong
         val latest    = math.max(r("latest").toLong, extraLatestSeq(subId))
@@ -233,11 +254,13 @@ final private[store] class CaptureLogQuerySupport(
       pending -> Option.when(rows.size == limit)(rows.last("request_id"))
     }
 
-  def subscriptionsWithPendingStreamWork(extraLatestSeq: String => Long = _ => 0L): Set[String] = {
+  def subscriptionsWithPendingStreamWork(
+      extraLatestSeq: String => Long = _ => 0L,
+      buckets: Set[Int] = Set.empty): Set[String] = {
     var next = Option("")
     val ids = Set.newBuilder[String]
     while (next.isDefined) {
-      val (page, cursor) = pendingPage(next.get, 200, extraLatestSeq)
+      val (page, cursor) = pendingPage(next.get, 200, extraLatestSeq, buckets)
       ids ++= page
       next = cursor
     }

@@ -122,6 +122,27 @@ class MySQLCdcEnvelopeSpec extends STSpec with OptionValues {
       decoded.after.value.fields("amount") shouldBe JsString("12345678901234567890.10")
     }
 
+    "normalize Debezium little-endian Bits byte arrays to big-endian Base64 for multi-byte BIT(9..64)" in {
+      val bitsSchema = SchemaBuilder
+        .bytes()
+        .name("io.debezium.data.Bits")
+        .parameter("length", "9")
+        .optional()
+        .build()
+      val imgSchema = SchemaBuilder
+        .struct()
+        .name("bits.Value")
+        .optional()
+        .field("id", Schema.INT32_SCHEMA)
+        .field("mask", bitsSchema)
+        .build()
+      // BIT(9) = b'110011001' (0x0199): Debezium emits little-endian [0x99, 0x01] -> normalized big-endian [0x01, 0x99] ("AZk=")
+      val img = new Struct(imgSchema).put("id", 1).put("mask", Array(0x99.toByte, 0x01.toByte))
+      val decoded = success(recordWithImageSchema("c", imgSchema, None, Some(img)))
+      decoded.after.value.fields("mask") shouldBe JsString("AZk=")
+      java.util.Base64.getDecoder.decode("AZk=").toVector shouldBe Vector(0x01.toByte, 0x99.toByte)
+    }
+
     "convert every supported primitive without stringifying integral or floating values" in {
       val schema = SchemaBuilder
         .struct()
