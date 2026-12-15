@@ -97,7 +97,8 @@ final class CapturedLogReader(store: MySQLCaptureStore, database: String) {
       idJson)
     val part    = s"mysql-cdc:${store.captureId}"
     val batchId = MySQLCdcGroup.hash(s"$executionId|$sourceNodeId|$part|$sequence")
-    val out     = CdcCapturedBatch(sourceNodeId, part, sequence, batchId, cursor, groups)
+    val out = CdcCapturedBatch(sourceNodeId, part, sequence, batchId, cursor, groups)
+    if (allPrebound) out.withCanonicalRowsHint()
     parsedOpt.fold(out)(out.withParsedGroups(protocol, _))
   }
 

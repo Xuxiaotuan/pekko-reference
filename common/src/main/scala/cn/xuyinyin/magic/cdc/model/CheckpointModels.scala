@@ -25,6 +25,12 @@ final case class SourceBatch(
     // Reader-session capability, deliberately absent from durable BatchCheckpoint/SourceCursor.
     acknowledgementId: Option[String] = None) {
   @transient private var cachedParsed: (MySQLCdcGroupProtocol, Vector[String], Vector[MySQLCdcGroup]) = _
+  @transient private var canonicalRowsHint: Boolean = false
+
+  def withCanonicalRowsHint(): this.type = {
+    canonicalRowsHint = true
+    this
+  }
 
   def withParsedGroups(protocol: MySQLCdcGroupProtocol, groups: Vector[MySQLCdcGroup]): this.type = {
     if (groups.size == rows.size) cachedParsed = (protocol, rows, groups)
@@ -35,7 +41,9 @@ final case class SourceBatch(
     val c = cachedParsed
     if ((c ne null) && c._1 == protocol && (c._2 eq rows)) c._3
     else {
-      val parsed = rows.map(MySQLCdcGroup.parse(_, protocol))
+      val parsed =
+        if (canonicalRowsHint) rows.map(MySQLCdcGroup.parsePreboundCanonical(_, protocol))
+        else rows.map(MySQLCdcGroup.parse(_, protocol))
       cachedParsed = (protocol, rows, parsed)
       parsed
     }

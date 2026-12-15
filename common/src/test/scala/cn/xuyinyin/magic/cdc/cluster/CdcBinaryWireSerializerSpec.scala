@@ -121,4 +121,46 @@ final class CdcBinaryWireSerializerSpec extends AnyFunSuite with Matchers with B
     d2.batch.subscriptionId shouldBe "sub-artery-le"
     new String(d2.batch.compressedBytes, UTF_8) shouldBe "payload-12345"
   }
+
+  test("CapturePayloadCodec V2 deduplicates uniform batch headers (raw & deflated) and preserves canonicalJson reuse") {
+    import cn.xuyinyin.magic.cdc.model._
+    import cn.xuyinyin.magic.cdc.sharedlog.codec.CapturePayloadCodec
+    import spray.json._
+
+    val smallUniform = (1 to 3).toVector.map { i =>
+      PushedCaptureGroup("sub-u", "orders", "sch-1", i.toLong, i.toLong - 1L, s"""{"id":$i}""", prebound = true, Some("tp-1"))
+    }
+    val packedSmall = CapturePayloadCodec.packPushBatch(smallUniform)
+    packedSmall(0) shouldBe 0.toByte // Small batch skips Deflate
+    CapturePayloadCodec.unpackPushBatch(packedSmall) shouldBe smallUniform
+
+    val largeUniform = (1 to 64).toVector.map { i =>
+      PushedCaptureGroup("sub-u", "orders", "sch-1", i.toLong, i.toLong - 1L, s"""{"id":$i,"pad":"${"x" * 64}"}""", prebound = true, Some("tp-1"))
+    }
+    val packedLarge = CapturePayloadCodec.packPushBatch(largeUniform)
+    packedLarge(0) shouldBe 1.toByte // Large batch uses Deflate
+    CapturePayloadCodec.unpackPushBatch(packedLarge) shouldBe largeUniform
+
+    val mixed = Vector(
+      PushedCaptureGroup("sub-a", "t1", "s1", 1L, 0L, """{"id":1}""", prebound = true, None),
+      PushedCaptureGroup("sub-b", "t2", "s2", 2L, 0L, """{"id":2}""", prebound = false, Some("tp-2"))
+    )
+    CapturePayloadCodec.unpackPushBatch(CapturePayloadCodec.packPushBatch(mixed)) shouldBe mixed
+
+    // Verify parsePreboundCanonical reuses exact canonical JSON string without re-encoding
+    val proto = MySQLCdcGroupProtocol("sub-u", "gen-1", "uuid-1")
+    val env = MySQLCdcEnvelope(
+      version = 1,
+      op = CdcOperation.Create,
+      key = JsObject("id" -> JsNumber(7)),
+      before = None,
+      after = Some(JsObject("id" -> JsNumber(7), "v" -> JsString("ok"))),
+      source = MySQLCdcSourcePosition("c1", "shop", "orders", snapshot = false, Some("bin.001"), Some(100L), Some(0), Some(1700000000L))
+    )
+    val orig = MySQLCdcGroup(MySQLCdcGroup.id(proto, env), Vector("single.c" -> env))
+    val canonical = orig.canonicalJson
+    val parsed = MySQLCdcGroup.parsePreboundCanonical(canonical, proto)
+    (parsed.canonicalJson eq canonical) shouldBe true
+    parsed.canonicalJson shouldBe CdcFastJson.encodeCanonicalGroup(parsed.groupId, parsed.members)
+  }
 }

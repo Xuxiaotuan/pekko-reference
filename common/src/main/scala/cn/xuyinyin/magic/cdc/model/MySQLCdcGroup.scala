@@ -38,7 +38,22 @@ object MySQLCdcGroupProtocol {
  *     same logical changes always yields the exact same `groupId` (`I_g`) and `payloadDigest`.
  */
 final case class MySQLCdcGroup(groupId: String, members: Vector[(String, MySQLCdcEnvelope)]) {
-  lazy val canonicalJson: String = CdcFastJson.encodeCanonicalGroup(groupId, members)
+  @transient @volatile private var cachedCanonical: String = _
+
+  private[cdc] def seedCanonicalJson(canonical: String): MySQLCdcGroup = {
+    if (canonical != null && canonical.nonEmpty) cachedCanonical = canonical
+    this
+  }
+
+  def canonicalJson: String = {
+    val c = cachedCanonical
+    if (c ne null) c
+    else {
+      val computed = CdcFastJson.encodeCanonicalGroup(groupId, members)
+      cachedCanonical = computed
+      computed
+    }
+  }
 }
 
 object MySQLCdcGroup extends DefaultJsonProtocol {
@@ -99,6 +114,9 @@ object MySQLCdcGroup extends DefaultJsonProtocol {
     validateMemberTopology(members)
     MySQLCdcGroup(gid, members)
   }
+
+  def parsePreboundCanonical(json: String, protocol: MySQLCdcGroupProtocol): MySQLCdcGroup =
+    parse(json, protocol).seedCanonicalJson(json)
 
   def canonical(value: JsValue): String = CdcFastJson.canonical(value)
 
