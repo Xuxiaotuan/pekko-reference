@@ -495,9 +495,16 @@ final class MySQLCaptureStore(
       }
   }
 
-  /** Reclaims sealed WAL segments strictly below the minimum active consumer `journal_floor`. */
-  def reclaimPrimaryWalSegments(): Long =
-    walAppenderOpt.map(_.reclaimSegments()).getOrElse(0L)
+  /** Reclaims sealed WAL segments using zero-event cold-table advancement while preserving lagging subscriptions. */
+  def reclaimPrimaryWalSegments(maxRetainedBytes: Long = 4L * 1024L * 1024L * 1024L): Long =
+    walAppenderOpt.map(_.reclaimSegments(maxRetainedBytes)).getOrElse(0L)
+
+  /** Reclaims sealed WAL segments and returns budget & slow-table blocker diagnostics. */
+  def reclaimPrimaryWalSegmentsWithReport(
+      maxRetainedBytes: Long = 4L * 1024L * 1024L * 1024L): CapturePrimaryWalAppender.WalReclaimReport =
+    walAppenderOpt
+      .map(_.reclaimSegmentsWithReport(maxRetainedBytes))
+      .getOrElse(CapturePrimaryWalAppender.WalReclaimReport(0L, 0L, 0L, overBudget = false, Vector.empty))
 
   def fenceIntent(operation: String, table: String, generation: String): Option[(CaptureFence, CaptureSubscription)] =
     connection(subscriptionStore.fenceIntent(_, operation, table, generation))

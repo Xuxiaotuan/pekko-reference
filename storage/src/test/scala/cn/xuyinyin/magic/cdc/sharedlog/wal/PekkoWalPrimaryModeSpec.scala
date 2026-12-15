@@ -339,5 +339,106 @@ class PekkoWalPrimaryModeSpec extends STSpec {
         deleteRecursively(dir)
       }
     }
+
+    "advance WAL GC past quiet caught-up cold tables while strictly preserving unconsumed frames for slow tables" in {
+      val dir  = Files.createTempDirectory("pekko-wal-p13-gc")
+      val open = newH2Db()
+      try {
+        val segStore   = new PekkoWalSegmentStore(dir, maxSegmentBytes = 4096, maxFramesPerSegment = 8)
+        val primaryWal = new PekkoWalPrimaryLog(segStore)
+        val store = new MySQLCaptureStore(
+          open,
+          "cap-wal",
+          "uuid-wal",
+          maxBytes = 64L * 1024 * 1024,
+          primaryWal = Some(primaryWal))
+        store.initialize()
+
+        val coldSchema = store.rememberSchema("cold_t", """{"columns":["id","v"]}""")
+        val hotSchema  = store.rememberSchema("hot_t", """{"columns":["id","v"]}""")
+        val slowSchema = store.rememberSchema("slow_t", """{"columns":["id","v"]}""")
+
+        store.register("sub-cold", "cold_t", "gen-1", coldSchema.id)
+        store.bind("sub-cold", CapturePoint("mysql-bin.000001", 10L, 0), "{}", stop = false)
+        store.registerFence("f-cold", "sub-cold", "F", "{}")
+        val coldF = store.bindFence("f-cold", CapturePoint("mysql-bin.000001", 12L, 0), "{}")
+
+        store.register("sub-hot", "hot_t", "gen-1", hotSchema.id)
+        store.bind("sub-hot", CapturePoint("mysql-bin.000001", 14L, 0), "{}", stop = false)
+        store.registerFence("f-hot", "sub-hot", "F", "{}")
+        val hotF = store.bindFence("f-hot", CapturePoint("mysql-bin.000001", 16L, 0), "{}")
+
+        val coldConsumer = CaptureConsumerIdentity.bootstrap("cap-wal", "sub-cold", "gen-1")
+        val hotConsumer  = CaptureConsumerIdentity.bootstrap("cap-wal", "sub-hot", "gen-1")
+        store.registerConsumer(coldConsumer, "BOOTSTRAP", "sub-cold", "bootstrap", coldF)
+        store.registerConsumer(hotConsumer, "BOOTSTRAP", "sub-hot", "bootstrap", hotF)
+
+        // cold_t receives 1 early group and catches up completely; never receives DML again!
+        val coldSeq = store.appendBatchAndCover(
+          Vector(makeGroup(store, "cold_t", 1, 20L)),
+          """{"file":"mysql-bin.000001","pos":20}""",
+          alreadyValidated = false,
+          requireAllRouted = true)._1.head._2.get.sequence
+        store.projectConsumerJournal(coldConsumer, "BOOTSTRAP", "sub-cold", "bootstrap", coldSeq, 1L, "cp-cold")
+
+        // hot_t writes 24 groups across multiple rolled WAL segments and catches up to the tip
+        val hotGroups = (1 to 24).toVector.map(i => makeGroup(store, "hot_t", i, 30L + i * 10L))
+        val hotLast = store.appendBatchAndCover(
+          hotGroups,
+          """{"file":"mysql-bin.000001","pos":300}""",
+          alreadyValidated = false,
+          requireAllRouted = true)._1.last._2.get.sequence
+        store.projectConsumerJournal(hotConsumer, "BOOTSTRAP", "sub-hot", "bootstrap", hotLast, 1L, "cp-hot")
+        segStore.segmentCount should be >= 3
+
+        // 1. Quiet caught-up cold_t (floor == coldSeq) MUST NOT pin WAL segments written for hot_t!
+        val report1 = store.reclaimPrimaryWalSegmentsWithReport()
+        report1.reclaimedFrames should be > 0L
+        report1.laggingBlockers shouldBe empty
+        segStore.segmentCount shouldBe 1
+
+        // 2. Now add a genuinely lagging slow_t that leaves 2 unconsumed events in WAL while hot_t rolls more segments
+        store.register("sub-slow", "slow_t", "gen-1", slowSchema.id)
+        store.bind("sub-slow", CapturePoint("mysql-bin.000001", 310L, 0), "{}", stop = false)
+        store.registerFence("f-slow", "sub-slow", "F", "{}")
+        val slowF = store.bindFence("f-slow", CapturePoint("mysql-bin.000001", 315L, 0), "{}")
+        val slowConsumer = CaptureConsumerIdentity.bootstrap("cap-wal", "sub-slow", "gen-1")
+        store.registerConsumer(slowConsumer, "BOOTSTRAP", "sub-slow", "bootstrap", slowF)
+        store.projectConsumerJournal(slowConsumer, "BOOTSTRAP", "sub-slow", "bootstrap", slowF, 1L, "cp-slow-0")
+
+        val slowGroups = Vector(makeGroup(store, "slow_t", 1, 320L), makeGroup(store, "slow_t", 2, 330L))
+        val slowSeqs = store.appendBatchAndCover(
+          slowGroups,
+          """{"file":"mysql-bin.000001","pos":330}""",
+          alreadyValidated = false,
+          requireAllRouted = true)._1.map(_._2.get.sequence)
+
+        val moreHot = (25 to 48).toVector.map(i => makeGroup(store, "hot_t", i, 400L + i * 10L))
+        val hotLast2 = store.appendBatchAndCover(
+          moreHot,
+          """{"file":"mysql-bin.000001","pos":900}""",
+          alreadyValidated = false,
+          requireAllRouted = true)._1.last._2.get.sequence
+        store.projectConsumerJournal(hotConsumer, "BOOTSTRAP", "sub-hot", "bootstrap", hotLast2, 2L, "cp-hot-2")
+
+        // Enforce a tight 256B retention budget: report MUST flag overBudget & identify sub-slow,
+        // while NEVER deleting slow_t's unconsumed WAL frames!
+        val report2 = store.reclaimPrimaryWalSegmentsWithReport(maxRetainedBytes = 256L)
+        report2.overBudget shouldBe true
+        report2.laggingBlockers.map(_.subscriptionId) shouldBe Vector("sub-slow")
+        report2.laggingBlockers.head.consumerFloor shouldBe slowF
+        report2.laggingBlockers.head.latestSeq shouldBe slowSeqs.last
+
+        // Slow table's unconsumed frames remain 100% intact and readable contiguously!
+        primaryWal.fetchSubscriptionGroupsChecked("sub-slow", slowF, 10) match {
+          case WalReadResult.Contiguous(gs) => gs.map(_.sequence) shouldBe slowSeqs
+          case other                        => fail(s"Expected contiguous slow_t frames preserved, got $other")
+        }
+
+        primaryWal.close()
+      } finally {
+        deleteRecursively(dir)
+      }
+    }
   }
 }

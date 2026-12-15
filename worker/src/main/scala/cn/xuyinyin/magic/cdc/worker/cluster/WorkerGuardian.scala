@@ -147,7 +147,10 @@ object WorkerGuardian {
                     if (millis > 0L) Some(millis.millis) else None
                 }
                 .flatten
-                .orElse(Some(30.minutes))
+                .orElse(
+                  if (v2Flags.idlePassivateAfterSeconds > 0L) Some(v2Flags.idlePassivateAfterSeconds.seconds)
+                  else None
+                )
             }
             val useExternalAllocation = v2Flags.shardingExternalAllocation
             val daemonPartitions      = v2Flags.activatorDaemonPartitions

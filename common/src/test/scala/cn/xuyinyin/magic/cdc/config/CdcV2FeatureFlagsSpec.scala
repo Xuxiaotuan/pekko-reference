@@ -18,6 +18,36 @@ final class CdcV2FeatureFlagsSpec extends AnyFunSuite with Matchers {
     flags.snapshotWorkPulling shouldBe false
     flags.shardingExternalAllocation shouldBe false
     flags.activatorDaemonPartitions shouldBe 1
+    flags.profile shouldBe CdcV2FeatureFlags.StableProfile
+    flags.idlePassivateAfterSeconds shouldBe 180L
+  }
+
+  test("CdcV2FeatureFlags resolves Stable, Performance, and Experimental profiles with per-key overrides") {
+    val perf = CdcV2FeatureFlags.fromConfig(ConfigFactory.parseString("""pekko.cdc.profile = "performance""""))
+    perf.profile shouldBe "performance"
+    perf.isPekkoWalPrimary shouldBe false
+    perf.useDurableStateJournal shouldBe true
+    perf.snapshotWorkPulling shouldBe true
+    perf.shardingExternalAllocation shouldBe true
+    perf.activatorDaemonPartitions shouldBe 4
+
+    val exp = CdcV2FeatureFlags.fromConfig(ConfigFactory.parseString(
+      """
+        |pekko.cdc.profile = "experimental"
+        |pekko.cdc.activator.daemon-partitions = 8
+        |""".stripMargin))
+    exp.profile shouldBe "experimental"
+    exp.isPekkoWalPrimary shouldBe true
+    exp.walSyncOnAppend shouldBe true
+    exp.walQuorumSize shouldBe 2
+    exp.walAllowQuorumDowngrade shouldBe false
+    exp.useDurableStateJournal shouldBe true
+    exp.activatorDaemonPartitions shouldBe 8
+    exp.summary should include("profile=experimental")
+
+    an[IllegalArgumentException] should be thrownBy {
+      CdcV2FeatureFlags.fromConfig(ConfigFactory.parseString("""pekko.cdc.profile = "turbo""""))
+    }
   }
 
   test("CdcV2FeatureFlags parses all v2 switches and suppresses shadow WAL when pekko-wal is primary") {

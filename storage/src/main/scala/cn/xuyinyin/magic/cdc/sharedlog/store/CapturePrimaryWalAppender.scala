@@ -15,12 +15,28 @@ import scala.collection.mutable
  * sequential WAL appends, zero-JDBC steady-state table routing cache, and consumer-floor WAL GC) lives
  * in one dedicated collaborator rather than interleaving with MySQL `pekko_capture_log` SQL code.
  */
-private[store] object CapturePrimaryWalAppender {
+object CapturePrimaryWalAppender {
   private[store] final case class WalTableMeta(
       routes: Vector[CaptureSubscription],
       schemaIdOpt: Option[String],
       streamingSubs: Set[String],
       initialFloors: Map[String, Long])
+
+  /** Identifies an active subscription whose unconsumed WAL range pins sealed segments from reclamation. */
+  final case class LaggingWalBlocker(
+      subscriptionId: String,
+      consumerFloor: Long,
+      latestSeq: Long) {
+    def lagSeqs: Long = math.max(0L, latestSeq - consumerFloor)
+  }
+
+  /** Structured outcome of a WAL segment reclamation pass including slow-table budget diagnostics. */
+  final case class WalReclaimReport(
+      reclaimedFrames: Long,
+      globalSafeFloor: Long,
+      retainedBytes: Long,
+      overBudget: Boolean,
+      laggingBlockers: Vector[LaggingWalBlocker])
 }
 
 private[store] final class CapturePrimaryWalAppender(
@@ -269,42 +285,98 @@ private[store] final class CapturePrimaryWalAppender(
     }
 
   /**
-   * Reclaims sealed WAL segments strictly below the minimum active consumer `journal_floor` across
-   * all non-terminal subscriptions on this capture (P0-2 WAL disk & per-segment RAM GC).
+   * Reclaims sealed WAL segments strictly below the effective safe floor across all non-terminal
+   * subscriptions on this capture (P1-3 zero-event cold-table floor advancement + slow-table retention diagnostics).
+   *
+   * Safety invariant:
+   *   - A `CAPTURE_READY` subscription whose durable `journal_floor >= latestKnownSeq(sub)` has ZERO unconsumed
+   *     events in any sealed WAL segment, so its quiet historical floor does not pin global WAL GC.
+   *   - Any genuinely lagging subscription (`journal_floor < latestKnownSeq(sub)`) or `B_PENDING` subscription
+   *     strictly pins segments from its `journal_floor` upward — we NEVER delete recoverable data to free space.
+   *   - When retained WAL bytes exceed `maxRetainedBytes`, offending slow subscriptions are surfaced in
+   *     `WalReclaimReport.laggingBlockers` so operators or isolation policies can pause them cleanly.
    */
-  def reclaimSegments(): Long = {
-    val safeFloorOpt = jdbc.connection { c =>
-      val activeSubs = jdbc
-        .query(
-          c,
-          "SELECT request_id FROM pekko_capture_subscriptions WHERE capture_id=? AND status IN ('B_PENDING','CAPTURE_READY')",
-          captureId)
-        .map(_("request_id"))
-      if (activeSubs.isEmpty) {
-        Some(wal.store.lastSeq + 1L)
+  def reclaimSegments(maxRetainedBytes: Long = 4L * 1024L * 1024L * 1024L): Long =
+    reclaimSegmentsWithReport(maxRetainedBytes).reclaimedFrames
+
+  def reclaimSegmentsWithReport(
+      maxRetainedBytes: Long = 4L * 1024L * 1024L * 1024L): CapturePrimaryWalAppender.WalReclaimReport = {
+    val walTailFloor = wal.store.lastSeq + 1L
+    val (safeFloorOpt, blockers) = jdbc.connection { c =>
+      val rows = jdbc.query(
+        c,
+        """SELECT s.request_id,
+          |       s.status,
+          |       COALESCE(s.last_group_seq, 0) AS mysql_last_seq,
+          |       COALESCE(MIN(GREATEST(p.observed_floor, p.journal_floor)), 0) AS consumer_floor,
+          |       COUNT(p.subscription_id) AS consumer_cnt
+          |FROM pekko_capture_subscriptions s
+          |LEFT JOIN pekko_capture_consumers_v1 p
+          |  ON p.capture_id = s.capture_id AND p.subscription_id = s.request_id
+          |  AND p.consumer_kind IN ('BOOTSTRAP','WORKFLOW')
+          |WHERE s.capture_id = ? AND s.status IN ('B_PENDING','CAPTURE_READY')
+          |GROUP BY s.request_id, s.status, s.last_group_seq""".stripMargin,
+        captureId)
+
+      if (rows.isEmpty) {
+        (Some(walTailFloor), Vector.empty[CapturePrimaryWalAppender.LaggingWalBlocker])
       } else {
-        val row = jdbc
-          .query(
-            c,
-            """SELECT COUNT(DISTINCT s.request_id) AS total_subs,
-              |       COUNT(DISTINCT p.subscription_id) AS tracked_subs,
-              |       COALESCE(MIN(p.journal_floor), 0) AS min_floor
-              |FROM pekko_capture_subscriptions s
-              |LEFT JOIN pekko_capture_consumers_v1 p
-              |  ON p.capture_id = s.capture_id AND p.subscription_id = s.request_id
-              |  AND p.consumer_kind IN ('BOOTSTRAP','WORKFLOW')
-              |WHERE s.capture_id = ? AND s.status IN ('B_PENDING','CAPTURE_READY')""".stripMargin,
-            captureId)
-          .headOption
-        row.flatMap { r =>
-          val total   = r("total_subs").toLong
-          val tracked = r("tracked_subs").toLong
-          val minFl   = r("min_floor").toLong
-          if (tracked >= total && minFl > 0L) Some(minFl) else None
+        var minEffectiveFloor = Long.MaxValue
+        var allTracked        = true
+        val lagBuf            = Vector.newBuilder[CapturePrimaryWalAppender.LaggingWalBlocker]
+
+        rows.foreach { r =>
+          val subId        = r("request_id")
+          val status       = r("status")
+          val consumerCnt  = r("consumer_cnt").toLong
+          val floor        = r("consumer_floor").toLong
+          val latestSeq    = math.max(r("mysql_last_seq").toLong, wal.latestKnownSeq(subId))
+
+          if (consumerCnt <= 0L) {
+            // Untracked subscription: safe only if already CAPTURE_READY with zero events ever written?
+            // Conservatively refuse to reclaim past an untracked subscription.
+            allTracked = false
+            lagBuf += CapturePrimaryWalAppender.LaggingWalBlocker(subId, consumerFloor = 0L, latestSeq = latestSeq)
+          } else if (status == "CAPTURE_READY" && floor >= latestSeq) {
+            // Provably caught-up cold table: zero unconsumed events in (floor, wal.lastSeq],
+            // so it does NOT pin sealed WAL segments written solely for other tables.
+            if (walTailFloor < minEffectiveFloor) minEffectiveFloor = walTailFloor
+          } else {
+            // Genuinely lagging table or mid-bootstrap B_PENDING: strictly preserve from `floor` upward.
+            if (floor < minEffectiveFloor) minEffectiveFloor = floor
+            if (floor < latestSeq) {
+              lagBuf += CapturePrimaryWalAppender.LaggingWalBlocker(subId, consumerFloor = floor, latestSeq = latestSeq)
+            }
+          }
         }
+
+        val effectiveOpt =
+          if (allTracked && minEffectiveFloor > 0L && minEffectiveFloor < Long.MaxValue) Some(minEffectiveFloor)
+          else None
+        (effectiveOpt, lagBuf.result().sortBy(_.consumerFloor))
       }
     }
-    safeFloorOpt.map(wal.reclaimUpTo).getOrElse(0L)
+
+    val reclaimed     = safeFloorOpt.map(wal.reclaimUpTo).getOrElse(0L)
+    val retainedBytes = wal.store.totalBytesOnDisk
+    val overBudget    = maxRetainedBytes > 0L && retainedBytes > maxRetainedBytes
+    if (overBudget && blockers.nonEmpty) {
+      val top = blockers.take(5).map(b => s"${b.subscriptionId}(floor=${b.consumerFloor},latest=${b.latestSeq})").mkString(", ")
+      org.slf4j.LoggerFactory
+        .getLogger(getClass)
+        .warn(
+          "WAL retention budget exceeded for capture={}: retainedBytes={} > budgetBytes={} (never deleting recoverable data); top lagging blockers=[{}]",
+          captureId,
+          Long.box(retainedBytes),
+          Long.box(maxRetainedBytes),
+          top)
+    }
+    CapturePrimaryWalAppender.WalReclaimReport(
+      reclaimedFrames = reclaimed,
+      globalSafeFloor = safeFloorOpt.getOrElse(0L),
+      retainedBytes = retainedBytes,
+      overBudget = overBudget,
+      laggingBlockers = blockers)
   }
 
   private def ackFrame(ackSeq: Long, offset: String): SharedLogFrame =

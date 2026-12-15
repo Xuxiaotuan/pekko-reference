@@ -229,7 +229,12 @@ private[sharedlog] final class CaptureBatchStage(
   override def createLogic(attributes: Attributes): GraphStageLogic = new TimerGraphStageLogic(shape) with OutHandler {
     private val idleTimer = "idle"
     private val lingerTimer = "linger"
-    private val maxIdleInterval = (interval * 16L).min(5.seconds).max(interval)
+    private val configuredMaxIdleMs: Long =
+      scala.util
+        .Try(com.typesafe.config.ConfigFactory.load().getLong("cdc.stream.max-idle-poll-ms"))
+        .getOrElse(30000L)
+    private val maxIdleInterval =
+      math.max(interval.toMillis, math.min(configuredMaxIdleMs, interval.toMillis * 128L)).millis
     private var current = after
     private var nextSequence = sequence
     private var pending = Vector.empty[PushedCaptureGroup]
@@ -241,7 +246,7 @@ private[sharedlog] final class CaptureBatchStage(
     private var durableLimit = 0
     private var emptyStreak = 0
     private def nextIdleDelay(): FiniteDuration = {
-      val shift = math.min(emptyStreak - 1, 4)
+      val shift = math.min(math.max(0, emptyStreak - 1), 7)
       val factor = 1L << shift
       val scaledMs = math.min(maxIdleInterval.toMillis, interval.toMillis * factor)
       math.max(interval.toMillis, scaledMs).millis

@@ -53,6 +53,7 @@ final class PekkoWalSegmentStore(
   def lastEpoch: Long        = synchronized(highestEpoch)
   def persistedCommitSeq: Long = synchronized(committedSeq)
   def segmentCount: Int      = synchronized(segments.size)
+  def totalBytesOnDisk: Long = synchronized(segments.iterator.map(_.sizeBytes).sum)
   def pinnedCount: Int       = synchronized(pinnedFrames.size)
   def indexedKeyCount: Int   = synchronized(segments.iterator.map(_.sourceKeys.size).sum + pinnedSourceKeys.size)
   def epochAt(seq: Long): Option[Long] = synchronized {
