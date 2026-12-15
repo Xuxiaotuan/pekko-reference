@@ -9,14 +9,14 @@
 
 ## 0 核心结论与全维度对账总表
 
-先把两套架构的内核机制取向与截至 **2026 年 12 月 14 日（`ed8a9ae`）** 的全部实测结果浓缩成一张总表（每一项数字均附带严格测试条件与双向优劣边界）：
+先把两套架构的内核机制取向与截至 **2026 年 12 月 15 日（`b33fd88`，Pekko-Native CDC v2）** 的全部实测结果浓缩成一张总表（每一项数字均附带严格测试条件与双向优劣边界）：
 
-| 对比维度 | Flink CDC 3.6（全局 Barrier 算子图） | Pekko CDC `ed8a9ae`（共享日志 `L` + 表级 Actor 状态机） | 实测结论与归因边界 |
+| 对比维度 | Flink CDC 3.6（全局 Barrier 算子图） | Pekko-Native CDC v2 `b33fd88`（双后端共享日志 `L` + 表级 Actor 状态机） | 实测结论与归因边界 |
 |---|---|---|---|
-| **最小恢复与调度命运单元** | **Job / 连通 Pipelined Region**（同作业管道共享枚举器与 Checkpoint 周期） | **单张表 `TableActor`**（按 `taskId` 独立寻址、建流、退避、暂停与 `Resync`） | Flink 擅长作业级全局一致与有状态计算；Pekko 擅长表级自治生命周期 |
-| **捕获与消费耦合方式** | TaskManager 内存队列 + Netty Credit 反压直连（中间零数据库落盘） | 状态库 `pekko_capture_log`（`L`）单事务落盘解耦 + Artery TCP 二进制旁路直推 | Flink 省去中间库落盘 I/O；Pekko 彻底斩断慢表对源端 Binlog 的反压链 |
-| **无锁快照合并设计** | `MySqlSnapshotSplitReader` 在 **TM 堆内存**缓存整块 Split（8,096 行）并开临时 Binlog 连接折叠 `[low, high]` | `SnapshotChunkWorker` 流式分页（1,000 行/页）**直写目标表**，最后顺序回放 `L(B, F]` 右覆盖收敛（空表 `F=B` 直切） | Flink 下游直接拿干净流；Pekko 堆占用恒定极小且免等全局 Checkpoint 切流 |
-| **单表突发吞吐（本地严格等总资源，30 次交替运行，SHA-256 全验）** | 单核 `3×1C / 4.5GiB`：**`10,417.77 rows/s`**（P95 `996 ms`）<br/>双核 `3×2C / 4.5GiB`（`p=2`）：**`11,670.82 rows/s`**（P95 `558 ms`） | 单核 `3×1C / 4.5GiB`：**`2,725.55 rows/s`**（较基线 `1,113` 提速 `+144.8%`，P95 `6,350 ms`）<br/>双核 `3×2C / 4.5GiB`：**`4,068.55 rows/s`**（峰值 **`4,362.08`**，P95 **`3,371 ms`**） | **Flink 单表纯吞吐领先 `2.87×`（配对最低 `2.60×`）**；差距从初版 `8.67×` 大幅收敛，剩余倍数即写持久日志 `L` + 目标同事务账本 `T` 的精确物理成本 |
+| **最小恢复与调度命运单元** | **Job / 连通 Pipelined Region**（同作业管道共享枚举器与 Checkpoint 周期） | **单张表 `TableActor`**（按 `taskId` 独立寻址、建流、退避、暂停与 `Resync`，可选 `HotShardLoadBalancer` 动态均衡） | Flink 擅长作业级全局一致与有状态计算；Pekko 擅长表级自治生命周期 |
+| **捕获与消费耦合方式** | TaskManager 内存队列 + Netty Credit 反压直连（中间零数据库落盘） | 可插拔共享日志 `L`（兼容 `state-mysql` 或 3 副本顺序段 WAL **`pekko-wal`**）+ `128 MiB` `CaptureRingBuffer` + 定制零拷贝 `CdcBinaryWireSerializer`（ID `20261214`）直推 | Flink 省去中间持久化 I/O；Pekko 彻底斩断慢表对源端 Binlog 的反压链，且 v2 已能拔掉数据面 `state-mysql` 瓶颈 |
+| **无锁快照合并设计** | `MySqlSnapshotSplitReader` 在 **TM 堆内存**缓存整块 Split（8,096 行）并开临时 Binlog 连接折叠 `[low, high]` | `SnapshotChunkWorker` / `SnapshotWorkPullingCoordinator` 流式分页（1,000 行/页）**直写目标表**，最后顺序回放 `L(B, F]` 右覆盖收敛（空表 `F=B` 直切） | Flink 下游直接拿干净流；Pekko 堆占用恒定极小且免等全局 Checkpoint 切流 |
+| **单表突发吞吐（本地严格等总资源，36 次交替运行，SHA-256 全验）** | 单核 `3×1C / 4.5GiB`：**`10,417.77 rows/s`**（P95 `996 ms`）<br/>双核 `3×2C / 4.5GiB`（`p=2`）：**`10,363.47 ~ 11,670.82 rows/s`**（P95 `558 ~ 594 ms`） | Stage 4 双核 `mysql`：**`4,068.55 rows/s`**（`2.87×`）<br/>**Stage 5 双核 `pekko-wal`（`jdbcGroupRows=0`）：`6,066.59 rows/s`（峰 `6,122.22`，`5.45×` 基线，P95 `1,901 ms`）** | **差距从初版 `8.67×` → `2.87×` 压至 `1.71×`（最佳配对 `1.68×`），且内存比 Flink 低 `178 MiB`**；剩余倍数即目标端同事务 64B `group_ledger` 防重账本与 WAL 解耦的精确物理成本 |
 | **12.8 万行全量快照建流（K8s 同节点每 Pod `1C/1Gi`）** | `p=1`: `24.788 s` (`5,164 rows/s`)<br/>`p=2`: `16.667 s` (`7,680 rows/s`)<br/>`p=4`: **`12.788 ~ 12.835 s`** (`~10,000 rows/s`) | 2026-12-10 轮（`n=6`）：**`8.706 s`** (`14,703 rows/s`)<br/>2026-12-12 优化轮（`n=6`）：**`3.582 s`** (`35,734 rows/s`，注：Pekko 4 Pod 比 Flink 3 Pod 多 `1C/1Gi` 总配额) | **Pekko 端到端首流收敛更快**（直写免内存 HashMap 缓冲，且切流无需等待 `notifyCheckpointComplete`） |
 | **在线动态加表（5 张活跃表运行中接入 `orders_06`）** | 取消并重提含 6 条 pipeline 的 SQL 作业：新表首行 **`16.85 s`**，**原有 5 张运行表停写中位 `14.2 s`** | 原地注册新表：新表首行中位 **`4.98 s`**，**原有 5 张运行表停写 `0.0 s`（6/6 采样零静默窗口）** | **Pekko 定性胜出**：表级动态增删改对在运健康表真正零打断 |
 | **单表毒丸 `DROP COLUMN` 故障隔离** | 开启 `failover-strategy: region` 后：**其余 5 张健康表数据面不连坐继续写入**；但坏 pipeline 无限重启导致作业级状态在 **`RUNNING ↔ RESTARTING` 持续翻转** | 故障表 0 重试确定性冻结为 **`PAUSED(schema_incompatible)`**；其余健康表 `0` 重启，集群与任务级健康状态清晰可辨 | 修正早期“Flink 必全表断流”旧结论：**数据面在 `region` 策略下均可存活，核心差异在控制面运维确定性** |
@@ -48,17 +48,17 @@ flowchart TB
         FSR & FBR --> FCB --> FSK
     end
 
-    subgraph PekkoDesign["Pekko CDC (ed8a9ae)：共享持久日志 L 解耦 + Cluster Sharding 表级 Actor 自治"]
+    subgraph PekkoDesign["Pekko-Native CDC v2 (b33fd88)：双后端 L (MySQL / pekko-wal) + 零拷贝线协议 + 表级 Actor 自治"]
         direction LR
-        PC["Capture: LocalCaptureDomains + SharedMySQLCapture<br/>单源 1 条 Binlog + Pending 前缀屏障<br/>+ appendBatchAndCover 单事务落盘"]
-        PL["状态库 L (pekko_capture_log)<br/>RANGE(seq) O(1) 分区淘汰 + ACK 折叠锚点 D"]
-        PA["Worker: 分片 TableActor (9态纯函数 FSM)<br/>createStreamingAsync + initialPushed 预置<br/>+ BootstrapJournal (J 尾感知合并)"]
-        PCW["Worker: SnapshotChunkWorker<br/>跨 Pod 1000行流式直写 + 空表 F=B 直切"]
-        PT["目标库 T: SubSpan (K=4) + MySQLCdcApplyEngine<br/>显式多行 INSERT VALUES / DELETE IN<br/>+ Savepoint 乐观账本 + 双条件裁剪"]
-        PC -->|"1. 单事务持久写 L+ACK"| PL
-        PC ==>|"2. Artery 旁路直推 (千表冷/热均 100% 命中)"| PA
-        PL -.->|"3. 断层无锁 MVCC 预检回退"| PA
-        PA -->|"扇出波次对齐切片"| PCW --> PT
+        PC["Capture: LocalCaptureDomains + SharedMySQLCapture<br/>单源 1 条 Binlog + Pending 前缀屏障<br/>+ CaptureRingBuffer (128 MiB 内存热环)"]
+        PL["共享日志 L (可插拔双后端)<br/>MySQL RANGE(seq) 或 pekko-wal 3副本顺序段 WAL"]
+        PA["Worker: 分片 TableActor (9态纯函数 FSM)<br/>createStreamingAsync + initialPushed 预置<br/>+ BootstrapJournal / DurableState (J)"]
+        PCW["Worker: SnapshotChunkWorker / WorkPulling<br/>跨 Pod 1000行流式直写 + 空表 F=B 直切"]
+        PT["目标库 T: SubSpan (K=4) + MySQLCdcApplyEngine<br/>parsePreboundCanonical + 多行 SQL<br/>+ Savepoint 乐观账本 + 双条件裁剪"]
+        PC -->|"1. 持久追加 L (MySQL 或 pekko-wal)"| PL
+        PC ==>|"2. Artery CdcBinaryWireSerializer 直推 (100% 命中)"| PA
+        PL -.->|"3. RingBuffer 异步补洞 / L 回退"| PA
+        PA -->|"扇出波次对齐 / 拉取式切片"| PCW --> PT
         PA -->|"回放 L(B,F] 及实时流"| PT
     end
 ```
@@ -110,9 +110,10 @@ flowchart TB
 | **Stage 4 双核**（两侧同步升 `2C`，Flink 开放 `slots=2, p=2`） | **`3 × 2C / 4.5GiB`** | **`4,068.55 rows/s`** `[3,929, 4,362]` (**`3.65×` 基线**) | **`3,371 / 3,394 ms`** | `2.776C / 1,559 MiB` | **`11,670.82 rows/s`** (`558 ms / 1,712 MiB`) | **`2.87×`（配对最低 `2.60×`）** |
 | **Stage 5 双核（Pekko Native v2）**（`pekko-wal` 主写 + `ByteBufferSerializer` + `CaptureRingBuffer`，`jdbcGroupRows = 0`） | **`3 × 2C / 4.5GiB`** | **`6,066.59 rows/s`** `[6,052, 6,122]` (**`5.45×` 基线，较 Stage 4 再涨 `+49.1%`**) | **`1,901 / 1,920 ms`**（P95 再降 **`43.6%`**） | `3.472C / 1,560 MiB` | **`10,363.47 rows/s`** (`594 ms / 1,738 MiB`) | **`1.71×`（配对最低 `1.68×`，内存低 `178 MiB`）** |
 
-**底层物理成因拆解——为什么从 `8.67×` 追到了 `2.60× ~ 2.87×`，而剩下的 `~2.8×` 是物理定律级的架构交换？**
-1. **砍掉的 `5.8×` 纯属实现层低效，不是架构税**：跨普通事务 `BEGIN/END` 不断批让微批真正填满，单次 JSON 解析消除了 Worker 双倍 CPU 消耗，显式编译多行 `INSERT VALUES` 与 `DELETE IN` 把目标库每子批数十次 SQL 解析执行压成了 1~2 次，`appendBatchAndCover` 又把捕获端写 `state-mysql` 的事务提交次数砍掉一半；升至双核后，`Capture` 压缩落盘、`state-mysql` InnoDB 刷盘与 `Worker` 4 路 `SubSpan` 并发落库在多核流水线上真正重叠跑满，吞吐再涨 `49.3%` 突破 **`4,362 rows/s`**（而 Flink 因单表 Binlog 读取器 `MySqlBinlogSplitReader` 天然单并发，开放 `p=2` 后仅增长 `12.0%`）。
-2. **剩下的 `2.60× ~ 2.87×` 是实打实买来“反压解耦”的持久化成本**：在这 20,000 行流经系统时，Flink 是 `Source JVM -> Netty 内存 -> Target MySQL`（**1 次数据库落盘**）；而 Pekko 是 `Capture JVM -> state-mysql L 单事务 fsync -> Artery 内存直推 -> Target MySQL (业务表 + 64B group_ledger + positions 同事务 fsync)`（**2 个独立 MySQL 实例上的持久化事务 + 幂等收据索引维护**）。用单表极限突发慢 `~2.8×`（绝对吞吐仍达 `4,000+ rows/s`，足以轻松吃满 99% OLTP 单表日常变更率），换来同一实例上其余 9,999 张表永不被任何慢表反压拖停——这就是整套架构最核心的等价交换账本！
+**底层物理成因拆解——为什么从 `8.67×` → `2.87×` 最终追到 `1.71×`，而最后这 `1.71×` 是物理定律级的架构交换？**
+1. **Stage 0 → Stage 4 砍掉的 `5.8×` 纯属实现层低效**：跨普通事务 `BEGIN/END` 不断批让微批填满，单次 JSON 解析消除双倍 CPU，显式编译多行 `INSERT VALUES / DELETE IN` 把目标库每子批数十次 SQL 执行压成 1~2 次，`appendBatchAndCover` 把写状态库事务减半，双核流水重叠直接推至 `4,069 ~ 4,362 rows/s`。
+2. **Stage 4 → Stage 5 再涨 `+49.1%` 突破 `6,067 rows/s`（峰 `6,122`），彻底消除数据面 `state-mysql` 瓶颈**：切换到 `pekko-wal` 主写日志 + `CdcBinaryWireSerializer`（大端序零拷贝二进制帧）+ `128 MiB` `CaptureRingBuffer` 后，热路径 `jdbcGroupRows = 0`，P95 延迟再降 `43.6%` 至 `1,901 ms`，三容器内存反比配对 Flink 低 **`178 MiB`**！
+3. **最后剩下的 `1.68× ~ 1.71×` 是实打实的架构契约账单**：Flink 是 `Source JVM -> Netty -> Target MySQL (只写业务表)`；而 Pekko-Native v2 是 `Capture JVM -> pekko-wal 顺序落盘 -> Artery 二进制直推 -> Target MySQL (业务表 + 64B group_ledger + positions 同事务 fsync)`，并保留规范化 JSON 契约确保 SHA-256 账本证据跨版本兼容。用这 `1.71×` 换来**单源万表互不反压、免疫 `08S01 CommitUnknown`、免 2PC 锁、表级独立重放与在线 XOR 对账**，已稳稳落在工程甜点区内。
 
 ### 2.2 实验二：K8s 同节点功能、快照、动态加表与故障注入对照（每 Pod `1 CPU / 1 GiB`）
 
@@ -152,7 +153,7 @@ flowchart TB
 
 架构没有银弹。拆掉现成的计算引擎全局 Barrier，意味着以下三件事必须由内核研发团队自己兜底：
 
-1. **极高的跨存储域协议研发与形式化回归门槛**：在 Flink 里一行 `env.enableCheckpointing(10000)` 就能托付给框架的一致性，在 Pekko CDC 里必须拆解成 `FencedJdbc` 租约纪元、`Pending` 前缀屏障、跨回调 `pk.d + pk.c` 配对、`appendBatchAndCover` 单事务合并、`prevSubscriptionSeq` 链表校验、`LIMIT 2 FOR SHARE` 僵尸围栏、Savepoint 乐观账本、`TTL + scope_floor` 双条件裁剪、`RANGE (seq)` 控制帧救援分区淘汰以及 `createStreamingAsync` 唤醒帧预置。漏掉任何一个并发切点（正如本系列毫不避讳复盘的十余个真实生产缺陷档案），都会在万表高压或 `08S01` 断网下现出原形——为此全仓配套了 **512 条自动化单元与故障注入集成测试（0 失败 0 警告）** 锁死每一条协议不变量。
+1. **极高的跨存储域协议研发与形式化回归门槛**：在 Flink 里一行 `env.enableCheckpointing(10000)` 就能托付给框架的一致性，在 Pekko CDC 里必须拆解成 `FencedJdbc` 租约纪元、`Pending` 前缀屏障、跨回调 `pk.d + pk.c` 配对、`appendBatchAndCover` / `pekko-wal` 顺序段 Quorum、`prevSubscriptionSeq` 链表校验、`LIMIT 2 FOR SHARE` / `DurableState` 僵尸围栏、Savepoint 乐观账本、`TTL + scope_floor` 双条件裁剪、`RANGE (seq)` 控制帧救援分区淘汰以及 `createStreamingAsync` 唤醒帧预置。漏掉任何一个并发切点都会在万表高压或 `08S01` 断网下现出原形——为此全仓通过 5 模块无环分层（`common / storage / capture / worker / iceberg`）并配套了 **`546` 条自动化单元与故障注入集成测试（0 失败 0 警告）** 锁死每一条协议不变量。
 2. **不提供跨表事务瞬时原子可见性**：同一源库事务同时修改 `orders` 与 `order_items` 时，目标库两张表由两个独立 `TableActor` 异步落库，仅保证**单表内按主键强因果一致 + 跨表最终一致**。
 3. **不内置跨流有状态 SQL 算子**：不支持在同步管道内部直接执行五表双流 Join、Hop/Tumble 窗口聚合或 CEP 模式匹配。
 
@@ -163,7 +164,7 @@ flowchart TB
 ```text
 维度一：源端捕获与下游消费如何耦合？
   ├── [A1] 内存队列反压直连 (Flink CDC)            ──► 零中间库落盘，单表突发万行/秒级 (10.4k~11.7k rows/s)；慢表直接反压全局
-  └── [A2] 持久日志 L 单事务落盘 + Artery 快推 (Pekko) ─► 多一次状态库顺序写 (双核单表 4.0k~4.4k rows/s)；换来万表与源端彻底解耦
+  └── [A2] 可插拔持久日志 L (MySQL / pekko-wal) + 零拷贝直推 (Pekko v2) ─► 双核单表 6,067 rows/s (峰 6,122，仅差 1.71× 且内存低 178 MiB)；换来万表与源端彻底解耦
 
 维度二：无锁全量切片与增量日志在哪里合并？
   ├── [B1] Source 堆内 Map 缓冲折叠 (Flink CDC)     ──► 下游直接拿干净流（可接非幂等有状态算子）；宽表大 Split 吃 TM 堆内存
@@ -177,7 +178,7 @@ flowchart TB
 | 你的核心业务场景特征 | 推荐技术路线 | 决定性理由 |
 |---|---|---|
 | **流式 ETL 宽表加工 / 多表双流 Join / 窗口实时指标聚合 / 入湖仓（Paimon / Doris / StarRocks）** | **Flink CDC 3.x（`A1 + B1 + C1`）** | 原生有状态 SQL 算子生态与两阶段提交湖仓 Sink 不可替代 |
-| **少量核心大表（几张到几十张）长期每秒数万行极限写入的纯吞吐管道** | **Flink CDC 3.x（`A1 + B1 + C1`）** | 免除中间状态库 `L` 与目标账本 `T` 的双事务开销，单表上限高 `~2.8×` |
+| **少量核心大表（几张到几十张）长期每秒数万行极限写入的纯吞吐管道** | **Flink CDC 3.x（`A1 + B1 + C1`）** | 免除中间持久化与目标账本 `T` 的双重开销，单表上限仍高 `~1.71×` |
 | **多租户 SaaS / 分库分表实例常驻 MySQL 表级镜像平台（单源挂数千至数万张表，二八冷热偏斜）** | **Pekko CDC（`A2 + B2 + C2`）** | 单源死守 1 条 Binlog 连接、冷表零堆驻留、千表冷唤醒 100% 直推扇出 |
 | **高频自助运维平台（每天频繁在线加表、单表暂停排障、单表 `Resync` 重刷、绝不容忍毒丸 DDL 干扰大盘）** | **Pekko CDC（`A2 + B2 + C2`）** | 在线加表旧表 `0.0 s` 停顿，毒丸表确定性 `PAUSED` 零告警风暴，支持 `LiveXorHashVerifier` 同切点逐表对账 |
 
@@ -188,10 +189,10 @@ flowchart TB
 回看这五篇内核深潜长文，Pekko CDC 里的每一张元数据表、每一条行锁 `FOR SHARE` 和每一段 Actor 状态转移，都不是拍脑袋堆砌的“炫技优化”，而是从第一性约束一步步倒推出来的必然结构：
 
 1. 为了在万表常驻下同时保住**“单源 1 条 Binlog 连接”**与**“单表生命周期彻底自治”**，我们垫入共享持久日志 `L`，用 `LocalCaptureDomains` 租约纪元 + `Pending` 前缀屏障守住捕获端，用 9 态纯函数 `TableActor`、`createStreamingAsync` 与预置唤醒直推帧实现万表常驻与千表 `1,000 / 1,000` 直推冷唤醒（[第一篇](01-why-pekko-for-resident-cdc.md)）；
-2. 拆开进程边界后，为了在无跨库 XA 的条件下既保精确一次又跑满多核吞吐，我们定义了跨回调主键配对组 $I_g$、`appendBatchAndCover` 单事务合并、`prevSubscriptionSeq` 双路无锁指针，以及由 Savepoint 乐观账本 + 显式多行 SQL + $K=4$ `SubSpanBatchPipeline` 驱动的目标落库引擎，在严格等总资源下把单表吞吐推至双核 `4,362 rows/s`（[第二篇](02-source-and-recovery-contract.md)）；
-3. 当状态横跨 `D / L / J / T` 四个存储域时，为了经受住 `08S01 CommitUnknown`、分片漂移与数月常驻运行考验，我们构建了 `LIMIT 2 FOR SHARE` 僵尸围栏、`RANGE (seq)` 控制帧救援 $O(1)$ `DROP PARTITION`、`TTL + scope_floor` 双条件账本裁剪与 `LiveXorHashVerifier` 同切点对账，在 `19,996` 对实机表与 65 分钟浸泡测试中交出零差异答卷（[第三篇](03-real-mysql-journal-failure.md)）；
-4. 为了在源表不停写、DDL 不停改的生产现场无锁接入历史存量，我们用预闭合起点 `B`、行构造器波次对齐直扫、`F = B` 空表快路、`SUBSCRIBE_BATCH / F_BATCH` 批量围栏与多版本 `schemaId` 卡缝演进打通了从零到流的最后一公里（[第四篇](04-batch-to-stream-low-high.md)）；
-5. 最后与 Flink CDC 3.6 把源码设计与 30 轮严格等资源对撞数据全部摊开在阳光下（[第五篇](05-pekko-vs-flink-cdc.md)），既不掩饰多一次持久化带来的 `~2.8×` 单表极限突发成本，也用实打实的工程数据立住了表级分片 Actor 架构在万表多租户常驻领域的独特领地。
+2. 拆开进程边界后，为了在无跨库 XA 的条件下既保精确一次又跑满多核吞吐，我们定义了跨回调主键配对组 $I_g$、可插拔双后端共享日志 `L`（`state-mysql` / `pekko-wal`）、定制 `CdcBinaryWireSerializer` 与 `CaptureRingBuffer` 热环，以及由 Savepoint 乐观账本 + `parsePreboundCanonical` + 显式多行 SQL + $K=4$ `SubSpanBatchPipeline` 驱动的目标落库引擎，在严格等总资源下把单表吞吐推至双核 **`6,067 rows/s`**（峰值 `6,122 rows/s`）（[第二篇](02-source-and-recovery-contract.md)）；
+3. 当状态横跨 `D / L / J / T` 四个存储域时，为了经受住 `08S01 CommitUnknown`、分片漂移与数月常驻运行考验，我们构建了 `LIMIT 2 FOR SHARE` / `DurableState` 僵尸围栏、`RANGE (seq)` 控制帧救援 $O(1)$ `DROP PARTITION`、`pekko-wal` 段级 GC、`TTL + scope_floor` 双条件账本裁剪与 `LiveXorHashVerifier` 同切点对账，在 `19,996` 对实机表、65 分钟浸泡与 `build-57` 线上滚动回归中交出零差异答卷（[第三篇](03-real-mysql-journal-failure.md)）；
+4. 为了在源表不停写、DDL 不停改的生产现场无锁接入历史存量，我们用预闭合起点 `B`、行构造器波次对齐直扫（含 `SnapshotWorkPullingCoordinator` 拉取模式）、`F = B` 空表快路、`SUBSCRIBE_BATCH / F_BATCH` 批量围栏与多版本 `schemaId` 卡缝演进打通了从零到流的最后一公里（[第四篇](04-batch-to-stream-low-high.md)）；
+5. 最后与 Flink CDC 3.6 把源码设计与 36 轮严格等资源对撞数据全部摊开在阳光下（[第五篇](05-pekko-vs-flink-cdc.md)），既坦诚目标端同事务幂等账本与解耦持久化带来的 `1.71×` 单表成本，也用实打实的工程数据立住了表级分片 Actor 架构在万表多租户常驻领域的独特领地。
 
 ---
 
@@ -200,8 +201,8 @@ flowchart TB
 仓库内置了自动化偏斜 OLTP 压测对账脚本（[`support/benchmark/pareto-500-tables.py`](../../../support/benchmark/pareto-500-tables.py)）、Kubernetes 混沌故障注入套件（[`support/chaos/k8s-chaos-verify.sh`](../../../support/chaos/k8s-chaos-verify.sh)）以及受控消融与隔离基准测试（[`PekkoVsFlinkNicheBenchmarkSpec.scala`](../../../worker/src/test/scala/cn/xuyinyin/magic/cdc/worker/stream/PekkoVsFlinkNicheBenchmarkSpec.scala)、[`CdcPaperAblationAndCeilingSpec.scala`](../../../worker/src/test/scala/cn/xuyinyin/magic/cdc/worker/stream/CdcPaperAblationAndCeilingSpec.scala)）：
 
 ```bash
-# 1. 运行全套 512 条单元、协议边界与消融基准测试
-sbt "common/test; capture/test; worker/test"
+# 1. 运行全套 546 条单元、协议边界与消融基准测试（5 模块无环构建）
+sbt -batch 'Test / compile' testAll
 
 # 2. 在 K8s 集群一键创建多表 -> 批量接入 -> 二八偏斜写入 -> LiveXorHash / 行级对账
 python3 support/benchmark/pareto-500-tables.py --tables 500 provision --seed-rows 200

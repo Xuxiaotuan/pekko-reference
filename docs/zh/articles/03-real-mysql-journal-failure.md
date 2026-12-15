@@ -32,7 +32,7 @@
 | **C4：目标库 `T` 已提交成功，但处于 `K_c=8` 合并窗口尚未刷 `J` 时 Worker 崩溃** | `T` 已含最新 1~7 批数据与收据；`J` 滞后 1~7 批 | 重启后从滞后的 `J.deltaAfter` 重新拉取这 1~7 批；目标库同事务账本逐组识别已存在收据跳过业务 DML，随即补刷 `J` | 业务表零重复修改，换取稳态 `-81%` 状态库写 IOPS |
 | **C5：分片重平衡迁移瞬间，旧 Worker 延迟网络包试图覆写消费者水位** | Worker-2 已接管并写入新 `event_journal` 序号；Worker-1 持旧收据连状态库 | `BootstrapJournalProgressVerifier` 在同事务执行 `LIMIT 2 FOR SHARE` 发现存在后继序号（`r.next() == true`），当场回滚拒绝旧 Worker 水位更新 | 杜绝僵尸 Worker 篡改水位引发误 GC |
 
-下面挑出其中最凶险的三个切点，直接对照 `ed8a9ae` 源码看细节。
+下面挑出其中最凶险的三个切点，直接对照 `b33fd88` 源码看细节。
 
 ### 1.1 切点 C3 实证：TCP 半开断连与 `08S01 CommitUnknown` 代理注入测试
 
@@ -88,6 +88,8 @@ require(event.state == receipt.state && !r.next(), "bootstrap Journal progress c
 ```
 
 只要 Worker-2 已经接管写出了 `sequenceNr + 1`，`LIMIT 2` 就会查出第 2 行，末尾 `!r.next()` 立即断言失败回滚整个事务！配合 `BootstrapJournal` 配置的 `RetentionCriteria.snapshotEvery(100, keepNSnapshots = 2).withDeleteEventsOnSnapshot`，既保证 `event_journal` 始终留有最新 `100 ~ 200` 条未删事件供 `LIMIT 2 FOR SHARE` 校验，又将长稳运行数月后的 Actor 冷唤醒回放步数硬封顶在 `<= 100` 步以内。
+
+> **Pekko-Native CDC v2 演进（Track A `DurableStateBootstrapJournal`）**：开启 `pekko.cdc.journal.backend = "durable-state"` 后，[`BootstrapJournal.scala`](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/journal/BootstrapJournal.scala) 直接委托 [`DurableStateBootstrapJournal.scala`](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/journal/DurableStateBootstrapJournal.scala) 的 `asBootstrapJournal` 驱动 Pekko 1.1 `DurableStateBehavior`：万张表在 `durable_state` 中恒定只占 `10,000` 行单版本覆盖记录，冷唤醒恢复变为 $O(1)$ 单行主键查询，原生 `revision` 单行 CAS 配合 [`MonotonicRevisionFence.scala`](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/journal/MonotonicRevisionFence.scala) 同样彻底拦截僵尸旧 Worker，并内置 `legacyLoader` 支持从历史 `event_journal` 惰性无损双读迁移。
 
 同样地，在对原域 **1,336 张历史异常表**执行批量新世代重建与 `Resync` 恢复实战中，我们固化了四条世代交替铁律：
 1. `reconcileSubscriptions` 严格按 **`CANCELED` 退订闭合先于 `RUNNING` 新订阅准入** 顺序执行，根除同源表新旧订阅区间重叠冲突；
@@ -234,9 +236,9 @@ Using.resource(openSource()) { lock =>
 
 看清楚第 6 步的精妙之处：**源表共享锁只维持“打入一条轻量围栏并等该单表追平在途尾巴”的几十毫秒握手窗口；真正耗时的大表全量行扫描（使用 MySQL 流式游标 `setFetchSize(Integer.MIN_VALUE)`，JVM 堆占用恒为 $O(1)$）是在 `lock` 连接已经物理关闭、源表完全恢复正常读写之后，在刚才绑定的 `src` 与 `tgt` 两个精确同切点 MVCC 快照上并行的！** 若发现摘要不等且表行数 `<= 4,096`，`diagnose` 还能在同一对打开的快照内直接定位出 `missing / extra / changed` 行数及差异列名列表（不泄露业务敏感明文）。
 
-在 2026 年 12 月 13 日至 14 日的终验中，这套对账器跑完了两个域的全部生产级表矩阵：
+在 2026 年 12 月 13 日至 15 日的终验与 `build-57` 线上回归中，这套对账器（已兼容 `pekko-wal` 模式下的 WAL 感知 `verificationCut` 切点计算与 `reclaimPrimaryWalSegments()` 段级内存/磁盘回收）跑完了两个域的全部生产级表矩阵：
 - **独立万表冷启动域**：**`10,000 / 10,000` 张表**（含全部非空业务表）同切点校验 `status = "verified"`, `consistent = true`，不一致表数 **`0`**；
-- **原生产恢复域（`bigdata-lab`）**：全部 **`9,996 / 9,996` 张独立源表**（对应 `9,997` 个 `STREAMING` 任务）同切点校验 `consistent = true`，不一致表数 **`0`**。
+- **原生产恢复域（`bigdata-lab`）**：全部 **`9,996 / 9,996` 张独立源表**（对应 `9,997` 个 `STREAMING` 任务）同切点校验 `consistent = true`，不一致表数 **`0`**；`build-57` 流水线滚动发布后对 10 张实时写入/更新/清理表抽检 `5/5` + `3/3` 次 `/verify` 全部 `consistent = true`（`116 ~ 283 ms`）。
 
 ---
 

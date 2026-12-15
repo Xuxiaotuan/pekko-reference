@@ -220,6 +220,22 @@ job, which is not a scheduling comparison.
 
 ---
 
+## 5. Stage 5 Update (`b33fd88`, Pekko-Native CDC v2 — 2026-12-14 to 12-15)
+
+Following the 2026-12-09/10 same-footprint baseline above, six optimization stages culminated in **Pekko-Native CDC v2** (`b33fd88`: 5-module clean split `common / storage / capture / worker / iceberg`, `CdcBinaryWireSerializer` ID `20261214`, `128 MiB` `CaptureRingBuffer`, pluggable `pekko-wal` primary shared log with `jdbcGroupRows = 0`, `parsePreboundCanonical` zero-re-encode, and **546 passing tests / 0 warnings**).
+
+In strictly equal total-resource isolated containers (**`3 x 2 CPU / 4.5 GiB`**, `1 Capture + 1 Worker + 1 state-mysql` vs. `1 JM + 1 TM (slots=2, p=2) + 1 SQL Gateway`, 20,000-row burst, 100% SHA-256 parity across 36 alternating runs):
+
+| Stage | Total Engine Budget | Pekko Median Throughput | Pekko P95 / End RAM | Paired Flink Median (P95 / RAM) | Gap |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| **Stage 0 Baseline** | `3 x 1C / 4.5 GiB` | `1,113.44 rows/s` | `16,093 ms / 1,431 MiB` | `9,655.12 rows/s` (`1,084 ms / 1,574 MiB`) | `8.67x` |
+| **Stage 4 (MySQL `L` + `appendBatchAndCover`)** | `3 x 2C / 4.5 GiB` | `4,068.55 rows/s` (peak `4,362`) | `3,371 ms / 1,559 MiB` | `11,670.82 rows/s` (`558 ms / 1,712 MiB`) | `2.87x` |
+| **Stage 5 (Pekko-Native v2 `pekko-wal`)** | **`3 x 2C / 4.5 GiB`** | **`6,066.59 rows/s`** (peak **`6,122`**, `5.45x` baseline) | **`1,901 ms / 1,560 MiB`** (**`-178 MiB`** vs Flink) | **`10,363.47 rows/s`** (`594 ms / 1,738 MiB`) | **`1.71x`** (best **`1.68x`**) |
+
+On live Kubernetes (`bigdata-lab`, pipeline `build-57`), rolling out `2/2` Capture + `2/2` Worker across **`9,997 STREAMING` tasks** produced `0` restarts and `0` errors; 10 cold-passivated tables auto-woke and converged `50 INSERT`s in **`1.547 s`**, `20 UPDATE`s in **`1.974 s`**, and `50 DELETE`s in **`0.376 s`** with **`directPushHitRatio = 1.0`** (`30/30` binary pushes, `0` log polls) and **`8/8` online XOR `/verify` `consistent = true`**.
+
+---
+
 ## 6. Reproducing the 500-Table Pareto Benchmark & Kubernetes Chaos Suite
 
 To reproduce these multi-table resident replication characteristics and fault-isolation guarantees on a live Kubernetes cluster (such as `2 x 1Gi Capture Pods + 2 x 1Gi Worker Pods`) or local Docker Compose environment:

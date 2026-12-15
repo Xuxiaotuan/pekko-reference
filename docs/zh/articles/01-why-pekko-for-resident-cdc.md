@@ -11,7 +11,7 @@
 
 传统静态管道绑定（每表独占一条 Source→Sink 连接，或把所有表绑进同一个内存反压算子图）与本文的分片解耦模型，在四个核心维度上的工程边界如下：
 
-| 架构判据 | 静态管道 / 内存直连反压模型 | 本文分片解耦模型（Pekko CDC `ed8a9ae`） |
+| 架构判据 | 静态管道 / 内存直连反压模型 | 本文分片解耦模型（Pekko-Native CDC v2 `b33fd88`） |
 |---|---|---|
 | **源端连接与订阅表数 $S$ 的关系** | 每表独立 Reader 时为 $O(S)$ 连接风暴；单流共享内存队列时为 $O(1)$ 但全表共命运 | 按源实例 `captureId` 独立竞选，每个捕获域恒定 **1 条** Binlog Dump 连接（备节点热连接池待命） |
 | **慢表或毒丸 DDL 的爆炸半径** | 下游单表锁等待或抛异常填满内存队列后反向阻塞 Reader，或触发连通 Region 重启波及同作业表 | 捕获端写完持久日志 `L` 即推进前缀位点；慢表超 `128 MiB` 独立配额熔断，毒丸表原地 `PAUSED`，其余表 `0` 重启 |
@@ -79,8 +79,9 @@ MySQL Binlog ──► Shared Reader ──┬──► Queue(orders_01) ──�
 ![Pekko CDC 集群物理 Pod 与 Actor 分片驻留实时控制台](../../assets/ui-cluster-topology.png)
 
 两类进程的职责边界切分得极其干净：
-- **`pekko-cdc-capture`（单源捕获与全局控制面集群，入口 [`CaptureMain.scala`](../../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/CaptureMain.scala)，`role=capture`）**：全仓**唯一**携带 `io.debezium` 与 `pekko-http` 依赖的角色。每个 Capture Pod 本地启动 [`LocalCaptureDomains.scala`](../../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/runtime/LocalCaptureDomains.scala) 竞争状态库租约行，胜出的唯一活跃 owner 开启单条源端 Binlog 连接，经 `Pending` 前缀屏障组装事件组写入状态库 `pekko_capture_log`（`L`），同时经 Artery TCP 向活跃 Worker 旁路直推 `PushCapturedGroups`；对外部运维统一提供 REST API、双层 Actor 控制台（`/ui`）、同切点在线对账接口（`/verify`）与聚合 Prometheus `/metrics`。**Capture 进程绝不执行任何目标业务表 DML，也不参与任何全量快照分页读取。**
-- **`pekko-cdc-worker`（无头部纯计算分片集群，入口 [`WorkerMain.scala`](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/WorkerMain.scala)，`role=worker`）**：运行期 **零 `io.debezium` JAR、零 `pekko-http` JAR**。集群最老 Worker 节点通过 `ClusterSingleton` 运行 `ShardedTaskActivator` 按窄列水位索引巡检待处理任务，配合来自 Capture 的 Artery 唤醒/直推消息，在 100 个哈希分片（[`TableCdcSharding.scala`](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/stream/TableCdcSharding.scala)）上按需实例化 [`TableActor.scala`](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/stream/TableActor.scala)，并在每个 Worker Pod 上通过 Pekko `Receptionist` 注册 [`SnapshotChunkWorker.scala`](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/stream/SnapshotChunkWorker.scala) 组成跨节点无锁快照算力池。
+- **`pekko-cdc-capture`（单源捕获与全局控制面集群，入口 [`CaptureMain.scala`](../../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/CaptureMain.scala)，`role=capture`）**：全仓**唯一**携带 `io.debezium` 与 `pekko-http` 依赖的角色。每个 Capture Pod 本地启动 [`LocalCaptureDomains.scala`](../../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/runtime/LocalCaptureDomains.scala) 竞争状态库租约行，胜出的唯一活跃 owner 开启单条源端 Binlog 连接，经 `Pending` 前缀屏障组装事件组写入可插拔共享日志 `L`（兼容 `state-mysql` 或原生 3 副本顺序段 WAL `pekko-wal`），同步录帧进 `128 MiB` [`CaptureRingBuffer.scala`](../../../storage/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/ring/CaptureRingBuffer.scala) 并经定制零拷贝二进制序列化器 [`CdcBinaryWireSerializer.scala`](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/cluster/CdcBinaryWireSerializer.scala)（ID `20261214`）向活跃 Worker 直推 `PushCapturedGroups`；对外部运维统一提供 REST API、双层 Actor 控制台（`/ui`）、同切点在线对账接口（`/verify`）、v2 状态端点（`/api/v1/cdc-v2/status`）与聚合 Prometheus `/metrics`。**Capture 进程绝不执行任何目标业务表 DML，也不参与任何全量快照分页读取。**
+- **`pekko-cdc-worker`（无头部纯计算分片集群，入口 [`WorkerMain.scala`](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/WorkerMain.scala)，`role=worker`）**：运行期 **零 `io.debezium` JAR、零 `pekko-http` JAR**。集群通过 `ShardedTaskActivator` / 分片守护 [`ShardedDaemonTaskActivator.scala`](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/cluster/ShardedDaemonTaskActivator.scala) 巡检待处理任务，可选挂载 [`HotShardLoadBalancer.scala`](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/cluster/HotShardLoadBalancer.scala) 依据心跳 `rows/s` 动态再均衡热点分片；配合来自 Capture 的 Artery 二进制直推消息，在 100 个哈希分片（[`TableCdcSharding.scala`](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/stream/TableCdcSharding.scala)）上按需实例化 [`TableActor.scala`](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/stream/TableActor.scala)，并在每个 Worker Pod 上通过 Pekko `Receptionist` 注册 [`SnapshotChunkWorker.scala`](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/stream/SnapshotChunkWorker.scala) 与 [`SnapshotWorkPullingCoordinator.scala`](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/stream/SnapshotWorkPullingCoordinator.scala) 组成跨节点无锁快照算力池。
+- **5 模块无环编译边界与集中开关**：代码仓按 **`common`**（纯模型、`CdcV2FeatureFlags` 统一开关、纯 `cdc.spi`、Journal、Cluster Wire/DData）→ **`storage`**（`sharedlog` MySQL/WAL 实现、`control` 目录存储、`verify` 在线对账）→ **`capture` / `worker` / `iceberg`** 五模块单向无环隔离，通过 `CdcNodeTelemetrySink` 与解耦后的 `SourceCaptureEngine` 彻底消灭隐性包循环依赖。
 
 ### 2.2 三条核心运行通路
 
@@ -96,9 +97,9 @@ MySQL Binlog ──► Shared Reader ──┬──► Queue(orders_01) ──�
 
 | 状态域 | 物理存储表（全部位于 MySQL InnoDB） | 唯一写入主体 | 守护的核心协议事实 | 核心源码归属 |
 |---|---|---|---|---|
-| **`D`** | 状态库 Debezium Offset 表 + `pekko_capture_ack_checkpoints_v1` | `SharedMySQLCapture` | 源端物理 Binlog 已安全落入 `L` 且通过父子哈希链校验的连续前缀位点与折叠锚点 | `capture/` (`cdc.capture.mysql`) + `common/` (`cdc.sharedlog.ack`) |
-| **`L`** | 状态库 `pekko_capture_log`（`RANGE (seq)` 分区）+ `pekko_capture_log_pinned` + `pekko_capture_subscriptions`（含 `last_group_seq`）+ `pekko_capture_consumers_v1` | Capture 追加帧 / Worker 推进消费水位 | 全局单调 `seq` 组织的不可变事件流（`GROUP / BARRIER / SCHEMA / ACK`）、订阅最新组序号与 $O(1)$ 分区淘汰安全下界 | `common/` (`cdc.sharedlog.store`、`cdc.sharedlog.client`) |
-| **`J`** | 状态库 Pekko Persistence `event_journal` + `snapshot`（及任务投影 `pekko_cdc_tasks_v1`） | 单表 `BootstrapJournal` | 每张表独立的生命周期相位（`SCANNING / REPLAYING / STREAMING`）与重启回扫起点 `deltaAfter` | `common/` (`cdc.journal`、`cdc.control`) + `worker/` (`cdc.worker.stream`) |
+| **`D`** | 状态库 Debezium Offset 表 + `pekko_capture_ack_checkpoints_v1` | `SharedMySQLCapture` | 源端物理 Binlog 已安全落入 `L` 且通过父子哈希链校验的连续前缀位点与折叠锚点 | `capture/` (`cdc.capture.mysql`) + `storage/` (`cdc.sharedlog.ack`) |
+| **`L`** | 默认状态库 `pekko_capture_log`（`RANGE (seq)` 分区）+ `pekko_capture_log_pinned` + `pekko_capture_subscriptions`（含 `last_group_seq`）+ `pekko_capture_consumers_v1`；或 v2 **`pekko-wal`** 顺序段文件 + `128 MiB` `CaptureRingBuffer` | Capture 追加帧 / Worker 推进消费水位 | 全局单调 `seq` 组织的不可变事件流（`GROUP / BARRIER / SCHEMA / ACK`）、订阅最新组序号与 $O(1)$ 分区/WAL 段淘汰安全下界 | `storage/` (`cdc.sharedlog.{store,wal,ring,client}`) |
+| **`J`** | 状态库 Pekko Persistence `event_journal` + `snapshot`（或 v2 `DurableState` 单行覆盖表 `durable_state`）及任务投影 `pekko_cdc_tasks_v1` | 单表 `BootstrapJournal` / `DurableStateBootstrapJournal` | 每张表独立的生命周期相位（`SCANNING / REPLAYING / STREAMING`）与重启回扫起点 `deltaAfter` | `common/` (`cdc.journal`) + `storage/` (`cdc.control`) + `worker/` (`cdc.worker.stream`) |
 | **`T`** | 目标库业务表 + `pekko_sync_cdc_group_ledger` + `pekko_sync_cdc_ledger_floor` + `pekko_sync_cdc_ledger_positions` + `pekko_bootstrap_targets` | `MySQLCdcApplyEngine` | 目标业务行数据、同事务原子提交的 64 字节 SHA-256 幂等收据、双条件裁剪水位围栏与生效 `schema_id` | `worker/` (`cdc.worker.sink.mysql`、`cdc.worker.bootstrap`) |
 
 ---
@@ -302,6 +303,13 @@ Callback #1: 含主键更新后半段 pk.c(id=2, oldkey=1) + 普通行 r2
 
 看最核心的那一列：**从 `0 / 1,000` 到 `1,000 / 1,000`！** 1,000 张钝化冷表在收到变更瞬间被唤醒并直接消费唤醒它们的那一帧 Artery 消息，`pekko_capture_log` 的 `Initial` 读风暴降为零，冷唤醒中位延迟直接砍掉近 40%，常驻热态下扣除源端串行注入 `1,000` 个事务自身的 `6.91 s` 后，千表扇出同步净延迟仅数秒级。
 
+### 5.4 线上 K8s `build-57` 滚动发布与 `CdcBinaryWireSerializer` 冷唤醒端到端实证（2026-12-15）
+
+在合并 Pekko-Native CDC v2 后，我们通过 KubeSphere DevOps 流水线 `#57`（镜像 `build-57-3b96361ecd72`，双节点 `podAntiAffinity` 配合 `rollingUpdate: maxUnavailable=1, maxSurge=0`）对运行着 **`9,997` 张 `STREAMING` 表** 的 `bigdata-lab` 集群执行零中断滚动升级（`2/2 Capture + 2/2 Worker` 全部 `0` 重启、`0` 错误日志），并随机抽取 10 张处于 `COLD_PASSIVATED` 的存量表执行三阶段线上闭环验证：
+- **冷唤醒 INSERT（10 表 × 5 行 = 50 行）**：端到端收敛 **`1.547 s`**（含源端写入 `406.4 ms`），10 张表均匀自动唤醒至双 Worker（`4 + 6` 实体），`actor-detail` 状态从 `COLD_PASSIVATED` 切换为 `HOT_IN_HEAP / StreamingActive`；
+- **热路径 UPDATE（20 行）与 DELETE 清理（50 行）**：分别在 **`1.974 s`** 与 **`0.376 s`** 内 100% 收敛，全部 120 组事件实现 **`directPushBatchesTotal = 30 / logPollBatchesTotal = 0 / directPushHitRatio = 1.0`**；
+- **v2 遥测与在线对账**：Active Capture Pod `/api/v1/cdc-v2/status` 实测 `CdcBinaryWireSerializer (ID 20261214)` 与 `CaptureRingBuffer` 实时计数增长（Standby Pod 保持 `0`，确认 Active-Leader 独占响应）；抽检 `5/5` 写后与 `3/3` 清理后 `POST /verify` 全部返回 `consistent = true`（`116 ~ 283 ms`）。
+
 ---
 
 ## 6 三个需要辨析的工程概念
@@ -319,4 +327,4 @@ Callback #1: 含主键更新后半段 pk.c(id=2, oldkey=1) + 普通行 r2
 
 第一篇把多表常驻 MySQL CDC 的顶层骨架立了起来：捕获侧用 `LocalCaptureDomains` 租约纪元 + `Pending` 前缀屏障 + `appendBatchAndCover` 单事务合并守住单源单连接与反压隔离；执行侧用 9 态纯函数 `TableActor`、`createStreamingAsync` 异步物化、预置唤醒直推帧与七角色隔离连接池实现万表常驻与千表秒级扇出。
 
-骨架立稳之后，下一篇我们跟着一条具体的 MySQL `UPDATE` 语句钻进数据面最深处，看它如何跨回调配对成不可变事件组 $I_g$、如何凭一条 `prevSubscriptionSeq` 指针在内存与磁盘双通道间无锁切换，又是如何通过五轮热路径手术在双核等资源下跑出 `4,362 rows/s` 的单表突发吞吐——见[第二篇：一条行变更的内核生命周期](02-source-and-recovery-contract.md)。
+骨架立稳之后，下一篇我们跟着一条具体的 MySQL `UPDATE` 语句钻进数据面最深处，看它如何跨回调配对成不可变事件组 $I_g$、如何经定制 `CdcBinaryWireSerializer`、内存 `CaptureRingBuffer` 与原生 3 副本顺序段 WAL（`pekko-wal`）脱钩状态库写入，又是如何在双核等资源下跑出 **`6,067 rows/s`（峰值 `6,122`）** 的单表突发吞吐——见[第二篇：一条行变更的内核生命周期](02-source-and-recovery-contract.md)。

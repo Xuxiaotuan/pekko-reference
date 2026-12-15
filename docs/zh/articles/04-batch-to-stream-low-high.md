@@ -113,7 +113,7 @@ require(f("f") == "ROW" && f("r") == "FULL" && f("o") == "1", "unsupported boots
 
 ### 2.3 路径二（默认高速路径）：跨节点并行直扫直写 + `(B, F]` 右覆盖收敛定理与二级唯一键边界
 
-开启 `fast-snapshot = true` 后，[`BootstrapSnapshotStrategy.scala`](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/bootstrap/mysql/BootstrapSnapshotStrategy.scala) 省去全部 `LOW / HIGH` 窗口围栏与状态库中转页，直接通过 [`SnapshotChunkWorker.scala`](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/stream/SnapshotChunkWorker.scala) 发现集群内所有存活 Worker Pod，按**集群全局总并发上限 `effectiveParallelism`**（而非每 Pod 倍增，严防多副本扩容把目标 MySQL 连接与内存打到 OOM）轮询派发切片；单切片失败自动 1 秒后重查 `Receptionist` 改派其他健康节点重试：
+开启 `fast-snapshot = true` 后，[`BootstrapSnapshotStrategy.scala`](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/bootstrap/mysql/BootstrapSnapshotStrategy.scala) 省去全部 `LOW / HIGH` 窗口围栏与状态库中转页，默认通过 [`SnapshotChunkWorker.scala`](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/stream/SnapshotChunkWorker.scala) 发现集群内所有存活 Worker Pod，按**集群全局总并发上限 `effectiveParallelism`**（而非每 Pod 倍增，严防多副本扩容把目标 MySQL 连接与内存打到 OOM）轮询派发切片，单切片失败自动 1 秒后重查 `Receptionist` 改派其他健康节点重试；在 Pekko-Native CDC v2 中，还可打开 `pekko.cdc.snapshot.work-pulling = true` 切换至 [`SnapshotWorkPullingCoordinator.scala`](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/stream/SnapshotWorkPullingCoordinator.scala)（基于 Pekko Typed `WorkPullingProducerController / ConsumerController` 需求驱动拉取），彻底避免慢节点或 GC 抖动节点拖慢整波快照进度：
 
 ```scala
 // SnapshotChunkWorker.scala —— 跨 Worker 节点有界扇出与切片级故障改派
@@ -191,7 +191,7 @@ java.sql.SQLException: Table definition has changed, please retry transaction (E
 
 内核通过三步流水把表结构变成了**跟随每一帧数据流动的多版本不可变属性**：
 
-1. **捕获侧版本封存**：每次表结构变更生成规范化 SHA-256 指纹 `schemaId`，完整列定义永久封存入 `pekko_capture_schemas`（分区回收时亦受 `pekko_capture_log_pinned` 保护），此后写入 `L` 的每一帧 `GROUP` 都在 `schema_id` 列打上事发时刻的精确指纹；
+1. **捕获侧版本封存（[`CaptureSchemaStore.scala`](../../../storage/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/store/CaptureSchemaStore.scala)）**：每次表结构变更生成规范化 SHA-256 指纹 `schemaId`，完整列定义永久封存入 `pekko_capture_schemas` 与 16,384 条内容寻址 LRU 缓存（分区回收时亦受 `pekko_capture_log_pinned` 保护），`DROP/TRUNCATE` 破坏性 DDL 则写入 `SCHEMA_DROP` 隔离围栏；此后写入 `L` 的每一帧 `GROUP` 都在 `schema_id` 列打上事发时刻的精确指纹；
 2. **读取侧硬边界切批**：无论是持久日志慢路 [`CapturedLogReader.scala`](../../../storage/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/client/CapturedLogReader.scala) 的 `allEntries.takeWhile(_.schemaId == batchSchemaId)`，还是内存直推快路 `CaptureBatchStage` 的 `pending.headOption.forall(_.schemaId == head.schemaId)`，**一旦侦测到下一帧 `schemaId` 变化，当场截断当前批次**——下游收到的任意一个 `CdcCapturedBatch` 永远是纯净的单一 Schema 版本！
 3. **落库前卡缝幂等演进**：在 [`OnlineDdlTableGraphEvolver.scala`](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/bootstrap/mysql/OnlineDdlTableGraphEvolver.scala) 与 [`CdcSchemaEvolution.scala`](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/schema/CdcSchemaEvolution.scala) 中，旧批次全部提交完毕、新版本首批次进入 `MySQLCdcApplyEngine` 之前，`ensureSchema` 自动比对前后结构并按策略裁决：
 
