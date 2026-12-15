@@ -78,13 +78,8 @@ object WorkerGuardian {
       try {
         val (kernel, workerService) = buildServices(ctx.system)
 
-        val rootCfg = ctx.system.settings.config
-        val useDurableStateJournal =
-          rootCfg.hasPath("pekko.cdc.journal.backend") &&
-            rootCfg.getString("pekko.cdc.journal.backend").equalsIgnoreCase("durable-state")
-        val useWorkPullingProducer =
-          rootCfg.hasPath("pekko.cdc.snapshot.work-pulling") &&
-            rootCfg.getBoolean("pekko.cdc.snapshot.work-pulling")
+        val v2Flags                = cn.xuyinyin.magic.cdc.config.CdcV2FeatureFlags.fromConfig(ctx.system.settings.config)
+        val useDurableStateJournal = v2Flags.useDurableStateJournal
 
         // 1. Supervised Journal & Snapshot Chunk Worker Pool + Declarative Group Router
         val journalGuardian = ctx.spawn(JournalGuardian(useDurableStateJournal), "JournalGuardian")
@@ -154,19 +149,9 @@ object WorkerGuardian {
                 .flatten
                 .orElse(Some(30.minutes))
             }
-            val useExternalAllocation =
-              sysCfg.hasPath("pekko.cdc.sharding.external-allocation") &&
-                sysCfg.getBoolean("pekko.cdc.sharding.external-allocation")
-            val daemonPartitions =
-              if (sysCfg.hasPath("pekko.cdc.activator.daemon-partitions"))
-                math.max(1, sysCfg.getInt("pekko.cdc.activator.daemon-partitions"))
-              else 1
-            ctx.log.info(
-              "WorkerGuardian v2 switches: externalAllocation={} daemonPartitions={} workPullingProducer={} journalBackend={}",
-              Boolean.box(useExternalAllocation),
-              Int.box(daemonPartitions),
-              Boolean.box(useWorkPullingProducer),
-              if (useDurableStateJournal) "durable-state" else "event-sourced")
+            val useExternalAllocation = v2Flags.shardingExternalAllocation
+            val daemonPartitions      = v2Flags.activatorDaemonPartitions
+            ctx.log.info("WorkerGuardian v2 feature flags: {}", v2Flags.summary)
 
             TableCdcSharding.init(
               system = ctx.system,

@@ -192,7 +192,7 @@ java.sql.SQLException: Table definition has changed, please retry transaction (E
 内核通过三步流水把表结构变成了**跟随每一帧数据流动的多版本不可变属性**：
 
 1. **捕获侧版本封存**：每次表结构变更生成规范化 SHA-256 指纹 `schemaId`，完整列定义永久封存入 `pekko_capture_schemas`（分区回收时亦受 `pekko_capture_log_pinned` 保护），此后写入 `L` 的每一帧 `GROUP` 都在 `schema_id` 列打上事发时刻的精确指纹；
-2. **读取侧硬边界切批**：无论是持久日志慢路 [`CapturedLogReader.scala`](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/client/CapturedLogReader.scala) 的 `allEntries.takeWhile(_.schemaId == batchSchemaId)`，还是内存直推快路 `CaptureBatchStage` 的 `pending.headOption.forall(_.schemaId == head.schemaId)`，**一旦侦测到下一帧 `schemaId` 变化，当场截断当前批次**——下游收到的任意一个 `CdcCapturedBatch` 永远是纯净的单一 Schema 版本！
+2. **读取侧硬边界切批**：无论是持久日志慢路 [`CapturedLogReader.scala`](../../../storage/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/client/CapturedLogReader.scala) 的 `allEntries.takeWhile(_.schemaId == batchSchemaId)`，还是内存直推快路 `CaptureBatchStage` 的 `pending.headOption.forall(_.schemaId == head.schemaId)`，**一旦侦测到下一帧 `schemaId` 变化，当场截断当前批次**——下游收到的任意一个 `CdcCapturedBatch` 永远是纯净的单一 Schema 版本！
 3. **落库前卡缝幂等演进**：在 [`OnlineDdlTableGraphEvolver.scala`](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/bootstrap/mysql/OnlineDdlTableGraphEvolver.scala) 与 [`CdcSchemaEvolution.scala`](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/schema/CdcSchemaEvolution.scala) 中，旧批次全部提交完毕、新版本首批次进入 `MySQLCdcApplyEngine` 之前，`ensureSchema` 自动比对前后结构并按策略裁决：
 
 ```scala

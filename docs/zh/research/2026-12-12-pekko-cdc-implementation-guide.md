@@ -125,7 +125,7 @@ L 为共享捕获日志，T 为目标库提交，J 为持久化的任务进度�
 
 ### 06.1　先打通每组坐标
 
-1. [CapturedLogReader.scala L61](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/client/CapturedLogReader.scala#L61) 的 batchFromPushed 取 pushed.sequence，#119 的 readBatch 取 entries.sequence。两条路径当前把末尾位置写到 cursor。建议在 [CdcCapturedBatch.scala](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/model/CdcCapturedBatch.scala) 为本地处理增加可选的逐组坐标，或在组装时生成 `(groupId, sequence, payload)` 的内部载体。优先避免改变跨进程协议。检查所有构造、模式匹配、copy 和 toSourceBatch 转换。旧格式缺坐标仍能去重，但不得自动回收。
+1. [CapturedLogReader.scala L61](../../../storage/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/client/CapturedLogReader.scala#L61) 的 batchFromPushed 取 pushed.sequence，#119 的 readBatch 取 entries.sequence。两条路径当前把末尾位置写到 cursor。建议在 [CdcCapturedBatch.scala](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/model/CdcCapturedBatch.scala) 为本地处理增加可选的逐组坐标，或在组装时生成 `(groupId, sequence, payload)` 的内部载体。优先避免改变跨进程协议。检查所有构造、模式匹配、copy 和 toSourceBatch 转换。旧格式缺坐标仍能去重，但不得自动回收。
 2. [SubSpanBatchPipeline.scala L242](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/stream/SubSpanBatchPipeline.scala#L242) 的 planSegments 按同一元素拆分，禁止切 rows 后沿用整批位置向量。投影改变值时仍保留原身份。测试父批位置 [7,11,19] 分成 [7,19] 和 [11] 后再次合并，映射必须完全相同。bootstrap replay 若没有相同 L 坐标，先排除在删除候选之外。
 3. 校验源日志重放时，同一 groupId 是否可能被分配多个 L 序号。若存在，删除仅按首次位置会漏掉较晚的副本。第一版要求一对一证据，不一致时冻结该范围、报告冲突并查明重复来源。禁止改写 groupId 或使用批次号凑齐证据。
 
@@ -229,8 +229,8 @@ L 为共享捕获日志，T 为目标库提交，J 为持久化的任务进度�
 
 **推演**　[ShardedCdcWorkerService.scala L205](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/stream/ShardedCdcWorkerService.scala#L205) 在 reserve 前已取出整个 pending 集合。即使一次只唤醒 32 张表，取数仍可能随目录和历史日志增长。假设每秒读 200 个订阅，10000 张表一圈至少 50 秒。若都要激活且每秒只允许 32 张，则至少 313 轮。发现速度和实际服务速度必须分别验收。
 
-1. 先在代表性副本上记录 [CaptureLogQuerySupport.scala L164](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/store/CaptureLogQuerySupport.scala#L164) 的两条查询计划、读行数、临时表、连接占用、候选返回数和命中数。以当前查询为行为基线，不把结果直接当正确答案。[CaptureSubscriptionStore.scala](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/store/CaptureSubscriptionStore.scala) 的 overQuotaSubscriptions 是配额路径，保留其独立语义。
-2. 用 [CaptureConsumerIdentity.scala](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/ack/CaptureConsumerIdentity.scala) 枚举同订阅下 bootstrap、历史 execution、现役 workflow。对进度 100、40，最后 GROUP=80 的例子逐个指定谁是合法消费者。若 40 仍应处理，按 100 排除将漏报；若 40 已失效，统一取 MIN 将永久唤醒。先明确任务到有效执行身份的关联，无法确定时允许多唤醒并重新核验，禁止据此推进 ACK。
+1. 先在代表性副本上记录 [CaptureLogQuerySupport.scala L164](../../../storage/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/store/CaptureLogQuerySupport.scala#L164) 的两条查询计划、读行数、临时表、连接占用、候选返回数和命中数。以当前查询为行为基线，不把结果直接当正确答案。[CaptureSubscriptionStore.scala](../../../storage/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/store/CaptureSubscriptionStore.scala) 的 overQuotaSubscriptions 是配额路径，保留其独立语义。
+2. 用 [CaptureConsumerIdentity.scala](../../../storage/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/ack/CaptureConsumerIdentity.scala) 枚举同订阅下 bootstrap、历史 execution、现役 workflow。对进度 100、40，最后 GROUP=80 的例子逐个指定谁是合法消费者。若 40 仍应处理，按 100 排除将漏报；若 40 已失效，统一取 MIN 将永久唤醒。先明确任务到有效执行身份的关联，无法确定时允许多唤醒并重新核验，禁止据此推进 ACK。
 3. 给 subscriptionsWithPendingStreamWork 增加稳定顺序游标和页宽。逻辑上先选 capture 内可处理的订阅键，再限定在此页内判断缺失消费者或存在越过其有效进度的 GROUP。下列仅是查询形状，列类型、索引及执行计划需实测。
 
 ```text
@@ -240,7 +240,7 @@ for subscription in page:                 // 用集合 SQL 完成，禁止每表
 return 候选、最后检查的订阅键、是否到尾、扫描数
 ```
 
-4. [CdcBootstrapKernel.scala](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/kernel/CdcBootstrapKernel.scala) 把查询失败与成功空页分开。[ShardedCdcWorkerService.scala](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/stream/ShardedCdcWorkerService.scala) 每个 capture 独立轮转，空命中页也推进，失败页不推进并退避，到尾回绕。候选多于剩余额度时先保留有界未处理余项或通过末次已检查键续取。不能每次只取相同页头的 32 个。[CdcTaskStore.scala](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/control/CdcTaskStore.scala) 的 tasksForSubscriptionIds 只接本轮有界集合，保留已有 fallback 预算。
+4. [CdcBootstrapKernel.scala](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/kernel/CdcBootstrapKernel.scala) 把查询失败与成功空页分开。[ShardedCdcWorkerService.scala](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/stream/ShardedCdcWorkerService.scala) 每个 capture 独立轮转，空命中页也推进，失败页不推进并退避，到尾回绕。候选多于剩余额度时先保留有界未处理余项或通过末次已检查键续取。不能每次只取相同页头的 32 个。[CdcTaskStore.scala](../../../storage/src/main/scala/cn/xuyinyin/magic/cdc/control/CdcTaskStore.scala) 的 tasksForSubscriptionIds 只接本轮有界集合，保留已有 fallback 预算。
 5. 若分页仍慢才试派生积压表。令 lastSeq 单调推进，ACK 仅修改已证实前缀，禁止无条件清除 pending。读到 80、到达 81、确认 80 后仍应待处理。派生表失效时按 L 轮转重建。先影子比较候选差集，不并行派发两套请求。
 
 **验证与回退**　扩展 [AwaitingWakeQuerySpec.scala](../../../capture/src/test/scala/cn/xuyinyin/magic/cdc/control/AwaitingWakeQuerySpec.scala) 和 [WakeOrderSpec.scala](../../../worker/src/test/scala/cn/xuyinyin/magic/cdc/worker/stream/WakeOrderSpec.scala)。构造空命中页、满页、多 capture、并发新增较小键、删除游标所在行、超时后恢复、推送全丢。每个持续落后的有效订阅必须最终被选中。若超出回访预算，区分 SQL、派发和激活耗时后调整，回退原查询时保留失败指标。
@@ -269,7 +269,7 @@ return 候选、最后检查的订阅键、是否到尾、扫描数
 
 **推演**　理想情况下 1000 个新订阅按每页 200 个提交，可从 1000 次控制行写入降至 5 次。前提是全部新建、没有单条回退、重试或部分既有请求。不能据此预测总耗时缩短 200 倍，状态库写入和目标建表仍然存在。
 
-1. [BatchMarker.scala L18](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/store/BatchMarker.scala#L18) 已有 MaxItems=256、载荷及身份校验，[SharedMySQLCapture.scala L410](../../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/mysql/SharedMySQLCapture.scala#L410) 已有批量与单条分支。保留现有限制，先加观测，记录每页实际新订阅数、控制行数、字节、等待事务结束时间和最终完成率。
+1. [BatchMarker.scala L18](../../../storage/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/store/BatchMarker.scala#L18) 已有 MaxItems=256、载荷及身份校验，[SharedMySQLCapture.scala L410](../../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/mysql/SharedMySQLCapture.scala#L410) 已有批量与单条分支。保留现有限制，先加观测，记录每页实际新订阅数、控制行数、字节、等待事务结束时间和最终完成率。
 2. 在 [BatchMarkerReaderSpec.scala](../../../capture/src/test/scala/cn/xuyinyin/magic/cdc/capture/mysql/BatchMarkerReaderSpec.scala) 让事务开始和结束之间撤销一个订阅或切换 generation。核验现有末端复查，失败不得给错误身份绑定屏障。再测同一页重复、顺序变化、重复 ID、256 与 257 项、字节超限、混入业务行。不能只检查控制行是否成功插入。
 3. 用 [BatchMarkerStartupSpec.scala](../../../capture/src/test/scala/cn/xuyinyin/magic/cdc/capture/mysql/BatchMarkerStartupSpec.scala) 验证旧控制表、能力不足、开关关闭、已写批标记但 reader 重启。所有可能读取历史批标记的实例先升级，再按一个 capture 试开。对比单条模式下每个订阅的源位置合法性、恢复游标和首条业务事件，两个独立实验的物理位置无需数值相等。
 
@@ -283,13 +283,13 @@ return 候选、最后检查的订阅键、是否到尾、扫描数
 
 **推演**　源为 (1,A)、(2,B)、(4,D)，目标为 (1,A)、(2,C)、(3,D)。行数相等，按键比较得到 2 错列、3 目标多行、4 目标缺行。若报告摘要后关闭旧视图再重新查表，键 2 可能已被后续更新修复，样本无法解释原报告。
 
-1. [MySQLCaptureStore.scala L439](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/store/MySQLCaptureStore.scala#L439) 的 verificationCut 核对 V_END、covered、订阅和 observed_floor。新增旧代际高进度与新代际低进度并存的测试，检查是否已有身份约束排除此状态。若旧进度能替现役订阅背书，限制到有效消费者并复核相应 J，不能证明则拒绝建立切面。
-2. 在 [LiveXorHashVerifier.scala L123](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/verify/LiveXorHashVerifier.scala#L123) 的 verifyAtCut 入口选择摘要或逐行模式。保留锁定读、源视图、屏障、目标视图及释放锁的顺序。只在 cut.map 内、两个连接仍持有相同视图时启动诊断。当前 #80 的 scan 使用无序 SELECT *，不能直接逐行 zip。锁定扫描和后续对账分别计时，5 秒 watchdog 不等于锁持有的硬上限。
+1. [MySQLCaptureStore.scala L439](../../../storage/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/store/MySQLCaptureStore.scala#L439) 的 verificationCut 核对 V_END、covered、订阅和 observed_floor。新增旧代际高进度与新代际低进度并存的测试，检查是否已有身份约束排除此状态。若旧进度能替现役订阅背书，限制到有效消费者并复核相应 J，不能证明则拒绝建立切面。
+2. 在 [LiveXorHashVerifier.scala L123](../../../storage/src/main/scala/cn/xuyinyin/magic/cdc/verify/LiveXorHashVerifier.scala#L123) 的 verifyAtCut 入口选择摘要或逐行模式。保留锁定读、源视图、屏障、目标视图及释放锁的顺序。只在 cut.map 内、两个连接仍持有相同视图时启动诊断。当前 #80 的 scan 使用无序 SELECT *，不能直接逐行 zip。锁定扫描和后续对账分别计时，5 秒 watchdog 不等于锁持有的硬上限。
 3. 先限制为主键完整、一一映射且顺序相容的投影。列名按已验证元数据引用，值走绑定参数。双方按完整主键排序，各保留一页。复合键 (a,b) 续查条件为 `a > ? OR (a = ? AND b > ?)`，对应 `ORDER BY a,b`。不兼容的排序规则返回明确原因，不能拿 Scala 字符串次序模拟数据库比较。
-4. 归并时源键小则记缺行、只推进源；目标键小则记多行、只推进目标；相同则按 [CdcXorHash128.scala](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/verify/CdcXorHash128.scala) 的规范核对每一列的实际值，两边都推进。耗尽一侧仍要读完另一侧。NULL、DECIMAL 精度、BIT 宽度、时区和投影重命名都做夹具。分段摘要用相同键边界，禁止各自按第几页配对。
+4. 归并时源键小则记缺行、只推进源；目标键小则记多行、只推进目标；相同则按 [CdcXorHash128.scala](../../../storage/src/main/scala/cn/xuyinyin/magic/cdc/verify/CdcXorHash128.scala) 的规范核对每一列的实际值，两边都推进。耗尽一侧仍要读完另一侧。NULL、DECIMAL 精度、BIT 宽度、时区和投影重命名都做夹具。分段摘要用相同键边界，禁止各自按第几页配对。
 5. 扩展报告保留原字段，增加可选 comparisonMode、missing、extra、changed、samplesTruncated、complete 和原因。样本只留脱敏键摘要和差异列名，数量、字节、扫描时长都有限额。样本满后继续统计全量；扫描超时则标 evidence_incomplete，consistent 为空。逐行发现差异即使摘要相同也必须为 false，不能仅复用当前 count+digest 判断。
 
-**验收与退出**　[P6HeartbeatAndP7LiveVerifierSpec.scala](../../../common/src/test/scala/cn/xuyinyin/magic/cdc/verify/P6HeartbeatAndP7LiveVerifierSpec.scala) 加上例及一页一行测试。真实双库在锁释放后持续更新，核对报告只描述已绑定切点。超时、取消、代际变化要关闭两端资源并记录不完整原因。已有摘要模式继续可用。不能用旧样本直接覆盖当前目标，修复必须重新确认所有权和最新值。
+**验收与退出**　[P6HeartbeatAndP7LiveVerifierSpec.scala](../../../storage/src/test/scala/cn/xuyinyin/magic/cdc/verify/P6HeartbeatAndP7LiveVerifierSpec.scala) 加上例及一页一行测试。真实双库在锁释放后持续更新，核对报告只描述已绑定切点。超时、取消、代际变化要关闭两端资源并记录不完整原因。已有摘要模式继续可用。不能用旧样本直接覆盖当前目标，修复必须重新确认所有权和最新值。
 
 <a id="m15"></a>
 ## 15　双节点先验证所有权，再调整放置

@@ -1,7 +1,6 @@
 package cn.xuyinyin.magic.cdc.cluster.ddata
 
 import cn.xuyinyin.magic.cdc.config.CdcNodeHeartbeat
-import cn.xuyinyin.magic.cdc.control.CdcClusterTelemetryStore
 import cn.xuyinyin.magic.cdc.model.CdcMetrics
 
 import org.apache.pekko.actor.typed.scaladsl.Behaviors
@@ -13,6 +12,16 @@ import scala.concurrent.duration._
 import scala.jdk.CollectionConverters._
 import scala.util.Try
 import scala.util.control.NonFatal
+
+/**
+ * Durable heartbeat persistence sink decoupling [[CdcNodeTelemetryActor]] (in `common`) from
+ * JDBC storage implementations (`CdcClusterTelemetryStore` in `storage`).
+ */
+trait CdcNodeTelemetrySink {
+  def upsertHeartbeat(hb: CdcNodeHeartbeat): Unit
+  def removeNode(nodeId: String): Unit
+  def pruneStaleNodes(cutoffMillis: Long): Int
+}
 
 /**
  * Pure Pekko Typed Actor (`Behaviors.withTimers`) pulsing local JVM & Actor telemetry into
@@ -90,7 +99,7 @@ object CdcNodeTelemetryActor {
       role: String,
       address: String,
       stateCache: ActorRef[CdcClusterStateCache.Command],
-      durableStoreOpt: Option[CdcClusterTelemetryStore] = None,
+      durableStoreOpt: Option[CdcNodeTelemetrySink] = None,
       activeEntitiesFn: () => Int = () => 0,
       hostedShardsFn: () => Int = () => 0,
       activeEntityIdsFn: () => Vector[String] = () => Vector.empty,

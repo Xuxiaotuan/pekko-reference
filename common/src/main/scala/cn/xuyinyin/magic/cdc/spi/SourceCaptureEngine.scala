@@ -1,7 +1,6 @@
 package cn.xuyinyin.magic.cdc.spi
 
 import cn.xuyinyin.magic.cdc.model.{CdcCapturedBatch, PushedCaptureGroup}
-import cn.xuyinyin.magic.cdc.sharedlog.client.CaptureControlClient
 
 import org.apache.pekko.{Done, NotUsed}
 import org.apache.pekko.stream.scaladsl.Source
@@ -22,7 +21,7 @@ import scala.concurrent.{ExecutionContext, Future}
  *   2. **Contiguous prefix acknowledgement**: upstream restart offsets (`D`) may only advance across
  *      the contiguous prefix of source callbacks whose records are 100% durably covered in `L`.
  */
-trait SourceCaptureEngine extends CaptureControlClient {
+trait SourceCaptureEngine {
 
   /**
    * Boots the capture engine asynchronously, acquiring domain ownership and verifying recovery preconditions.
@@ -50,7 +49,7 @@ trait SourceCaptureEngine extends CaptureControlClient {
   /** Returns the terminal failure cause if the engine entered a failed state. */
   def failure: Option[Throwable]
 
-  override def tableSource(
+  def tableSource(
       subscriptionId: String,
       sourceNodeId: String,
       executionId: String,
@@ -60,7 +59,7 @@ trait SourceCaptureEngine extends CaptureControlClient {
       consumerId: String
     )(implicit ec: ExecutionContext): Source[CdcCapturedBatch, NotUsed]
 
-  override def tableSourceWithPush(
+  def tableSourceWithPush(
       subscriptionId: String,
       sourceNodeId: String,
       executionId: String,

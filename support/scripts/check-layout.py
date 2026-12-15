@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify 4-module package isolation (zero split packages), pure-English code/configs/docs, and valid links."""
+"""Verify 5-module package isolation (zero split packages), pure-English code/configs/docs, and valid links."""
 from pathlib import Path
 import re
 
@@ -8,6 +8,7 @@ cjk_re = re.compile(r"[\u4e00-\u9fff]")
 
 required_dirs = [
     "common/src/main/scala/cn/xuyinyin/magic/cdc/spi",
+    "storage/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog",
     "capture/src/main/scala/cn/xuyinyin/magic/cdc/capture",
     "worker/src/main/scala/cn/xuyinyin/magic/cdc/worker",
     "iceberg/src/main/scala/cn/xuyinyin/magic/cdc/sink/iceberg",
@@ -21,12 +22,12 @@ for rel in required_dirs:
     assert (root / rel).is_dir(), f"missing canonical directory: {rel}"
 
 build_txt = (root / "build.sbt").read_text()
-for project_id in ("pekko-cdc-common", "pekko-cdc-capture", "pekko-cdc-worker", "pekko-cdc-sink-iceberg"):
+for project_id in ("pekko-cdc-common", "pekko-cdc-storage", "pekko-cdc-capture", "pekko-cdc-worker", "pekko-cdc-sink-iceberg"):
     assert f'id = "{project_id}"' in build_txt, f"missing SBT project: {project_id}"
 
 # 1. Verify package/path alignment AND zero split packages across modules (main)
 mod_packages = {}
-for mod in ("common", "capture", "worker", "iceberg"):
+for mod in ("common", "storage", "capture", "worker", "iceberg"):
     scala_root = root / mod / "src/main/scala"
     pkgs = set()
     for path in scala_root.rglob("*.scala"):
@@ -46,6 +47,7 @@ for mod in ("common", "capture", "worker", "iceberg"):
 english_only_globs = [
     "build.sbt",
     "common/src/**/*.scala",
+    "storage/src/**/*.scala",
     "capture/src/**/*.scala",
     "worker/src/**/*.scala",
     "iceberg/src/**/*.scala",
@@ -132,7 +134,7 @@ SWALLOW_RE = re.compile(r"catch\s*\{\s*case\s+(?:[\w.]*NonFatal|.*?)\s*\(?\s*_\s
 EXEMPT_MARKER = "swallowed:"
 unannotated = []
 swallow_sites = 0
-for mod in ("common", "capture", "worker", "iceberg"):
+for mod in ("common", "storage", "capture", "worker", "iceberg"):
     for path in sorted((root / mod / "src/main/scala").rglob("*.scala")):
         lines = path.read_text().splitlines()
         for lineno, line in enumerate(lines, start=1):
@@ -153,6 +155,6 @@ if unannotated:
     )
 
 print(
-    f"4-module isolation (0 split packages), SPI structure, Apache-2.0 license, English purity, "
+    f"5-module isolation (0 split packages), SPI structure, Apache-2.0 license, English purity, "
     f"{swallow_sites} unannotated swallowed-exception sites, and {checked} relative doc links: PASS"
 )

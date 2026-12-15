@@ -106,7 +106,7 @@ final class PostgresLogicalCaptureEngine(
     onGroupsAppended: Vector[PushedCaptureGroup] => Unit = _ => (),
     autoDiscoverSchemas: Boolean = false,
     strictFullImages: Boolean = false)
-    extends SourceCaptureEngine {
+    extends cn.xuyinyin.magic.cdc.sharedlog.client.CaptureControlClient with SourceCaptureEngine {
 
   require(source.connectorId == store.captureId, "postgres capture namespace mismatch")
 

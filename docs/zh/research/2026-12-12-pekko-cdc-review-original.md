@@ -932,7 +932,7 @@ WakeWindow 限制本轮数量
 
 其中还存在一个值得优化的查询。
 
-[CaptureLogQuerySupport.scala](https://github.com/xuxiaotuan/pekko-reference/blob/998d920eea7339fb532da8e83ec81d877c39803f/common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/store/CaptureLogQuerySupport.scala#L150)
+[CaptureLogQuerySupport.scala](https://github.com/xuxiaotuan/pekko-reference/blob/998d920eea7339fb532da8e83ec81d877c39803f/storage/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/store/CaptureLogQuerySupport.scala#L150)
 
 它涉及：
 

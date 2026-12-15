@@ -2,6 +2,7 @@ package cn.xuyinyin.magic.cdc.control
 
 import scala.util.control.NonFatal
 
+import cn.xuyinyin.magic.cdc.cluster.ddata.CdcNodeTelemetrySink
 import cn.xuyinyin.magic.cdc.config.{CdcCaptureLedgerSummary, CdcClusterSummary, CdcNodeHeartbeat}
 import cn.xuyinyin.magic.cdc.jdbc.BootstrapJdbc
 
@@ -19,7 +20,8 @@ import DefaultJsonProtocol._
  */
 final class CdcClusterTelemetryStore(
     val open: () => Connection,
-    @volatile private var ddataNodesProvider: Option[Long => Vector[CdcNodeHeartbeat]] = None) {
+    @volatile private var ddataNodesProvider: Option[Long => Vector[CdcNodeHeartbeat]] = None)
+    extends CdcNodeTelemetrySink {
 
   private val jdbc = new BootstrapJdbc(open, 2)
   import jdbc._

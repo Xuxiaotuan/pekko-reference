@@ -37,7 +37,7 @@ flowchart LR
   G -.-> L
 ```
 
-不能把 D、L、J、T 画成每次都同步完成的一条事务链。如果目标暂停半小时，Capture 可以继续追加 L，直到容量、保留策略或背压条件起作用。由此产生两种独立风险：上游重新读到已捕获记录，以及下游重新执行已提交记录。前者依赖稳定的捕获身份，后者依赖仍可查到的目标收据。[捕获回调](../../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/mysql/SharedCaptureCallbackRouter.scala) · [CapturedLogReader.scala](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/client/CapturedLogReader.scala) · [TableCdcGraph.scala](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/stream/TableCdcGraph.scala)
+不能把 D、L、J、T 画成每次都同步完成的一条事务链。如果目标暂停半小时，Capture 可以继续追加 L，直到容量、保留策略或背压条件起作用。由此产生两种独立风险：上游重新读到已捕获记录，以及下游重新执行已提交记录。前者依赖稳定的捕获身份，后者依赖仍可查到的目标收据。[捕获回调](../../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/mysql/SharedCaptureCallbackRouter.scala) · [CapturedLogReader.scala](../../../storage/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/client/CapturedLogReader.scala) · [TableCdcGraph.scala](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/stream/TableCdcGraph.scala)
 
 | 边界 | 足以支持的判断 | 仍需额外证据的判断 |
 |---|---|---|
@@ -142,15 +142,15 @@ RIFL 的完成记录与去重收据解决了相近问题。记录可以随结果
 | 发布可回收前缀 | J 通过持久化验证并排除旧写入者之后，才把单调边界发布到 T。目标事务校验代际及最小接受位置，拒绝低于已回收边界的迟到写入 | 发布中断仅延迟 GC。状态库回档导致恢复游标落后于 T 的边界时停止并重建基线 |
 | 有界删除 | 每次只处理一个作用域的有序前缀，按锁等待、被删行数和索引开销调整批量 | 触发器拒绝、边界查询失败、无可删行分别计数 |
 
-[CapturedLogReader.scala](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/client/CapturedLogReader.scala) 目前把末条 sequence 放入游标。把父批末尾位置分配给所有子组会使精确追踪失真。若仅作为保守删除上界，必须另证该上界不会提前放行且能跨重分批稳定解释。优先使用逐组真实坐标，保留原 groupId，防止重放时因改变批次形状破坏幂等性。
+[CapturedLogReader.scala](../../../storage/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/client/CapturedLogReader.scala) 目前把末条 sequence 放入游标。把父批末尾位置分配给所有子组会使精确追踪失真。若仅作为保守删除上界，必须另证该上界不会提前放行且能跨重分批稳定解释。优先使用逐组真实坐标，保留原 groupId，防止重放时因改变批次形状破坏幂等性。
 
-现有 L 也有多条回收路径。按行回收使用订阅内 `MIN(observed_floor)` 并留边界，物理分区回收另有 Journal 验证条件，ACK 链截断依赖 checkpoint 和保留帧。需要分别说明每条路径能证明什么。观察到的最大进度不能直接授权删除所有消费者的恢复证据。[CaptureAckChainStore.scala](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/ack/CaptureAckChainStore.scala) · [CaptureConsumerStore.scala](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/ack/CaptureConsumerStore.scala) · [CaptureLogPhysicalReclaimer.scala](../../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/gc/CaptureLogPhysicalReclaimer.scala)
+现有 L 也有多条回收路径。按行回收使用订阅内 `MIN(observed_floor)` 并留边界，物理分区回收另有 Journal 验证条件，ACK 链截断依赖 checkpoint 和保留帧。需要分别说明每条路径能证明什么。观察到的最大进度不能直接授权删除所有消费者的恢复证据。[CaptureAckChainStore.scala](../../../storage/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/ack/CaptureAckChainStore.scala) · [CaptureConsumerStore.scala](../../../storage/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/ack/CaptureConsumerStore.scala) · [CaptureLogPhysicalReclaimer.scala](../../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/gc/CaptureLogPhysicalReclaimer.scala)
 
 **上线实验。** 在控制的测试目标上让 u1、u2 均已提交，阻止 J 越过 u1，先执行一次 GC 再重启 Worker。要求值为 2 且两条应保留的收据均在。接着推进经验证的 J、结束旧代际并再次清理，要求可回收行数下降。最后把旧代际请求延迟到清理后释放，目标必须拒绝它。只有最后一步通过，才能说明删掉证据以后依然安全。
 
 ### 3.3 空闲 500 ms 的问题会扩大重放窗口
 
-原记录的临时实验将 `batchSize=500`、`coalesceAckBatches=8`，连续送入两个完整批次，随后保持 Source 打开。空闲 1.8 秒时顺序为 `T₁ J₁ ACK₁ T₂`，正常停止后才补出 `J₂ ACK₂`。本次复查代码，500 ms 条件只在 `finalizeBatch` 收到新批次时检查。空轮询结果在 Source 端被过滤，正常结束才会执行最后一次刷新。这是恢复进度的延迟，不能单独据此判定丢数。[TableCdcGraph.scala](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/stream/TableCdcGraph.scala) · [CaptureTableGraphAccess.scala](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/client/CaptureTableGraphAccess.scala)
+原记录的临时实验将 `batchSize=500`、`coalesceAckBatches=8`，连续送入两个完整批次，随后保持 Source 打开。空闲 1.8 秒时顺序为 `T₁ J₁ ACK₁ T₂`，正常停止后才补出 `J₂ ACK₂`。本次复查代码，500 ms 条件只在 `finalizeBatch` 收到新批次时检查。空轮询结果在 Source 端被过滤，正常结束才会执行最后一次刷新。这是恢复进度的延迟，不能单独据此判定丢数。[TableCdcGraph.scala](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/stream/TableCdcGraph.scala) · [CaptureTableGraphAccess.scala](../../../storage/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/client/CaptureTableGraphAccess.scala)
 
 最小设计是把完成事件、超时事件和正常关闭交给同一个串行协调点。只为首次出现未刷新的连续前缀设一个单调时钟 deadline，后续批次更新待刷前缀但不延后 deadline。达到批数、尾批、到时或正常退出即取出当前连续前缀。J 和 ACK 之间保持单飞，持久化期间的新完成另存为下一轮。回调带物化代际与序号，旧回调不能清除新进度。失败时从最后可证明的 J 恢复，禁止跨失败批次确认。
 
@@ -212,10 +212,10 @@ ordinal 在 decode 调用开始时初始化，而组身份含 row 字段。上�
 | 已有改动 | 解决的成本 | 仍需测量 |
 |---|---|---|
 | `ad0d6c7` 同步目录按 200 分页 | 单次加载目录的规模 | 整个循环的查询次数、回访周期 |
-| `bef5248` [CaptureSubscriptionStore.scala](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/store/CaptureSubscriptionStore.scala) 的 overQuotaSubscriptions | 一次聚合计算配额相关的最小进度 | 积压候选发现走不同 SQL，不能由配额性能推断 |
+| `bef5248` [CaptureSubscriptionStore.scala](../../../storage/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/store/CaptureSubscriptionStore.scala) 的 overQuotaSubscriptions | 一次聚合计算配额相关的最小进度 | 积压候选发现走不同 SQL，不能由配额性能推断 |
 | `0efe027` 批量 Marker 限 256，事务结束复核身份 | 多表屏障的请求量和身份变化窗口 | [SharedMySQLCapture.scala](../../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/mysql/SharedMySQLCapture.scala) 批量开关默认关闭，升级所有读取者后再比较单条与批量 |
 
-[ShardedCdcWorkerService.scala](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/stream/ShardedCdcWorkerService.scala) 的 `reconcileRunningTasks` 先发现候选，再由 [CdcTaskStore.scala](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/control/CdcTaskStore.scala) 分组加载任务。[CaptureLogQuerySupport.scala](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/store/CaptureLogQuerySupport.scala) 的 `subscriptionsWithPendingStreamWork` 会合并两批未分页结果，一批缺 WORKFLOW 消费者，另一批使用 DISTINCT 及 `MAX(GREATEST(observed_floor,journal_floor))` 发现落后组。限制最后发送 32 次并不会使前面只查询 32 个候选。[CdcBootstrapKernel.scala](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/kernel/CdcBootstrapKernel.scala) 的异常回退为空集合还会使查询失败表现得像没有积压。
+[ShardedCdcWorkerService.scala](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/stream/ShardedCdcWorkerService.scala) 的 `reconcileRunningTasks` 先发现候选，再由 [CdcTaskStore.scala](../../../storage/src/main/scala/cn/xuyinyin/magic/cdc/control/CdcTaskStore.scala) 分组加载任务。[CaptureLogQuerySupport.scala](../../../storage/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/store/CaptureLogQuerySupport.scala) 的 `subscriptionsWithPendingStreamWork` 会合并两批未分页结果，一批缺 WORKFLOW 消费者，另一批使用 DISTINCT 及 `MAX(GREATEST(observed_floor,journal_floor))` 发现落后组。限制最后发送 32 次并不会使前面只查询 32 个候选。[CdcBootstrapKernel.scala](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/kernel/CdcBootstrapKernel.scala) 的异常回退为空集合还会使查询失败表现得像没有积压。
 
 **单独验证 MAX 的语义。** 令同一订阅有进度 100 和 40 的两个消费者，最后 GROUP 为 80。现有比较不会因 40 唤醒。若 40 属于仍应服务的工作流，便存在漏唤醒风险。若它是历史代际或其他用途，改成 MIN 又会造成永久唤醒。先按订阅、工作流类型、活动代际列出合法消费者，确认数据库唯一性和实际路由，再选择比较方式。配额保留和调度查询有不同目的。
 
@@ -246,13 +246,13 @@ ordinal 在 decode 调用开始时初始化，而组身份含 row 字段。上�
 
 [Vitess VDiff 文档](https://vitess.io/docs/24.0/reference/vreplication/vdiff/)与[表比较器实现](https://github.com/vitessio/vitess/blob/main/go/vt/vttablet/tabletmanager/vdiff/table_differ.go#L176)把复制验证落实到行比较和差异报告。项目可以沿用已经建立的切面，再增加诊断能力。
 
-[LiveXorHashVerifier.scala](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/verify/LiveXorHashVerifier.scala) 的 `verifyAtCut` 在 MySQL 上使用独立连接沿主键做 `FOR SHARE` 锁定读，消耗完整游标，然后固定源视图、请求屏障、等待追平并固定目标视图。锁连接关闭后才分别扫描。5 秒 watchdog 会尝试中止锁连接，调度和驱动决定真实耗时。大表在建立切面时就可能影响业务写入，需要单独记录获取锁、持有锁、等待追平和扫描各阶段的时间。
+[LiveXorHashVerifier.scala](../../../storage/src/main/scala/cn/xuyinyin/magic/cdc/verify/LiveXorHashVerifier.scala) 的 `verifyAtCut` 在 MySQL 上使用独立连接沿主键做 `FOR SHARE` 锁定读，消耗完整游标，然后固定源视图、请求屏障、等待追平并固定目标视图。锁连接关闭后才分别扫描。5 秒 watchdog 会尝试中止锁连接，调度和驱动决定真实耗时。大表在建立切面时就可能影响业务写入，需要单独记录获取锁、持有锁、等待追平和扫描各阶段的时间。
 
-[MySQLCaptureStore.scala](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/store/MySQLCaptureStore.scala) 的 `verificationCut` 要求同订阅、已覆盖的 V_END、CAPTURE_READY，并比较切点前保留的最大 GROUP 序号与 BOOTSTRAP 或 WORKFLOW 的最大 observed_floor。这个判断依赖历史回收正确，也需要确认旧代际进度不能替现役流程作证。报告中 `status=verified` 表示已建立切点。只有同时检查 `consistent=true`，才能说行数和摘要相同。摘要相同仍存在碰撞可能，关键验收应比较逐行值。
+[MySQLCaptureStore.scala](../../../storage/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/store/MySQLCaptureStore.scala) 的 `verificationCut` 要求同订阅、已覆盖的 V_END、CAPTURE_READY，并比较切点前保留的最大 GROUP 序号与 BOOTSTRAP 或 WORKFLOW 的最大 observed_floor。这个判断依赖历史回收正确，也需要确认旧代际进度不能替现役流程作证。报告中 `status=verified` 表示已建立切点。只有同时检查 `consistent=true`，才能说行数和摘要相同。摘要相同仍存在碰撞可能，关键验收应比较逐行值。
 
 **建议新增可选诊断模式。**
 
-1. 在打开视图前决定是否逐行比较。复用已有投影和 [CdcXorHash128.scala](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/verify/CdcXorHash128.scala) 的类型规范，记录源目标表、代际、切点、投影指纹、编码版本。若源目标键的比较顺序不同，禁止直接双指针合并，改用双方一致的规范化排序或标为不支持。
+1. 在打开视图前决定是否逐行比较。复用已有投影和 [CdcXorHash128.scala](../../../storage/src/main/scala/cn/xuyinyin/magic/cdc/verify/CdcXorHash128.scala) 的类型规范，记录源目标表、代际、切点、投影指纹、编码版本。若源目标键的比较顺序不同，禁止直接双指针合并，改用双方一致的规范化排序或标为不支持。
 2. 在同一对已固定视图内，双方按完整复合主键排序，使用上一页末键续查。源键较小时记目标缺行，目标键较小时记目标多行，键相同时逐列比较并记录差异列。只有一端耗尽时，另一端剩余记录仍要统计。不要用 OFFSET 反复扫前缀。
 3. 以共同键边界分段统计行数、摘要和差异数量。样本仅存带密钥的键摘要、列名和错误类别，设数量及字节上限。限制并发验证数、视图寿命与读取速率。超预算就关闭连接并返回未完成范围，防止长事务拖住历史版本回收。
 4. 原视图已关闭时，诊断必须创建新切面并单独出报告。历史报告的缺行不能直接补写，期间源端可能已经删除该行。修复需要重新确认当前所有权、源端最新状态和增量追赶边界，再独立对账。

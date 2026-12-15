@@ -4,6 +4,7 @@ import cn.xuyinyin.magic.cdc.capture.mysql.{DebeziumEngineFactory, SharedMySQLCa
 import cn.xuyinyin.magic.cdc.capture.postgres.{PostgresLogicalCaptureEngine, PostgresSlotWalStreamSource}
 import cn.xuyinyin.magic.cdc.config.CdcCaptureSettings
 import cn.xuyinyin.magic.cdc.model.PushedCaptureGroup
+import cn.xuyinyin.magic.cdc.sharedlog.client.CaptureControlClient
 import cn.xuyinyin.magic.cdc.sharedlog.store.MySQLCaptureStore
 import cn.xuyinyin.magic.cdc.spi.SourceCaptureEngine
 
@@ -41,7 +42,7 @@ object SourceCaptureEngineFactory {
       onGroupsAppended: Vector[PushedCaptureGroup] => Unit,
       onSubscriptionDecodeError: Option[(String, String, String) => Unit] = None,
       onSchemaDiscovered: (String, String) => Unit = (_, _) => (),
-      onBound: (String, Long) => Unit = (_, _) => ()): SourceCaptureEngine =
+      onBound: (String, Long) => Unit = (_, _) => ()): SourceCaptureEngine with CaptureControlClient =
     config.sourceDialect match {
       case "mysql" =>
         new SharedMySQLCapture(

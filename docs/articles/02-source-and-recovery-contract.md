@@ -50,7 +50,7 @@ To eliminate young-generation GC churn on wide OLTP tables, [`CdcFastJson.scala`
 
 ### 1.3 Physical Storage Format: `pekko_capture_log` & Transparent `Z1:` Compression
 
-Assembled groups are appended to `pekko_capture_log` (`L`, defined in [`CaptureStoreSchema.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/store/CaptureStoreSchema.scala)):
+Assembled groups are appended to `pekko_capture_log` (`L`, defined in [`CaptureStoreSchema.scala`](../../storage/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/store/CaptureStoreSchema.scala)):
 
 ```sql
 CREATE TABLE pekko_capture_log (
@@ -71,7 +71,7 @@ CREATE TABLE pekko_capture_log (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 ```
 
-[`MySQLCaptureStore.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/store/MySQLCaptureStore.scala) and [`CapturePayloadCodec.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/codec/CapturePayloadCodec.scala) pre-compute canonical JSON, `Z1:` Deflate payloads (`>= 256` bytes), and SHA-256 `digest`s **outside** the State DB JDBC transaction lock, and cache the latest `16,384` `(seq -> digest)` pairs in `CaptureAckChainStore` so `coverSequence` never re-reads or re-inflates newly written `LONGTEXT` frames.
+[`MySQLCaptureStore.scala`](../../storage/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/store/MySQLCaptureStore.scala) and [`CapturePayloadCodec.scala`](../../storage/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/codec/CapturePayloadCodec.scala) pre-compute canonical JSON, `Z1:` Deflate payloads (`>= 256` bytes), and SHA-256 `digest`s **outside** the State DB JDBC transaction lock, and cache the latest `16,384` `(seq -> digest)` pairs in `CaptureAckChainStore` so `coverSequence` never re-reads or re-inflates newly written `LONGTEXT` frames.
 
 ---
 
@@ -100,7 +100,7 @@ batch.zip(appended).foreach { case ((_, onCovered), (_, metaOpt)) =>
 }
 ```
 
-On the Worker side, [`CaptureTableGraphAccess.scala`](../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/client/CaptureTableGraphAccess.scala) validates `g.prevSubscriptionSeq == expected` in `O(1)` without locks:
+On the Worker side, [`CaptureTableGraphAccess.scala`](../../storage/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/client/CaptureTableGraphAccess.scala) validates `g.prevSubscriptionSeq == expected` in `O(1)` without locks:
 1. `g.sequence <= expected`: duplicate push frame—discard and continue;
 2. `batchSchema.exists(_ != g.schemaId)`: online DDL boundary—leave in `pushQueue` for the next batch so `TargetSchemaEvolver` runs cleanly between batches;
 3. `g.prevSubscriptionSeq == expected`: exact causal predecessor match—append to fast-path batch (`Zero SQL` against `pekko_capture_log`, `94.59%` hit rate under 5,000-row bursts);

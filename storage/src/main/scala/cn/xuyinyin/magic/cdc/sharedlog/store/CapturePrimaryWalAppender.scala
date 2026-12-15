@@ -1,0 +1,322 @@
+package cn.xuyinyin.magic.cdc.sharedlog.store
+
+import cn.xuyinyin.magic.cdc.jdbc.FencedJdbc
+import cn.xuyinyin.magic.cdc.model.{CdcFastJson, CdcMetrics, MySQLCdcGroup, MySQLCdcGroupProtocol, PushedCaptureGroup}
+import cn.xuyinyin.magic.cdc.sharedlog.wal.PekkoWalPrimaryLog
+import cn.xuyinyin.magic.cdc.spi.SharedLogFrame
+
+import java.util.concurrent.ConcurrentHashMap
+import scala.collection.mutable
+
+/**
+ * Primary `pekko-wal` data-plane appender, table-routing cache, and segment GC coordinator (RFC-001 Track C2).
+ *
+ * Extracted from [[MySQLCaptureStore]] so all `pekko-wal` streaming fast-path logic (`GROUP` / `ACK`
+ * sequential WAL appends, zero-JDBC steady-state table routing cache, and consumer-floor WAL GC) lives
+ * in one dedicated collaborator rather than interleaving with MySQL `pekko_capture_log` SQL code.
+ */
+private[store] object CapturePrimaryWalAppender {
+  private[store] final case class WalTableMeta(
+      routes: Vector[CaptureSubscription],
+      schemaIdOpt: Option[String],
+      streamingSubs: Set[String],
+      initialFloors: Map[String, Long])
+}
+
+private[store] final class CapturePrimaryWalAppender(
+    captureId: String,
+    lineage: String,
+    protocol: MySQLCdcGroupProtocol,
+    wal: PekkoWalPrimaryLog,
+    jdbc: FencedJdbc,
+    subscriptionStore: => CaptureSubscriptionStore,
+    lastSubSeqCache: ConcurrentHashMap[String, java.lang.Long],
+    frameDigest: (String, String, String, String, String, Option[String]) => String) {
+  import CapturePrimaryWalAppender.WalTableMeta
+
+  private val tableMetaCache = new ConcurrentHashMap[String, WalTableMeta]()
+  private val appendLock     = new AnyRef
+
+  def invalidateMeta(): Unit = tableMetaCache.clear()
+
+  private def loadTableMeta(table: String): WalTableMeta =
+    tableMetaCache.computeIfAbsent(
+      table,
+      t =>
+        jdbc.connection { c =>
+          val routes = subscriptionStore.routes(c, t)
+          val schemaIdOpt = jdbc
+            .query(
+              c,
+              "SELECT schema_id FROM pekko_capture_schemas WHERE capture_id = ? AND table_name = ?",
+              captureId,
+              t)
+            .headOption
+            .map(_("schema_id"))
+          val subIds    = routes.map(_.requestId).distinct
+          val fMaxBySub = mutable.Map.empty[String, Long]
+          val gMaxBySub = mutable.Map.empty[String, Long]
+          if (subIds.nonEmpty) {
+            val ph = subIds.map(_ => "?").mkString(",")
+            jdbc
+              .query(
+                c,
+                s"SELECT subscription_id, COALESCE(MAX(seq), 0) AS m FROM pekko_capture_fences WHERE capture_id = ? AND action = 'F' AND seq IS NOT NULL AND subscription_id IN ($ph) GROUP BY subscription_id",
+                (captureId +: subIds): _*)
+              .foreach { r =>
+                val m = r("m").toLong
+                if (m > 0L) fMaxBySub.update(r("subscription_id"), m)
+              }
+            jdbc
+              .query(
+                c,
+                s"SELECT request_id, COALESCE(last_group_seq, 0) AS m FROM pekko_capture_subscriptions WHERE capture_id = ? AND request_id IN ($ph)",
+                (captureId +: subIds): _*)
+              .foreach { r =>
+                val m = r("m").toLong
+                if (m > 0L) gMaxBySub.update(r("request_id"), m)
+              }
+          }
+          val floors = routes.map { s =>
+            val f = math.max(
+              gMaxBySub.getOrElse(s.requestId, 0L),
+              math.max(fMaxBySub.getOrElse(s.requestId, 0L), s.bSequence.getOrElse(0L)))
+            s.requestId -> f
+          }.toMap
+          WalTableMeta(
+            routes = routes,
+            schemaIdOpt = schemaIdOpt,
+            streamingSubs = fMaxBySub.keySet.toSet,
+            initialFloors = floors)
+        }
+    )
+
+  /**
+   * Attempts to append a batch of streaming-phase groups directly into [[PekkoWalPrimaryLog]].
+   *
+   * Returns `None` if any matched subscription is still mid-bootstrap (`[B, F)` without `F`),
+   * seamlessly falling back to MySQL `pekko_capture_log` so `BootstrapRunLoop` reads `(B, F]` via SQL.
+   */
+  def tryAppendBatch(
+      groups: Vector[MySQLCdcGroup],
+      alreadyValidated: Boolean,
+      coverOpt: Option[(String, Vector[Long], Boolean)])
+      : Option[(Vector[(String, Option[PushedCaptureGroup])], Option[Long])] = {
+    final case class WalRouted(
+        groupId: String,
+        sub: CaptureSubscription,
+        effectiveSchemaId: String,
+        sourceKeyHash: String,
+        preboundPayload: String,
+        digest: String)
+
+    val metas            = mutable.Map.empty[String, WalTableMeta]
+    val subProtocolCache = mutable.Map.empty[String, MySQLCdcGroupProtocol]
+    val resolved         = Vector.newBuilder[(String, Option[WalRouted])]
+    var allStreaming     = true
+
+    val it = groups.iterator
+    while (it.hasNext && allStreaming) {
+      val group    = it.next()
+      if (!alreadyValidated) MySQLCdcGroup.validateInMemory(group, protocol)
+      val e        = group.members.head._2
+      val p        = CapturePoint.from(e)
+      val meta     = metas.getOrElseUpdate(e.source.table, loadTableMeta(e.source.table))
+      val selected = meta.routes.filter(_.accepts(p))
+      require(selected.size <= 1, "overlapping capture intervals")
+      selected.headOption match {
+        case None =>
+          resolved += (group.groupId -> None)
+        case Some(s) =>
+          if (!meta.streamingSubs.contains(s.requestId)) {
+            allStreaming = false
+          } else {
+            val payload           = group.canonicalJson
+            val effectiveSchemaId = meta.schemaIdOpt.getOrElse(s.schemaId)
+            val subProto =
+              subProtocolCache.getOrElseUpdate(s.requestId, MySQLCdcGroupProtocol(s.requestId, s.generation, lineage))
+            val preboundPayload =
+              CdcFastJson.rebindCanonicalGroup(payload, MySQLCdcGroup.id(subProto, e), group.members)
+            val digest        = frameDigest("GROUP", s.table, s.requestId, effectiveSchemaId, payload, Some(p.json))
+            val sourceKeyHash = MySQLCdcGroup.hash("group:" + group.groupId)
+            resolved += (group.groupId -> Some(
+              WalRouted(group.groupId, s, effectiveSchemaId, sourceKeyHash, preboundPayload, digest)))
+          }
+      }
+    }
+
+    if (!allStreaming) {
+      None
+    } else {
+      val resolvedVec = resolved.result()
+      val routedItems = resolvedVec.flatMap(_._2)
+      if (coverOpt.exists(_._3)) {
+        require(routedItems.size == groups.size, "group lost its durable route")
+      }
+
+      appendLock.synchronized {
+        val subCursor = mutable.Map.empty[String, Long]
+        routedItems.foreach { item =>
+          val subId = item.sub.requestId
+          if (!subCursor.contains(subId)) {
+            val cached = Option(lastSubSeqCache.get(subId)).map(_.longValue()).getOrElse(0L)
+            val floor =
+              if (cached > 0L) cached
+              else metas.get(item.sub.table).flatMap(_.initialFloors.get(subId)).getOrElse(0L)
+            subCursor.update(subId, floor)
+          }
+        }
+
+        val assigned      = mutable.Map.empty[String, Long]
+        val prevByKey     = mutable.Map.empty[String, Long]
+        val walFrames     = Vector.newBuilder[SharedLogFrame]
+        var newGroupCount = 0
+
+        routedItems.foreach { item =>
+          wal.store.lookupBySourceKey(item.sourceKeyHash) match {
+            case Some((existingSeq, existingDigest)) =>
+              require(existingDigest == item.digest, "capture occurrence content conflict")
+              assigned += (item.sourceKeyHash -> existingSeq)
+            case None =>
+              if (!assigned.contains(item.sourceKeyHash)) {
+                val seq  = wal.allocateSeq()
+                val prev = subCursor(item.sub.requestId)
+                subCursor.update(item.sub.requestId, seq)
+                assigned += (item.sourceKeyHash -> seq)
+                prevByKey += (item.sourceKeyHash -> prev)
+                newGroupCount += 1
+                walFrames += SharedLogFrame(
+                  seq = seq,
+                  epoch = 1L,
+                  kind = "GROUP",
+                  table = item.sub.table,
+                  subscriptionId = item.sub.requestId,
+                  schemaId = item.effectiveSchemaId,
+                  prevSubscriptionSeq = prev,
+                  sourceKey = item.sourceKeyHash,
+                  digest = item.digest,
+                  payload = item.preboundPayload)
+              }
+          }
+        }
+
+        val ackOpt: Option[Long] = coverOpt.map { case (coverOffset, _, _) =>
+          val ackSeq = wal.allocateSeq()
+          walFrames += ackFrame(ackSeq, coverOffset)
+          ackSeq
+        }
+
+        val framesToWrite = walFrames.result()
+        if (framesToWrite.nonEmpty) {
+          wal.appendBatchWithStats(framesToWrite)
+        }
+
+        subCursor.foreach { case (subId, lastSeq) =>
+          if (lastSeq > 0L) lastSubSeqCache.put(subId, java.lang.Long.valueOf(lastSeq))
+        }
+        if (newGroupCount > 0) {
+          val nowMs = System.currentTimeMillis()
+          val latestTsOpt = groups.iterator
+            .flatMap(_.members.headOption.flatMap(_._2.source.eventTimestampMillis))
+            .toVector
+            .lastOption
+          val lagMs = latestTsOpt.map(ts => math.max(0L, nowMs - ts)).getOrElse(-1L)
+          CdcMetrics.recordCaptureAppended(captureId, newGroupCount, lagMs)
+        }
+
+        val outVec = resolvedVec.map { case (gid, opt) =>
+          gid -> opt.map { item =>
+            val seq = assigned(item.sourceKeyHash)
+            PushedCaptureGroup(
+              item.sub.requestId,
+              item.sub.table,
+              item.effectiveSchemaId,
+              seq,
+              prevByKey.getOrElse(item.sourceKeyHash, 0L),
+              item.preboundPayload,
+              prebound = true)
+          }
+        }
+        Some(outVec -> ackOpt)
+      }
+    }
+  }
+
+  /** Covers WAL-resident references (and any hybrid MySQL + WAL references) with a monotonic WAL `ACK` frame. */
+  def coverSequence(
+      offset: String,
+      references: Vector[Long],
+      coverMysqlRefs: (String, Vector[Long]) => Long): Long =
+    if (references.nonEmpty && references.forall(seq => wal.store.lookupFrame(seq).isDefined)) {
+      appendLock.synchronized {
+        val ackSeq = wal.allocateSeq()
+        wal.appendBatchWithStats(Vector(ackFrame(ackSeq, offset)))
+        ackSeq
+      }
+    } else if (references.exists(seq => wal.store.lookupFrame(seq).isDefined)) {
+      val (_, mysqlRefs) = references.partition(seq => wal.store.lookupFrame(seq).isDefined)
+      val mysqlAckOpt    = if (mysqlRefs.nonEmpty) Some(coverMysqlRefs(offset, mysqlRefs)) else None
+      appendLock.synchronized {
+        mysqlAckOpt.foreach(s => wal.advanceMinNextSeq(s + 1L))
+        val ackSeq = wal.allocateSeq()
+        wal.appendBatchWithStats(Vector(ackFrame(ackSeq, offset)))
+        ackSeq
+      }
+    } else {
+      val seq = coverMysqlRefs(offset, references)
+      wal.advanceMinNextSeq(seq + 1L)
+      seq
+    }
+
+  /**
+   * Reclaims sealed WAL segments strictly below the minimum active consumer `journal_floor` across
+   * all non-terminal subscriptions on this capture (P0-2 WAL disk & per-segment RAM GC).
+   */
+  def reclaimSegments(): Long = {
+    val safeFloorOpt = jdbc.connection { c =>
+      val activeSubs = jdbc
+        .query(
+          c,
+          "SELECT request_id FROM pekko_capture_subscriptions WHERE capture_id=? AND status IN ('B_PENDING','CAPTURE_READY')",
+          captureId)
+        .map(_("request_id"))
+      if (activeSubs.isEmpty) {
+        Some(wal.store.lastSeq + 1L)
+      } else {
+        val row = jdbc
+          .query(
+            c,
+            """SELECT COUNT(DISTINCT s.request_id) AS total_subs,
+              |       COUNT(DISTINCT p.subscription_id) AS tracked_subs,
+              |       COALESCE(MIN(p.journal_floor), 0) AS min_floor
+              |FROM pekko_capture_subscriptions s
+              |LEFT JOIN pekko_capture_consumers_v1 p
+              |  ON p.capture_id = s.capture_id AND p.subscription_id = s.request_id
+              |  AND p.consumer_kind IN ('BOOTSTRAP','WORKFLOW')
+              |WHERE s.capture_id = ? AND s.status IN ('B_PENDING','CAPTURE_READY')""".stripMargin,
+            captureId)
+          .headOption
+        row.flatMap { r =>
+          val total   = r("total_subs").toLong
+          val tracked = r("tracked_subs").toLong
+          val minFl   = r("min_floor").toLong
+          if (tracked >= total && minFl > 0L) Some(minFl) else None
+        }
+      }
+    }
+    safeFloorOpt.map(wal.reclaimUpTo).getOrElse(0L)
+  }
+
+  private def ackFrame(ackSeq: Long, offset: String): SharedLogFrame =
+    SharedLogFrame(
+      seq = ackSeq,
+      epoch = 1L,
+      kind = "ACK",
+      table = "",
+      subscriptionId = "",
+      schemaId = "",
+      prevSubscriptionSeq = 0L,
+      sourceKey = MySQLCdcGroup.hash(s"ack:$ackSeq:$offset"),
+      digest = MySQLCdcGroup.hash(offset),
+      payload = offset)
+}

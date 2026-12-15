@@ -28,7 +28,6 @@ import org.apache.pekko.{Done, NotUsed}
 import org.apache.pekko.stream.scaladsl.Source
 import spray.json._
 
-import java.nio.charset.StandardCharsets.UTF_8
 import java.sql.{Connection, DriverManager}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
 import scala.collection.mutable

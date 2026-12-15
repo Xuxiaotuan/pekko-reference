@@ -77,11 +77,11 @@ def id(protocol: MySQLCdcGroupProtocol, e: MySQLCdcEnvelope): String = {
 
 1. **零 AST 流式编码器（[`CdcFastJson.scala`](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/model/CdcFastJson.scala)）**：彻底绕开为每行构造多层不可变 `Spray-JSON` `JsObject` AST 树的年轻代分配风暴，直接基于 Jackson Streaming `JsonGenerator` 按预排序字段流式写出规范化 UTF-8 字节，配合 `ThreadLocal[MessageDigest]` 与 JDK 17 零分配 `HexFormat.of().formatHex` 一步算出 `groupId` 与帧摘要；
 2. **Logback `TurboFilter` 导致的 `Struct.toString()` 隐式全量字符串格式化**：火焰图曾意外暴露：即便日志级别设为 `INFO`，Debezium 内部高频调用的 `logger.trace("...", record)` 在装有全局 `TurboFilter` 时仍会先行求值参数或触发高开销路径，在每秒数千行下白白烧掉大量 CPU！清理捕获热路径冗余格式化与诊断开销后，捕获线程分配率骤降；
-3. **`ThreadLocal[Deflater]` 复用与无 `LONGTEXT` 存在性探测（[`CapturePayloadCodec.scala`](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/codec/CapturePayloadCodec.scala)）**：早期每帧调用 `new Deflater(Deflater.BEST_SPEED)` 都会申请与释放 JNI `zlib` 本地堆外内存上下文；改为 `ThreadLocal[Deflater]` + `reset()` 零 JNI 分配复用，并在幂等探测重复帧时只查窄索引列 `SELECT seq, subscription_id, schema_id, digest FROM pekko_capture_log WHERE capture_id=? AND source_key IN (...)`（不读 `LONGTEXT payload`），彻底消除重复解压与大字段页读取。
+3. **`ThreadLocal[Deflater]` 复用与无 `LONGTEXT` 存在性探测（[`CapturePayloadCodec.scala`](../../../storage/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/codec/CapturePayloadCodec.scala)）**：早期每帧调用 `new Deflater(Deflater.BEST_SPEED)` 都会申请与释放 JNI `zlib` 本地堆外内存上下文；改为 `ThreadLocal[Deflater]` + `reset()` 零 JNI 分配复用，并在幂等探测重复帧时只查窄索引列 `SELECT seq, subscription_id, schema_id, digest FROM pekko_capture_log WHERE capture_id=? AND source_key IN (...)`（不读 `LONGTEXT payload`），彻底消除重复解压与大字段页读取。
 
 ### 1.4 物理表结构与 `appendBatchAndCover` 单事务原子合并
 
-组装好的事件组写入状态库的 `pekko_capture_log`（表结构定义见 [`CaptureStoreSchema.scala`](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/store/CaptureStoreSchema.scala)），同时同步维护订阅目录表的窄列水位 `last_group_seq`：
+组装好的事件组写入状态库的 `pekko_capture_log`（表结构定义见 [`CaptureStoreSchema.scala`](../../../storage/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/store/CaptureStoreSchema.scala)），同时同步维护订阅目录表的窄列水位 `last_group_seq`：
 
 ```sql
 CREATE TABLE pekko_capture_log (
@@ -104,7 +104,7 @@ CREATE TABLE pekko_capture_log (
   PARTITION BY RANGE (seq) (...);
 ```
 
-再看 [`MySQLCaptureStore.scala`](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/store/MySQLCaptureStore.scala#L613-L654) 中 `appendBatchAndCover` 的两段式流水设计：
+再看 [`MySQLCaptureStore.scala`](../../../storage/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/store/MySQLCaptureStore.scala#L613-L654) 中 `appendBatchAndCover` 的两段式流水设计：
 - **锁外预备阶段（`preparedGroups`）**：在进入 `tx` 获取 `pekko_capture_readers FOR UPDATE` 行锁**之前**，先把整批组的内存校验、`canonicalJson`、`"Z1:"` Deflate 压缩、`sourceKeyHash` 与 UTF-8 字节预算全部算完；
 - **锁内单事务原子提交阶段**：锁内仅做内存/缓存路由匹配、一条多行批量 `INSERT INTO pekko_capture_log VALUES ...`、按订阅批量推进 `UPDATE pekko_capture_subscriptions SET last_group_seq = GREATEST(last_group_seq, ?)`，随即在同一事务连接 `c` 上直接调用 `ackChainStore.coverSequenceInBatchTx` 追加 `ACK` 帧并执行**唯一一次** `UPDATE pekko_capture_readers SET next_seq=?, used_bytes=?, frontier=?`。此外，源端普通业务事务的 `BEGIN / END` 元数据在无挂起控制标记时**不再强行切断 `stagedGroups` 微批**，让跨小事务的连续行修改自然聚合成满载微批一次刷盘！
 
@@ -127,7 +127,7 @@ CREATE TABLE pekko_capture_log (
 - 帧 `105` 携带 `prevSubscriptionSeq = 100`；
 - 帧 `108` 携带 `prevSubscriptionSeq = 105`。
 
-现在翻开消费端 [`CaptureTableGraphAccess.scala`](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/client/CaptureTableGraphAccess.scala#L272-L323) 中 `CaptureBatchStage.pump()` 的状态机代码，快慢双路切换连一把锁都不用加：
+现在翻开消费端 [`CaptureTableGraphAccess.scala`](../../../storage/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/client/CaptureTableGraphAccess.scala#L272-L323) 中 `CaptureBatchStage.pump()` 的状态机代码，快慢双路切换连一把锁都不用加：
 
 ```scala
 // CaptureTableGraphAccess.scala (CaptureBatchStage.pump 核心逻辑)

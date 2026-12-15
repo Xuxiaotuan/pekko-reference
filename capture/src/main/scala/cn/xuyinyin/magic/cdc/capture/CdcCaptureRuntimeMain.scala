@@ -200,14 +200,12 @@ object CdcCaptureRuntimeMain {
     val qosCachePromise       = Promise[Option[org.apache.pekko.actor.typed.ActorRef[CdcQosStateCache.Command]]]()
     @volatile var evaluatorRef: CdcAutoRouteEvaluator = null
     val captureRingBuffer = new CaptureRingBuffer()
-    val sharedLogBackend: String =
-      if (config.hasPath("pekko.cdc.shared-log.backend")) config.getString("pekko.cdc.shared-log.backend").toLowerCase
-      else "mysql"
-    val primaryWalBaseDir: String =
-      if (config.hasPath("pekko.cdc.wal.dir")) config.getString("pekko.cdc.wal.dir")
-      else "/tmp/pekko-wal"
+    val v2Flags           = cn.xuyinyin.magic.cdc.config.CdcV2FeatureFlags.fromConfig(config)
+    logger.info("Capture runtime v2 feature flags: {}", v2Flags.summary)
+    val sharedLogBackend: String = v2Flags.sharedLogBackend
+    val primaryWalBaseDir: String = v2Flags.walDir
     val primaryWalByCapture: Map[String, PekkoWalPrimaryLog] =
-      if (sharedLogBackend == "pekko-wal") {
+      if (v2Flags.isPekkoWalPrimary) {
         settings.captures.map { cap =>
           val dir = Paths.get(primaryWalBaseDir, cap.id)
           logger.info("Pekko-Native v2 PRIMARY WAL backend enabled for capture={} at {}", cap.id, dir)
@@ -216,10 +214,7 @@ object CdcCaptureRuntimeMain {
           cap.id -> new PekkoWalPrimaryLog(segStore)
         }.toMap
       } else Map.empty
-    val walShadowDirOpt: Option[String] =
-      if (sharedLogBackend != "pekko-wal" && config.hasPath("pekko.cdc.wal.shadow-dir"))
-        Option(config.getString("pekko.cdc.wal.shadow-dir")).filter(_.nonEmpty)
-      else None
+    val walShadowDirOpt: Option[String] = v2Flags.effectiveWalShadowDir
     val walShadowStoreOpt: Option[PekkoWalSegmentStore] = walShadowDirOpt.map { dir =>
       logger.info("Pekko-Native v2 WAL shadow segment store enabled at {}", dir)
       new PekkoWalSegmentStore(Paths.get(dir), maxSegmentBytes = 64L * 1024L * 1024L, maxFramesPerSegment = 100000)

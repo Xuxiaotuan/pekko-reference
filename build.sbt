@@ -119,7 +119,7 @@ lazy val pekkoManagementDeps = Seq(
 )
 
 // ===========================================================================
-// 3. Module 1: `common` — Shared Domain Models, JDBC Fencing & Shared Log `L`
+// 3. Module 1: `common` — Core Domain Models, SPI, Cluster Wire & Journal (`J`)
 // ===========================================================================
 
 lazy val cdcCommon = Project(id = "pekko-cdc-common", base = file("common"))
@@ -157,12 +157,26 @@ lazy val cdcCommon = Project(id = "pekko-cdc-common", base = file("common"))
   )
 
 // ===========================================================================
-// 4. Module 2: `capture` — Master Coordinator, Control Plane UI & Shared Binlog (`D` & `L`)
+// 3b. Module 2: `storage` — Shared Log (`L` / `pekko-wal`), Control Stores & Live Verify
+// ===========================================================================
+
+lazy val cdcStorage = Project(id = "pekko-cdc-storage", base = file("storage"))
+  .dependsOn(cdcCommon % "compile->compile;test->test")
+  .settings(
+    commonSettings,
+    name := "pekko-cdc-storage"
+  )
+
+// ===========================================================================
+// 4. Module 3: `capture` — Master Coordinator, Control Plane UI & Shared Binlog (`D` & `L`)
 // ===========================================================================
 
 lazy val cdcCapture = Project(id = "pekko-cdc-capture", base = file("capture"))
   .enablePlugins(JavaServerAppPackaging, DockerPlugin, AshScriptPlugin)
-  .dependsOn(cdcCommon % "compile->compile;test->test")
+  .dependsOn(
+    cdcCommon  % "compile->compile;test->test",
+    cdcStorage % "compile->compile;test->test"
+  )
   .settings(
     commonSettings,
     cdcDockerAppSettings("pekko-cdc-capture", "cn.xuyinyin.magic.cdc.capture.CaptureMain", Seq(8080, 2551, 8558)),
@@ -185,6 +199,7 @@ lazy val cdcWorker = Project(id = "pekko-cdc-worker", base = file("worker"))
   .enablePlugins(JavaServerAppPackaging, DockerPlugin, AshScriptPlugin)
   .dependsOn(
     cdcCommon  % "compile->compile;test->test",
+    cdcStorage % "compile->compile;test->test",
     cdcCapture % "test->compile;test->test"
   )
   .settings(
@@ -199,8 +214,9 @@ lazy val cdcWorker = Project(id = "pekko-cdc-worker", base = file("worker"))
 
 lazy val cdcSinkIceberg = Project(id = "pekko-cdc-sink-iceberg", base = file("iceberg"))
   .dependsOn(
-    cdcCommon % "compile->compile;test->test",
-    cdcWorker % "test->compile;test->test"
+    cdcCommon  % "compile->compile;test->test",
+    cdcStorage % "compile->compile;test->test",
+    cdcWorker  % "test->compile;test->test"
   )
   .settings(
     commonSettings,
@@ -220,6 +236,7 @@ lazy val root = (project in file("."))
   )
   .aggregate(
     cdcCommon,
+    cdcStorage,
     cdcCapture,
     cdcWorker,
     cdcSinkIceberg
@@ -232,5 +249,5 @@ addCommandAlias("dockerBuild", "pekko-cdc-capture/Docker/publishLocal; pekko-cdc
 addCommandAlias("dockerPublish", "pekko-cdc-capture/Docker/publish; pekko-cdc-worker/Docker/publish")
 addCommandAlias(
   "checkDeps",
-  "pekko-cdc-common/dependencyTree; pekko-cdc-capture/dependencyTree; pekko-cdc-worker/dependencyTree")
+  "pekko-cdc-common/dependencyTree; pekko-cdc-storage/dependencyTree; pekko-cdc-capture/dependencyTree; pekko-cdc-worker/dependencyTree")
 addCommandAlias("cleanAll", "clean")

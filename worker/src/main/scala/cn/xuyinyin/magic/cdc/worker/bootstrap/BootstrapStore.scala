@@ -9,7 +9,16 @@ import java.nio.charset.StandardCharsets.UTF_8
 import java.sql.Connection
 import spray.json._
 
-/** Immutable input/output, not a second execution state machine. No TTL or automatic GC. */
+/**
+ * Content-addressed durable staging store for multi-window snapshot bootstrap metadata and page proofs.
+ *
+ * Design invariants:
+ *   - **Immutable input/output**: stores window specs, sealed manifests, completed window hash-chains
+ *     (`pekko_bootstrap_done`), and optional staged pages under a hard `maxBytes` quota; it is NOT a
+ *     second execution state machine and performs no TTL/background GC.
+ *   - **Definition-hash fencing**: `initialize(definition)` verifies that an existing `bootstrap_id`
+ *     carries the identical `definition_hash`, rejecting accidental cross-definition reuse.
+ */
 final class BootstrapStore(open: () => Connection, val id: String, maxBytes: Long) {
   require(id.matches("[A-Za-z0-9_-]{1,128}") && maxBytes > 0)
   val jdbc = new BootstrapJdbc(open)

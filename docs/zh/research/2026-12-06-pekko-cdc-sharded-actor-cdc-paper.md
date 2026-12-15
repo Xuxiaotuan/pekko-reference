@@ -549,7 +549,7 @@ $$
 | **状态库死锁被判致命** | Capture 回调、GC、分区维护并发写状态库 | InnoDB `1213` / SQLState `40001` 瞬态锁反转 → 同样触发 fatal 退出 | `MySQLCaptureStore.tx` 对 `1213/40001` 做最多 4 次退避重试，事务整体原子重放 |
 | **目标表归属残留** | 取消任务并 `DROP` 目标表后重新订阅 | `pekko_bootstrap_targets` 残留归属行 → `target already belongs to another initialization` | 本轮以脚本清理归属行绕过；待产品化为"取消 / 重建"联动释放 |
 
-对应源码：[`CaptureSubscriptionStore.scala`](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/store/CaptureSubscriptionStore.scala)、[`SharedCaptureCallbackRouter.scala`](../../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/mysql/SharedCaptureCallbackRouter.scala)、[`CaptureStartupGuard.scala`](../../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/guard/CaptureStartupGuard.scala)、[`MySQLCaptureStore.scala`](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/store/MySQLCaptureStore.scala)。完整的实验方法、原始数据出处与作废样本说明见配套记录 [`2026-12-09-pekko-vs-flink-cdc-live-benchmark.md`](../../../docs/zh/research/2026-12-09-pekko-vs-flink-cdc-live-benchmark.md)。
+对应源码：[`CaptureSubscriptionStore.scala`](../../../storage/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/store/CaptureSubscriptionStore.scala)、[`SharedCaptureCallbackRouter.scala`](../../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/mysql/SharedCaptureCallbackRouter.scala)、[`CaptureStartupGuard.scala`](../../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/guard/CaptureStartupGuard.scala)、[`MySQLCaptureStore.scala`](../../../storage/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/store/MySQLCaptureStore.scala)。完整的实验方法、原始数据出处与作废样本说明见配套记录 [`2026-12-09-pekko-vs-flink-cdc-live-benchmark.md`](../../../docs/zh/research/2026-12-09-pekko-vs-flink-cdc-live-benchmark.md)。
 
 #### 8.2.4 已实施的吞吐修复与复测（含一处自我推翻）
 

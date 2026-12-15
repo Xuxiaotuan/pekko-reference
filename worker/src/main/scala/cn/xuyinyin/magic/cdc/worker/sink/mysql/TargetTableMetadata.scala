@@ -48,8 +48,14 @@ final private[cdc] case class TargetTable(
 }
 
 /**
- * Resolves target MySQL table metadata via JDBC `DatabaseMetaData`, parses CDC `StreamIdentity`,
+ * Resolves target MySQL table metadata via JDBC `DatabaseMetaData`, parses CDC [[StreamIdentity]],
  * and enforces lossless source-to-target column and primary-key compatibility.
+ *
+ * Compatibility invariants:
+ *   - Primary-key column names, count, and ordinal order must match between source and target.
+ *   - Integral widening (e.g. `INT -> BIGINT`) and lossless decimal/string compatibility are allowed;
+ *     incompatible narrowing or dropped required columns fail fast with a non-retryable schema error so
+ *     the affected table freezes deterministically without flapping sibling tables.
  */
 private[cdc] object TargetTableMetadata {
 

@@ -86,17 +86,17 @@ baseline: "Xuxiaotuan/pekko-reference @ f571524"
     - **与僵尸围栏（`LIMIT 2 FOR SHARE`）的兼容性精算**：`BootstrapJournalProgressVerifier` 要求**最新一条** `receipt.sequenceNr` 在 `event_journal` 中存在且 `!deleted`。而 Pekko 的 `RetentionCriteria.snapshotEvery(numberOfEvents = 100, keepNSnapshots = 2).withDeleteEventsOnSnapshot` 仅删除**早于最老保留快照（`< seqNr - 100`）**的历史事件，最新 `100 ~ 200` 条事件始终原样保留且 `!deleted`！加上这 3 行配置后，僵尸围栏 100% 完好无损，而 `BootstrapJournal` 恢复步数永久封顶在 `<= 100` 步（`< 5 ms`，真正兑现四域全栈 $O(1)$ 复杂度）！
 
 11. **【跨角色全局锁争用】千表 Worker 提交 ACK 时与主 Capture 争抢同一行 `pekko_capture_readers FOR UPDATE`！**
-    - **代码定位**：[CaptureConsumerStore.scala:31, 126, 151](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/ack/CaptureConsumerStore.scala#L126-L159) 与 [MySQLCaptureStore.scala:47](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/store/MySQLCaptureStore.scala#L47)。
+    - **代码定位**：[CaptureConsumerStore.scala:31, 126, 151](../../../storage/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/ack/CaptureConsumerStore.scala#L126-L159) 与 [MySQLCaptureStore.scala:47](../../../storage/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/store/MySQLCaptureStore.scala#L47)。
     - **物理真相**：Worker 每次刷盘进度调用 `projectConsumerJournal`，内部调 `tx` 都会先执行 **`SELECT lineage FROM pekko_capture_readers WHERE capture_id = ? FOR UPDATE`**（并在锁内执行第 `151` 行读取 `LONGTEXT` 解压校验）！这意味着当 200 张活跃表并发 ACK 时，**所有 Worker 都在和唯一的 `SharedMySQLCapture` 写入线程争抢状态库里同一行 `capture_id` 排他锁**！
     - **修复动作**：`projectConsumerJournal` 对 `pekko_capture_gc_state_v1` 改拿 **`FOR SHARE`**（仅与 GC 切换互斥，200 个 Worker 之间 `S+S` 完全并行），对自身的 `(capture_id, consumer_id)` 行拿局部 `FOR UPDATE`，并用轻量级元数据查询 `SELECT kind, subscription_id FROM pekko_capture_log WHERE capture_id=? AND seq=?` 替代整帧 `LONGTEXT` 解压，**彻底解除对 `pekko_capture_readers` 主写入锁的跨角色争抢**！
 
 12. **【捕获回调双倍 I/O 与双倍 Zlib】`CaptureAckChainStore.coverSequence` 每批刚写完立刻重读 `LONGTEXT` 解压重算哈希！**
-    - **代码定位**：[CaptureAckChainStore.scala:129, 164-194](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/ack/CaptureAckChainStore.scala#L164-L194)。
+    - **代码定位**：[CaptureAckChainStore.scala:129, 164-194](../../../storage/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/ack/CaptureAckChainStore.scala#L164-L194)。
     - **物理真相**：`SharedMySQLCapture` 在 `appendBatchWithMeta` 刚把 128 条压缩后的 `GROUP` 帧 `INSERT` 进 MySQL，紧接着 `0.1 ms` 后同一线程调 `coverSequence` 写 `ACK` 帧时，`loadAndVerifyRefDigests` 又发 SQL 把这 128 条 `LONGTEXT` 从 MySQL 全拉回来做 **Zlib 解压 + SHA-256 重算**！
     - **修复动作**：在 `MySQLCaptureStore` 内维护一个有界 `16,384` 槽位的最近已提交 `(seq -> digest)` 内存缓存，实时回调 `100%` 内存直接命中（`0` 次 `LONGTEXT` 回查 SQL、`0` 次重复解压），仅在冷启动或缓存未命中时回退查表核验！
 
 13. **【稀疏冷表钝化 `3ms` 窗口秒级唤醒 + 积压微批弹性 + 账本异步裁剪优化】**
-    - **代码定位**：[TableActor.scala:499-503, 639-660](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/stream/TableActor.scala#L639-L660)、[CaptureTableGraphAccess.scala](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/client/CaptureTableGraphAccess.scala) 与 [MySQLCdcApplyEngine.scala:239](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/sink/mysql/MySQLCdcApplyEngine.scala#L239)。
+    - **代码定位**：[TableActor.scala:499-503, 639-660](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/stream/TableActor.scala#L639-L660)、[CaptureTableGraphAccess.scala](../../../storage/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/client/CaptureTableGraphAccess.scala) 与 [MySQLCdcApplyEngine.scala:239](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/sink/mysql/MySQLCdcApplyEngine.scala#L239)。
     - **物理真相与三合一修复动作**：
       1. **钝化排空竞态自唤醒**：在 `TableActor.stopping(terminate = true)` 记录 `sawPushDuringPassivate` 布尔标记，排空停止前若为 `true`，异步延迟 `20ms` 向 `ShardRegion` 重投一次 `WakeStart`，实现极冷表在任意竞态窗口下的 `< 25 ms` 瞬时重激活；
       2. **积压期弹性扩批（`128 -> 512`）**：当 `CaptureTableGraphAccess` 检测到满批返回（存在追赶积压）时自动放大拉取批宽，空闲回落 `128`；
@@ -107,7 +107,7 @@ baseline: "Xuxiaotuan/pekko-reference @ f571524"
 ### 第四组：分区 GC 内存爆炸、列投影与在线 DDL 交界处（第四轮收官深挖新增 4 项真 Bug！）
 
 14. **【严重 Capture OOM 内存爆炸雷】`DROP PARTITION` 前夕 `archiveControlFramesInWindow` 竟把整块分区 `100,000` 条 `LONGTEXT` 全拉进了 JVM 堆！**
-    - **代码定位**：[CaptureLogPartitionManager.scala:289-334](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/store/CaptureLogPartitionManager.scala#L289-L334)。
+    - **代码定位**：[CaptureLogPartitionManager.scala:289-334](../../../storage/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/store/CaptureLogPartitionManager.scala#L289-L334)。
     - **物理真相**：在执行毫秒级 `DROP PARTITION` 之前，`archiveControlFramesInWindow` 执行了 `SELECT ..., payload, resume_json ... FROM pekko_capture_log WHERE seq >= ? AND seq < ?` **且没有任何 `WHERE kind IN (...)` 过滤**！它把整整一个分区 `100,000` 行业务 `GROUP` 帧的 `LONGTEXT` 全量通过 JDBC 拉回 Capture Pod 内存构造成 `Vector[Map[String, String]]`，然后在 Scala 循环里判断 `if (keep)`！一旦宽表压缩帧均长 `2~5 KB`，单次分区回收瞬间在 Capture 堆内分配 **`400 MiB ~ 1 GiB` 字符串垃圾**，极易在 K8s 容器内直接引爆 `OutOfMemoryError`！
     - **修复动作**：利用现成二级索引 `idx_capture_kind_seq(capture_id, kind, seq)` 彻底下推至 SQL 服务端：① 控制帧归档改为一条 `INSERT IGNORE INTO pekko_capture_log_pinned SELECT ... WHERE seq >= ? AND seq < ? AND (kind IN (...) OR ...)`（**0 字节拉回 JVM**）；② 释放字节统计改为 `SELECT capture_id, COALESCE(SUM(OCTET_LENGTH(...)), 0) ... GROUP BY capture_id`（仅返回 **16 字节数字**）！
 
@@ -131,12 +131,12 @@ baseline: "Xuxiaotuan/pekko-reference @ f571524"
 ### 第五组：端到端全生命周期走查新揪出的 9 个隐蔽跨模块 Bug（`#18–#26`，从启动一路走到 `resync`！）
 
 18. **【必现崩溃 Bug】快照窗口 `(B, F]` 期间源表若发生任何一次 Online DDL，有界回放 `BootstrapRunner.replay` 必抛 `"capture finite replay moved"` 崩溃！**
-    - **代码定位**：[BootstrapRunner.scala:269-284](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/bootstrap/BootstrapRunner.scala#L269-L284) 与 [CapturedLogReader.scala:132-133](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/client/CapturedLogReader.scala#L132-L133)。
+    - **代码定位**：[BootstrapRunner.scala:269-284](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/bootstrap/BootstrapRunner.scala#L269-L284) 与 [CapturedLogReader.scala:132-133](../../../storage/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/client/CapturedLogReader.scala#L132-L133)。
     - **物理真相**：`BootstrapRunner.replay` 先调 `readThroughForConsumer` 取出 `N` 条日志条目，再传 `limit = entries.size` 调用 `log.readBatch`。而 `CapturedLogReader.readBatch:133` 为了保证单批 Schema 同构，执行了 **`entries.takeWhile(_.schemaId == batchSchemaId)`** 在 Schema 变更边界处截断，导致返回的 `b.rows.size = M < N`！紧接着 `BootstrapRunner.scala:275` 执行断言 **`require(b.rows.size == entries.size, "capture finite replay moved")` 当场自爆崩溃**！不仅如此，回放路径既未调用 `schemaEvolver.ensureSchema(id, b)` 演进目标表结构，又错误地用截断前的 `entries.last.sequence` 推进 `deltaAfter`（会直接跳过截断点之后的批次）！
     - **修复动作**：① 将断言改为 `require(b.rows.nonEmpty && b.rows.size <= entries.size)`；② 在 `sink.commitBatch(b)` 前接入 `schemaEvolver` 同步演进目标表 Schema；③ 严格以实际消费的最后一条 `entries(b.rows.size - 1).sequence` 推进 `deltaAfter`！
 
 19. **【跨库释放漏网 Bug】外部 `targetId` 任务在初始化期执行 `cancel`，`pekko_bootstrap_targets` 抢占锁永远无法释放！**
-    - **代码定位**：[CaptureSubscriptionReconciler.scala:105-114](../../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/runtime/CaptureSubscriptionReconciler.scala#L105-L114) 与 [CdcTaskStore.scala:303-306](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/control/CdcTaskStore.scala#L303-L306)。
+    - **代码定位**：[CaptureSubscriptionReconciler.scala:105-114](../../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/runtime/CaptureSubscriptionReconciler.scala#L105-L114) 与 [CdcTaskStore.scala:303-306](../../../storage/src/main/scala/cn/xuyinyin/magic/cdc/control/CdcTaskStore.scala#L303-L306)。
     - **物理真相**：两处清理代码都在**控制面库连接（`openControl` / `CdcTaskStore.c`）**上执行 `DELETE FROM pekko_bootstrap_targets WHERE bootstrap_id = ?` 并用 `catch { case NonFatal(_) => () }` 静默吞掉了表不存在或删不到行的结果！而当任务配置了外部 MySQL 或 PostgreSQL `targetId` 时，`BootstrapTarget.claim()` 实际上把抢占记录写在了**目标端业务库**里——导致取消后重建同目标表任务永久卡死在 `"target already belongs to another initialization"`！
     - **修复动作**：按任务 `targetId` 解析真实目标端数据源（兼容 MySQL 与 PostgreSQL 双语法）释放未激活任务的 `pekko_bootstrap_targets` 抢占行。
 
@@ -156,7 +156,7 @@ baseline: "Xuxiaotuan/pekko-reference @ f571524"
     - **修复动作**：向 `CaptureGarbageCollector` 注入分片控制通知回调，熔断落库后立即向对应 `taskId` 投递 `RemotePause("PER_TABLE_LOG_QUOTA_EXCEEDED")`。
 
 23. **【`POST /resync` 三重连环必崩 Bug】对任何已进入 `STREAMING`（或外部 `targetId`）的任务调用一键重同步 `resync`，100% 必败！**
-    - **代码定位**：[CdcTaskStore.scala:303, 397-421](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/control/CdcTaskStore.scala#L397-L421)、[ShardedCdcWorkerService.scala:367-375](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/stream/ShardedCdcWorkerService.scala#L367-L375) 与 [BootstrapTarget.scala:75-83, 156-164](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/bootstrap/BootstrapTarget.scala#L156-L164)。
+    - **代码定位**：[CdcTaskStore.scala:303, 397-421](../../../storage/src/main/scala/cn/xuyinyin/magic/cdc/control/CdcTaskStore.scala#L397-L421)、[ShardedCdcWorkerService.scala:367-375](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/stream/ShardedCdcWorkerService.scala#L367-L375) 与 [BootstrapTarget.scala:75-83, 156-164](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/bootstrap/BootstrapTarget.scala#L156-L164)。
     - **物理真相**（走查全链路才暴露的三重死结）：
       1. **死结一（旧归属未交接）**：对 `STREAMING` 任务（`initializationEvidence` 非空）调 `resync` 时，`cancel` **故意不删 `pekko_bootstrap_targets`**；新世代任务带着新 `taskId` 去抢同一张 `targetTable` 时，第 `158` 行 `r("bootstrap_id") == id` 100% 不相等，当场抛 `"target already belongs to another initialization"` 进 `PAUSED`！
       2. **死结二（非空表拦截）**：就算删掉了 `pekko_bootstrap_targets`，目标表里已有旧世代写入的存量数据，新世代 `claim()` 第 `162` 行 `require(COUNT(*) == "0", "bootstrap requires an initially empty target")` 照样 100% 拦截报错！

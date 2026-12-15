@@ -4,6 +4,12 @@ import spray.json._
 
 import scala.util.control.NonFatal
 
+/**
+ * Canonical MySQL CDC operation discriminator matching Debezium `op` codes.
+ *
+ * Truncate (`t`) is explicitly rejected at the row-envelope layer because table-level truncation
+ * must be fenced via a `TRUNCATE` control frame in Shared Log `L` rather than an ordinary row DML.
+ */
 sealed trait CdcOperation { def code: String }
 object CdcOperation {
   case object Read   extends CdcOperation { val code = "r" }
@@ -21,6 +27,7 @@ object CdcOperation {
   }
 }
 
+/** Source binlog/snapshot coordinates attached to every normalized [[MySQLCdcEnvelope]]. */
 final case class MySQLCdcSourcePosition(
     connectorId: String,
     database: String,
@@ -31,8 +38,19 @@ final case class MySQLCdcSourcePosition(
     row: Option[Int],
     eventTimestampMillis: Option[Long])
 
+/** Structured decode failure surfaced when a raw upstream record violates the CDC envelope contract. */
 final case class CdcDecodeFailure(message: String)
 
+/**
+ * Storage- and transport-neutral normalized representation of a single row-level change event.
+ *
+ * Contract invariants:
+ *   - `Read` (`r`) and `Create` (`c`) always carry `after: Some(...)`.
+ *   - `Delete` (`d`) always carries `before: Some(...)`.
+ *   - `Update` (`u`) always carries `after: Some(...)` (and `before` when full row image is enabled).
+ *   - `canonicalJson` is encoded with lexicographically sorted keys via [[CdcFastJson]] so SHA-256
+ *     group digests and idempotency receipts are byte-identical across JVMs and replays.
+ */
 final case class MySQLCdcEnvelope(
     version: Int,
     op: CdcOperation,

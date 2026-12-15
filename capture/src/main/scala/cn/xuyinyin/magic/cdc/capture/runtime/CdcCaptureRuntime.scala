@@ -12,6 +12,7 @@ import cn.xuyinyin.magic.cdc.jdbc.{CdcBlockingExecutors, CdcConnectionPool, CdcP
 import cn.xuyinyin.magic.cdc.model.{PushedCaptureGroup, SwallowedFailures}
 import cn.xuyinyin.magic.cdc.sharedlog.store.MySQLCaptureStore
 import cn.xuyinyin.magic.cdc.sharedlog.wal.PekkoWalPrimaryLog
+import cn.xuyinyin.magic.cdc.sharedlog.client.CaptureControlClient
 import cn.xuyinyin.magic.cdc.spi.SourceCaptureEngine
 import cn.xuyinyin.magic.cdc.telemetry.WormholeHeartbeatDatamarker
 
@@ -30,7 +31,7 @@ object CdcCaptureRuntime {
       config: CdcCaptureSettings,
       lease: CaptureLease,
       store: MySQLCaptureStore,
-      reader: SourceCaptureEngine)
+      reader: SourceCaptureEngine with CaptureControlClient)
 
   private[cdc] def requireIncarnation(current: CaptureLease, requested: String): CaptureLease = {
     require(requested.nonEmpty && requested == current.incarnation, "capture incarnation is stale")
@@ -480,7 +481,7 @@ final class CdcCaptureRuntime(
           config.maxLogBytes,
           primaryWal = primaryWalByCapture.get(config.id))
         var readerStarted                                 = false
-        var startedReaderOpt: Option[SourceCaptureEngine] = None
+        var startedReaderOpt: Option[SourceCaptureEngine with CaptureControlClient] = None
         try {
           val storeStart = System.nanoTime()
           store.initialize()

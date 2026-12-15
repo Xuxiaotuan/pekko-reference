@@ -7,6 +7,15 @@ import cn.xuyinyin.magic.cdc.model.MySQLCdcGroup
 import java.sql.{Connection, SQLException}
 import java.util.UUID
 
+/**
+ * Durable batch-onboarding job queue (`pekko_cdc_task_batches_v1` and `pekko_cdc_task_batch_items_v1`).
+ *
+ * Design invariants:
+ *   - **Deterministic idempotency**: `job_id` is a SHA-256 fingerprint of `(captureId, generation, normalized definition)`,
+ *     so repeated HTTP batch registration calls return the existing job status instead of duplicating work.
+ *   - **Leased chunked execution**: background executors claim jobs with a `60 s` lease token (`lease_token`, `available_at`)
+ *     and submit items in bounded slices so 10,000-table batch imports survive Capture pod restarts cleanly.
+ */
 private[cdc] object CdcTaskBatchStore {
   final case class Claim(jobId: String, state: String, definition: String, token: String, failures: Int)
 

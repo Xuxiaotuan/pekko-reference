@@ -86,7 +86,7 @@ MySQL Binlog ──► Shared Reader ──┬──► Queue(orders_01) ──�
 
 围绕一张 MySQL 业务表（如在线接入的 `orders_06`）的完整生命周期，控制指令与行变更沿着三条互不阻塞的通路运转：
 
-1. **控制与按需驻留通路（冷热解耦）**：调用批量或单表注册 API 后，[`CdcTaskStore.scala`](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/control/CdcTaskStore.scala) 在状态库写入任务目录行；控制面绝不会一次性在堆内拉起一万个 Actor，而是按准入并发预算与窄列水位差异（`last_group_seq > observed_floor`）按需唤醒有活干的 `TableActor`。进入稳态后若该表长期无写入，空闲定时器到期即触发 `ClusterSharding.Passivate` 将 Actor 从 JVM 堆彻底清退回 `0 B`；下次该表再来一条 Binlog 变更，Capture 的 Artery 直推消息本身就会自动重新唤醒该 `TableActor` 并预置首帧直推消费。
+1. **控制与按需驻留通路（冷热解耦）**：调用批量或单表注册 API 后，[`CdcTaskStore.scala`](../../../storage/src/main/scala/cn/xuyinyin/magic/cdc/control/CdcTaskStore.scala) 在状态库写入任务目录行；控制面绝不会一次性在堆内拉起一万个 Actor，而是按准入并发预算与窄列水位差异（`last_group_seq > observed_floor`）按需唤醒有活干的 `TableActor`。进入稳态后若该表长期无写入，空闲定时器到期即触发 `ClusterSharding.Passivate` 将 Actor 从 JVM 堆彻底清退回 `0 B`；下次该表再来一条 Binlog 变更，Capture 的 Artery 直推消息本身就会自动重新唤醒该 `TableActor` 并预置首帧直推消费。
 2. **跨节点无锁全量转流通路（`B -> Chunks -> F`）**：新表启动时，`TableActor` 驱动 [`BootstrapRunner.scala`](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/bootstrap/BootstrapRunner.scala) 先在源端控制表打入订阅起点 `B`（批量接入时合并为 `SUBSCRIBE_BATCH` 单标记）；若探测源表为空表则直接走 **`F = B` 零行快路** 秒级切入 `STREAMING`；非空大表则由 `SnapshotChunkWorker` 跨集群多个 Worker Pod 按短事务 `CONSISTENT SNAPSHOT` 流式分页直写目标表，切片落完后打下终点 `F`（批量合并为 `F_BATCH`），顺序回放 `L(B, F]` 内的 `FULL` 行镜像抹平所有切片读视图时间差（第四篇详述）。
 3. **双路增量数据通路（Artery 热推 + 持久日志 `L` 冷拉）**：进入 `STREAMING` 后，`SharedMySQLCapture` 每在状态库提交一批 `GROUP` 帧，立即通过 Artery TCP 将携带 `prevSubscriptionSeq` 单向链表指针的压缩帧直推至目标 `TableActor`。在修复了冷唤醒 `.run()` 与 `unstashAll` 时序倒置后（见下文 §5.3），**无论是常驻热表还是刚从钝化态冷唤醒的千表突发，Artery 快路均实现 `1,000 / 1,000` 零查库直推命中**；一旦遭遇网络丢包、分片漂移或长暂停积压导致前驱指针断链，消费端 `CaptureBatchStage` 无需任何分布式锁，一行 `queue.clear()` 即可无缝回退至 `CapturedLogReader` 查 `L` 表补齐缺口（第二篇详述）。
 
@@ -157,7 +157,7 @@ pending.enqueue(p)
 每条记录进入路由时绑定一个完成计数闭包 `() => p.remaining -= 1`。更有意思的是我们在 `d3bd216` 落地的**单回调单事务原子合并快路（`appendBatchAndCover`）**：
 - 在 99% 以上的稳态流量里，单次 Debezium 回调内部没有悬挂的跨批主键半组或未闭合控制标记，队头 `pending.size == 1` 且本批所有 `stagedGroups` 刷入 `L` 后 `p.remaining` 立即归零；
 - 早期实现需要向 `state-mysql` 发起**两次**独立事务：先调 `appendBatchWithMeta` 提交 `GROUP` 帧，紧接着在 `acknowledgeCoveredCallbacks()` 里再调 `coverSequence` 锁表提交一条 `ACK` 帧——每次回调双倍 `COMMIT` 往返！
-- 现在 `SharedCaptureCallbackRouter` 自动检测 `canFuseSingleCallbackAck`（单回调无悬挂半组且全部记录在本批覆盖），直接走 [`MySQLCaptureStore.appendBatchAndCover`](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/store/MySQLCaptureStore.scala#L613-L626)：**在同一个 `state-mysql` 围栏事务里一次性完成 `GROUP` 批量插入、订阅表 `last_group_seq` 推进、密码学 `ACK` 帧追加以及 `pekko_capture_readers` 容量与前沿更新，将捕获侧状态库事务提交次数直接砍半**；而一旦真的遇到跨回调主键半组或跨批事务标记，则无缝退回多回调前缀队列模式：
+- 现在 `SharedCaptureCallbackRouter` 自动检测 `canFuseSingleCallbackAck`（单回调无悬挂半组且全部记录在本批覆盖），直接走 [`MySQLCaptureStore.appendBatchAndCover`](../../../storage/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/store/MySQLCaptureStore.scala#L613-L626)：**在同一个 `state-mysql` 围栏事务里一次性完成 `GROUP` 批量插入、订阅表 `last_group_seq` 推进、密码学 `ACK` 帧追加以及 `pekko_capture_readers` 容量与前沿更新，将捕获侧状态库事务提交次数直接砍半**；而一旦真的遇到跨回调主键半组或跨批事务标记，则无缝退回多回调前缀队列模式：
 
 ```text
 Callback #0: 含普通行 r1 + 主键更新前半段 pk.d(id=1, newkey=2)
@@ -265,8 +265,8 @@ Callback #1: 含主键更新后半段 pk.c(id=2, oldkey=1) + 普通行 r2
    此前每张已唤醒但暂时无后续写入的表，每 `100 ms` 都会跑一轮包含 `FOR SHARE` 锁的 7 步 `readBatch` 事务（1,000 张活跃表每秒向 2 核 `state-mysql` 倾泻 **2,450+ 次空轮询 SQL**！），同时后台 `pendingPage` 巡检对每页 200 个订阅各跑一次 `SELECT MAX(l.seq) FROM pekko_capture_log` 相关子查询。
    **第一轮优化（`4b7a481` ~ `be5078f`）**连砍三刀：
    - `CaptureBatchStage` 引入指数退避空闲轮询（`100 ms -> 1,600 ms`）；
-   - [`CapturedLogReader.scala`](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/client/CapturedLogReader.scala) 在借事务加锁前先做一次**单语句无锁 MVCC 预检**（`hasDeliverableEntriesFast`，空结果 0 行锁立即返回）；
-   - 在 `pekko_capture_subscriptions` 表直接维护窄列 `last_group_seq`（随 `appendBatch` 同事务更新），让 [`CaptureLogQuerySupport.scala`](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/store/CaptureLogQuerySupport.scala) 的 `pendingPage` 彻底消灭每页 200 次 `pekko_capture_log` 子查询。
+   - [`CapturedLogReader.scala`](../../../storage/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/client/CapturedLogReader.scala) 在借事务加锁前先做一次**单语句无锁 MVCC 预检**（`hasDeliverableEntriesFast`，空结果 0 行锁立即返回）；
+   - 在 `pekko_capture_subscriptions` 表直接维护窄列 `last_group_seq`（随 `appendBatch` 同事务更新），让 [`CaptureLogQuerySupport.scala`](../../../storage/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/store/CaptureLogQuerySupport.scala) 的 `pendingPage` 彻底消灭每页 200 次 `pekko_capture_log` 子查询。
    这一轮把**常驻热态**千表写入的直推命中率拉到了 `998 / 1,000`（P50 `11.49 s`），但**冷态唤醒**依然是 **`0 / 1,000` 直推**！
 
 2. **Actor 与 Stream 物化侧：同步阻塞建流 + `.run()` 与 `unstashAll` 的微妙时序倒置（真凶！）**

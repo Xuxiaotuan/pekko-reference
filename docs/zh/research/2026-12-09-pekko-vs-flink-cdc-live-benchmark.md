@@ -518,7 +518,7 @@ cdc_ledger_trim_failed_total 0
   与已持久化的围栏位点不同；原实现用 `require(previous.contains(point))` 把"重放"当"冲突"。
 - **修复**：`bind` 对已绑定订阅改为幂等（以持久化围栏为准）；`SharedCaptureCallbackRouter`
   增加兜底，单个 marker 异常不再升级为全局 fatal。
-- **文件**：[`CaptureSubscriptionStore.scala`](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/store/CaptureSubscriptionStore.scala)、
+- **文件**：[`CaptureSubscriptionStore.scala`](../../../storage/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/store/CaptureSubscriptionStore.scala)、
   [`SharedCaptureCallbackRouter.scala`](../../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/mysql/SharedCaptureCallbackRouter.scala)
 
 ### 5.2 冷启动准入死锁：重启后新订阅永远 `CAPTURE_STARTING`
@@ -539,7 +539,7 @@ cdc_ledger_trim_failed_total 0
 - **根因**：Capture 回调、GC、分区维护并发写同一状态库，InnoDB 锁反转是**瞬态**结果，但代码
   把它当不可恢复错误。
 - **修复**：`MySQLCaptureStore.tx` 对 `1213/40001` 做最多 4 次退避重试，事务整体原子重放。
-- **文件**：[`MySQLCaptureStore.scala`](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/store/MySQLCaptureStore.scala)
+- **文件**：[`MySQLCaptureStore.scala`](../../../storage/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/store/MySQLCaptureStore.scala)
 
 ### 5.4 目标表归属不清：`target_owner_conflict`
 

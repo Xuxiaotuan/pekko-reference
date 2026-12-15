@@ -1,7 +1,5 @@
 package cn.xuyinyin.magic.cdc.control
 
-import scala.util.control.NonFatal
-
 import cn.xuyinyin.magic.cdc.config.{
   CdcPlatformException,
   CdcPlatformLimits,

@@ -73,10 +73,8 @@ final private[cdc] class CdcCaptureRegistry(
 
   private def prepareCapture(cfg: CdcCaptureSettings): CdcCaptureHandle = {
     jdbcConnections.requireStateIdentity(cfg)
-    val walBacked = systemOpt.exists { sys =>
-      val c = sys.settings.config
-      c.hasPath("pekko.cdc.shared-log.backend") && c.getString("pekko.cdc.shared-log.backend").equalsIgnoreCase("pekko-wal")
-    }
+    val walBacked =
+      systemOpt.exists(sys => cn.xuyinyin.magic.cdc.config.CdcV2FeatureFlags.fromConfig(sys.settings.config).isPekkoWalPrimary)
     val store = new MySQLCaptureStore(
       () => jdbcConnections.captureLog(cfg),
       cfg.id,

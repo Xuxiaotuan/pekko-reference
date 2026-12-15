@@ -45,7 +45,7 @@ Pekko CDC 在源读取器和表执行器之间引入持久共享日志。捕获�
 
 MySQL 源端主键迁移可能被 Debezium 拆成删除旧键和创建新键，甚至分到相邻回调。捕获器把这两条记录配成一个变更组。在配对完成并被持久日志覆盖之前，持有删除半组的回调不能被确认；后续回调即使先完成，也不能越过未覆盖的回调前缀。[捕获端前缀确认](../../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/mysql/SharedMySQLCapture.scala#L386)
 
-共享日志序号覆盖整个捕获域，对某个订阅并不稠密。例如一张表的合法序列是 `100 → 105 → 108`，仅看到 `108 > 100` 无法判断中间是否漏了本表记录。推送帧携带该订阅的前驱 `prevSubscriptionSeq`。Worker 只采用与当前序号衔接的推送前缀；若不能从队列继续，就回到 `L` 顺序读取。Artery 因此是延迟和读负载优化，不是持久交付承诺。这里的“免查日志”指命中快路时不用读取日志行，不包含元数据查询、进度写入和目标事务。[快慢路径实现](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/client/CaptureTableGraphAccess.scala)
+共享日志序号覆盖整个捕获域，对某个订阅并不稠密。例如一张表的合法序列是 `100 → 105 → 108`，仅看到 `108 > 100` 无法判断中间是否漏了本表记录。推送帧携带该订阅的前驱 `prevSubscriptionSeq`。Worker 只采用与当前序号衔接的推送前缀；若不能从队列继续，就回到 `L` 顺序读取。Artery 因此是延迟和读负载优化，不是持久交付承诺。这里的“免查日志”指命中快路时不用读取日志行，不包含元数据查询、进度写入和目标事务。[快慢路径实现](../../../storage/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/client/CaptureTableGraphAccess.scala)
 
 ### 2.2 表级执行的隔离边界
 
@@ -112,7 +112,7 @@ MySQL 源端主键迁移可能被 Debezium 拆成删除旧键和创建新键，�
 
 协议有两项独立的保留义务。第一，`L` 不能删掉合法恢复仍需重读的日志。第二，`T` 不能删掉合法重放仍需查重的收据。收据年龄本身不足以证明安全：若某表停跑超过 TTL，旧批仍可能被合法重放。MySQL 的新收据清理同时检查年龄和受保护的回放下界；缺少位置的收据不据此删除。停表超出保留窗口时，需要明确的暂停、拒绝或重新初始化策略，不能用略过缺失日志来维持“在线”。
 
-当前实现的普通确认推进 `observed_floor`；单独的 Journal 收据核验检查精确进度及是否已有更新事件，再推进 `journal_floor`。**实际分区回收上界读取 `observed_floor`**，并结合捕获锚点、订阅状态和日志头部边界。因而不能拿 `journal_floor` 路径的 `LIMIT 2 FOR SHARE` 检查，直接替代对物理回收路径的安全论证。这里将“回收前沿不超过任何可恢复位置”列为应验证的不变量，而不是由命题 2 推出的结论。[消费水位](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/ack/CaptureConsumerStore.scala#L151) · [分区回收上界](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/store/CaptureLogPartitionManager.scala#L204)
+当前实现的普通确认推进 `observed_floor`；单独的 Journal 收据核验检查精确进度及是否已有更新事件，再推进 `journal_floor`。**实际分区回收上界读取 `observed_floor`**，并结合捕获锚点、订阅状态和日志头部边界。因而不能拿 `journal_floor` 路径的 `LIMIT 2 FOR SHARE` 检查，直接替代对物理回收路径的安全论证。这里将“回收前沿不超过任何可恢复位置”列为应验证的不变量，而不是由命题 2 推出的结论。[消费水位](../../../storage/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/ack/CaptureConsumerStore.scala#L151) · [分区回收上界](../../../storage/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/store/CaptureLogPartitionManager.scala#L204)
 
 实现先归档需要长留的控制帧，再删除已封存的旧 `RANGE(seq)` 分区，避免逐行删除整个旧分区。该优化省去按旧日志行执行 `DELETE` 的成本，不意味着整次回收耗时严格为常数；控制帧归档、分区数量、元数据锁和存储实现都会影响耗时。ACK 折叠锚点减少长历史重启时的回溯，也不等于目录发现、引擎启动或全部表恢复是常数时间。
 

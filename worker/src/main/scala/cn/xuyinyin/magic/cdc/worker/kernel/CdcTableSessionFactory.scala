@@ -93,12 +93,9 @@ final private[cdc] class CdcTableSessionFactory(
 
   implicit private val actorEc: ExecutionContext = system.executionContext
   implicit private val scheduler: org.apache.pekko.actor.typed.Scheduler = system.scheduler
-  private lazy val standaloneGuardian = {
-    val cfg = system.settings.config
-    val useDs =
-      cfg.hasPath("pekko.cdc.journal.backend") && cfg.getString("pekko.cdc.journal.backend").equalsIgnoreCase("durable-state")
-    system.systemActorOf(JournalGuardian(useDs), "journal-guardian-" + UUID.randomUUID())
-  }
+  private lazy val v2Flags = cn.xuyinyin.magic.cdc.config.CdcV2FeatureFlags.fromConfig(system.settings.config)
+  private lazy val standaloneGuardian =
+    system.systemActorOf(JournalGuardian(v2Flags.useDurableStateJournal), "journal-guardian-" + UUID.randomUUID())
   private val verifierCache                      = new ConcurrentHashMap[String, BootstrapJournalProgressVerifier]()
   private val initializedDdlTargets              = ConcurrentHashMap.newKeySet[String]()
   private val migratedLedgerTargets              = ConcurrentHashMap.newKeySet[String]()
@@ -472,9 +469,7 @@ final private[cdc] class CdcTableSessionFactory(
       val isCluster =
         system.settings.config.hasPath("pekko.actor.provider") &&
           system.settings.config.getString("pekko.actor.provider") == "cluster"
-      val useWorkPullingProducer =
-        system.settings.config.hasPath("pekko.cdc.snapshot.work-pulling") &&
-          system.settings.config.getBoolean("pekko.cdc.snapshot.work-pulling")
+      val useWorkPullingProducer = v2Flags.snapshotWorkPulling
       val distExecutor: Option[(Long, Vector[ChunkRange], () => Boolean) => scala.concurrent.Future[Option[
         (Vector[ChunkSealResult], Set[String])]]] =
         if (!isCluster || !capture.settings.bootstrapLimits.fastSnapshot || capture.settings.postgresCtidSnapshot) None

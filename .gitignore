@@ -11,6 +11,7 @@ console/dist/
 .superpowers/
 logs/
 __pycache__/
+*.pyc
 
 # Benchmark harness credentials/endpoints. Copy env.example.sh to env.sh; never commit env.sh.
 support/benchmark/live/env.sh

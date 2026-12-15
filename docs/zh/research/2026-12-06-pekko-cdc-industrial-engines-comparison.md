@@ -96,10 +96,10 @@ GitHub 上所有基于 Spark 的生产级 CDC 方案（如 `Debezium -> Kafka ->
 
 | `pingcap/ticdc` 新架构模块 | `Xuxiaotuan/pekko-reference` 对应模块 | 共同解决的本质矛盾 |
 | :--- | :--- | :--- |
-| `EventCollector` + 本地 Pebble `EventStore` / `EventService` | [SharedMySQLCapture.scala](../../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/mysql/SharedMySQLCapture.scala) + `RANGE(seq)` 分区共享日志 `L` + [CaptureTableGraphAccess.scala](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/client/CaptureTableGraphAccess.scala) | **把「源端日志抽取排序」与「下游千表消费速度」物理拆开**，防止慢表把上游连接反压憋死 |
+| `EventCollector` + 本地 Pebble `EventStore` / `EventService` | [SharedMySQLCapture.scala](../../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/mysql/SharedMySQLCapture.scala) + `RANGE(seq)` 分区共享日志 `L` + [CaptureTableGraphAccess.scala](../../../storage/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/client/CaptureTableGraphAccess.scala) | **把「源端日志抽取排序」与「下游千表消费速度」物理拆开**，防止慢表把上游连接反压憋死 |
 | `Maintainer`（管理 Changefeed 表分片调度与故障迁移） | `CaptureGuardian` + `WorkerGuardian` 的 `ClusterSingleton` 协调器与 `ClusterSharding` | 将调度控制面与数据转发面分离，节点宕机时只迁移受影响的表实体 |
 | 表级 `Dispatcher` + Go Actor Mailbox（`pkg/actor`） | [TableActor.scala](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/stream/TableActor.scala)（Pekko Typed 纯函数状态机 + `StashBuffer`） | 用**消息驱动的无锁单表状态机**替代多线程共享锁，彻底隔离单表状态转换与重试 |
-| `ResolvedTs` 单调水位推进磁盘 GC | [CaptureConsumerStore.scala](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/ack/CaptureConsumerStore.scala)（`journal_floor` + 僵尸围栏）+ `DROP PARTITION` | 安全计算全集群最低未消费水位，常数级物理回收历史日志空间 |
+| `ResolvedTs` 单调水位推进磁盘 GC | [CaptureConsumerStore.scala](../../../storage/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/ack/CaptureConsumerStore.scala)（`journal_floor` + 僵尸围栏）+ `DROP PARTITION` | 安全计算全集群最低未消费水位，常数级物理回收历史日志空间 |
 
 ---
 

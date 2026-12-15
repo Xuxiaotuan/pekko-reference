@@ -91,7 +91,7 @@ require(event.state == receipt.state && !r.next(), "bootstrap Journal progress c
 
 同样地，在对原域 **1,336 张历史异常表**执行批量新世代重建与 `Resync` 恢复实战中，我们固化了四条世代交替铁律：
 1. `reconcileSubscriptions` 严格按 **`CANCELED` 退订闭合先于 `RUNNING` 新订阅准入** 顺序执行，根除同源表新旧订阅区间重叠冲突；
-2. [`CdcTaskStore.scala`](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/control/CdcTaskStore.scala) 所有异步失败状态回写均携带 `AND desired_state <> 'CANCELED'` 单调护栏，严防已取消旧任务的在途异常回调把 `CANCELED` 僵尸复活成 `PAUSED`；
+2. [`CdcTaskStore.scala`](../../../storage/src/main/scala/cn/xuyinyin/magic/cdc/control/CdcTaskStore.scala) 所有异步失败状态回写均携带 `AND desired_state <> 'CANCELED'` 单调护栏，严防已取消旧任务的在途异常回调把 `CANCELED` 僵尸复活成 `PAUSED`；
 3. [`BootstrapTarget.scala`](../../../worker/src/main/scala/cn/xuyinyin/magic/cdc/worker/bootstrap/BootstrapTarget.scala) 在 `target_key FOR UPDATE` 事务内校验 `replaces_task_id` 合法世代接管凭证，原子清空旧目标表与历史收据并将所有权无缝过户给新世代任务；
 4. 针对控制面 `ReconcileGate` 巡检曾遇到的单次慢查询占锁饥饿问题（见 [`2026-12-10-defect-reconcile-ordering-starvation.md`](../research/2026-12-10-defect-reconcile-ordering-starvation.md)），通过消除每行重复读与冗余建连将单 tick 耗时从 `6,976 ms` 压至 **`439 ms`（提速 `15.9×`）**，同时严守单飞门控不并发打爆控制连接池。
 
@@ -103,7 +103,7 @@ require(event.state == receipt.state && !r.next(), "bootstrap Journal progress c
 
 为什么 Capture 启动时读出 Debezium Offset `D` 后，还要去 `pekko_capture_log` 跑一轮 `verifiedOffsetSequence(offset)`？因为 Debezium 异步刷 Offset 表与写 `L` 不在同一事务内，必须核验 `D` 指向的 `ACK` 帧真实存在且父子哈希链完整无损。
 
-早期版本顺着 `ACK.parent` 一路回溯到创世第 1 条 `ACK`，结果在 K8s 常驻集群攒下 `7,110` 条 `ACK` 后直接撞上 `count < 4096` 安全预算报错停机。引入单行折叠锚点表 `pekko_capture_ack_checkpoints_v1(capture_id, checkpoint_seq, checkpoint_digest)` 后（[`CaptureAckChainStore.scala`](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/ack/CaptureAckChainStore.scala)），后台每推进一次锚点就把已验明正身的 `(ckptSeq, ckptDigest)` 封存入库；下次启动校验从 `head` 往回走时，**一碰上 `seq == ckptSeq && digest == ckptDigest` 立即短路返回**，启动校验耗时从早期的 `60.5 s` 永久压降至 **`1.75 ~ 2.41 s`** 的 $O(1)$ 常数级：
+早期版本顺着 `ACK.parent` 一路回溯到创世第 1 条 `ACK`，结果在 K8s 常驻集群攒下 `7,110` 条 `ACK` 后直接撞上 `count < 4096` 安全预算报错停机。引入单行折叠锚点表 `pekko_capture_ack_checkpoints_v1(capture_id, checkpoint_seq, checkpoint_digest)` 后（[`CaptureAckChainStore.scala`](../../../storage/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/ack/CaptureAckChainStore.scala)），后台每推进一次锚点就把已验明正身的 `(ckptSeq, ckptDigest)` 封存入库；下次启动校验从 `head` 往回走时，**一碰上 `seq == ckptSeq && digest == ckptDigest` 立即短路返回**，启动校验耗时从早期的 `60.5 s` 永久压降至 **`1.75 ~ 2.41 s`** 的 $O(1)$ 常数级：
 
 ```scala
 // CaptureAckChainStore.scala —— 命中已签名折叠锚点立即短路，回溯深度恒 <= retainRecentAcks (256)
@@ -134,7 +134,7 @@ private def verifyChain(c: Connection, head: Long): Unit = {
 
 既然 `seq` 是严格单调递增整数，最彻底的物理淘汰当然是像 Kafka 分段日志那样按 `RANGE (seq)` 切分区，整段过期直接 `ALTER TABLE DROP PARTITION`！但要把这件事在真实 MySQL 8.0 上跑通，必须啃下三块硬骨头：
 
-1. **MySQL 8.0 分区唯一键铁律（`ERROR 1503`）**：InnoDB 规定分区表上的每一个 `UNIQUE KEY` 都必须包含分区表达式列 `seq`，因此旧版二级唯一键 `UNIQUE KEY occurrence(capture_id, source_key)` 会直接阻断原地分区化升级。[`CaptureLogPartitionManager.scala`](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/store/CaptureLogPartitionManager.scala) 在 `ensureMySqlPartitioned` 启动迁移时自动将其转换为普通二级索引，改由 `pekko_capture_readers FOR UPDATE` 单写者围栏事务内的窄列探针同时联查活跃表与 `pinned` 归档表保证 `source_key` 幂等唯一。
+1. **MySQL 8.0 分区唯一键铁律（`ERROR 1503`）**：InnoDB 规定分区表上的每一个 `UNIQUE KEY` 都必须包含分区表达式列 `seq`，因此旧版二级唯一键 `UNIQUE KEY occurrence(capture_id, source_key)` 会直接阻断原地分区化升级。[`CaptureLogPartitionManager.scala`](../../../storage/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/store/CaptureLogPartitionManager.scala) 在 `ensureMySqlPartitioned` 启动迁移时自动将其转换为普通二级索引，改由 `pekko_capture_readers FOR UPDATE` 单写者围栏事务内的窄列探针同时联查活跃表与 `pinned` 归档表保证 `source_key` 幂等唯一。
 2. **短命数据帧与长命控制帧混居难题**：旧分区里不仅躺着已被消费完的短命 `GROUP` 数据帧，还躺着滞后表或在线演进随时可能回查的长命 `PROFILE`、`SCHEMA`（历史多版本列结构）与活跃 `BARRIER` 控制帧！直接 `DROP PARTITION` 会把历史 Schema 元数据一并抹掉。
    `CaptureLogPartitionManager` 用**“空尾预分裂 + 服务端零拷贝控制帧救援 + 双表透明回退读取 + $O(1)$ 摘除密封分区”**四步协议漂亮破局：
 
@@ -162,7 +162,7 @@ private[cdc] def lookupFrameRow(
    - 当某旧分区上界严格低于全局安全水位 `globalSafeCeiling` 时，回收器直接利用二级索引 `idx_capture_kind_seq` 在 MySQL 服务端执行 `INSERT IGNORE INTO pekko_capture_log_pinned SELECT ... WHERE kind IN ('PROFILE','SCHEMA','SCHEMA_DROP','BARRIER','B_INTENT','CANCEL')`（Capture JVM 堆内存 **0 字节 `LONGTEXT` 拉取**，彻底避免宽表 GC OOM），随后一键 `ALTER TABLE pekko_capture_log DROP PARTITION p_xxx` 秒级释放底层 `.ibd` 磁盘文件！（[`CaptureLogPhysicalReclaimer.scala`](../../../capture/src/main/scala/cn/xuyinyin/magic/cdc/capture/gc/CaptureLogPhysicalReclaimer.scala) 对分区表亦自动改用单分区 `OPTIMIZE PARTITION` 规避 MySQL `ERROR 1846`。）
 3. **旧消费者残留行锁死 GC 与重订阅失败的闭环根治**：
    在 12 月 9 日的早期混沌测试中，曾暴露过一个棘手问题：当某张表被取消退订后，`pekko_capture_consumers_v1` 里残留的旧消费者行指向已被分区 GC 摘除的早期 `seq`，导致同表重新订阅时报错 `capture proof references a missing frame` 卡死在 `UNKNOWN`。
-   在后续架构收敛中，[`CaptureConsumerStore.scala`](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/ack/CaptureConsumerStore.scala) 明确分离了 `journal_floor`（恢复证据核验水位）与 `observed_floor`（日志保留物理下界），推进水位时对 `pekko_capture_gc_state_v1` 仅持 `FOR SHARE` 相容共享锁（消除千表 Worker ACK 与 Capture 追加写之间的排他锁争抢），并引入 **`isOrphanedLeftover` 孤儿消费者自动识别与清理**——已进入 `CANCELED / CAPTURE_STOPPED` 终态或已被新世代取代的旧消费者行自动从保留下界计算中剥离并清理，既不阻碍分区 `DROP PARTITION`，也彻底打通了任意表的反复退订与重订阅（正是靠这一闭环，原域 `1,336` 张暂停表才得以 100% 重建恢复并完成对账）。
+   在后续架构收敛中，[`CaptureConsumerStore.scala`](../../../storage/src/main/scala/cn/xuyinyin/magic/cdc/sharedlog/ack/CaptureConsumerStore.scala) 明确分离了 `journal_floor`（恢复证据核验水位）与 `observed_floor`（日志保留物理下界），推进水位时对 `pekko_capture_gc_state_v1` 仅持 `FOR SHARE` 相容共享锁（消除千表 Worker ACK 与 Capture 追加写之间的排他锁争抢），并引入 **`isOrphanedLeftover` 孤儿消费者自动识别与清理**——已进入 `CANCELED / CAPTURE_STOPPED` 终态或已被新世代取代的旧消费者行自动从保留下界计算中剥离并清理，既不阻碍分区 `DROP PARTITION`，也彻底打通了任意表的反复退订与重订阅（正是靠这一闭环，原域 `1,336` 张暂停表才得以 100% 重建恢复并完成对账）。
 
 ---
 
@@ -206,7 +206,7 @@ LIMIT 5000;
 
 难点在于**同切点（Same Cut）**：如果你只是先后在源库和目标库各开一个 `REPEATABLE READ` 事务扫全表算哈希，在源表每秒有写入时，两份读视图根本不对应同一个复制逻辑时刻，算出来不一样也无法判断是“真丢了数据”还是“在途未同步”（此时接口必须诚实返回 `status = evidence_incomplete, reason = SAME_CUT_NOT_ESTABLISHED`，绝不假报一致）。
 
-在 [`LiveXorHashVerifier.scala`](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/verify/LiveXorHashVerifier.scala#L177-L258) 与 [`CdcXorHash128.scala`](../../../common/src/main/scala/cn/xuyinyin/magic/cdc/verify/CdcXorHash128.scala) 中，`verifyAtCut` 用一套精巧的“**短锁握手绑定双端 MVCC 读视图 + 锁外 $O(1)$ 堆内存流式异或扫描**”协议实现了真同切点对账：
+在 [`LiveXorHashVerifier.scala`](../../../storage/src/main/scala/cn/xuyinyin/magic/cdc/verify/LiveXorHashVerifier.scala#L177-L258) 与 [`CdcXorHash128.scala`](../../../storage/src/main/scala/cn/xuyinyin/magic/cdc/verify/CdcXorHash128.scala) 中，`verifyAtCut` 用一套精巧的“**短锁握手绑定双端 MVCC 读视图 + 锁外 $O(1)$ 堆内存流式异或扫描**”协议实现了真同切点对账：
 
 ```scala
 // LiveXorHashVerifier.scala (verifyAtCut 握手核心流程)

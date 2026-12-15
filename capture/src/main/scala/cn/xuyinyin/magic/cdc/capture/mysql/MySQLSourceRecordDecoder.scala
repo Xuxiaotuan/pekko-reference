@@ -23,10 +23,15 @@ import java.util.{Base64, Date}
 import scala.jdk.CollectionConverters._
 
 /**
- * Decodes raw Debezium MySQL `SourceRecord` structs into normalized `MySQLCdcEnvelope` domain values.
+ * Decodes raw Debezium MySQL `SourceRecord` structs into normalized [[MySQLCdcEnvelope]] domain values.
  *
- * Lives in the `capture` module so `common` and `worker` stay completely free of Kafka Connect
- * and Debezium dependencies.
+ * Design invariants:
+ *   - Lives strictly inside the `capture` module so `common`, `storage`, and `worker` stay completely
+ *     free of Kafka Connect and Debezium transitive dependencies.
+ *   - Normalizes all Debezium logical types (`Decimal`, `Bits`, `Date`, `MicroTime`, `ZonedTimestamp`,
+ *     `Json`, `Enum`, `EnumSet`) into deterministic JSON representations matching target JDBC binding.
+ *   - Silently drops heartbeat/schema-history metadata records (`isMetadata`) while surfacing malformed
+ *     row payloads as structured [[CdcDecodeFailure]] values for single-table fault isolation.
  */
 object MySQLSourceRecordDecoder {
   import MySQLCdcEnvelope.{attempt, fail, nonEmpty, requireImages, Version}

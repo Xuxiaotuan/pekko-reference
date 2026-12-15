@@ -6,27 +6,50 @@ import cn.xuyinyin.magic.cdc.sharedlog.ring.CaptureRingBuffer
 import cn.xuyinyin.magic.cdc.spi.{ConsumerFloorAck, SharedLogBackend, SharedLogFrame}
 
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicLong
 
 /**
- * C2 (`pekko-wal`) implementation of [[SharedLogBackend]] backed by [[PekkoWalSegmentStore]],
- * [[MonotonicRevisionFence]], and optional [[CaptureRingBuffer]] + 3-replica Quorum replication hook.
+ * C2 (`pekko-wal`) implementation of [[SharedLogBackend]] backed by [[PekkoWalPrimaryLog]],
+ * [[MonotonicRevisionFence]], and optional [[CaptureRingBuffer]].
  *
- * Eliminates `state-mysql` InnoDB B+Tree write amplification from the Shared Log `L` hot path while
- * preserving the exact `SharedLogBackend` SPI contract consumed by Capture and Worker runtimes.
+ * Delegates all sequence allocation, quorum replication, segment telemetry, and reclamation
+ * directly to [[PekkoWalPrimaryLog]] so there is a single WAL runtime engine shared between
+ * the `SharedLogBackend` SPI and `MySQLCaptureStore`'s primary WAL fast path.
  */
 final class PekkoWalSharedLogBackend(
     val captureId: String,
-    val store: PekkoWalSegmentStore,
-    val epoch: Long = 1L,
-    val routeResolver: MySQLCdcGroup => Option[(String, String)] = _ => None,
-    val ringBufferOpt: Option[CaptureRingBuffer] = None,
-    val quorumReplicator: Option[Vector[SharedLogFrame] => Unit] = None,
-    val fence: MonotonicRevisionFence = new MonotonicRevisionFence)
+    val primaryLog: PekkoWalPrimaryLog,
+    val epoch: Long,
+    val routeResolver: MySQLCdcGroup => Option[(String, String)],
+    val ringBufferOpt: Option[CaptureRingBuffer],
+    val fence: MonotonicRevisionFence)
     extends SharedLogBackend {
 
-  private val nextSeqGen       = new AtomicLong(store.lastSeq)
-  private val lastSubSeqBySub  = new ConcurrentHashMap[String, java.lang.Long]()
+  /** Convenience constructor wrapping a raw [[PekkoWalSegmentStore]] and optional quorum hook. */
+  def this(
+      captureId: String,
+      store: PekkoWalSegmentStore,
+      epoch: Long = 1L,
+      routeResolver: MySQLCdcGroup => Option[(String, String)] = _ => None,
+      ringBufferOpt: Option[CaptureRingBuffer] = None,
+      quorumReplicator: Option[Vector[SharedLogFrame] => Unit] = None,
+      fence: MonotonicRevisionFence = new MonotonicRevisionFence) = {
+    this(
+      captureId = captureId,
+      primaryLog = {
+        val log = new PekkoWalPrimaryLog(store)
+        log.bindQuorumAppender(quorumReplicator)
+        log
+      },
+      epoch = epoch,
+      routeResolver = routeResolver,
+      ringBufferOpt = ringBufferOpt,
+      fence = fence
+    )
+  }
+
+  def store: PekkoWalSegmentStore = primaryLog.store
+
+  private val lastSubSeqBySub = new ConcurrentHashMap[String, java.lang.Long]()
 
   override def backendKind: String = "pekko-wal"
 
@@ -55,7 +78,7 @@ final class PekkoWalSharedLogBackend(
               if (requireAllRouted) throw new IllegalArgumentException(s"group lost its durable route: ${g.groupId}")
               pushedOut += (g.groupId -> None)
             case Some((subId, schemaId)) =>
-              val seq     = nextSeqGen.incrementAndGet()
+              val seq     = primaryLog.allocateSeq()
               val prevSeq = Option(lastSubSeqBySub.get(subId)).map(_.longValue()).getOrElse(-1L)
               lastSubSeqBySub.put(subId, java.lang.Long.valueOf(seq))
               val payload = g.canonicalJson
@@ -89,7 +112,7 @@ final class PekkoWalSharedLogBackend(
       }
     }
 
-    val ackSeq = nextSeqGen.incrementAndGet()
+    val ackSeq = primaryLog.allocateSeq()
     val ackPayload =
       s"""{"offset":${spray.json.JsString(coverOffset).compactPrint},"refs":[${refs.result().mkString(",")}]}"""
     framesToAppend += SharedLogFrame(
@@ -105,11 +128,7 @@ final class PekkoWalSharedLogBackend(
       payload = ackPayload
     )
 
-    val allFrames = framesToAppend.result()
-    quorumReplicator match {
-      case Some(replicate) => replicate(allFrames)
-      case None            => store.appendBatch(allFrames); ()
-    }
+    primaryLog.appendBatchWithStats(framesToAppend.result())
     ringBufferOpt.foreach(_.recordBatch(ringBatch.result()))
     pushedOut.result() -> ackSeq
   }
@@ -131,5 +150,5 @@ final class PekkoWalSharedLogBackend(
     fence.advance(consumerId, floorSeq, journalRevision)
 
   override def reclaimSafeSegments(globalSafeFloor: Long): Long =
-    store.reclaimSealedSegments(globalSafeFloor)
+    primaryLog.reclaimUpTo(globalSafeFloor)
 }
