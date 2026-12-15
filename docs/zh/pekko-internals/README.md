@@ -1,4 +1,4 @@
-# Apache Pekko 原理与架构精讲（八篇全集）
+# Apache Pekko 原理与架构（八篇全集）
 
 作者：xuyinyin · [中文文档总览](../README.md) · [Pekko 五篇实战源码教材](../pekko-guide/README.md) · [Pekko CDC 五篇内核剖析](../articles/README.md)
 
@@ -49,6 +49,6 @@ flowchart TB
 
 ## 与本仓另外两套专栏的配合方式
 
-1. **零基础 / 系统补课**：先按顺序通读本系列 **8 篇原理精讲**，建立完整的 Pekko 分布式心智模型；
+1. **零基础 / 系统补课**：先按顺序通读本系列 **8 篇原理与架构**，建立完整的 Pekko 分布式心智模型；
 2. **项目落地 / 抄作业避坑**：接着阅读[《用生产级 CDC 项目学透 Apache Pekko（5 篇实战教材）》](../pekko-guide/README.md)，跟着 `sbt testOnly` 逐个跑通真实代码；
 3. **存储引擎深度研发**：最后精读[《Pekko CDC 内核剖析（5 篇）》](../articles/README.md)，看这套框架如何在万表 MySQL 复制与 Flink CDC 对撞压测中发挥威力。

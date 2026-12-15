@@ -3,7 +3,7 @@
 **基于 Apache Pekko Cluster Sharding 的分布式、表级隔离常驻多表 MySQL CDC 同步引擎**
 构建于 **Scala 2.13 · Java 17 · Apache Pekko 1.1.3 · Debezium 3.6** · 采用 **[Apache-2.0](../../LICENSE)** 开源协议
 
-**[English README](../../README.md)** · **[五篇内核深度剖析专栏](articles/README.md)** · **[五篇 Apache Pekko 实战教材](pekko-guide/README.md)** · **[八篇 Apache Pekko 原理精讲](pekko-internals/README.md)** · **[六篇 Scala 2/3 深度精讲](scala-guide/README.md)** · **[系统架构论文定稿](research/2026-12-06-pekko-cdc-sharded-actor-cdc-paper-rewrite.md)** · [架构与 SPI 扩展指南 (EN)](../guide/architecture.md) · [配置参考手册 (EN)](../guide/configuration.md) · [部署与运维指南 (EN)](../guide/deployment.md) · [更新日志](../../CHANGELOG.md)
+**[English README](../../README.md)** · **[五篇内核深度剖析专栏](articles/README.md)** · **[五篇 Apache Pekko 实战教材](pekko-guide/README.md)** · **[八篇 Apache Pekko 原理与架构](pekko-internals/README.md)** · **[六篇 Scala 2/3 深入解析](scala-guide/README.md)** · **[系统架构论文定稿](research/2026-12-06-pekko-cdc-sharded-actor-cdc-paper-rewrite.md)** · [架构与 SPI 扩展指南 (EN)](../guide/architecture.md) · [配置参考手册 (EN)](../guide/configuration.md) · [部署与运维指南 (EN)](../guide/deployment.md) · [更新日志](../../CHANGELOG.md)
 
 ---
 

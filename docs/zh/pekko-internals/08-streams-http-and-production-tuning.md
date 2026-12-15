@@ -1,4 +1,4 @@
-# Apache Pekko 原理与架构精讲（八）：Pekko Streams、Pekko HTTP 与生产可观测调优全景
+# Apache Pekko 原理与架构（八）：Pekko Streams、Pekko HTTP 与生产可观测调优全景
 
 作者：xuyinyin
 [总目录](README.md) · [01. Actor 哲学](01-actor-model-and-reactive-foundation.md) · [02. Typed 内核](02-typed-actor-internals-mailbox-dispatcher.md) · [03. 交互模式](03-interaction-patterns-timers-stash-router.md) · [04. Artery 与序列化](04-remoting-artery-and-serialization.md) · [05. Cluster 与 SBR](05-cluster-gossip-failure-detector-sbr.md) · [06. Sharding 与 CRDT](06-cluster-sharding-singleton-and-crdt.md) · [07. Persistence 与 CQRS](07-persistence-event-sourcing-durable-state.md) · [08. Streams 与调优](08-streams-http-and-production-tuning.md)
@@ -572,7 +572,7 @@ pekko {
 
 ## 全系列结语：构建面向未来的弹性分布式系统
 
-至此，**《Apache Pekko 原理与架构精讲（八篇全集）》**全部完结。回顾这八篇从单机内核到分布式集群再到生产调优的完整旅程：
+至此，**《Apache Pekko 原理与架构（八篇全集）》**全部完结。回顾这八篇从单机内核到分布式集群再到生产调优的完整旅程：
 
 - 在[第一篇](01-actor-model-and-reactive-foundation.md)至[第三篇](03-interaction-patterns-timers-stash-router.md)中，我们以 Actor 模型的第一性原理重塑了并发心智——用不可变消息、隔离状态、Typed 状态机与监管树取代脆弱的共享内存锁；
 - 在[第四篇](04-remoting-artery-and-serialization.md)至[第六篇](06-cluster-sharding-singleton-and-crdt.md)中，我们借由 Artery 多通道传输、去中心化 Gossip、Phi Accrual、Split Brain Resolver 与 Cluster Sharding/CRDT，把内存级并发计算无缝延展到了横跨数十台节点的无中心弹性集群；
@@ -581,4 +581,4 @@ pekko {
 如果你希望立刻动手把这些原理敲成可运行的真实工程代码，欢迎继续阅读本仓库配套的两套深度实战专栏：
 - [《用生产级 CDC 项目学透 Apache Pekko（5 篇实战教材）》](../pekko-guide/README.md)——逐行拆解可运行测试代码；
 - [《Pekko CDC 内核剖析（5 篇）》](../articles/README.md)——深入万表 MySQL 实时同步与 Flink CDC 基准对撞的真实架构现场；
-- 或返回[八篇原理精讲总目录](README.md)按需查阅。
+- 或返回[八篇原理与架构总目录](README.md)按需查阅。

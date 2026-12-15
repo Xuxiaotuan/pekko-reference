@@ -1,4 +1,4 @@
-# Scala 深度精讲（五）：上下文抽象大重构——告别 `implicit` 魔法，拥抱 `given / using / extension / derives`
+# Scala 深入解析（五）：上下文抽象大重构——告别 `implicit` 魔法，拥抱 `given / using / extension / derives`
 
 作者：xuyinyin
 [总目录](README.md) · [01. 哲学与语法演进](01-scala-philosophy-and-syntax-evolution.md) · [02. ADT 与模式匹配](02-adt-pattern-matching-and-error-handling.md) · [03. 函数式与集合](03-functional-programming-and-collections.md) · [04. 类型系统深潜](04-type-system-variance-and-polymorphism.md) · [05. implicit 到 given/using](05-implicits-to-given-using-extension.md) · [06. 并发、宏与迁移](06-concurrency-macros-and-migration-guide.md)
@@ -629,4 +629,4 @@ given CanEqual[OrderId, String] = CanEqual.derived
 
 ---
 
-*下一篇：[Scala 深度精讲（六）：并发、元编程宏与生产工程迁移——`Future`、Quoted 宏与 Scala 2.13 ↔ 3 互操作指南](06-concurrency-macros-and-migration-guide.md)*
+*下一篇：[Scala 深入解析（六）：并发、元编程宏与生产工程迁移——`Future`、Quoted 宏与 Scala 2.13 ↔ 3 互操作指南](06-concurrency-macros-and-migration-guide.md)*

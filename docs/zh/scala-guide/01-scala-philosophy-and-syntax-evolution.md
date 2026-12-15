@@ -1,4 +1,4 @@
-# Scala 深度精讲（一）：语言哲学与语法演进——从 Scala 2.13 到 Scala 3 的底层变革
+# Scala 深入解析（一）：语言哲学与语法演进——从 Scala 2.13 到 Scala 3 的底层变革
 
 作者：xuyinyin
 [总目录](README.md) · [01. 哲学与语法演进](01-scala-philosophy-and-syntax-evolution.md) · [02. ADT 与模式匹配](02-adt-pattern-matching-and-error-handling.md) · [03. 函数式与集合](03-functional-programming-and-collections.md) · [04. 类型系统深潜](04-type-system-variance-and-polymorphism.md) · [05. implicit 到 given/using](05-implicits-to-given-using-extension.md) · [06. 并发、宏与迁移](06-concurrency-macros-and-migration-guide.md)

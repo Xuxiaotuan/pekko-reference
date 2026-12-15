@@ -1,6 +1,6 @@
-# Scala 2.13 与 Scala 3 深度精讲（六篇全集）
+# Scala 2.13 与 Scala 3 深入解析（六篇全集）
 
-作者：xuyinyin · [中文文档总览](../README.md) · [Apache Pekko 原理精讲（8 篇）](../pekko-internals/README.md) · [Pekko 实战源码教材（5 篇）](../pekko-guide/README.md)
+作者：xuyinyin · [中文文档总览](../README.md) · [Apache Pekko 原理与架构（8 篇）](../pekko-internals/README.md) · [Pekko 实战源码教材（5 篇）](../pekko-guide/README.md)
 
 学 Scala 时最容易遇到的困惑是：**网上大量生产代码和经典大数据/分布式框架（Spark、Flink、Apache Pekko、Kafka 早期模块）仍是 Scala 2.13，而官方文档与新一代工程已经全面迈向 Scala 3（Dotty）**——光看一套版本，读另一套代码就像看外语。
 

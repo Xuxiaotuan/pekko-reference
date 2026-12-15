@@ -1,4 +1,4 @@
-# Scala 深度精讲（六）：并发、元编程宏与生产工程迁移——`Future`、Quoted 宏与 Scala 2.13 ↔ 3 互操作指南
+# Scala 深入解析（六）：并发、元编程宏与生产工程迁移——`Future`、Quoted 宏与 Scala 2.13 ↔ 3 互操作指南
 
 作者：xuyinyin
 [总目录](README.md) · [01. 哲学与语法演进](01-scala-philosophy-and-syntax-evolution.md) · [02. ADT 与模式匹配](02-adt-pattern-matching-and-error-handling.md) · [03. 函数式与集合](03-functional-programming-and-collections.md) · [04. 类型系统深潜](04-type-system-variance-and-polymorphism.md) · [05. implicit 到 given/using](05-implicits-to-given-using-extension.md) · [06. 并发、宏与迁移](06-concurrency-macros-and-migration-guide.md)
@@ -497,9 +497,9 @@ lazy val common = project.settings(
 
 ## 全系列结语：从语言精进到分布式系统实战
 
-走完这六篇 **Scala 2.13 与 Scala 3 深度精讲**，你已经不仅掌握了“怎么写 Scala”，更理解了**为什么 Scala 要这样设计、它在 JVM 字节码层如何兑现零开销承诺、以及 Scala 3 如何用十年的工程沉淀清除了 Scala 2 所有的历史包袱**。
+走完这六篇 **Scala 2.13 与 Scala 3 深入解析**，你已经不仅掌握了“怎么写 Scala”，更理解了**为什么 Scala 要这样设计、它在 JVM 字节码层如何兑现零开销承诺、以及 Scala 3 如何用十年的工程沉淀清除了 Scala 2 所有的历史包袱**。
 
 如果你希望立刻把这些类型系统、ADT、Type Class、不可变状态机与异步并发隔离的功力投入到真实分布式引擎源码中，推荐继续阅读本仓的配套实战系列：
 - [中文文档总览](../README.md) —— 查看全仓架构地图与专题索引
-- [Apache Pekko 原理精讲（8 篇）](../pekko-internals/README.md) —— 深入 Actor 邮箱调度、Cluster Gossip、Sharding、Event Sourcing 与 Streams 背压内核
+- [Apache Pekko 原理与架构（8 篇）](../pekko-internals/README.md) —— 深入 Actor 邮箱调度、Cluster Gossip、Sharding、Event Sourcing 与 Streams 背压内核
 - [Pekko 实战源码教材（5 篇）](../pekko-guide/README.md) —— 从零走读多模块分布式引擎的真实生产级 Scala 代码

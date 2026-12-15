@@ -1,4 +1,4 @@
-# Apache Pekko 原理与架构精讲（七）：Pekko Persistence 与 CQRS——Event Sourcing、Durable State 与 Projection
+# Apache Pekko 原理与架构（七）：Pekko Persistence 与 CQRS——Event Sourcing、Durable State 与 Projection
 
 作者：xuyinyin
 [总目录](README.md) · [01. Actor 哲学](01-actor-model-and-reactive-foundation.md) · [02. Typed 内核](02-typed-actor-internals-mailbox-dispatcher.md) · [03. 交互模式](03-interaction-patterns-timers-stash-router.md) · [04. Artery 与序列化](04-remoting-artery-and-serialization.md) · [05. Cluster 与 SBR](05-cluster-gossip-failure-detector-sbr.md) · [06. Sharding 与 CRDT](06-cluster-sharding-singleton-and-crdt.md) · [07. Persistence 与 CQRS](07-persistence-event-sourcing-durable-state.md) · [08. Streams 与调优](08-streams-http-and-production-tuning.md)
