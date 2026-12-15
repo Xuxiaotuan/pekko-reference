@@ -39,7 +39,8 @@ object PekkoWalClusterCoordinator {
       replicaId: String,
       primaryWal: PekkoWalPrimaryLog,
       configuredQuorum: Int = 2,
-      replicationTimeout: FiniteDuration = 5.seconds): Behavior[Command] =
+      replicationTimeout: FiniteDuration = 5.seconds,
+      allowQuorumDowngrade: Boolean = false): Behavior[Command] =
     Behaviors.setup { ctx =>
       val key         = PekkoWalReplicationActor.serviceKey(captureId)
       val selfReplica = ctx.spawn(
@@ -57,7 +58,8 @@ object PekkoWalClusterCoordinator {
       var currentPeers = Vector.empty[ActorRef[PekkoWalReplicationActor.Command]]
 
       def effectiveQuorumFor(peers: Vector[ActorRef[PekkoWalReplicationActor.Command]]): Int =
-        if (peers.isEmpty) 1
+        if (!allowQuorumDowngrade) configuredQuorum
+        else if (peers.isEmpty) 1
         else math.min(configuredQuorum, peers.size + 1)
 
       def bindLeaderAppender(): Unit = {

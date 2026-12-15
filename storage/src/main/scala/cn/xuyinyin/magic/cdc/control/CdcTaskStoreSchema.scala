@@ -156,8 +156,10 @@ private[cdc] object CdcTaskStoreSchema {
       ensureColumn("pekko_cdc_tasks_v1", "target_id", "VARCHAR(64) NULL")
       ensureColumn("pekko_cdc_tasks_v1", "projection_json", "LONGTEXT NULL")
       ensureColumn("pekko_cdc_tasks_v1", "replaces_task_id", "CHAR(64) NULL")
+      ensureColumn("pekko_cdc_tasks_v1", "activation_bucket", "SMALLINT NOT NULL DEFAULT -1")
 
       index("pekko_cdc_tasks_v1", "cdc_task_ready_v1", "capture_id,work_pool,schedulable,due_at,task_id")
+      index("pekko_cdc_tasks_v1", "cdc_task_wake_bucket_v1", "desired_state,schedulable,activation_bucket,task_id")
       index("pekko_cdc_capture_subscription_v1", "idx_sub_capture_updated", "capture_id,updated_at")
       index("pekko_cdc_capture_subscription_v1", "idx_sub_reconcile_cursor", "capture_id,task_id")
 
@@ -177,6 +179,18 @@ private[cdc] object CdcTaskStoreSchema {
       update(
         c,
         "UPDATE pekko_cdc_tasks_v1 SET phase='CANCELED',schedulable=FALSE,cancel_evidence=COALESCE(cancel_evidence,'CANCELED_RECONCILED') WHERE desired_state='CANCELED' AND phase<>'CANCELED'")
+      // Backfill deterministic activation_bucket for legacy rows created before P1-1 partition pushdown.
+      val unbucketed = query(c, "SELECT task_id FROM pekko_cdc_tasks_v1 WHERE activation_bucket < 0 ORDER BY task_id")
+        .map(_("task_id"))
+      unbucketed.grouped(200).foreach { batch =>
+        val cases = batch.map(_ => "WHEN ? THEN ?").mkString(" ")
+        val ids   = batch.map(_ => "?").mkString(", ")
+        val sql =
+          s"UPDATE pekko_cdc_tasks_v1 SET activation_bucket = CASE task_id $cases ELSE activation_bucket END WHERE task_id IN ($ids)"
+        val params: Vector[Any] =
+          batch.flatMap(id => Vector[Any](id, CdcTaskStore.activationBucketOf(id))) ++ batch
+        update(c, sql, params: _*)
+      }
       // Projected in batches, not row by row: see CdcTaskStore.syncCaptureSubscriptions for the cold-start failure
       // this replaced (two pods contending on per-row locks at 10,000 queued tasks).
       syncCaptureSubscriptions(

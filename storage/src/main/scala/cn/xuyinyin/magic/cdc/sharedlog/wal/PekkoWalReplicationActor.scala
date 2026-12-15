@@ -113,7 +113,7 @@ object PekkoWalReplicationActor {
 
       var role: String                         = "FOLLOWER"
       var currentEpoch: Long                   = math.max(initialEpoch, store.lastEpoch)
-      var commitSeq: Long                      = store.lastSeq
+      var commitSeq: Long                      = store.persistedCommitSeq
       var followers: Vector[ActorRef[Command]] = Vector.empty
       var activeQuorumSize: Int                = quorumSize
 
@@ -133,7 +133,10 @@ object PekkoWalReplicationActor {
       def completeQuorum(pq: PendingQuorum): Unit =
         if (!pq.completed) {
           pq.completed = true
-          if (pq.targetSeq > commitSeq) commitSeq = pq.targetSeq
+          if (pq.targetSeq > commitSeq) {
+            commitSeq = pq.targetSeq
+            store.persistCommitSeq(commitSeq)
+          }
           pq.replyTo ! QuorumCommitResult(committed = true, pq.epoch, commitSeq, pq.acks)
         }
 
@@ -173,7 +176,18 @@ object PekkoWalReplicationActor {
             )
             Behaviors.same
           } else if (frames.isEmpty) {
-            replyTo ! QuorumCommitResult(committed = true, currentEpoch, commitSeq, acksReceived = quorumSize)
+            replyTo ! QuorumCommitResult(committed = true, currentEpoch, commitSeq, acksReceived = activeQuorumSize)
+            Behaviors.same
+          } else if (activeQuorumSize > followers.size + 1) {
+            replyTo ! QuorumCommitResult(
+              committed = false,
+              currentEpoch,
+              commitSeq,
+              acksReceived = 0,
+              error = Some(
+                s"insufficient WAL replicas for strict quorum: available=${followers.size + 1} < required=$activeQuorumSize"
+              )
+            )
             Behaviors.same
           } else {
             val prevSeq   = store.lastSeq
@@ -274,7 +288,10 @@ object PekkoWalReplicationActor {
                 }
                 val decoded = PekkoWalFrameCodec.decodeBatchBytes(wire.rawBytes)
                 store.appendBatch(decoded)
-                if (wire.lastSeq > commitSeq) commitSeq = wire.lastSeq
+                if (wire.lastSeq > commitSeq) {
+                  commitSeq = wire.lastSeq
+                  store.persistCommitSeq(commitSeq)
+                }
                 replyTo ! WalWireAck(
                   replicaId = replicaId,
                   epoch = currentEpoch,
@@ -318,7 +335,10 @@ object PekkoWalReplicationActor {
           Behaviors.same
 
         case CatchUpCompleted(Right(seq), replyTo) =>
-          if (seq > commitSeq) commitSeq = seq
+          if (seq > commitSeq) {
+            commitSeq = seq
+            store.persistCommitSeq(commitSeq)
+          }
           replyTo ! ReplicaStatus(replicaId, role, currentEpoch, store.lastSeq, commitSeq)
           Behaviors.same
 

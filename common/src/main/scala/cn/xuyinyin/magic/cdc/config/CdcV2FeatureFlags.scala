@@ -22,6 +22,9 @@ final case class CdcV2FeatureFlags(
     sharedLogBackend: String = CdcV2FeatureFlags.MySqlBackend,
     walDir: String = CdcV2FeatureFlags.DefaultWalDir,
     walShadowDir: Option[String] = None,
+    walSyncOnAppend: Boolean = false,
+    walQuorumSize: Int = 2,
+    walAllowQuorumDowngrade: Boolean = false,
     journalBackend: String = CdcV2FeatureFlags.EventSourcedJournal,
     snapshotWorkPulling: Boolean = false,
     shardingExternalAllocation: Boolean = false,
@@ -35,6 +38,7 @@ final case class CdcV2FeatureFlags(
     journalBackend == CdcV2FeatureFlags.EventSourcedJournal || journalBackend == CdcV2FeatureFlags.DurableStateJournal,
     s"Unsupported pekko.cdc.journal.backend '$journalBackend' (expected 'event-sourced' or 'durable-state')"
   )
+  require(walQuorumSize >= 1, s"pekko.cdc.wal.quorum-size must be >= 1, got $walQuorumSize")
   require(activatorDaemonPartitions >= 1, s"pekko.cdc.activator.daemon-partitions must be >= 1, got $activatorDaemonPartitions")
 
   def isPekkoWalPrimary: Boolean = sharedLogBackend == CdcV2FeatureFlags.PekkoWalBackend
@@ -48,6 +52,7 @@ final case class CdcV2FeatureFlags(
   /** Compact single-line representation suitable for startup audit logs. */
   def summary: String =
     s"sharedLogBackend=$sharedLogBackend walDir=$walDir walShadowDir=${effectiveWalShadowDir.getOrElse("off")} " +
+      s"walSyncOnAppend=$walSyncOnAppend walQuorumSize=$walQuorumSize walAllowQuorumDowngrade=$walAllowQuorumDowngrade " +
       s"journalBackend=$journalBackend snapshotWorkPulling=$snapshotWorkPulling " +
       s"shardingExternalAllocation=$shardingExternalAllocation activatorDaemonPartitions=$activatorDaemonPartitions"
 }
@@ -77,6 +82,19 @@ object CdcV2FeatureFlags {
         Option(config.getString("pekko.cdc.wal.shadow-dir")).map(_.trim).filter(_.nonEmpty)
       else None
 
+    val walSyncOnAppend =
+      config.hasPath("pekko.cdc.wal.sync-on-append") &&
+        config.getBoolean("pekko.cdc.wal.sync-on-append")
+
+    val walQuorumSize =
+      if (config.hasPath("pekko.cdc.wal.quorum-size"))
+        math.max(1, config.getInt("pekko.cdc.wal.quorum-size"))
+      else 2
+
+    val walAllowQuorumDowngrade =
+      config.hasPath("pekko.cdc.wal.allow-quorum-downgrade") &&
+        config.getBoolean("pekko.cdc.wal.allow-quorum-downgrade")
+
     val journalBackend =
       if (config.hasPath("pekko.cdc.journal.backend"))
         config.getString("pekko.cdc.journal.backend").trim.toLowerCase
@@ -99,6 +117,9 @@ object CdcV2FeatureFlags {
       sharedLogBackend = sharedLogBackend,
       walDir = walDir,
       walShadowDir = walShadowDir,
+      walSyncOnAppend = walSyncOnAppend,
+      walQuorumSize = walQuorumSize,
+      walAllowQuorumDowngrade = walAllowQuorumDowngrade,
       journalBackend = journalBackend,
       snapshotWorkPulling = snapshotWorkPulling,
       shardingExternalAllocation = shardingExternalAllocation,

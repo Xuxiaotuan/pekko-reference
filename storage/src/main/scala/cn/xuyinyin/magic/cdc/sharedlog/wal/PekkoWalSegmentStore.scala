@@ -4,7 +4,7 @@ import cn.xuyinyin.magic.cdc.spi.SharedLogFrame
 
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
-import java.nio.file.{Files, Path, StandardOpenOption}
+import java.nio.file.{Files, Path, StandardCopyOption, StandardOpenOption}
 import scala.collection.mutable
 import scala.util.control.NonFatal
 
@@ -45,16 +45,42 @@ final class PekkoWalSegmentStore(
   private var activeSegment: SegmentMeta = _
   private var highestSeq: Long           = 0L
   private var highestEpoch: Long         = 0L
+  private var committedSeq: Long         = 0L
 
   recoverFromDisk()
 
   def lastSeq: Long          = synchronized(highestSeq)
   def lastEpoch: Long        = synchronized(highestEpoch)
+  def persistedCommitSeq: Long = synchronized(committedSeq)
   def segmentCount: Int      = synchronized(segments.size)
   def pinnedCount: Int       = synchronized(pinnedFrames.size)
   def indexedKeyCount: Int   = synchronized(segments.iterator.map(_.sourceKeys.size).sum + pinnedSourceKeys.size)
   def epochAt(seq: Long): Option[Long] = synchronized {
     segments.find(s => seq >= s.baseSeq && seq <= s.maxSeq).flatMap(_.epochs.get(seq))
+  }
+
+  /** Returns the highest retained `GROUP` frame sequence for `subscriptionId` across all WAL segments. */
+  def latestGroupSeqFor(subscriptionId: String): Long = synchronized {
+    var best = 0L
+    var i    = segments.size - 1
+    while (i >= 0) {
+      val s = segments(i).latestGroupBySub.getOrElse(subscriptionId, 0L)
+      if (s > best) best = s
+      i -= 1
+    }
+    best
+  }
+
+  /**
+   * Durably advances the quorum-committed WAL watermark to `seq` (bounded by `highestSeq`) via atomic
+   * replacement of `commit.meta`, so restarts never misclassify uncommitted local tail frames as committed.
+   */
+  def persistCommitSeq(seq: Long): Unit = synchronized {
+    val bounded = math.min(seq, highestSeq)
+    if (bounded > committedSeq) {
+      committedSeq = bounded
+      writeCommitMeta(committedSeq)
+    }
   }
 
   /** Appends a contiguous batch of frames sequentially to disk and updates in-memory/segment indexes. */
@@ -82,6 +108,10 @@ final class PekkoWalSegmentStore(
           val subHash = PekkoWalFrameCodec.hash64(f.subscriptionId)
           activeSegment.bloom.add(subHash)
           activeSegment.subOffsets.getOrElseUpdate(subHash, mutable.ArrayBuffer.empty).append(f.seq -> offset)
+          if (f.kind == "GROUP") {
+            val prevMax = activeSegment.latestGroupBySub.getOrElse(f.subscriptionId, 0L)
+            if (f.seq > prevMax) activeSegment.latestGroupBySub.put(f.subscriptionId, f.seq)
+          }
         }
         if (f.sourceKey.nonEmpty) {
           activeSegment.sourceKeys.put(f.sourceKey, f.seq -> f.digest)
@@ -269,6 +299,10 @@ final class PekkoWalSegmentStore(
 
       // Rebuild global highestSeq, highestEpoch, epochBySeq, and sourceKeyIndex cleanly
       rebuildGlobalMaps()
+      if (committedSeq > highestSeq) {
+        committedSeq = highestSeq
+        writeCommitMeta(committedSeq)
+      }
       segments.lastOption.foreach { tail =>
         activeSegment = tail
         activeChannel = FileChannel.open(tail.walPath, StandardOpenOption.READ, StandardOpenOption.WRITE)
@@ -373,7 +407,8 @@ final class PekkoWalSegmentStore(
       seqOffsets = mutable.HashMap.empty,
       subOffsets = mutable.HashMap.empty,
       sourceKeys = mutable.HashMap.empty,
-      epochs = mutable.HashMap.empty
+      epochs = mutable.HashMap.empty,
+      latestGroupBySub = mutable.HashMap.empty
     )
     segments += meta
     activeSegment = meta
@@ -450,6 +485,7 @@ final class PekkoWalSegmentStore(
     }
 
     rebuildGlobalMaps()
+    committedSeq = math.min(readCommitMeta(), highestSeq)
     segments.lastOption.foreach { tail =>
       activeSegment = tail
       activeChannel = FileChannel.open(tail.walPath, StandardOpenOption.READ, StandardOpenOption.WRITE)
@@ -461,10 +497,11 @@ final class PekkoWalSegmentStore(
     val bloom      = SegmentBloomFilter.empty()
     val sparseIdx  = mutable.ArrayBuffer.empty[(Long, Long)]
     val seqOffsets = mutable.HashMap.empty[Long, Long]
-    val subOffsets = mutable.HashMap.empty[Long, mutable.ArrayBuffer[(Long, Long)]]
-    val sourceKeys = mutable.HashMap.empty[String, (Long, String)]
-    val epochs     = mutable.HashMap.empty[Long, Long]
-    var maxSeq     = baseSeq - 1L
+    val subOffsets       = mutable.HashMap.empty[Long, mutable.ArrayBuffer[(Long, Long)]]
+    val sourceKeys       = mutable.HashMap.empty[String, (Long, String)]
+    val epochs           = mutable.HashMap.empty[Long, Long]
+    val latestGroupBySub = mutable.HashMap.empty[String, Long]
+    var maxSeq           = baseSeq - 1L
     var count      = 0
     var validBytes = 0L
 
@@ -484,6 +521,10 @@ final class PekkoWalSegmentStore(
             val h = PekkoWalFrameCodec.hash64(frame.subscriptionId)
             bloom.add(h)
             subOffsets.getOrElseUpdate(h, mutable.ArrayBuffer.empty).append(frame.seq -> pos)
+            if (frame.kind == "GROUP") {
+              val prevMax = latestGroupBySub.getOrElse(frame.subscriptionId, 0L)
+              if (frame.seq > prevMax) latestGroupBySub.put(frame.subscriptionId, frame.seq)
+            }
           }
           if (frame.seq > maxSeq) maxSeq = frame.seq
           count += 1
@@ -512,7 +553,8 @@ final class PekkoWalSegmentStore(
       seqOffsets = seqOffsets,
       subOffsets = subOffsets,
       sourceKeys = sourceKeys,
-      epochs = epochs
+      epochs = epochs,
+      latestGroupBySub = latestGroupBySub
     )
   }
 
@@ -558,11 +600,58 @@ final class PekkoWalSegmentStore(
     Files.deleteIfExists(seg.subIdxPath)
     ()
   }
+
+  private def writeCommitMeta(seq: Long): Unit = {
+    val target = dir.resolve(CommitMetaFileName)
+    val tmp    = dir.resolve(CommitMetaFileName + ".tmp")
+    val buf    = ByteBuffer.allocate(16)
+    buf.putInt(CommitMetaMagic)
+    buf.putInt(CommitMetaVersion)
+    buf.putLong(seq)
+    buf.flip()
+    val ch = FileChannel.open(
+      tmp,
+      StandardOpenOption.CREATE,
+      StandardOpenOption.WRITE,
+      StandardOpenOption.TRUNCATE_EXISTING)
+    try {
+      writeFully(ch, buf)
+      if (syncOnAppend) ch.force(true)
+    } finally ch.close()
+    try Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+    catch {
+      case _: java.nio.file.AtomicMoveNotSupportedException =>
+        Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING)
+    }
+    ()
+  }
+
+  private def readCommitMeta(): Long = {
+    val target = dir.resolve(CommitMetaFileName)
+    if (!Files.exists(target)) 0L
+    else
+      try {
+        val bytes = Files.readAllBytes(target)
+        if (bytes.length < 16) 0L
+        else {
+          val buf = ByteBuffer.wrap(bytes)
+          val magic = buf.getInt()
+          val ver   = buf.getInt()
+          val seq   = buf.getLong()
+          if (magic == CommitMetaMagic && ver == CommitMetaVersion && seq >= 0L) seq else 0L
+        }
+      } catch {
+        case NonFatal(_) => 0L
+      }
+  }
 }
 
 object PekkoWalSegmentStore {
-  val IndexStride: Int       = 64
-  val PinnedFileName: String = "pinned_control.wal"
+  val IndexStride: Int        = 64
+  val PinnedFileName: String  = "pinned_control.wal"
+  val CommitMetaFileName: String = "commit.meta"
+  private val CommitMetaMagic: Int   = 0x57414c43 // "WALC"
+  private val CommitMetaVersion: Int = 1
 
   private[wal] final case class SegmentMeta(
       baseSeq: Long,
@@ -578,7 +667,8 @@ object PekkoWalSegmentStore {
       seqOffsets: mutable.HashMap[Long, Long],
       subOffsets: mutable.HashMap[Long, mutable.ArrayBuffer[(Long, Long)]],
       sourceKeys: mutable.HashMap[String, (Long, String)],
-      epochs: mutable.HashMap[Long, Long])
+      epochs: mutable.HashMap[Long, Long],
+      latestGroupBySub: mutable.HashMap[String, Long])
 
   def segmentWalPath(dir: Path, baseSeq: Long): Path    = dir.resolve(f"seg_$baseSeq%020d.wal")
   def segmentIdxPath(dir: Path, baseSeq: Long): Path    = dir.resolve(f"seg_$baseSeq%020d.idx")

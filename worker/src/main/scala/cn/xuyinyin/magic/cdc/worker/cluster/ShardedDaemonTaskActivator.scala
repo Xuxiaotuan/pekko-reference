@@ -5,11 +5,12 @@ import org.apache.pekko.actor.typed.scaladsl.Behaviors
 import org.apache.pekko.cluster.sharding.typed.ClusterShardingSettings
 import org.apache.pekko.cluster.sharding.typed.scaladsl.ShardedDaemonProcess
 
+import cn.xuyinyin.magic.cdc.control.CdcTaskStore
+
 import java.util.concurrent.atomic.AtomicLong
 import scala.concurrent.ExecutionContext
 import scala.concurrent.duration._
 import scala.util.control.NonFatal
-import scala.util.hashing.MurmurHash3
 
 /**
  * Horizontally scalable catalog activator built on Pekko `ShardedDaemonProcess` (RFC-001 Track A).
@@ -27,14 +28,17 @@ object ShardedDaemonTaskActivator {
 
   val DaemonName: String = "cdc-task-activator-daemon"
 
-  /** Deterministic, balanced partition assignment for `taskId` across `totalPartitions`. */
+  /** Deterministic, balanced partition assignment backed by fixed logical buckets (`CdcTaskStore.ActivationBucketCount`). */
   def partitionOf(taskId: String, totalPartitions: Int): Int = {
     require(totalPartitions > 0, "totalPartitions must be positive")
-    Math.floorMod(MurmurHash3.stringHash(taskId), totalPartitions)
+    Math.floorMod(CdcTaskStore.activationBucketOf(taskId), totalPartitions)
   }
 
   def ownsTask(taskId: String, partitionId: Int, totalPartitions: Int): Boolean =
     partitionOf(taskId, totalPartitions) == partitionId
+
+  def bucketsFor(partitionId: Int, totalPartitions: Int): Vector[Int] =
+    CdcTaskStore.bucketsForPartition(partitionId, totalPartitions)
 
   /** Initializes `numberOfPartitions` supervised daemon actors distributed across Worker nodes. */
   def init(

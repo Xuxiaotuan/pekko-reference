@@ -545,7 +545,17 @@ final class MySQLCaptureStore(
       : (Vector[(String, Option[PushedCaptureGroup])], Option[Long]) =
     walAppenderOpt
       .flatMap(_.tryAppendBatch(groups, alreadyValidated, coverOpt))
-      .getOrElse(mysqlAppender.appendBatch(groups, alreadyValidated, coverOpt))
+      .getOrElse {
+        val out = mysqlAppender.appendBatch(groups, alreadyValidated, coverOpt)
+        primaryWal.foreach { wal =>
+          out._1.foreach {
+            case (_, Some(pg)) => wal.recordExternalFallback(pg.subscriptionId, pg.sequence)
+            case _             => ()
+          }
+          out._2.foreach(ackSeq => wal.advanceMinNextSeq(ackSeq + 1L))
+        }
+        out
+      }
 
   // --- ACK Coverage, Recovery Inspection & Purge ---
 
@@ -578,10 +588,14 @@ final class MySQLCaptureStore(
   def routeDigest: String                          = querySupport.routeDigest
   def tableSetDigest: String                       = querySupport.tableSetDigest
 
-  def pendingStreamPage(after: String, limit: Int): (Set[String], Option[String]) =
-    querySupport.pendingPage(after, limit)
+  private val walLatestSeqLookup: String => Long = subId =>
+    primaryWal.map(_.latestKnownSeq(subId)).getOrElse(0L)
 
-  def subscriptionsWithPendingStreamWork(): Set[String] = querySupport.subscriptionsWithPendingStreamWork()
+  def pendingStreamPage(after: String, limit: Int): (Set[String], Option[String]) =
+    querySupport.pendingPage(after, limit, walLatestSeqLookup)
+
+  def subscriptionsWithPendingStreamWork(): Set[String] =
+    querySupport.subscriptionsWithPendingStreamWork(walLatestSeqLookup)
 
   def reclaimConsumedGroups(maxDeleteRows: Int = 5000): (Int, Long, Long) = {
     require(maxDeleteRows > 0 && maxDeleteRows <= 20000, "invalid GC batch size")

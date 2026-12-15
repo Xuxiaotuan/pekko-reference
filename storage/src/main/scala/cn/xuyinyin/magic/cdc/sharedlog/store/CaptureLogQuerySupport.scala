@@ -191,51 +191,53 @@ final private[store] class CaptureLogQuerySupport(
    * Page the directory before examining consumers and groups. A streaming table
    * can still use its BOOTSTRAP consumer; only this generation can speak for it.
    */
-  def pendingPage(after: String, limit: Int): (Set[String], Option[String]) = connection { c =>
-    require(limit > 0 && limit <= 1000, "invalid pending page size")
-    val sql =
-      """SELECT s.request_id,s.generation,
-        | CASE
-        |   WHEN s.last_group_seq IS NOT NULL THEN s.last_group_seq
-        |   ELSE COALESCE((SELECT MAX(l.seq) FROM pekko_capture_log l
-        |     WHERE l.capture_id=s.capture_id AND l.subscription_id=s.request_id AND l.kind='GROUP'),0)
-        | END AS latest,
-        | COALESCE((SELECT MIN(GREATEST(w.observed_floor,w.journal_floor))
-        |   FROM pekko_capture_consumers_v1 w WHERE w.capture_id=s.capture_id
-        |   AND w.subscription_id=s.request_id AND w.consumer_kind='WORKFLOW'),-1) AS workflow_floor
-        |FROM pekko_capture_subscriptions s
-        |WHERE s.capture_id=? AND s.status='CAPTURE_READY' AND s.request_id>?
-        |ORDER BY s.request_id LIMIT ?""".stripMargin
-    val rows = jdbc.query(c, sql, captureId, after, limit)
-    val consumers = rows.map { r =>
-      val id = r("request_id")
-      id -> cn.xuyinyin.magic.cdc.sharedlog.ack.CaptureConsumerIdentity.bootstrap(captureId, id, r("generation"))
-    }.toMap
-    val floors = if (consumers.isEmpty) Map.empty[String, Long] else {
-      val ids = consumers.values.toVector
-      val params = ids.map(_ => "?").mkString(",")
-      jdbc.query(c,
-        s"SELECT subscription_id,consumer_id,observed_floor FROM pekko_capture_consumers_v1 " +
-          s"WHERE capture_id=? AND consumer_kind='BOOTSTRAP' AND consumer_id IN ($params)",
-        (captureId +: ids): _*).iterator.collect {
-          case r if consumers.get(r("subscription_id")).contains(r("consumer_id")) =>
-            r("subscription_id") -> r("observed_floor").toLong
-        }.toMap
+  def pendingPage(after: String, limit: Int, extraLatestSeq: String => Long = _ => 0L): (Set[String], Option[String]) =
+    connection { c =>
+      require(limit > 0 && limit <= 1000, "invalid pending page size")
+      val sql =
+        """SELECT s.request_id,s.generation,
+          | CASE
+          |   WHEN s.last_group_seq IS NOT NULL THEN s.last_group_seq
+          |   ELSE COALESCE((SELECT MAX(l.seq) FROM pekko_capture_log l
+          |     WHERE l.capture_id=s.capture_id AND l.subscription_id=s.request_id AND l.kind='GROUP'),0)
+          | END AS latest,
+          | COALESCE((SELECT MIN(GREATEST(w.observed_floor,w.journal_floor))
+          |   FROM pekko_capture_consumers_v1 w WHERE w.capture_id=s.capture_id
+          |   AND w.subscription_id=s.request_id AND w.consumer_kind='WORKFLOW'),-1) AS workflow_floor
+          |FROM pekko_capture_subscriptions s
+          |WHERE s.capture_id=? AND s.status='CAPTURE_READY' AND s.request_id>?
+          |ORDER BY s.request_id LIMIT ?""".stripMargin
+      val rows = jdbc.query(c, sql, captureId, after, limit)
+      val consumers = rows.map { r =>
+        val id = r("request_id")
+        id -> cn.xuyinyin.magic.cdc.sharedlog.ack.CaptureConsumerIdentity.bootstrap(captureId, id, r("generation"))
+      }.toMap
+      val floors = if (consumers.isEmpty) Map.empty[String, Long] else {
+        val ids = consumers.values.toVector
+        val params = ids.map(_ => "?").mkString(",")
+        jdbc.query(c,
+          s"SELECT subscription_id,consumer_id,observed_floor FROM pekko_capture_consumers_v1 " +
+            s"WHERE capture_id=? AND consumer_kind='BOOTSTRAP' AND consumer_id IN ($params)",
+          (captureId +: ids): _*).iterator.collect {
+            case r if consumers.get(r("subscription_id")).contains(r("consumer_id")) =>
+              r("subscription_id") -> r("observed_floor").toLong
+          }.toMap
+      }
+      val pending = rows.iterator.filter { r =>
+        val subId     = r("request_id")
+        val workflow  = r("workflow_floor").toLong
+        val latest    = math.max(r("latest").toLong, extraLatestSeq(subId))
+        val bootstrap = floors.get(subId)
+        (workflow < 0L && bootstrap.isEmpty) || (workflow >= 0L && workflow < latest) || bootstrap.exists(_ < latest)
+      }.map(_("request_id")).toSet
+      pending -> Option.when(rows.size == limit)(rows.last("request_id"))
     }
-    val pending = rows.iterator.filter { r =>
-      val workflow = r("workflow_floor").toLong
-      val latest = r("latest").toLong
-      val bootstrap = floors.get(r("request_id"))
-      (workflow < 0L && bootstrap.isEmpty) || (workflow >= 0L && workflow < latest) || bootstrap.exists(_ < latest)
-    }.map(_("request_id")).toSet
-    pending -> Option.when(rows.size == limit)(rows.last("request_id"))
-  }
 
-  def subscriptionsWithPendingStreamWork(): Set[String] = {
+  def subscriptionsWithPendingStreamWork(extraLatestSeq: String => Long = _ => 0L): Set[String] = {
     var next = Option("")
     val ids = Set.newBuilder[String]
     while (next.isDefined) {
-      val (page, cursor) = pendingPage(next.get, 200)
+      val (page, cursor) = pendingPage(next.get, 200, extraLatestSeq)
       ids ++= page
       next = cursor
     }

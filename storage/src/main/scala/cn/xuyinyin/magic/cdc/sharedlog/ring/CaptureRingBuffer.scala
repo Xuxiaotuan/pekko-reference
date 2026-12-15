@@ -3,7 +3,7 @@ package cn.xuyinyin.magic.cdc.sharedlog.ring
 import cn.xuyinyin.magic.cdc.cluster.CaptureRingProtocol
 import cn.xuyinyin.magic.cdc.model.PushedCaptureGroup
 import cn.xuyinyin.magic.cdc.sharedlog.codec.CapturePayloadCodec
-import cn.xuyinyin.magic.cdc.sharedlog.wal.PekkoWalPrimaryLog
+import cn.xuyinyin.magic.cdc.sharedlog.wal.{PekkoWalPrimaryLog, WalReadResult}
 
 import org.apache.pekko.actor.typed.{ActorRef, ActorSystem, Behavior}
 import org.apache.pekko.actor.typed.receptionist.Receptionist
@@ -227,10 +227,26 @@ object CaptureRingResponder {
             case RingLookupResult.Miss(evictedFloor) =>
               walFallbackOpt match {
                 case Some(wal) =>
-                  val walGroups = wal.fetchSubscriptionGroups(subId, afterSeq, limit)
-                  val packed =
-                    if (walGroups.isEmpty) Array.emptyByteArray else CapturePayloadCodec.packPushBatch(walGroups)
-                  replyTo ! CaptureRingProtocol.GapHit(subId, packed, empty = walGroups.isEmpty)
+                  wal.fetchSubscriptionGroupsChecked(subId, afterSeq, limit) match {
+                    case WalReadResult.Contiguous(walGroups) =>
+                      val packed = CapturePayloadCodec.packPushBatch(walGroups)
+                      replyTo ! CaptureRingProtocol.GapHit(subId, packed, empty = false)
+                    case WalReadResult.CaughtUp(_) =>
+                      if (wal.hasExternalFallbackAfter(subId, afterSeq)) {
+                        replyTo ! CaptureRingProtocol.GapMiss(subId, evictedFloor)
+                      } else {
+                        replyTo ! CaptureRingProtocol.GapHit(subId, Array.emptyByteArray, empty = true)
+                      }
+                    case WalReadResult.GapDetected(expected, actual, firstSeq) =>
+                      ctx.log.debug(
+                        "WAL predecessor gap detected for capture={} sub={} expectedPrev={} actualPrev={} firstSeq={}; delegating to durable MySQL fallback",
+                        captureId,
+                        subId,
+                        Long.box(expected),
+                        Long.box(actual),
+                        Long.box(firstSeq))
+                      replyTo ! CaptureRingProtocol.GapMiss(subId, firstSeq)
+                  }
                 case None =>
                   replyTo ! CaptureRingProtocol.GapMiss(subId, evictedFloor)
               }

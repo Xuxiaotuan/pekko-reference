@@ -10,6 +10,9 @@ final class CdcV2FeatureFlagsSpec extends AnyFunSuite with Matchers {
     val flags = CdcV2FeatureFlags.fromConfig(ConfigFactory.empty())
     flags shouldBe CdcV2FeatureFlags.Default
     flags.isPekkoWalPrimary shouldBe false
+    flags.walSyncOnAppend shouldBe false
+    flags.walQuorumSize shouldBe 2
+    flags.walAllowQuorumDowngrade shouldBe false
     flags.useDurableStateJournal shouldBe false
     flags.effectiveWalShadowDir shouldBe None
     flags.snapshotWorkPulling shouldBe false
@@ -23,6 +26,9 @@ final class CdcV2FeatureFlagsSpec extends AnyFunSuite with Matchers {
         |pekko.cdc.shared-log.backend = "PEKKO-WAL"
         |pekko.cdc.wal.dir = "/var/lib/pekko-wal"
         |pekko.cdc.wal.shadow-dir = "/tmp/should-ignore"
+        |pekko.cdc.wal.sync-on-append = true
+        |pekko.cdc.wal.quorum-size = 3
+        |pekko.cdc.wal.allow-quorum-downgrade = true
         |pekko.cdc.journal.backend = "DURABLE-STATE"
         |pekko.cdc.snapshot.work-pulling = true
         |pekko.cdc.sharding.external-allocation = true
@@ -33,6 +39,9 @@ final class CdcV2FeatureFlagsSpec extends AnyFunSuite with Matchers {
     flags.isPekkoWalPrimary shouldBe true
     flags.walDir shouldBe "/var/lib/pekko-wal"
     flags.effectiveWalShadowDir shouldBe None
+    flags.walSyncOnAppend shouldBe true
+    flags.walQuorumSize shouldBe 3
+    flags.walAllowQuorumDowngrade shouldBe true
     flags.useDurableStateJournal shouldBe true
     flags.snapshotWorkPulling shouldBe true
     flags.shardingExternalAllocation shouldBe true

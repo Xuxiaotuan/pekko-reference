@@ -226,5 +226,118 @@ class PekkoWalPrimaryModeSpec extends STSpec {
         deleteRecursively(dir2)
       }
     }
+
+    "detect hybrid MySQL+WAL predecessor gaps, force durable MySQL fallback via CaptureRingResponder, and wake dormant WAL subscriptions" in {
+      val dir     = Files.createTempDirectory("pekko-wal-hybrid-gap")
+      val open    = newH2Db()
+      val testKit = org.apache.pekko.actor.testkit.typed.scaladsl.ActorTestKit(
+        "wal-hybrid-gap-spec",
+        com.typesafe.config.ConfigFactory.parseString("pekko.actor.provider = local"))
+      try {
+        val segStore   = new PekkoWalSegmentStore(dir, maxSegmentBytes = 1024 * 1024, maxFramesPerSegment = 1000)
+        val primaryWal = new PekkoWalPrimaryLog(segStore)
+        val store = new MySQLCaptureStore(
+          open,
+          "cap-wal",
+          "uuid-wal",
+          maxBytes = 64L * 1024 * 1024,
+          primaryWal = Some(primaryWal))
+        store.initialize()
+
+        val schema = store.rememberSchema("orders", """{"columns":["id","v"]}""")
+        // sub-stream is already steady-state STREAMING (F bound)
+        store.register("sub-stream", "orders", "gen-1", schema.id)
+        store.bind("sub-stream", CapturePoint("mysql-bin.000001", 10L, 0), "{}", stop = false)
+        store.registerFence("f-stream", "sub-stream", "F", "{}")
+        store.bindFence("f-stream", CapturePoint("mysql-bin.000001", 20L, 0), "{}")
+
+        // First streaming group goes to WAL (prev = fSeq)
+        val g1 = makeGroup(store, "orders", 1, 30L)
+        val seq100 = store.appendBatchAndCover(
+          Vector(g1),
+          """{"file":"mysql-bin.000001","pos":30}""",
+          alreadyValidated = false,
+          requireAllRouted = true)._1.head._2.get.sequence
+
+        // Register a second table `payments` that is still mid-bootstrap (no F bound yet).
+        // A multi-table batch containing BOTH `orders` (streaming) and `payments` (bootstrapping)
+        // MUST fall back to MySQL L (producing hybrid seq110 in MySQL for `sub-stream`)!
+        val paySchema = store.rememberSchema("payments", """{"columns":["id","v"]}""")
+        store.register("sub-boot", "payments", "gen-1", paySchema.id)
+        store.bind("sub-boot", CapturePoint("mysql-bin.000001", 35L, 0), "{}", stop = false)
+
+        val g2Orders   = makeGroup(store, "orders", 2, 40L)
+        val g2Payments = makeGroup(store, "payments", 1, 41L)
+        val hybridOut = store.appendBatchAndCover(
+          Vector(g2Orders, g2Payments),
+          """{"file":"mysql-bin.000001","pos":41}""",
+          alreadyValidated = false,
+          requireAllRouted = true)._1
+        val seq110 = hybridOut.collectFirst { case (_, Some(pg)) if pg.subscriptionId == "sub-stream" => pg.sequence }.get
+        seq110 should be > seq100
+        primaryWal.hasExternalFallbackAfter("sub-stream", seq100) shouldBe true
+
+        // Cold CaptureRingBuffer (simulating Worker restart with empty ring) + responder backed by primaryWal
+        import cn.xuyinyin.magic.cdc.cluster.CaptureRingProtocol
+        import cn.xuyinyin.magic.cdc.sharedlog.ring.{CaptureRingBuffer, CaptureRingResponder}
+        val coldRing  = new CaptureRingBuffer()
+        val responder = testKit.spawn(CaptureRingResponder("cap-wal", coldRing, Some(primaryWal), startRegistered = false))
+        val probe     = testKit.createTestProbe[CaptureRingProtocol.GapReply]()
+
+        // Case A: seq110 is in MySQL and NO newer WAL frame yet -> responder MUST reply GapMiss (NOT empty GapHit!)
+        responder ! CaptureRingProtocol.FetchGap("sub-stream", seq100, 16, probe.ref)
+        probe.receiveMessage() shouldBe a[CaptureRingProtocol.GapMiss]
+
+        // Now sub-boot finishes bootstrap (F bound), so subsequent groups go back to WAL (seq120, seq130)
+        store.registerFence("f-boot", "sub-boot", "F", "{}")
+        store.bindFence("f-boot", CapturePoint("mysql-bin.000001", 45L, 0), "{}")
+        val g3 = makeGroup(store, "orders", 3, 50L)
+        val g4 = makeGroup(store, "orders", 4, 60L)
+        val walAgain = store.appendBatchAndCover(
+          Vector(g3, g4),
+          """{"file":"mysql-bin.000001","pos":60}""",
+          alreadyValidated = false,
+          requireAllRouted = true)._1.collect { case (_, Some(pg)) if pg.subscriptionId == "sub-stream" => pg }
+        walAgain.size shouldBe 2
+        val seq120 = walAgain(0).sequence
+        val seq130 = walAgain(1).sequence
+        walAgain(0).prevSubscriptionSeq shouldBe seq110
+        walAgain(1).prevSubscriptionSeq shouldBe seq120
+
+        // Case B: Worker restarts at afterSeq = seq100 -> WAL detects predecessor gap (expected=seq100, actual=seq110)
+        // and MUST NOT skip seq110!
+        primaryWal.fetchSubscriptionGroupsChecked("sub-stream", seq100, 16) shouldBe
+          WalReadResult.GapDetected(expectedPrevSeq = seq100, actualPrevSeq = seq110, firstSeq = seq120)
+        responder ! CaptureRingProtocol.FetchGap("sub-stream", seq100, 16, probe.ref)
+        probe.receiveMessage() shouldBe a[CaptureRingProtocol.GapMiss]
+
+        // After Worker falls back to MySQL L and consumes seq110, WAL serves [seq120, seq130] contiguously!
+        responder ! CaptureRingProtocol.FetchGap("sub-stream", seq110, 16, probe.ref)
+        val hit = probe.receiveMessage().asInstanceOf[CaptureRingProtocol.GapHit]
+        hit.empty shouldBe false
+        val decoded = cn.xuyinyin.magic.cdc.sharedlog.codec.CapturePayloadCodec.unpackPushBatch(hit.compressedGroups)
+        decoded.map(_.sequence) shouldBe Vector(seq120, seq130)
+
+        // Once caught up at seq130 with no newer MySQL fallback, responder returns empty GapHit (0 MySQL queries!)
+        responder ! CaptureRingProtocol.FetchGap("sub-stream", seq130, 16, probe.ref)
+        val idle = probe.receiveMessage().asInstanceOf[CaptureRingProtocol.GapHit]
+        idle.empty shouldBe true
+
+        // Case C: Dormant WAL table wakeup — register consumer lagging at seq110 while WAL is at seq130
+        // (even though MySQL last_group_seq was never updated for WAL writes, pendingStreamPage MUST find sub-stream!)
+        val consumerId = CaptureConsumerIdentity.bootstrap("cap-wal", "sub-stream", "gen-1")
+        store.registerConsumer(consumerId, "BOOTSTRAP", "sub-stream", "bootstrap", seq110)
+        store.pendingStreamPage("", 200)._1 should contain("sub-stream")
+
+        // Once consumer advances to seq130, pendingStreamPage clears sub-stream cleanly
+        store.projectConsumerJournal(consumerId, "BOOTSTRAP", "sub-stream", "bootstrap", seq130, 2L, "cp-130")
+        store.pendingStreamPage("", 200)._1 should not contain "sub-stream"
+
+        primaryWal.close()
+      } finally {
+        testKit.shutdownTestKit()
+        deleteRecursively(dir)
+      }
+    }
   }
 }

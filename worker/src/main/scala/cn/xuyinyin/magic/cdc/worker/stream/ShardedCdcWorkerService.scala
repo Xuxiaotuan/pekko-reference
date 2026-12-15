@@ -275,9 +275,12 @@ final class ShardedCdcWorkerService(
       val now = System.currentTimeMillis()
       if (state.wakeWindow.full) return
       val pageSize = ShardedCdcWorkerService.FallbackPageSize
-      val fallback = store
-        .listAwaitingWake(now - ShardedCdcWorkerService.StaleAfterMillis, pageSize, state.wakeWindow.cursor)
-        .filter(t => owns(t.taskId))
+      val ownedBuckets = partition.map { case (pid, total) =>
+        cn.xuyinyin.magic.cdc.worker.cluster.ShardedDaemonTaskActivator.bucketsFor(pid, total)
+      }
+      val rawFallback = store
+        .listAwaitingWake(now - ShardedCdcWorkerService.StaleAfterMillis, pageSize, state.wakeWindow.cursor, ownedBuckets)
+      val fallback = rawFallback.filter(t => owns(t.taskId))
       val pending = if (state.unservedStreamTasks.nonEmpty) state.unservedStreamTasks else {
         settings.captures.flatMap { capture =>
           try {
@@ -295,7 +298,12 @@ final class ShardedCdcWorkerService(
       val streaming = store.tasksForSubscriptionIds(pending).filter(isEligibleToWake)
       val eligible  = fallback.filter(isEligibleToWake) ++ streaming
       val byId      = eligible.iterator.map(task => task.taskId -> task).toMap
-      val batch     = state.wakeWindow.reserve(fallback.map(_.taskId), streaming.map(_.taskId), pageSize)
+      val batch     = state.wakeWindow.reserve(
+        fallback.map(_.taskId),
+        streaming.map(_.taskId),
+        pageSize,
+        rawPageSize = rawFallback.size,
+        rawPageLastId = rawFallback.lastOption.map(_.taskId))
       state.unservedStreamTasks = streaming.iterator.map(_.taskId).toSet -- batch
       var routed = 0
       batch.foreach { taskId =>
@@ -567,9 +575,16 @@ private[worker] object ShardedCdcWorkerService {
     def complete(id: String): Unit = synchronized { outstanding -= id }
 
     // Only the sweep reserves. Ask callbacks can release slots concurrently.
-    def reserve(page: Vector[String], streams: Vector[String], pageSize: Int): Vector[String] = synchronized {
+    def reserve(
+        page: Vector[String],
+        streams: Vector[String],
+        pageSize: Int,
+        rawPageSize: Int = -1,
+        rawPageLastId: Option[String] = None): Vector[String] = synchronized {
       val free = math.min(perPass, limit - outstanding.size)
       if (free == 0) return Vector.empty
+      val effectiveRawSize   = if (rawPageSize >= 0) rawPageSize else page.size
+      val effectiveRawLastId = if (rawPageSize >= 0) rawPageLastId else page.lastOption
       val fallback = page.filterNot(outstanding)
       val pending = streams.distinct.filterNot(outstanding ++ page).sorted
       val share = free / 2 + (if (preferFallback) free % 2 else 0)
@@ -577,8 +592,9 @@ private[worker] object ShardedCdcWorkerService {
       val (streamBatch, next) = WakeOrder.next(pending, rotation, free - selected.size)
       rotation = next
       if (free % 2 == 1 && fallback.nonEmpty && pending.nonEmpty) preferFallback = !preferFallback
-      // Advance in SQL order only through consumed rows. A short page can still have an unserved suffix.
-      if (selected.size == fallback.size) after = if (page.size < pageSize) None else page.lastOption
+      // Advance in SQL order using the raw unfiltered DB page size/tail so partition or eligibility filtering
+      // can never falsely reset the cursor before scanning the rest of the catalog.
+      if (selected.size == fallback.size) after = if (effectiveRawSize < pageSize) None else effectiveRawLastId
       else if (selected.nonEmpty) after = selected.lastOption
       val batch = selected ++ streamBatch
       outstanding ++= batch

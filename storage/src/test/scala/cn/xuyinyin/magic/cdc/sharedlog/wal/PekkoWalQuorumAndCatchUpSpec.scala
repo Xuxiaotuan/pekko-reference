@@ -185,6 +185,95 @@ final class PekkoWalQuorumAndCatchUpSpec extends AnyFunSuite with Matchers with 
     }
   }
 
+  test("strict WAL coordinator rejects writes when replicas < configuredQuorum instead of silently downgrading to 1") {
+    val dStrict = tempDir("wal-strict-")
+    val dDegrad = tempDir("wal-degrad-")
+    val sStrict = new PekkoWalSegmentStore(dStrict, maxFramesPerSegment = 64, syncOnAppend = true)
+    val sDegrad = new PekkoWalSegmentStore(dDegrad, maxFramesPerSegment = 64, syncOnAppend = true)
+    val walStrict = new PekkoWalPrimaryLog(sStrict)
+    val walDegrad = new PekkoWalPrimaryLog(sDegrad)
+    try {
+      // Default allowQuorumDowngrade = false: 0 peers with configuredQuorum = 2 MUST fail fast & write 0 uncommitted frames
+      val coordStrict = testKit.spawn(
+        PekkoWalClusterCoordinator("cap-strict-only", "leader-strict", walStrict, configuredQuorum = 2))
+      coordStrict ! PekkoWalClusterCoordinator.PromoteToLeader(epoch = 1L)
+      Thread.sleep(150L)
+
+      val err = intercept[IllegalStateException] {
+        walStrict.appendBatchWithStats(Vector(mkFrame(1L, epoch = 1L), mkFrame(2L, epoch = 1L)))
+      }
+      err.getMessage should include("insufficient WAL replicas for strict quorum")
+      sStrict.lastSeq shouldBe 0L
+      sStrict.persistedCommitSeq shouldBe 0L
+
+      // Explicit allowQuorumDowngrade = true: degrades cleanly to quorum = 1 when solo
+      val coordDegrad = testKit.spawn(
+        PekkoWalClusterCoordinator(
+          "cap-degrad-only",
+          "leader-degrad",
+          walDegrad,
+          configuredQuorum = 2,
+          allowQuorumDowngrade = true))
+      coordDegrad ! PekkoWalClusterCoordinator.PromoteToLeader(epoch = 1L)
+      Thread.sleep(150L)
+
+      walDegrad.appendBatchWithStats(Vector(mkFrame(1L, epoch = 1L), mkFrame(2L, epoch = 1L)))
+      sDegrad.lastSeq shouldBe 2L
+      sDegrad.persistedCommitSeq shouldBe 2L
+    } finally {
+      walStrict.close()
+      walDegrad.close()
+      deleteTree(dStrict)
+      deleteTree(dDegrad)
+    }
+  }
+
+  test("WAL restart restores persisted commitSeq strictly separate from uncommitted local tail lastSeq") {
+    val d0 = tempDir("wal-cmeta-l-")
+    val d1 = tempDir("wal-cmeta-f-")
+    val s0 = new PekkoWalSegmentStore(d0, maxFramesPerSegment = 64, syncOnAppend = true)
+    val s1 = new PekkoWalSegmentStore(d1, maxFramesPerSegment = 64, syncOnAppend = true)
+    try {
+      val r0 = testKit.spawn(PekkoWalReplicationActor("cmeta-0", s0, quorumSize = 2, initialEpoch = 1L))
+      val r1 = testKit.spawn(PekkoWalReplicationActor("cmeta-1", s1, quorumSize = 2, initialEpoch = 1L))
+      r0 ! BecomeLeader(epoch = 1L, followers = Vector(r1))
+
+      val commitProbe = testKit.createTestProbe[QuorumCommitResult]()
+      r0 ! LeaderAppend((1L to 2L).toVector.map(mkFrame(_, epoch = 1L)), commitProbe.ref)
+      val c1 = commitProbe.receiveMessage(5.seconds)
+      c1.committed shouldBe true
+      c1.commitSeq shouldBe 2L
+      s0.persistedCommitSeq shouldBe 2L
+
+      // Simulate Leader crash right after appending uncommitted frames 3..5 locally (never quorum-confirmed!)
+      s0.appendBatch((3L to 5L).toVector.map(mkFrame(_, epoch = 1L)))
+      s0.lastSeq shouldBe 5L
+      s0.persistedCommitSeq shouldBe 2L
+
+      testKit.stop(r0)
+      s0.close()
+
+      // Reopen store from disk and spawn a fresh PekkoWalReplicationActor:
+      // commitSeq MUST stay at persisted 2L (NOT store.lastSeq = 5L!)
+      val reopened = new PekkoWalSegmentStore(d0, maxFramesPerSegment = 64, syncOnAppend = true)
+      try {
+        reopened.lastSeq shouldBe 5L
+        reopened.persistedCommitSeq shouldBe 2L
+
+        val r0Restarted = testKit.spawn(PekkoWalReplicationActor("cmeta-0-restarted", reopened, quorumSize = 2))
+        val statusProbe = testKit.createTestProbe[ReplicaStatus]()
+        r0Restarted ! GetReplicaStatus(statusProbe.ref)
+        val status = statusProbe.receiveMessage(5.seconds)
+        status.lastSeq shouldBe 5L
+        status.commitSeq shouldBe 2L
+      } finally reopened.close()
+    } finally {
+      s1.close()
+      deleteTree(d0)
+      deleteTree(d1)
+    }
+  }
+
   private def eventuallyStatus(
       ref: org.apache.pekko.actor.typed.ActorRef[Command],
       probe: org.apache.pekko.actor.testkit.typed.scaladsl.TestProbe[ReplicaStatus],

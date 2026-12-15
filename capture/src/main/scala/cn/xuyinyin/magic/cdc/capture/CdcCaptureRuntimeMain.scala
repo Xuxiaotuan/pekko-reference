@@ -210,7 +210,11 @@ object CdcCaptureRuntimeMain {
           val dir = Paths.get(primaryWalBaseDir, cap.id)
           logger.info("Pekko-Native v2 PRIMARY WAL backend enabled for capture={} at {}", cap.id, dir)
           val segStore =
-            new PekkoWalSegmentStore(dir, maxSegmentBytes = 64L * 1024L * 1024L, maxFramesPerSegment = 100000)
+            new PekkoWalSegmentStore(
+              dir,
+              maxSegmentBytes = 64L * 1024L * 1024L,
+              maxFramesPerSegment = 100000,
+              syncOnAppend = v2Flags.walSyncOnAppend)
           cap.id -> new PekkoWalPrimaryLog(segStore)
         }.toMap
       } else Map.empty
@@ -264,7 +268,12 @@ object CdcCaptureRuntimeMain {
           if (clusterActive) {
             primaryWalByCapture.map { case (capId, pw) =>
               val ref = sys.systemActorOf(
-                PekkoWalClusterCoordinator(capId, nodeId, pw, configuredQuorum = 2),
+                PekkoWalClusterCoordinator(
+                  capId,
+                  nodeId,
+                  pw,
+                  configuredQuorum = v2Flags.walQuorumSize,
+                  allowQuorumDowngrade = v2Flags.walAllowQuorumDowngrade),
                 s"cdc-wal-coord-$capId")
               capId -> ref
             }

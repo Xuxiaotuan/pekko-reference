@@ -56,4 +56,30 @@ final class ShardedDaemonTaskActivatorSpec extends AnyFunSuite with Matchers wit
     latch.await(5, TimeUnit.SECONDS) shouldBe true
     actor ! ShardedDaemonTaskActivator.Stop
   }
+
+  test("WakeWindow advances SQL keyset cursor by raw DB page size even when partition filtering shrinks the page") {
+    val window = new cn.xuyinyin.magic.cdc.worker.stream.ShardedCdcWorkerService.WakeWindow(limit = 500)
+    // Simulate a full 200-row DB page whose last row is t_0200, filtered down to only 40 owned tasks
+    val ownedSubset = (1 to 40).map(i => f"t_$i%04d").toVector
+    val reserved1 = window.reserve(
+      page = ownedSubset,
+      streams = Vector.empty,
+      pageSize = 200,
+      rawPageSize = 200,
+      rawPageLastId = Some("t_0200"))
+
+    reserved1.size shouldBe 40
+    // Cursor MUST advance to the raw SQL page tail (`t_0200`), NEVER reset to None!
+    window.cursor shouldBe Some("t_0200")
+
+    // When the final short DB page arrives (rawPageSize = 37 < 200), cursor wraps cleanly to None
+    val finalOwned = (201 to 210).map(i => f"t_$i%04d").toVector
+    window.reserve(
+      page = finalOwned,
+      streams = Vector.empty,
+      pageSize = 200,
+      rawPageSize = 37,
+      rawPageLastId = Some("t_0237"))
+    window.cursor shouldBe None
+  }
 }

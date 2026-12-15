@@ -201,16 +201,16 @@ final class CdcTaskStore(
     }
 
   private def insertNew(c: Connection, requests: Vector[CdcTaskRequest], now: Long): Unit = {
-    val values = "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'RUNNING', 1, 'QUEUED', 0, 'UNKNOWN', 'WAITING', 'RELEASED', ?, ?, 'SNAPSHOT', TRUE)"
+    val values = "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'RUNNING', 1, 'QUEUED', 0, 'UNKNOWN', 'WAITING', 'RELEASED', ?, ?, 'SNAPSHOT', TRUE)"
     val sql =
       s"""INSERT INTO pekko_cdc_tasks_v1(
-         |  task_id, capture_id, request_id, table_name, generation, target_table, target_id, projection_json, replaces_task_id, definition_hash,
+         |  task_id, activation_bucket, capture_id, request_id, table_name, generation, target_table, target_id, projection_json, replaces_task_id, definition_hash,
          |  desired_state, control_revision, phase, journal_revision, capture_readiness,
          |  runtime_health, release_status, observed_at, due_at, work_pool, schedulable
          |) VALUES ${Vector.fill(requests.size)(values).mkString(",")}""".stripMargin
     val params = requests.flatMap { r =>
       val projection = r.columnProjection.filterNot(_.isIdentity).map(_.toJson.compactPrint).orNull
-      Vector[Any](r.taskId, r.captureId, r.requestId, r.table, r.generation, r.targetTable,
+      Vector[Any](r.taskId, CdcTaskStore.activationBucketOf(r.taskId), r.captureId, r.requestId, r.table, r.generation, r.targetTable,
         r.targetId.orNull, projection, r.replacesTaskId.orNull, r.fingerprint, now, now)
     }
     update(c, sql, params: _*)
@@ -324,24 +324,43 @@ final class CdcTaskStore(
     row(c, id).map(_.view.retryCount).getOrElse(1)
   }
 
-  /** Bounded keyset page for the wake fallback. The caller rotates the cursor even if no task progresses. */
-  def listAwaitingWake(staleBefore: Long, limit: Int, after: Option[String] = None): Vector[CdcTaskView] = {
+  /**
+   * Bounded keyset page for the wake fallback. When `buckets` is provided, pushes partition ownership
+   * directly into SQL via `t.activation_bucket IN (...)` so each ShardedDaemon activator scans only
+   * its own disjoint slice (`1x` catalog scan instead of `P x`).
+   */
+  def listAwaitingWake(
+      staleBefore: Long,
+      limit: Int,
+      after: Option[String] = None,
+      buckets: Option[Vector[Int]] = None): Vector[CdcTaskView] = {
     if (limit < 1 || limit > 1000) throw new CdcPlatformException("INVALID_PAGE")
     after.foreach(validateId)
-    connection { c =>
-      query(
-        c,
-        """SELECT t.*, COALESCE(s.capture_readiness, t.capture_readiness) AS live_capture_readiness
-          |FROM pekko_cdc_tasks_v1 t
-          |LEFT JOIN pekko_cdc_capture_subscription_v1 s ON s.task_id = t.task_id
-          |WHERE t.task_id > ? AND t.desired_state = 'RUNNING'
-          |  AND t.schedulable = TRUE
-          |  AND t.phase NOT IN ('STREAMING','PAUSED','CANCELED','CANCELING')
-          |  AND (t.phase <> 'QUEUED' OR COALESCE(s.capture_readiness,t.capture_readiness) = 'CAPTURE_READY')
-          |  AND t.observed_at < ?
-          |ORDER BY t.task_id LIMIT ?""".stripMargin,
-        after.getOrElse(""), staleBefore, limit)
-        .map(m => record(m.updated("capture_readiness", m("live_capture_readiness"))).view)
+    buckets match {
+      case Some(bs) if bs.isEmpty => Vector.empty
+      case _ =>
+        connection { c =>
+          val (bucketClause, bucketParams) = buckets match {
+            case Some(bs) =>
+              val distinct = bs.distinct
+              (s"  AND t.activation_bucket IN (${Vector.fill(distinct.size)("?").mkString(",")})\n", distinct.map(Int.box))
+            case None =>
+              ("", Vector.empty[Any])
+          }
+          val sql =
+            s"""SELECT t.*, COALESCE(s.capture_readiness, t.capture_readiness) AS live_capture_readiness
+               |FROM pekko_cdc_tasks_v1 t
+               |LEFT JOIN pekko_cdc_capture_subscription_v1 s ON s.task_id = t.task_id
+               |WHERE t.task_id > ? AND t.desired_state = 'RUNNING'
+               |  AND t.schedulable = TRUE
+               |${bucketClause}  AND t.phase NOT IN ('STREAMING','PAUSED','CANCELED','CANCELING')
+               |  AND (t.phase <> 'QUEUED' OR COALESCE(s.capture_readiness,t.capture_readiness) = 'CAPTURE_READY')
+               |  AND t.observed_at < ?
+               |ORDER BY t.task_id LIMIT ?""".stripMargin
+          val params: Vector[Any] = (Vector[Any](after.getOrElse("")) ++ bucketParams) :+ staleBefore :+ limit
+          query(c, sql, params: _*)
+            .map(m => record(m.updated("capture_readiness", m("live_capture_readiness"))).view)
+        }
     }
   }
 
@@ -580,5 +599,24 @@ final class CdcTaskStore(
     query(c, "SELECT phase,COUNT(*) AS n FROM pekko_cdc_tasks_v1 GROUP BY phase")
       .map(r => r("phase") -> r("n").toLong)
       .toMap
+  }
+}
+
+object CdcTaskStore {
+
+  /** Fixed logical bucket count stored in `pekko_cdc_tasks_v1.activation_bucket` so Worker HPA scaling never rehashes rows. */
+  val ActivationBucketCount: Int = 64
+
+  /** Stable bucket in `[0, ActivationBucketCount)` for a given `taskId`. */
+  def activationBucketOf(taskId: String): Int =
+    Math.floorMod(scala.util.hashing.MurmurHash3.stringHash(taskId), ActivationBucketCount)
+
+  /** Disjoint set of logical buckets owned by daemon shard `partitionId` out of `totalPartitions`. */
+  def bucketsForPartition(partitionId: Int, totalPartitions: Int): Vector[Int] = {
+    require(totalPartitions >= 1 && totalPartitions <= ActivationBucketCount,
+      s"totalPartitions must be in [1, $ActivationBucketCount], got $totalPartitions")
+    require(partitionId >= 0 && partitionId < totalPartitions,
+      s"partitionId must be in [0, $totalPartitions), got $partitionId")
+    (0 until ActivationBucketCount).iterator.filter(b => Math.floorMod(b, totalPartitions) == partitionId).toVector
   }
 }
