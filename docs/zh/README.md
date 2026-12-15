@@ -3,7 +3,7 @@
 **基于 Apache Pekko Cluster Sharding 的分布式、表级隔离常驻多表 MySQL CDC 同步引擎**
 构建于 **Scala 2.13 · Java 17 · Apache Pekko 1.1.3 · Debezium 3.6** · 采用 **[Apache-2.0](../../LICENSE)** 开源协议
 
-**[English README](../../README.md)** · **[五篇内核深度剖析专栏](articles/README.md)** · **[系统架构论文定稿](research/2026-12-06-pekko-cdc-sharded-actor-cdc-paper-rewrite.md)** · [架构与 SPI 扩展指南 (EN)](../guide/architecture.md) · [配置参考手册 (EN)](../guide/configuration.md) · [部署与运维指南 (EN)](../guide/deployment.md) · [更新日志](../../CHANGELOG.md)
+**[English README](../../README.md)** · **[五篇内核深度剖析专栏](articles/README.md)** · **[五篇 Apache Pekko 实战教材](pekko-guide/README.md)** · **[系统架构论文定稿](research/2026-12-06-pekko-cdc-sharded-actor-cdc-paper-rewrite.md)** · [架构与 SPI 扩展指南 (EN)](../guide/architecture.md) · [配置参考手册 (EN)](../guide/configuration.md) · [部署与运维指南 (EN)](../guide/deployment.md) · [更新日志](../../CHANGELOG.md)
 
 ---
 
@@ -11,7 +11,7 @@
 
 传统流计算 CDC 管道通常将多表同步建模为由全局 Chandy-Lamport Checkpoint Barrier 协调的作业级算子图（Job-Scoped Operator DAG）。当面对单台在线 OLTP MySQL 实例上的**数千至数万张常驻业务表**——伴随高频在线加表/重刷、显著的二八冷热偏斜（绝大多数表处于静默冷态，偶发批量任务同时唤醒上千张表）以及偶发的破坏性 `ALTER TABLE` 变更时——静态作业拓扑往往面临 **Binlog 连接随作业拆分倍增、动态加减表打断在运健康表、以及万表元数据常驻堆内存** 三大结构摩擦。
 
-**Pekko CDC（生产基线 `ed8a9ae`）** 在内核层面将 **单连接上游采集与全局控制面（`Capture`）** 与 **零 HTTP / 零 Debezium 头部的表级分片执行引擎（`Worker`）** 彻底解耦：
+**Pekko-Native CDC v2（生产基线 `3d67e28`，5 模块无环架构：`common / storage / capture / worker / iceberg`）** 在内核层面将 **单连接上游采集与全局控制面（`Capture`）** 与 **零 HTTP / 零 Debezium 头部的表级分片执行引擎（`Worker`）** 彻底解耦：
 
 ![Pekko CDC 分布式 Actor 分片架构与 D/L/J/T 四状态域](../assets/arch-overview.svg)
 
@@ -43,14 +43,15 @@
 
 ---
 
-## 核心实证与 Flink CDC 3.6 对账总表（截至 2026-12-14，`ed8a9ae`）
+## 核心实证与 Flink CDC 3.6 对账总表（截至 2026-12-15，`3d67e28`）
 
 ![命运共同体对比：Flink CDC 全局算子图 vs Pekko CDC 表级分片 Actor](../assets/pekko-vs-flink-architecture.svg)
 
-| 对照场景与资源口径 | Pekko CDC（`ed8a9ae`） | Flink CDC 3.6（`release-3.6.0`） | 实测结论与物理成因 |
+| 对照场景与资源口径 | Pekko-Native CDC v2（`3d67e28`） | Flink CDC 3.6（`release-3.6.0`） | 实测结论与物理成因 |
 | :--- | :--- | :--- | :--- |
-| **本地严格等总资源单表突发（单核 `3×1C / 4.5GiB`，交替 3 轮）** | **`2,725.55 rows/s`**（较初版 `1,113.44` 提速 **`+144.8%`**，P95 `6,350 ms`，内存 `1,463 MiB`） | **`10,417.77 rows/s`**（`p=1`，P95 `996 ms`，内存 `1,586 MiB`） | `30` 次运行源目 `25,001` 行 SHA-256 全一致；Pekko 内存低 `123 MiB` |
-| **本地严格等总资源单表突发（双核 `3×2C / 4.5GiB`，交替 3 轮）** | **`4,068.55 rows/s`**（峰值 **`4,362.08`**，较基线 **`3.65×`**，P95 **`3,371 ms`**，内存 **`1,559 MiB`**） | **`11,670.82 rows/s`**（开放 `slots=2, p=2`，P95 `558 ms`，内存 `1,712 MiB`） | 差距从 `8.67×` 收敛至 **中位 `2.87×` / 配对最低 `2.60×`**（内存低 `152 MiB`），标定 `L + T` 双持久化固定成本 |
+| **本地严格等总资源单表突发（单核 `3×1C / 4.5GiB`，交替 3 轮）** | **`2,725.55 rows/s`**（较初版 `1,113.44` 提速 **`+144.8%`**，P95 `6,350 ms`，内存 `1,463 MiB`） | **`10,417.77 rows/s`**（`p=1`，P95 `996 ms`，内存 `1,586 MiB`） | 源目 `25,001` 行 SHA-256 全一致；Pekko 内存低 `123 MiB` |
+| **本地严格等总资源单表突发 — Stage 4 `mysql`（双核 `3×2C / 4.5GiB`）** | **`4,068.55 rows/s`**（峰 `4,362.08`，P95 `3,371 ms`，内存 `1,559 MiB`） | **`11,670.82 rows/s`**（`slots=2, p=2`，P95 `558 ms`，内存 `1,712 MiB`） | 差距收敛至 `2.87×`（内存低 `152 MiB`） |
+| **本地严格等总资源单表突发 — Stage 5 `pekko-wal`（双核 `3×2C / 4.5GiB`）** | **`6,066.59 rows/s`**（峰 **`6,122.22`**，**`5.45×`** 基线，P95 **`1,901 ms`**，`jdbcGroupRows=0`，内存 **`1,560 MiB`**） | **`10,363.47 rows/s`**（`slots=2, p=2`，P95 `594 ms`，内存 `1,738 MiB`） | 差距压至 **`1.71×`（最佳配对 `1.68×`）** 且内存低 **`178 MiB`**；剩余倍数即目标端 64B `group_ledger` 精确一次防重与 WAL 解耦成本 |
 | **128,000 行无锁全量快照建流（K8s 同节点每 Pod `1C/1Gi`）** | 2026-12-10 轮 **`8.706 s`**（`14,703 rows/s`）；2026-12-12 优化轮 **`3.582 s`**（`35,734 rows/s`，`n=6`） | `p=1`: `24.788 s` / `p=2`: `16.667 s` / **`p=4`: `12.788 ~ 12.835 s`**（`~10,000 rows/s`） | 直写免 TM 堆内 8,096 行 Map 缓冲，且切片落完免等全局 Checkpoint 立即切流 |
 | **在线动态加表（5 表高频写入中接入第 6 表）** | 新表首行 **`4.98 s`**，**原有 5 张运行表停写 `0.0 s`**（`6/6` 采样零静默窗） | 取消并重提 6 表 SQL 作业：首行 `16.85 s`，**原有 5 表停写中位 `14.2 s`** | 表级实体正交调度，动态加减表对在运健康表零打断 |
 | **单表毒丸 `DROP COLUMN` 隔离** | 故障表 0 重试确定性冻结于 **`PAUSED`**；健康表 `0` 重启 | `region` failover 下健康表数据流同样不断流，但坏管道致作业在 `RUNNING ↔ RESTARTING` 翻转 | `region` 策略下数据面均可存活，核心差异在控制面运维确定性 |
