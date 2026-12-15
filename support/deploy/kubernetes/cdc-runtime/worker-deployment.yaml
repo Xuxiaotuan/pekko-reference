@@ -49,8 +49,8 @@ spec:
           volumeMounts:
             - {name: config, mountPath: /opt/docker/conf/application-cdc-worker.conf, subPath: application-cdc-worker.conf, readOnly: true}
           resources:
-            requests: {cpu: 250m, memory: 512Mi}
-            limits: {cpu: "1", memory: 1Gi}
+            requests: {cpu: 500m, memory: 1Gi}
+            limits: {cpu: "2", memory: 2Gi}
           # Same reasoning as the capture deployment: start-up (including the batched catalog projection) is not a
           # hang, and must not be treated as one.
           startupProbe:

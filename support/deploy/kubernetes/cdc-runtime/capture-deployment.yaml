@@ -19,7 +19,12 @@ spec:
         prometheus.io/path: "/metrics"
     spec:
       terminationGracePeriodSeconds: 60
-      nodeSelector: {kubernetes.io/hostname: xjw}
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels: {app: pekko-cdc-capture}
+              topologyKey: kubernetes.io/hostname
       imagePullSecrets: [{name: xxt-harbor-pull}]
       containers:
         - name: cdc-capture
@@ -33,7 +38,7 @@ spec:
                 fieldRef:
                   fieldPath: status.podIP
             - name: JAVA_OPTS
-              value: "-Dconfig.file=/opt/docker/conf/application-cdc-runtime.conf"
+              value: "-Dconfig.file=/opt/docker/conf/application-cdc-runtime.conf -Dsun.net.inetaddr.ttl=60 -Dsun.net.inetaddr.negative.ttl=10 -Dnetworkaddress.cache.ttl=60 -Dnetworkaddress.cache.negative.ttl=10"
             - name: DB_HOST
               valueFrom: {secretKeyRef: {name: pekko-cdc-runtime-config, key: CDC_STATE_HOST}}
             - name: DB_PORT
