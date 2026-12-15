@@ -15,7 +15,7 @@ import java.util.concurrent.atomic.AtomicLong
  * Zero-copy Pekko Artery `ByteBufferSerializer` for high-frequency CDC data-plane frames:
  *   - `PB`: `TablePushProtocol.PushCompressedBatch` (bypasses Jackson CBOR wrapper)
  *   - `GH` / `GM`: `CaptureRingProtocol.GapHit` / `GapMiss`
- *   - `WF` / `WA`: `WalWireProtocol.WalWireFrames` / `WalWireAck` (C2 3-replica WAL replication)
+ *   - `WF` / `WF2` / `WA`: `WalWireProtocol.WalWireFrames` (v1 legacy / v2 with `leaderCommitSeq`) / `WalWireAck`
  */
 final class CdcBinaryWireSerializer(@annotation.unused system: ExtendedActorSystem)
     extends SerializerWithStringManifest
@@ -29,7 +29,7 @@ final class CdcBinaryWireSerializer(@annotation.unused system: ExtendedActorSyst
     case _: TablePushProtocol.PushCompressedBatch => ManifestPushBatch
     case _: GapHit                                => ManifestGapHit
     case _: GapMiss                               => ManifestGapMiss
-    case _: WalWireFrames                         => ManifestWalFrames
+    case _: WalWireFrames                         => ManifestWalFramesV2
     case _: WalWireAck                            => ManifestWalAck
     case other =>
       throw new IllegalArgumentException(s"Unsupported type for CdcBinaryWireSerializer: ${other.getClass.getName}")
@@ -117,6 +117,17 @@ final class CdcBinaryWireSerializer(@annotation.unused system: ExtendedActorSyst
           GapMiss(subId, evictedFloorSeq)
 
         case ManifestWalFrames =>
+          // Backward-compatible v1 decoder (pre-leaderCommitSeq rolling-upgrade safety; defaults leaderCommitSeq = 0L)
+          val epoch      = buf.getLong()
+          val prevSeq    = buf.getLong()
+          val prevEpoch  = buf.getLong()
+          val firstSeq   = buf.getLong()
+          val lastSeq    = buf.getLong()
+          val frameCount = buf.getInt()
+          val rawBytes   = readBytes(buf)
+          WalWireFrames(epoch, prevSeq, prevEpoch, firstSeq, lastSeq, frameCount, rawBytes, leaderCommitSeq = 0L)
+
+        case ManifestWalFramesV2 =>
           val epoch           = buf.getLong()
           val prevSeq         = buf.getLong()
           val prevEpoch       = buf.getLong()
@@ -153,8 +164,9 @@ object CdcBinaryWireSerializer {
   val ManifestPushBatch: String = "PB"
   val ManifestGapHit: String    = "GH"
   val ManifestGapMiss: String   = "GM"
-  val ManifestWalFrames: String = "WF"
-  val ManifestWalAck: String    = "WA"
+  val ManifestWalFrames: String   = "WF"
+  val ManifestWalFramesV2: String = "WF2"
+  val ManifestWalAck: String      = "WA"
 
   private val serializedMsgs   = new AtomicLong(0L)
   private val deserializedMsgs = new AtomicLong(0L)

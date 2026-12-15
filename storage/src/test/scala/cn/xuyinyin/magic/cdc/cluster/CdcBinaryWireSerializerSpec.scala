@@ -173,4 +173,55 @@ final class CdcBinaryWireSerializerSpec extends AnyFunSuite with Matchers with B
     (parsed.canonicalJson eq canonical) shouldBe true
     parsed.canonicalJson shouldBe CdcFastJson.encodeCanonicalGroup(parsed.groupId, parsed.members)
   }
+
+  test("legacy WF (v1, without leaderCommitSeq) wire bytes decode cleanly alongside WF2 (v2)") {
+    val ext = SerializationExtension(system)
+    val payload = Array.tabulate[Byte](284)(i => (i % 127).toByte)
+    val wfV2 = WalWireFrames(
+      epoch = 4L,
+      prevSeq = 10L,
+      prevEpoch = 3L,
+      firstSeq = 11L,
+      lastSeq = 12L,
+      frameCount = 2,
+      rawBytes = payload,
+      leaderCommitSeq = 9L)
+    val ser = ext.findSerializerFor(wfV2).asInstanceOf[CdcBinaryWireSerializer]
+
+    // Current writer emits WF2 manifest
+    ser.manifest(wfV2) shouldBe CdcBinaryWireSerializer.ManifestWalFramesV2
+
+    // Encode exact legacy v1 WF wire format: 5 Longs + 1 Int + length-prefixed payload (NO leaderCommitSeq)
+    val v1Size = 8 * 5 + 4 + 4 + payload.length
+    val v1Buf  = ByteBuffer.allocate(v1Size).order(ByteOrder.BIG_ENDIAN)
+    v1Buf.putLong(4L)
+    v1Buf.putLong(10L)
+    v1Buf.putLong(3L)
+    v1Buf.putLong(11L)
+    v1Buf.putLong(12L)
+    v1Buf.putInt(2)
+    v1Buf.putInt(payload.length)
+    v1Buf.put(payload)
+    val v1Bytes = v1Buf.array()
+
+    // Decode v1 via Array[Byte]
+    val fromArr = ser.fromBinary(v1Bytes, CdcBinaryWireSerializer.ManifestWalFrames).asInstanceOf[WalWireFrames]
+    fromArr.epoch shouldBe 4L
+    fromArr.prevSeq shouldBe 10L
+    fromArr.prevEpoch shouldBe 3L
+    fromArr.firstSeq shouldBe 11L
+    fromArr.lastSeq shouldBe 12L
+    fromArr.frameCount shouldBe 2
+    fromArr.leaderCommitSeq shouldBe 0L
+    fromArr.rawBytes shouldEqual payload
+
+    // Decode v1 via Direct ByteBuffer
+    val direct = ByteBuffer.allocateDirect(v1Bytes.length)
+    direct.put(v1Bytes)
+    direct.flip()
+    val fromDirect = ser.fromBinary(direct, CdcBinaryWireSerializer.ManifestWalFrames).asInstanceOf[WalWireFrames]
+    fromDirect.frameCount shouldBe 2
+    fromDirect.leaderCommitSeq shouldBe 0L
+    fromDirect.rawBytes shouldEqual payload
+  }
 }

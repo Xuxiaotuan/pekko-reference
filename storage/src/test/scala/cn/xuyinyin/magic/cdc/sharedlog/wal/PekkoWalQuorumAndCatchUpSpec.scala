@@ -375,6 +375,94 @@ final class PekkoWalQuorumAndCatchUpSpec extends AnyFunSuite with Matchers with 
     }
   }
 
+  test("partitioned former leader with uncommitted dirty tail NEVER commits old-epoch frame on new leader's CommitAdvance") {
+    val dA = tempDir("wal-split-a-")
+    val dB = tempDir("wal-split-b-")
+    val dC = tempDir("wal-split-c-")
+    val sA = new PekkoWalSegmentStore(dA, maxFramesPerSegment = 64, syncOnAppend = true)
+    val sB = new PekkoWalSegmentStore(dB, maxFramesPerSegment = 64, syncOnAppend = true)
+    val sC = new PekkoWalSegmentStore(dC, maxFramesPerSegment = 64, syncOnAppend = true)
+    try {
+      val rA = testKit.spawn(PekkoWalReplicationActor("replica-a", sA, quorumSize = 2, initialEpoch = 1L))
+      val rB = testKit.spawn(PekkoWalReplicationActor("replica-b", sB, quorumSize = 2, initialEpoch = 1L))
+      val rC = testKit.spawn(PekkoWalReplicationActor("replica-c", sC, quorumSize = 2, initialEpoch = 1L))
+
+      val commitProbe = testKit.createTestProbe[QuorumCommitResult]()
+      val statusProbe = testKit.createTestProbe[ReplicaStatus]()
+
+      // 1. Old Leader C commits seq 1..2 at epoch=1 across A, B, C
+      rC ! BecomeLeader(epoch = 1L, followers = Vector(rA, rB))
+      rC ! LeaderAppend((1L to 2L).toVector.map(mkFrame(_, epoch = 1L)), commitProbe.ref)
+      val c1 = commitProbe.receiveMessage(5.seconds)
+      c1.committed shouldBe true
+      c1.commitSeq shouldBe 2L
+      eventuallyStatus(rA, statusProbe, expectedSeq = 2L)
+      eventuallyStatus(rB, statusProbe, expectedSeq = 2L)
+
+      // 2. Old Leader C is isolated and appends uncommitted dirty frame (seq=3, epoch=1) locally
+      sC.appendBatch(Vector(mkFrame(3L, epoch = 1L)))
+      sC.lastSeq shouldBe 3L
+      sC.persistedCommitSeq shouldBe 2L
+      sC.epochAt(3L) shouldBe Some(1L)
+
+      // 3. New Leader A takes over at epoch=2 with Follower B and commits authoritative seq 3..4 (epoch=2)
+      rA ! BecomeLeader(epoch = 2L, followers = Vector(rB))
+      rA ! LeaderAppend((3L to 4L).toVector.map(mkFrame(_, epoch = 2L)), commitProbe.ref)
+      val c2 = commitProbe.receiveMessage(5.seconds)
+      c2.committed shouldBe true
+      c2.commitSeq shouldBe 4L
+      eventuallyStatus(rB, statusProbe, expectedSeq = 4L)
+
+      // 4. New Leader A reconnects to lagging C and replicates seq=5 (prevSeq=4 > C's localLast=3):
+      //    C rejects ReplicateBatch, B ACKs seq=5, A commits 5 and broadcasts CommitAdvance(epoch=2, commitSeq=5) to C!
+      rA ! BecomeLeader(epoch = 2L, followers = Vector(rB, rC))
+      rA ! LeaderAppend(Vector(mkFrame(5L, epoch = 2L)), commitProbe.ref)
+      val c3 = commitProbe.receiveMessage(5.seconds)
+      c3.committed shouldBe true
+      c3.commitSeq shouldBe 5L
+      eventuallyStatus(rB, statusProbe, expectedSeq = 5L)
+
+      // Give C time to receive both ReplicateBatch(prevSeq=4) rejection AND CommitAdvance(epoch=2, 5)
+      Thread.sleep(200L)
+
+      // C MUST NOT commit its unverified dirty epoch=1 frame at seq=3!
+      rC ! GetReplicaStatus(statusProbe.ref)
+      val stC = statusProbe.receiveMessage(5.seconds)
+      stC.epoch shouldBe 2L
+      stC.lastSeq shouldBe 3L
+      stC.commitSeq shouldBe 2L
+      sC.persistedCommitSeq shouldBe 2L
+      sC.epochAt(3L) shouldBe Some(1L)
+
+      val walC = new PekkoWalPrimaryLog(sC)
+      walC.fetchSubscriptionGroupsChecked("sub-orders", afterSeq = 2L, limit = 10) shouldBe
+        WalReadResult.CaughtUp(2L)
+
+      // 5. Once C catches up cleanly from committed prefix seq=2 via StreamRefs, dirty seq=3 is replaced by epoch=2
+      val offerProbe = testKit.createTestProbe[CatchUpStreamOffer]()
+      rA ! RequestCatchUpStream("replica-c", afterSeq = 2L, offerProbe.ref)
+      val offer = offerProbe.receiveMessage(5.seconds)
+      offer.epoch shouldBe 2L
+      offer.leaderCommitSeq shouldBe 5L
+      offer.prevEpoch shouldBe 1L
+
+      rC ! ApplyCatchUpStream(offer, statusProbe.ref)
+      val syncedC = statusProbe.receiveMessage(5.seconds)
+      syncedC.lastSeq shouldBe 5L
+      syncedC.commitSeq shouldBe 5L
+      sC.persistedCommitSeq shouldBe 5L
+      sC.epochAt(3L) shouldBe Some(2L)
+      sC.lookupFrame(3L).map(_.payload) shouldBe sA.lookupFrame(3L).map(_.payload)
+    } finally {
+      sA.close()
+      sB.close()
+      sC.close()
+      deleteTree(dA)
+      deleteTree(dB)
+      deleteTree(dC)
+    }
+  }
+
   private def eventuallyStatus(
       ref: org.apache.pekko.actor.typed.ActorRef[Command],
       probe: org.apache.pekko.actor.testkit.typed.scaladsl.TestProbe[ReplicaStatus],
