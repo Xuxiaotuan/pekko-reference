@@ -477,8 +477,13 @@ final private[cdc] class CaptureAckChainStore(
     }.getOrElse(None)
 
   /**
-   * Reclaims `GROUP` frames per subscription up to `MIN(observed_floor) - 1` across active consumers,
+   * Reclaims `GROUP` frames per subscription up to `MIN(safe_floor) - 1` across active consumers,
    * and unconditionally reclaims orphaned `GROUP` frames belonging to `CANCELED` or `CAPTURE_STOPPED` subscriptions.
+   *
+   * Safety invariant (A2.4 / B6.3): for `BOOTSTRAP` consumers with verified retention active
+   * (`journal_floor > 0` or `pekko_capture_gc_state_v1.discovery_status = 'COMPLETE'`), physical deletion
+   * strictly uses `LEAST(observed_floor, journal_floor)` so frames in `[journal_floor, observed_floor)`
+   * are NEVER reclaimed before `BootstrapJournalProgressVerifier` proves durable `event_journal` state.
    *
    * @param conn          active fenced state-database connection
    * @param maxDeleteRows upper bound on rows deleted in one sweep to avoid long InnoDB write locks
@@ -486,10 +491,17 @@ final private[cdc] class CaptureAckChainStore(
    */
   def reclaimConsumedGroups(conn: Connection, maxDeleteRows: Int): (Int, Long, Long) = {
     val activeFloorSql =
-      """SELECT s.request_id AS sub_id, MIN(c.observed_floor) AS floor_seq
+      """SELECT s.request_id AS sub_id,
+        |       MIN(CASE
+        |         WHEN c.consumer_kind = 'BOOTSTRAP' AND (c.journal_floor > 0 OR COALESCE(g.discovery_status, 'UNKNOWN') = 'COMPLETE')
+        |           THEN LEAST(c.observed_floor, c.journal_floor)
+        |         ELSE c.observed_floor
+        |       END) AS floor_seq
         |FROM pekko_capture_subscriptions s
         |JOIN pekko_capture_consumers_v1 c
         |  ON c.capture_id = s.capture_id AND c.subscription_id = s.request_id
+        |LEFT JOIN pekko_capture_gc_state_v1 g
+        |  ON g.capture_id = s.capture_id
         |WHERE s.capture_id = ? AND s.status = 'CAPTURE_READY'
         |GROUP BY s.request_id""".stripMargin
     val activeFloors = jdbc.query(conn, activeFloorSql, captureId).flatMap { r =>

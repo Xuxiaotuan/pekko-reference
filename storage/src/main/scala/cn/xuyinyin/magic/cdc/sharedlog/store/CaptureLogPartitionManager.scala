@@ -236,10 +236,17 @@ object CaptureLogPartitionManager {
             else {
               val readySubs = jdbc.query(
                 conn,
-                """SELECT s.request_id, COALESCE(MIN(c.observed_floor), 0) AS min_floor
+                """SELECT s.request_id,
+                  |       COALESCE(MIN(CASE
+                  |         WHEN c.consumer_kind = 'BOOTSTRAP' AND (c.journal_floor > 0 OR COALESCE(g.discovery_status, 'UNKNOWN') = 'COMPLETE')
+                  |           THEN LEAST(c.observed_floor, c.journal_floor)
+                  |         ELSE c.observed_floor
+                  |       END), 0) AS min_floor
                   |FROM pekko_capture_subscriptions s
                   |LEFT JOIN pekko_capture_consumers_v1 c
                   |  ON c.capture_id = s.capture_id AND c.subscription_id = s.request_id
+                  |LEFT JOIN pekko_capture_gc_state_v1 g
+                  |  ON g.capture_id = s.capture_id
                   |WHERE s.capture_id = ? AND s.status = 'CAPTURE_READY'
                   |GROUP BY s.request_id""".stripMargin,
                 capId

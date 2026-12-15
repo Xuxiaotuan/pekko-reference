@@ -9,8 +9,14 @@ import java.nio.file.{Files, Path}
 import scala.collection.mutable
 
 /**
- * Zero-Hadoop, spec-compliant Apache Parquet v1 (`PAR1` + Thrift Compact Protocol `parquet.thrift`)
- * columnar file writer and reader for `pekko-cdc-sink-iceberg` (`P8`).
+ * Minimal zero-dependency Apache Parquet v1 (`PAR1` + Thrift Compact Protocol) columnar prototype
+ * writer and reader for `pekko-cdc-sink-iceberg` (`P8`).
+ *
+ * Known limitations vs. production Parquet / Iceberg writers:
+ *   - All columns are encoded as `REQUIRED` `BYTE_ARRAY` (`UTF8`) without Parquet `field_id`s.
+ *   - SQL `NULL` values are encoded using an internal string sentinel (`\u0000__PEKKO_CDC_NULL__\u0000`)
+ *     rather than Parquet `OPTIONAL` definition levels, so external readers (e.g., PyArrow, DuckDB)
+ *     read nulls as literal non-null strings.
  *
  * Binary layout:
  *   `PAR1` (4B) | ColumnChunk_0 (`PageHeader` + PLAIN `BYTE_ARRAY` values) ... | `FileMetaData` (TCompact) | FooterLen (LE32) | `PAR1` (4B)

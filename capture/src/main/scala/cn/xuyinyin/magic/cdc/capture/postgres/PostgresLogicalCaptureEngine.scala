@@ -87,7 +87,8 @@ object PostgresWalStreamSource {
 }
 
 /**
- * Multi-source `SourceCaptureEngine` implementation for PostgreSQL Logical Replication WAL (`pgoutput` / slot).
+ * Multi-source `SourceCaptureEngine` implementation for PostgreSQL Logical Replication WAL
+ * (`wal2json` / `test_decoding` logical slot via `pg_logical_slot_peek_changes`; binary `pgoutput` is not implemented).
  *
  * Upholds the exact same `L` + Artery fast-path + prefix `ACK` invariants as [[cn.xuyinyin.magic.cdc.capture.mysql.SharedMySQLCapture]]:
  *   1. **Single-writer fencing**: acquires session-scoped PostgreSQL advisory lock (`pg_try_advisory_lock`).

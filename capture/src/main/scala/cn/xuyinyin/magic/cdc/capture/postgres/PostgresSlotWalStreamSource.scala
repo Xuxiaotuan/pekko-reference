@@ -166,7 +166,14 @@ object PostgresSlotWalStreamSource {
   def formatLsn(lsn: Long): String =
     f"${(lsn >>> 32).toInt}%X/${(lsn & 0xFFFFFFFFL)}%08X"
 
+  /** Logical decoding plugins explicitly supported by `pg_logical_slot_peek_changes` + `decodeSlotChanges`. */
+  val SupportedPlugins: Set[String] = Set("wal2json", "test_decoding")
+
   def ensureLogicalSlot(conn: Connection, slotName: String, plugin: String, strictFullImages: Boolean = false): Unit = {
+    require(
+      SupportedPlugins.contains(plugin),
+      s"unsupported PostgreSQL logical decoding plugin '$plugin' (supported: ${SupportedPlugins.toVector.sorted.mkString(", ")}; binary pgoutput is not implemented)"
+    )
     require(!strictFullImages || plugin == "test_decoding", "PostgreSQL CTID requires test_decoding")
     val dbProd = conn.getMetaData.getDatabaseProductName.toLowerCase(Locale.ROOT)
     if (dbProd.contains("postgresql")) {
@@ -177,13 +184,21 @@ object PostgresSlotWalStreamSource {
           val rs = check.executeQuery()
           try {
             val found = rs.next()
-            if (found && strictFullImages) {
-              require(rs.getString(1) == plugin && rs.getString(2) == conn.getCatalog,
-                "PostgreSQL CTID requires an existing logical slot for this database using test_decoding")
+            if (found) {
+              val existingPlugin = rs.getString(1)
+              val existingDb     = rs.getString(2)
+              require(
+                SupportedPlugins.contains(existingPlugin),
+                s"existing logical slot '$slotName' uses unsupported plugin '$existingPlugin' (supported: ${SupportedPlugins.toVector.sorted.mkString(", ")})"
+              )
+              if (strictFullImages) {
+                require(
+                  existingPlugin == plugin && existingDb == conn.getCatalog,
+                  "PostgreSQL CTID requires an existing logical slot for this database using test_decoding")
+              }
             }
             found
-          }
-          finally rs.close()
+          } finally rs.close()
         } finally check.close()
       if (!exists) {
         def createWithPlugin(plug: String): Unit = {
@@ -201,7 +216,7 @@ object PostgresSlotWalStreamSource {
           case e: java.sql.SQLException if !strictFullImages && plugin != "test_decoding" =>
             LoggerFactory
               .getLogger(getClass)
-              .info(
+              .warn(
                 "Logical plugin '{}' unavailable ({}); falling back to built-in 'test_decoding'",
                 plugin,
                 e.getMessage)
@@ -296,6 +311,10 @@ object PostgresSlotWalStreamSource {
       } else if (trimmed.startsWith("table ")) {
         parseTestDecodingLine(lsn, xid, nextOrdinal(xid), trimmed, primaryKeysByTable, strictFullImages)
           .foreach(out += _)
+      } else {
+        throw new IllegalArgumentException(
+          s"unrecognized PostgreSQL logical slot payload at LSN $lsnStr; refusing slot advance"
+        )
       }
     }
     out.result()
@@ -344,7 +363,7 @@ object PostgresSlotWalStreamSource {
       primaryKeysByTable: String => Vector[String],
       strictFullImages: Boolean): Option[PostgresWalEvent] = {
     val firstColon = indexOfUnquoted(line, ": ", '"')
-    if (firstColon < 6) None
+    if (firstColon < 6) throw new IllegalArgumentException("malformed logical change: missing table delimiter")
     else {
       val rawQualTable = line.substring(6, firstColon).trim
       val strictTable = publicTableName(rawQualTable)
@@ -467,23 +486,29 @@ object PostgresSlotWalStreamSource {
       if (i < n) {
         val (colName, afterName) =
           if (tupleStr.charAt(i) == '"') {
-            var j  = i + 1
-            val sb = new StringBuilder
-            while (j < n && !(tupleStr.charAt(j) == '"' && (j + 1 >= n || tupleStr.charAt(j + 1) != '"'))) {
-              if (tupleStr.charAt(j) == '"' && j + 1 < n && tupleStr.charAt(j + 1) == '"') { sb.append('"'); j += 2 }
-              else { sb.append(tupleStr.charAt(j)); j += 1 }
+            var j      = i + 1
+            val sb     = new StringBuilder
+            var closed = false
+            while (j < n && !closed) {
+              if (tupleStr.charAt(j) == '"') {
+                if (j + 1 < n && tupleStr.charAt(j + 1) == '"') { sb.append('"'); j += 2 }
+                else { closed = true; j += 1 }
+              } else { sb.append(tupleStr.charAt(j)); j += 1 }
             }
-            (sb.toString(), math.min(n, j + 1))
+            if (!closed) {
+              throw new IllegalArgumentException(s"unterminated quoted column name in test_decoding tuple at offset $i")
+            }
+            (sb.toString(), j)
           } else {
             val br = tupleStr.indexOf('[', i)
             if (br < 0) ("", n) else (tupleStr.substring(i, br), br)
           }
         if (colName.isEmpty || afterName >= n || tupleStr.charAt(afterName) != '[') {
-          i = n
+          throw new IllegalArgumentException(s"malformed test_decoding tuple near offset $i")
         } else {
           val closeBr = tupleStr.indexOf("]:", afterName)
           if (closeBr < 0) {
-            i = n
+            throw new IllegalArgumentException(s"malformed test_decoding type tag for column '$colName'")
           } else {
             val typeName = tupleStr.substring(afterName + 1, closeBr).toLowerCase(Locale.ROOT)
             val vStart   = closeBr + 2
@@ -503,15 +528,28 @@ object PostgresSlotWalStreamSource {
                   j += 1
                 }
               }
+              if (!done) {
+                throw new IllegalArgumentException(s"unterminated quoted value for column '$colName' in test_decoding tuple")
+              }
               fields(colName) = JsString(sb.toString())
               i = j
             } else {
               var j = vStart
               while (j < n && !tupleStr.charAt(j).isWhitespace) j += 1
               val rawVal = tupleStr.substring(vStart, j)
+              if (rawVal.isEmpty) {
+                throw new IllegalArgumentException(s"missing value for column '$colName' in test_decoding tuple")
+              }
               val jsVal: Option[JsValue] =
-                if (rawVal == "unchanged-toast-datum" && strictFullImages) unchanged.get(colName)
-                else if (rawVal == "null" || rawVal == "unchanged-toast-datum") Some(JsNull)
+                if (rawVal == "unchanged-toast-datum") {
+                  unchanged.get(colName) match {
+                    case Some(prevVal) => Some(prevVal)
+                    case None =>
+                      throw new IllegalArgumentException(
+                        s"unresolvable unchanged-toast-datum for column '$colName'; refusing to coerce to NULL or advance slot (requires REPLICA IDENTITY FULL)"
+                      )
+                  }
+                } else if (rawVal == "null") Some(JsNull)
                 else if (typeName.contains("bool")) Some(JsBoolean(rawVal == "true" || rawVal == "t"))
                 else if (typeName.contains("int") || typeName.contains("serial") || typeName.contains("numeric") ||
                   typeName.contains("decimal") || typeName.contains("float") || typeName.contains("double") ||
@@ -622,6 +660,8 @@ object PostgresSlotWalStreamSource {
         case "insert" => CdcOperation.Create
         case "update" => CdcOperation.Update
         case "delete" => CdcOperation.Delete
+        case other =>
+          throw new IllegalArgumentException(s"unsupported wal2json v1 kind '$other'; refusing slot advance")
       }
       val keyObj =
         if (kind != "delete" && knownPks.nonEmpty && afterObj.exists(a => knownPks.forall(a.fields.contains)))

@@ -192,12 +192,13 @@ final class PostgresSinkApplyEngine(
         }
         val identityCanonical = CdcGroup.canonical(batch.cursor.upperBound.parseJson)
         val existing          = loadExistingLedgerHashes(conn, subscriptionId, groups.map(_.groupId))
+        val seenInBatch       = mutable.HashMap.empty[String, String]
         val pending           = Vector.newBuilder[(CdcGroup, String, String)]
 
         groups.foreach { group =>
           val evidenceJson = computeEvidenceCanonical(identityCanonical, group)
           val evidenceHash = CdcGroup.hash(evidenceJson)
-          existing.get(group.groupId) match {
+          existing.get(group.groupId).orElse(seenInBatch.get(group.groupId)) match {
             case Some(recordedHash) =>
               if (recordedHash != evidenceHash) {
                 throw new CdcExecutionException(
@@ -210,6 +211,7 @@ final class PostgresSinkApplyEngine(
                 )
               }
             case None =>
+              seenInBatch.put(group.groupId, evidenceHash)
               pending += ((group, evidenceHash, evidenceJson))
           }
         }
@@ -532,13 +534,15 @@ final class PostgresSinkApplyEngine(
           val unnestTypes = colMetas.map(pgUnnestElemType)
 
           if (isPostgres && rowsToWrite.size >= 2 && unnestTypes.forall(_.isDefined) &&
-            !unnestTypes.exists(t => t.contains("jsonb") || t.contains("json"))) {
+            !unnestTypes.exists(t =>
+              t.contains("jsonb") || t.contains("json") || t.contains("timestamp") || t.contains("timestamptz"))) {
             val typedCols = columns.zip(unnestTypes.map(_.get))
             val sql = PostgresSinkApplyEngine.buildUnnestUpsertSql(
               config.targetTable,
               typedCols,
               config.primaryKeyColumns)
-            val ps = conn.prepareStatement(sql)
+            val ps        = conn.prepareStatement(sql)
+            val sqlArrays = mutable.ArrayBuffer.empty[java.sql.Array]
             try {
               var cIdx = 0
               while (cIdx < columns.size) {
@@ -552,11 +556,18 @@ final class PostgresSinkApplyEngine(
                   rIdx += 1
                 }
                 val sqlArray = conn.createArrayOf(elemType, arrData)
+                sqlArrays += sqlArray
                 ps.setArray(cIdx + 1, sqlArray)
                 cIdx += 1
               }
               ps.executeUpdate()
-            } finally ps.close()
+            } finally {
+              sqlArrays.foreach { arr =>
+                try arr.free()
+                catch { case NonFatal(_) => () } // swallowed: releasing temporary JDBC SQL array after statement execution
+              }
+              ps.close()
+            }
           } else {
             val sql =
               if (isH2) PostgresSinkApplyEngine.buildH2MergeSql(config.targetTable, columns, config.primaryKeyColumns)

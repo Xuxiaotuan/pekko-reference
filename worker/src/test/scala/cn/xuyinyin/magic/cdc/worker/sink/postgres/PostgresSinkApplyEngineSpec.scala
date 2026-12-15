@@ -1,5 +1,6 @@
 package cn.xuyinyin.magic.cdc.worker.sink.postgres
 
+import cn.xuyinyin.magic.cdc.algebra.CoalescePhase
 import cn.xuyinyin.magic.cdc.model.CdcDomainAliases.{CdcEnvelope, CdcGroup, CdcGroupProtocol, CdcSourcePosition}
 import cn.xuyinyin.magic.cdc.model.{
   AlreadyCommitted,
@@ -22,9 +23,10 @@ import org.apache.pekko.stream.SystemMaterializer
 import org.apache.pekko.stream.scaladsl.Source
 import spray.json._
 
-import java.sql.{Connection, DriverManager}
+import java.lang.reflect.{InvocationHandler, Method, Proxy}
+import java.sql.{Connection, DriverManager, SQLException}
 import java.util.UUID
-import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
 import scala.concurrent.duration._
 import scala.concurrent.{Await, ExecutionContext, Future}
 
@@ -279,6 +281,196 @@ class PostgresSinkApplyEngineSpec extends STSpec {
         system.terminate()
         Await.result(system.whenTerminated, 5.seconds)
       }
+    }
+
+    "produce identical final state for single-row vs folded batch paths on duplicate same-batch keys" in {
+      implicit val ec: ExecutionContext = ExecutionContext.global
+
+      def runScenario(preserveCrossKeyOrder: Boolean, phase: CoalescePhase): Map[Long, (String, String)] = {
+        val open = newPgModeDb()
+        val init = open()
+        try {
+          PostgresSinkApplyEngine.ensureLedgerSchema(init)
+          val st = init.createStatement()
+          try {
+            st.execute("""CREATE TABLE "dup_orders" (
+                         |  "id" BIGINT PRIMARY KEY,
+                         |  "customer" VARCHAR(64) NOT NULL,
+                         |  "amount" DECIMAL(12, 2) NOT NULL
+                         |)""".stripMargin)
+            // Seed pre-existing row id=20 so Delete -> Create and Update -> Update can be verified
+            st.execute("""INSERT INTO "dup_orders" ("id", "customer", "amount") VALUES (20, 'seed', 10.00)""")
+          } finally st.close()
+        } finally init.close()
+
+        val sink = new PostgresSinkApplyEngine(
+          open,
+          PostgresSinkConfig(
+            "dup_orders",
+            Vector("id"),
+            coalescePhase = phase,
+            preserveCrossKeyOrder = preserveCrossKeyOrder),
+          Some(protocol)
+        )
+
+        val rows = Vector(
+          // id=10: Create -> Update -> Update (duplicate PK 3x in one batch)
+          singleGroup(CdcOperation.Create, 10L, None, Some(JsObject("id" -> JsNumber(10), "customer" -> JsString("a"), "amount" -> JsString("1.00"))), 101L),
+          singleGroup(CdcOperation.Update, 10L, Some(JsObject("id" -> JsNumber(10), "customer" -> JsString("a"), "amount" -> JsString("1.00"))), Some(JsObject("id" -> JsNumber(10), "customer" -> JsString("a"), "amount" -> JsString("2.00"))), 102L),
+          singleGroup(CdcOperation.Update, 10L, Some(JsObject("id" -> JsNumber(10), "customer" -> JsString("a"), "amount" -> JsString("2.00"))), Some(JsObject("id" -> JsNumber(10), "customer" -> JsString("a"), "amount" -> JsString("3.50"))), 103L),
+          // id=20: Delete -> Create -> Update (delete-recreate in one batch)
+          singleGroup(CdcOperation.Delete, 20L, Some(JsObject("id" -> JsNumber(20), "customer" -> JsString("seed"), "amount" -> JsString("10.00"))), None, 104L),
+          singleGroup(CdcOperation.Create, 20L, None, Some(JsObject("id" -> JsNumber(20), "customer" -> JsString("reborn"), "amount" -> JsString("50.00"))), 105L),
+          singleGroup(CdcOperation.Update, 20L, Some(JsObject("id" -> JsNumber(20), "customer" -> JsString("reborn"), "amount" -> JsString("50.00"))), Some(JsObject("id" -> JsNumber(20), "customer" -> JsString("reborn"), "amount" -> JsString("55.25"))), 106L),
+          // id=30: Create -> Delete (transient cycle)
+          singleGroup(CdcOperation.Create, 30L, None, Some(JsObject("id" -> JsNumber(30), "customer" -> JsString("temp"), "amount" -> JsString("9.00"))), 107L),
+          singleGroup(CdcOperation.Delete, 30L, Some(JsObject("id" -> JsNumber(30), "customer" -> JsString("temp"), "amount" -> JsString("9.00"))), None, 108L)
+        )
+        val batch = CdcCapturedBatch(
+          "pg-1",
+          "sub-dup",
+          1L,
+          "batch-dup",
+          CdcCaptureCursor("mysql.binlog.groups.v1", """{"sequence":8}""", """{"sequence":8}"""),
+          rows.map(_.canonicalJson)
+        )
+        Await.result(sink.commit("sub-dup", "exec-1", batch), 5.seconds) shouldBe a[Committed]
+
+        val check = open()
+        try {
+          val rs  = check.createStatement().executeQuery("""SELECT "id", "customer", "amount" FROM "dup_orders" ORDER BY "id"""")
+          val out = scala.collection.mutable.Map.empty[Long, (String, String)]
+          try {
+            while (rs.next()) out.put(rs.getLong(1), (rs.getString(2), rs.getBigDecimal(3).toPlainString))
+          } finally rs.close()
+          out.toMap
+        } finally check.close()
+      }
+
+      val expected = Map(10L -> ("a", "3.50"), 20L -> ("reborn", "55.25"))
+      runScenario(preserveCrossKeyOrder = true, CoalescePhase.Streaming) shouldBe expected
+      runScenario(preserveCrossKeyOrder = false, CoalescePhase.Streaming) shouldBe expected
+      runScenario(preserveCrossKeyOrder = true, CoalescePhase.Replaying) shouldBe expected
+      runScenario(preserveCrossKeyOrder = false, CoalescePhase.Replaying) shouldBe expected
+    }
+
+    "deduplicate identical intra-batch groupIds, reject conflicting intra-batch groupIds, and roll back ledger atomically on DML failure" in {
+      implicit val ec: ExecutionContext = ExecutionContext.global
+      val open                          = newPgModeDb()
+      val init                          = open()
+      try {
+        PostgresSinkApplyEngine.ensureLedgerSchema(init)
+        init
+          .createStatement()
+          .execute("""CREATE TABLE "atomic_orders" ("id" BIGINT PRIMARY KEY, "customer" VARCHAR(64) NOT NULL)""")
+      } finally init.close()
+
+      val sink = new PostgresSinkApplyEngine(open, PostgresSinkConfig("atomic_orders", Vector("id")), Some(protocol))
+
+      // 1. Identical duplicate groupId inside the same batch must succeed without PK violation on group ledger
+      val g1 = singleGroup(CdcOperation.Create, 1L, None, Some(JsObject("id" -> JsNumber(1), "customer" -> JsString("alice"))), 100L)
+      val dupBatch = CdcCapturedBatch(
+        "pg-1",
+        "sub-atom",
+        1L,
+        "b-dup-gid",
+        CdcCaptureCursor("mysql.binlog.groups.v1", """{"sequence":1}""", """{"sequence":1}"""),
+        Vector(g1.canonicalJson, g1.canonicalJson)
+      )
+      Await.result(sink.commit("sub-atom", "exec-1", dupBatch), 5.seconds) shouldBe a[Committed]
+
+      // 2. Conflicting duplicate groupId inside the same batch must fail closed with ProtocolConflict
+      val g2a = singleGroup(CdcOperation.Create, 2L, None, Some(JsObject("id" -> JsNumber(2), "customer" -> JsString("bob"))), 200L)
+      val g2b = singleGroup(CdcOperation.Create, 2L, None, Some(JsObject("id" -> JsNumber(2), "customer" -> JsString("mallory"))), 200L)
+      val conflictBatch = dupBatch.copy(batchSequence = 2L, batchId = "b-conflict", rows = Vector(g2a.canonicalJson, g2b.canonicalJson))
+      intercept[CdcExecutionException] {
+        Await.result(sink.commit("sub-atom", "exec-1", conflictBatch), 5.seconds)
+      }.failure.code shouldBe ExecutionFailure.ProtocolConflict
+
+      // 3. Target DML failure (NOT NULL violation) must roll back ledger insertion in the same transaction
+      val gBad = singleGroup(CdcOperation.Create, 3L, None, Some(JsObject("id" -> JsNumber(3), "customer" -> JsNull)), 300L)
+      val badBatch = dupBatch.copy(batchSequence = 3L, batchId = "b-null-fail", rows = Vector(gBad.canonicalJson))
+      intercept[SQLException] {
+        Await.result(sink.commit("sub-atom", "exec-1", badBatch), 5.seconds)
+      }
+
+      val verify = open()
+      try {
+        val rsLedger = verify.createStatement().executeQuery("""SELECT COUNT(*) FROM "pekko_sync_cdc_group_ledger"""")
+        rsLedger.next() shouldBe true
+        rsLedger.getInt(1) shouldBe 1 // Only g1 committed; g2* and gBad rolled back completely!
+        rsLedger.close()
+
+        val rsData = verify.createStatement().executeQuery("""SELECT COUNT(*) FROM "atomic_orders"""")
+        rsData.next() shouldBe true
+        rsData.getInt(1) shouldBe 1
+        rsData.close()
+      } finally verify.close()
+    }
+
+    "classify post-commit transport failure as CommitUnknown and converge cleanly under reshaped replay batches" in {
+      implicit val ec: ExecutionContext = ExecutionContext.global
+      val openReal                      = newPgModeDb()
+      val init                          = openReal()
+      try {
+        PostgresSinkApplyEngine.ensureLedgerSchema(init)
+        init
+          .createStatement()
+          .execute("""CREATE TABLE "unknown_commit_orders" ("id" BIGINT PRIMARY KEY, "customer" VARCHAR(64) NOT NULL)""")
+      } finally init.close()
+
+      // Inject a one-shot transport error AFTER the database has already committed the transaction!
+      val failNextCommitAfterServerCommit = new AtomicBoolean(true)
+      val openFlaky: () => Connection = () => {
+        val delegate = openReal()
+        Proxy
+          .newProxyInstance(
+            getClass.getClassLoader,
+            Array(classOf[Connection]),
+            new InvocationHandler {
+              override def invoke(proxy: AnyRef, method: Method, args: Array[AnyRef]): AnyRef =
+                if (method.getName == "commit" && failNextCommitAfterServerCommit.compareAndSet(true, false)) {
+                  delegate.commit()
+                  throw new SQLException("simulated socket reset after server commit", "08006")
+                } else {
+                  try method.invoke(delegate, args: _*)
+                  catch { case e: java.lang.reflect.InvocationTargetException => throw e.getCause }
+                }
+            }
+          )
+          .asInstanceOf[Connection]
+      }
+
+      val sink = new PostgresSinkApplyEngine(openFlaky, PostgresSinkConfig("unknown_commit_orders", Vector("id")), Some(protocol))
+
+      val g1 = singleGroup(CdcOperation.Create, 100L, None, Some(JsObject("id" -> JsNumber(100), "customer" -> JsString("alice"))), 1000L)
+      val g2 = singleGroup(CdcOperation.Create, 101L, None, Some(JsObject("id" -> JsNumber(101), "customer" -> JsString("bob"))), 1001L)
+      val g3 = singleGroup(CdcOperation.Create, 102L, None, Some(JsObject("id" -> JsNumber(102), "customer" -> JsString("carol"))), 1002L)
+
+      val cursor1 = CdcCaptureCursor("mysql.binlog.groups.v1", """{"sequence":2}""", """{"sequence":2}""")
+      val firstBatch = CdcCapturedBatch("pg-1", "sub-unk", 1L, "b-1", cursor1, Vector(g1.canonicalJson, g2.canonicalJson))
+
+      val unkErr = intercept[CdcExecutionException] {
+        Await.result(sink.commit("sub-unk", "exec-1", firstBatch), 5.seconds)
+      }
+      unkErr.failure.code shouldBe ExecutionFailure.CommitUnknown
+
+      // Replay reshaped into a single-group batch (g1 only) -> AlreadyCommitted
+      val splitReplay = CdcCapturedBatch("pg-1", "sub-unk", 1L, "b-1-split", cursor1, Vector(g1.canonicalJson))
+      Await.result(sink.commit("sub-unk", "exec-2", splitReplay), 5.seconds) shouldBe an[AlreadyCommitted]
+
+      // Replay merged with a new group (g2 already committed + g3 new) -> skips g2, applies only g3!
+      val mergedReplay = CdcCapturedBatch("pg-1", "sub-unk", 2L, "b-2-merged", cursor1, Vector(g2.canonicalJson, g3.canonicalJson))
+      Await.result(sink.commit("sub-unk", "exec-2", mergedReplay), 5.seconds) shouldBe a[Committed]
+
+      val verify = openReal()
+      try {
+        val rs  = verify.createStatement().executeQuery("""SELECT "id", "customer" FROM "unknown_commit_orders" ORDER BY "id"""")
+        val out = Vector.newBuilder[(Long, String)]
+        try while (rs.next()) out += (rs.getLong(1) -> rs.getString(2))
+        finally rs.close()
+        out.result() shouldBe Vector(100L -> "alice", 101L -> "bob", 102L -> "carol")
+      } finally verify.close()
     }
   }
 }

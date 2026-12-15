@@ -44,15 +44,17 @@ final case class IcebergSinkConfig(
 }
 
 /**
- * Open Lakehouse `IcebergParquetApplyEngine` (`P8`, inspired by OLake & Apache Iceberg Format v2).
+ * Experimental local-filesystem Lakehouse prototype (`P8`, modeled on Apache Iceberg v2 concepts).
  *
- * Architectural highlights:
- *   1. **DBSP $\mathbb{Z}$-Set Pre-Folding (`P4` Integration)**: Coalesces hot-key updates and annihilates
- *      transient `Create(k) -> ... -> Delete(k)` cycles to $0_{\mathbb{Z}}$ before writing any Parquet bytes.
- *   2. **Iceberg v2 Row-Level Deletes**: Writes `PAR1` Parquet **Data Files** (`content = 0`) for folded
- *      `Create / Update` rows and **Equality-Delete Files** (`content = 2`, `equality-ids`) for `Delete / pk.d` keys.
- *   3. **Local snapshot publication**: The active metadata version references its own group ledger.
- *      An atomic replacement of `version-hint.text` publishes both after their files have been written.
+ * Current scope and known interoperability gaps (see `docs/releases/v2.0-four-tracks-assessment.md`):
+ *   1. **DBSP Z-Set Pre-Folding (`P4` Integration)**: Coalesces hot-key updates and annihilates
+ *      transient `Create(k) -> ... -> Delete(k)` cycles before writing Parquet bytes.
+ *   2. **Prototype Parquet & Metadata Layout**: Writes `PAR1` data and equality-delete files via
+ *      [[MiniParquetCodec]] (`REQUIRED` `BYTE_ARRAY` strings with a custom null sentinel and no Parquet
+ *      `field_id`s) and publishes a custom JSON `manifests` array via local `version-hint.text`.
+ *      It does **not** emit official Apache Iceberg Avro manifest-lists/manifests, partition/sort specs,
+ *      or Catalog CAS commits, so standard Iceberg readers (e.g., DuckDB `iceberg_scan`, Spark, Trino)
+ *      cannot load tables produced by this prototype.
  */
 final class IcebergParquetApplyEngine(
     val config: IcebergSinkConfig,

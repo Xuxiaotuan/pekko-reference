@@ -460,12 +460,18 @@ private[store] final class CapturePrimaryWalAppender(
         """SELECT s.request_id,
           |       s.status,
           |       COALESCE(s.last_group_seq, 0) AS mysql_last_seq,
-          |       COALESCE(MIN(GREATEST(p.observed_floor, p.journal_floor)), 0) AS consumer_floor,
+          |       COALESCE(MIN(CASE
+          |         WHEN p.consumer_kind = 'BOOTSTRAP' AND (p.journal_floor > 0 OR COALESCE(g.discovery_status, 'UNKNOWN') = 'COMPLETE')
+          |           THEN LEAST(p.observed_floor, p.journal_floor)
+          |         ELSE p.observed_floor
+          |       END), 0) AS consumer_floor,
           |       COUNT(p.subscription_id) AS consumer_cnt
           |FROM pekko_capture_subscriptions s
           |LEFT JOIN pekko_capture_consumers_v1 p
           |  ON p.capture_id = s.capture_id AND p.subscription_id = s.request_id
           |  AND p.consumer_kind IN ('BOOTSTRAP','WORKFLOW')
+          |LEFT JOIN pekko_capture_gc_state_v1 g
+          |  ON g.capture_id = s.capture_id
           |WHERE s.capture_id = ? AND s.status IN ('B_PENDING','CAPTURE_READY')
           |GROUP BY s.request_id, s.status, s.last_group_seq""".stripMargin,
         captureId)

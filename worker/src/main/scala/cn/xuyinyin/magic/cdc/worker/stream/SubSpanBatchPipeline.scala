@@ -227,23 +227,29 @@ final class SubSpanBatchPipeline(
             subscriptionId: String,
             batch: CdcCapturedBatch
           )(implicit ec: ExecutionContext): Future[Done] = {
+          val epochFlag = currentAborted
           val fp = scala.util
             .Try(batch.cursor.upperBound.parseJson.asJsObject.fields.get("schemaFingerprint"))
             .toOption
             .flatten
             .collect { case JsString(s) => s }
             .getOrElse("")
-          val prevFp = lastSeenSchemaFp.get()
-          if (fp.nonEmpty && prevFp.nonEmpty && fp != prevFp) {
-            drainAllLanes()(ec).flatMap { _ =>
-              evolver.ensureSchema(subscriptionId, batch)(ec).map { d =>
-                lastSeenSchemaFp.set(fp)
-                d
-              }(ec)
-            }(ec)
+          val prevFp          = lastSeenSchemaFp.get()
+          val sameKnownSchema = fp.nonEmpty && prevFp.nonEmpty && fp == prevFp
+          if (sameKnownSchema) {
+            guardNotPoisoned(epochFlag)(evolver.ensureSchema(subscriptionId, batch)(ec))
           } else {
-            if (fp.nonEmpty && prevFp.isEmpty) lastSeenSchemaFp.compareAndSet("", fp)
-            evolver.ensureSchema(subscriptionId, batch)(ec)
+            // Drain every in-flight lane and causal slot BEFORE any potential schema transition
+            // (including missing-fingerprint fallback to latest schema), then verify the stream
+            // epoch was not poisoned by a failed old-schema batch before mutating target DDL.
+            drainAllLanes()(ec).flatMap { _ =>
+              guardNotPoisoned(epochFlag) {
+                evolver.ensureSchema(subscriptionId, batch)(ec).map { d =>
+                  if (fp.nonEmpty) lastSeenSchemaFp.set(fp)
+                  d
+                }(ec)
+              }
+            }(ec)
           }
         }
       }
