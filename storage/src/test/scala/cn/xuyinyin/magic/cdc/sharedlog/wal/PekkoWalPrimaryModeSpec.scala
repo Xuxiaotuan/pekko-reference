@@ -480,5 +480,115 @@ class PekkoWalPrimaryModeSpec extends STSpec {
         deleteRecursively(dir)
       }
     }
+
+    "retain dirty WAL watermarks across transient DB flush failure and retry until independent Worker sees backlog" in {
+      val dir      = Files.createTempDirectory("pekko-wal-watermark-retry")
+      val baseOpen = newH2Db()
+      val failDb   = new java.util.concurrent.atomic.AtomicBoolean(false)
+      val failures = new java.util.concurrent.atomic.AtomicInteger(0)
+      val flakyOpen: () => Connection = () => {
+        if (failDb.get()) {
+          failures.incrementAndGet()
+          throw new java.sql.SQLTransientConnectionException("injected transient state-DB failure")
+        }
+        baseOpen()
+      }
+
+      try {
+        val segStore   = new PekkoWalSegmentStore(dir, maxSegmentBytes = 1024 * 1024, maxFramesPerSegment = 1000)
+        val primaryWal = new PekkoWalPrimaryLog(segStore)
+        val captureStore = new MySQLCaptureStore(
+          flakyOpen,
+          "cap-wal",
+          "uuid-wal",
+          maxBytes = 64L * 1024 * 1024,
+          primaryWal = Some(primaryWal))
+        captureStore.initialize()
+
+        val workerStore = new MySQLCaptureStore(
+          baseOpen,
+          "cap-wal",
+          "uuid-wal",
+          maxBytes = 64L * 1024 * 1024,
+          primaryWal = None,
+          walBacked = true)
+
+        val schema = captureStore.rememberSchema("orders", """{"columns":["id","v"]}""")
+        captureStore.register("sub-retry", "orders", "gen-1", schema.id)
+        captureStore.bind("sub-retry", CapturePoint("mysql-bin.000001", 10L, 0), "{}", stop = false)
+        captureStore.registerFence("f-retry", "sub-retry", "F", "{}")
+        val fSeq = captureStore.bindFence("f-retry", CapturePoint("mysql-bin.000001", 20L, 0), "{}")
+        val consumerId = CaptureConsumerIdentity.bootstrap("cap-wal", "sub-retry", "gen-1")
+        captureStore.registerConsumer(consumerId, "BOOTSTRAP", "sub-retry", "bootstrap", fSeq)
+        captureStore.projectConsumerJournal(consumerId, "BOOTSTRAP", "sub-retry", "bootstrap", fSeq, 1L, "cp-0")
+
+        // Warm table metadata cache on Capture before injecting DB outage during watermark flush
+        val g0 = makeGroup(captureStore, "orders", 1, 30L)
+        val seq0 = captureStore
+          .appendBatchAndCover(Vector(g0), """{"file":"mysql-bin.000001","pos":30}""", alreadyValidated = false, requireAllRouted = true)
+          ._1
+          .head
+          ._2
+          .get
+          .sequence
+        captureStore.flushPrimaryWalWatermarks() shouldBe 1
+        captureStore.projectConsumerJournal(consumerId, "BOOTSTRAP", "sub-retry", "bootstrap", seq0, 2L, "cp-1")
+        workerStore.pendingStreamPage("", 200)._1 should not contain "sub-retry"
+
+        // Inject DB outage BEFORE appending the next WAL group so the 100ms async watermark flush fails
+        failDb.set(true)
+        val g1 = makeGroup(captureStore, "orders", 2, 40L)
+        captureStore.appendBatchAndCover(
+          Vector(g1),
+          """{"file":"mysql-bin.000001","pos":40}""",
+          alreadyValidated = false,
+          requireAllRouted = true)
+
+        // Wait until the deferred async flush hits at least 1 injected DB failure
+        var waitedMs = 0
+        while (failures.get() == 0 && waitedMs < 2000) {
+          Thread.sleep(25L)
+          waitedMs += 25
+        }
+        failures.get() should be >= 1
+        // While DB failed, independent Worker still doesn't see the new watermark
+        workerStore.pendingStreamPage("", 200)._1 should not contain "sub-retry"
+
+        // Restore DB connectivity with ZERO new writes and ZERO Capture restart:
+        // automatic backoff retry MUST flush the retained dirty watermark!
+        failDb.set(false)
+        var workerPending = Set.empty[String]
+        var retryWaitMs   = 0
+        while (!workerPending.contains("sub-retry") && retryWaitMs < 3000) {
+          Thread.sleep(50L)
+          retryWaitMs += 50
+          workerPending = workerStore.pendingStreamPage("", 200)._1
+        }
+        workerPending should contain("sub-retry")
+
+        // Also verify synchronous failure on manual flushPrimaryWalWatermarks() retains the entry for next manual/GC flush
+        val g2 = makeGroup(captureStore, "orders", 3, 50L)
+        failDb.set(true)
+        val seq2 = captureStore
+          .appendBatchAndCover(Vector(g2), """{"file":"mysql-bin.000001","pos":50}""", alreadyValidated = false, requireAllRouted = true)
+          ._1
+          .head
+          ._2
+          .get
+          .sequence
+        intercept[java.sql.SQLTransientConnectionException] {
+          captureStore.flushPrimaryWalWatermarks()
+        }
+        workerStore.projectConsumerJournal(consumerId, "BOOTSTRAP", "sub-retry", "bootstrap", seq2 - 1L, 3L, "cp-2")
+        workerStore.pendingStreamPage("", 200)._1 should not contain "sub-retry"
+        failDb.set(false)
+        captureStore.flushPrimaryWalWatermarks()
+        workerStore.pendingStreamPage("", 200)._1 should contain("sub-retry")
+
+        primaryWal.close()
+      } finally {
+        deleteRecursively(dir)
+      }
+    }
   }
 }

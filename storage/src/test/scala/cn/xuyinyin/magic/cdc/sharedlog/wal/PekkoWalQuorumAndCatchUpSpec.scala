@@ -301,6 +301,80 @@ final class PekkoWalQuorumAndCatchUpSpec extends AnyFunSuite with Matchers with 
     }
   }
 
+  test("3-replica quorum=3 never lets follower commitSeq exceed leader commitSeq when 3rd replica is unresponsive") {
+    val d0 = tempDir("wal-q3-l-")
+    val d1 = tempDir("wal-q3-f1-")
+    val s0 = new PekkoWalSegmentStore(d0, maxFramesPerSegment = 64, syncOnAppend = true)
+    val s1 = new PekkoWalSegmentStore(d1, maxFramesPerSegment = 64, syncOnAppend = true)
+    try {
+      val r0     = testKit.spawn(PekkoWalReplicationActor("q3-leader", s0, quorumSize = 3, initialEpoch = 1L))
+      val r1     = testKit.spawn(PekkoWalReplicationActor("q3-follower-1", s1, quorumSize = 3, initialEpoch = 1L))
+      val r2Dead = testKit.createTestProbe[Command]()
+
+      r0 ! BecomeLeader(epoch = 1L, followers = Vector(r1, r2Dead.ref), effectiveQuorumSize = 3)
+
+      val commitProbe = testKit.createTestProbe[QuorumCommitResult]()
+      r0 ! LeaderAppend((1L to 2L).toVector.map(mkFrame(_, epoch = 1L)), commitProbe.ref)
+
+      // Unresponsive 3rd replica received the batch with leaderCommitSeq = 0, but intentionally does not ACK yet
+      val replToR2 = r2Dead.receiveMessage(5.seconds).asInstanceOf[ReplicateBatch]
+      replToR2.wire.lastSeq shouldBe 2L
+      replToR2.wire.leaderCommitSeq shouldBe 0L
+
+      // Wait until responsive follower r1 has replicated seq 1..2 locally
+      val statusProbe = testKit.createTestProbe[ReplicaStatus]()
+      eventuallyStatus(r1, statusProbe, expectedSeq = 2L)
+
+      // Quorum (3) is NOT met: BOTH leader and follower MUST keep commitSeq == 0 even though lastSeq == 2!
+      commitProbe.expectNoMessage(200.millis)
+
+      r0 ! GetReplicaStatus(statusProbe.ref)
+      val leaderStatus = statusProbe.receiveMessage(5.seconds)
+      leaderStatus.lastSeq shouldBe 2L
+      leaderStatus.commitSeq shouldBe 0L
+      s0.persistedCommitSeq shouldBe 0L
+
+      r1 ! GetReplicaStatus(statusProbe.ref)
+      val followerStatus = statusProbe.receiveMessage(5.seconds)
+      followerStatus.lastSeq shouldBe 2L
+      followerStatus.commitSeq shouldBe 0L
+      s1.persistedCommitSeq shouldBe 0L
+
+      // Even if follower r1 is queried via PekkoWalPrimaryLog, uncommitted replicated frames MUST NOT be readable!
+      val followerWal = new PekkoWalPrimaryLog(s1)
+      followerWal.fetchSubscriptionGroupsChecked("sub-orders", afterSeq = 0L, limit = 10) shouldBe
+        WalReadResult.CaughtUp(0L)
+
+      // Once the 3rd replica finally ACKs, quorum completes and CommitAdvance propagates commitSeq=2 to r1
+      replToR2.replyTo ! cn.xuyinyin.magic.cdc.cluster.WalWireProtocol.WalWireAck(
+        replicaId = "q3-follower-2",
+        epoch = 1L,
+        matchedSeq = 2L,
+        success = true
+      )
+      val committed = commitProbe.receiveMessage(5.seconds)
+      committed.committed shouldBe true
+      committed.commitSeq shouldBe 2L
+      s0.persistedCommitSeq shouldBe 2L
+
+      var r1Committed = 0L
+      var tries       = 0
+      while (r1Committed < 2L && tries < 40) {
+        r1 ! GetReplicaStatus(statusProbe.ref)
+        r1Committed = statusProbe.receiveMessage(2.seconds).commitSeq
+        if (r1Committed < 2L) Thread.sleep(25L)
+        tries += 1
+      }
+      r1Committed shouldBe 2L
+      s1.persistedCommitSeq shouldBe 2L
+    } finally {
+      s0.close()
+      s1.close()
+      deleteTree(d0)
+      deleteTree(d1)
+    }
+  }
+
   private def eventuallyStatus(
       ref: org.apache.pekko.actor.typed.ActorRef[Command],
       probe: org.apache.pekko.actor.testkit.typed.scaladsl.TestProbe[ReplicaStatus],

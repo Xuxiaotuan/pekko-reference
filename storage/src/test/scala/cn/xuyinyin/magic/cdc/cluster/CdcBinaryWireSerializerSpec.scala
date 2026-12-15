@@ -56,7 +56,15 @@ final class CdcBinaryWireSerializerSpec extends AnyFunSuite with Matchers with B
       GapHit("sub-1", Array[Byte](1, 2, 3, 4, 5), empty = false),
       GapHit("sub-2", Array.emptyByteArray, empty = true),
       GapMiss("sub-3", evictedFloorSeq = 987654321L),
-      WalWireFrames(epoch = 7L, prevSeq = 499L, prevEpoch = 6L, firstSeq = 500L, lastSeq = 512L, frameCount = 13, rawBytes = Array[Byte](9, 8, 7)),
+      WalWireFrames(
+        epoch = 7L,
+        prevSeq = 499L,
+        prevEpoch = 6L,
+        firstSeq = 500L,
+        lastSeq = 512L,
+        frameCount = 13,
+        rawBytes = Array[Byte](9, 8, 7),
+        leaderCommitSeq = 495L),
       WalWireAck(replicaId = "capture-1", epoch = 7L, matchedSeq = 512L, success = true),
       WalWireAck(replicaId = "capture-2", epoch = 7L, matchedSeq = 499L, success = false, conflictEpoch = 6L, conflictSeq = 500L)
     )
@@ -85,6 +93,8 @@ final class CdcBinaryWireSerializerSpec extends AnyFunSuite with Matchers with B
           b.epoch shouldBe a.epoch
           b.prevSeq shouldBe a.prevSeq
           b.lastSeq shouldBe a.lastSeq
+          b.leaderCommitSeq shouldBe a.leaderCommitSeq
+          c.leaderCommitSeq shouldBe a.leaderCommitSeq
           b.frameCount shouldBe a.frameCount
           b.rawBytes shouldEqual a.rawBytes
           c.rawBytes shouldEqual a.rawBytes

@@ -65,12 +65,13 @@ final class CdcBinaryWireSerializer(@annotation.unused system: ExtendedActorSyst
           writeUtf8(buf, subId)
           buf.putLong(evictedFloorSeq)
 
-        case WalWireFrames(epoch, prevSeq, prevEpoch, firstSeq, lastSeq, frameCount, rawBytes) =>
+        case WalWireFrames(epoch, prevSeq, prevEpoch, firstSeq, lastSeq, frameCount, rawBytes, leaderCommitSeq) =>
           buf.putLong(epoch)
           buf.putLong(prevSeq)
           buf.putLong(prevEpoch)
           buf.putLong(firstSeq)
           buf.putLong(lastSeq)
+          buf.putLong(leaderCommitSeq)
           buf.putInt(frameCount)
           writeBytes(buf, rawBytes)
 
@@ -116,14 +117,15 @@ final class CdcBinaryWireSerializer(@annotation.unused system: ExtendedActorSyst
           GapMiss(subId, evictedFloorSeq)
 
         case ManifestWalFrames =>
-          val epoch      = buf.getLong()
-          val prevSeq    = buf.getLong()
-          val prevEpoch  = buf.getLong()
-          val firstSeq   = buf.getLong()
-          val lastSeq    = buf.getLong()
-          val frameCount = buf.getInt()
-          val rawBytes   = readBytes(buf)
-          WalWireFrames(epoch, prevSeq, prevEpoch, firstSeq, lastSeq, frameCount, rawBytes)
+          val epoch           = buf.getLong()
+          val prevSeq         = buf.getLong()
+          val prevEpoch       = buf.getLong()
+          val firstSeq        = buf.getLong()
+          val lastSeq         = buf.getLong()
+          val leaderCommitSeq = buf.getLong()
+          val frameCount      = buf.getInt()
+          val rawBytes        = readBytes(buf)
+          WalWireFrames(epoch, prevSeq, prevEpoch, firstSeq, lastSeq, frameCount, rawBytes, leaderCommitSeq)
 
         case ManifestWalAck =>
           val replicaId     = readUtf8(buf)
@@ -185,8 +187,8 @@ object CdcBinaryWireSerializer {
       4 + utf8Len(subId) + 1 + 4 + (if (compressed == null) 0 else compressed.length)
     case GapMiss(subId, _) =>
       4 + utf8Len(subId) + 8
-    case WalWireFrames(_, _, _, _, _, _, rawBytes) =>
-      8 * 5 + 4 + 4 + (if (rawBytes == null) 0 else rawBytes.length)
+    case WalWireFrames(_, _, _, _, _, _, rawBytes, _) =>
+      8 * 6 + 4 + 4 + (if (rawBytes == null) 0 else rawBytes.length)
     case WalWireAck(replicaId, _, _, _, _, _) =>
       4 + utf8Len(replicaId) + 8 + 8 + 1 + 8 + 8
     case other =>

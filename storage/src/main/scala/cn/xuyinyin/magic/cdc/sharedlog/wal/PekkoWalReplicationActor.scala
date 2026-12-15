@@ -54,6 +54,11 @@ object PekkoWalReplicationActor {
       replyTo: ActorRef[WalWireAck])
       extends Command
 
+  final case class CommitAdvance(
+      epoch: Long,
+      leaderCommitSeq: Long)
+      extends Command
+
   final case class RequestCatchUpStream(
       followerId: String,
       afterSeq: Long,
@@ -63,7 +68,8 @@ object PekkoWalReplicationActor {
   final case class CatchUpStreamOffer(
       epoch: Long,
       fromSeq: Long,
-      sourceRef: SourceRef[ByteString])
+      sourceRef: SourceRef[ByteString],
+      leaderCommitSeq: Long = 0L)
       extends CborSerializable
 
   final case class AdvanceConsumerFloor(
@@ -93,7 +99,10 @@ object PekkoWalReplicationActor {
       extends CborSerializable
 
   private final case class FollowerAckWrapped(targetSeq: Long, ack: WalWireAck) extends Command
-  private final case class CatchUpCompleted(result: Either[String, Long], replyTo: ActorRef[ReplicaStatus])
+  private final case class CatchUpCompleted(
+      result: Either[String, Long],
+      leaderCommitSeq: Long,
+      replyTo: ActorRef[ReplicaStatus])
       extends Command
 
   final case class ApplyCatchUpStream(
@@ -136,6 +145,7 @@ object PekkoWalReplicationActor {
           if (pq.targetSeq > commitSeq) {
             commitSeq = pq.targetSeq
             store.persistCommitSeq(commitSeq)
+            followers.foreach(_ ! CommitAdvance(currentEpoch, commitSeq))
           }
           pq.replyTo ! QuorumCommitResult(committed = true, pq.epoch, commitSeq, pq.acks)
         }
@@ -209,7 +219,8 @@ object PekkoWalReplicationActor {
               firstSeq = stamped.head.seq,
               lastSeq = stamped.last.seq,
               frameCount = stamped.size,
-              rawBytes = rawBatch
+              rawBytes = rawBatch,
+              leaderCommitSeq = commitSeq
             )
 
             val pq = new PendingQuorum(currentEpoch, wire.lastSeq, replyTo)
@@ -230,6 +241,21 @@ object PekkoWalReplicationActor {
                 completeQuorum(pq)
                 pendingQuorums.remove(targetSeq)
               }
+            }
+          }
+          Behaviors.same
+
+        case CommitAdvance(epoch, leaderCommitSeq) =>
+          if (epoch >= currentEpoch) {
+            if (epoch > currentEpoch) {
+              currentEpoch = epoch
+              role = "FOLLOWER"
+              followers = Vector.empty
+            }
+            val boundedCommit = math.min(leaderCommitSeq, store.lastSeq)
+            if (boundedCommit > commitSeq) {
+              commitSeq = boundedCommit
+              store.persistCommitSeq(commitSeq)
             }
           }
           Behaviors.same
@@ -273,6 +299,7 @@ object PekkoWalReplicationActor {
               if (!prevMatches) {
                 // Truncate at prevSeq itself and report new floor so Leader streams exact suffix
                 store.truncateFrom(wire.prevSeq)
+                commitSeq = math.min(commitSeq, store.persistedCommitSeq)
                 replyTo ! WalWireAck(
                   replicaId = replicaId,
                   epoch = currentEpoch,
@@ -285,11 +312,15 @@ object PekkoWalReplicationActor {
               } else {
                 if (localLast > wire.prevSeq) {
                   store.truncateFrom(wire.prevSeq + 1L)
+                  commitSeq = math.min(commitSeq, store.persistedCommitSeq)
                 }
                 val decoded = PekkoWalFrameCodec.decodeBatchBytes(wire.rawBytes)
                 store.appendBatch(decoded)
-                if (wire.lastSeq > commitSeq) {
-                  commitSeq = wire.lastSeq
+                // Strictly separate replicatedSeq (store.lastSeq) from committedSeq:
+                // a follower only advances commitSeq up to what the Leader has ALREADY quorum-committed.
+                val boundedCommit = math.min(wire.leaderCommitSeq, store.lastSeq)
+                if (boundedCommit > commitSeq) {
+                  commitSeq = boundedCommit
                   store.persistCommitSeq(commitSeq)
                 }
                 replyTo ! WalWireAck(
@@ -307,7 +338,7 @@ object PekkoWalReplicationActor {
           val missing = store.readRawFramesAfter(afterSeq, maxFrames = 100000)
           val chunks  = missing.grouped(128).map(batch => ByteString.fromArrayUnsafe(PekkoWalFrameCodec.encodeBatchBytes(batch))).toVector
           val sourceRef: SourceRef[ByteString] = Source(chunks).runWith(StreamRefs.sourceRef())
-          replyTo ! CatchUpStreamOffer(currentEpoch, fromSeq = afterSeq + 1L, sourceRef)
+          replyTo ! CatchUpStreamOffer(currentEpoch, fromSeq = afterSeq + 1L, sourceRef, leaderCommitSeq = commitSeq)
           Behaviors.same
 
         case ApplyCatchUpStream(offer, replyTo) =>
@@ -329,20 +360,22 @@ object PekkoWalReplicationActor {
             }
           )
           ctx.pipeToSelf(doneFut) {
-            case Success(seq) => CatchUpCompleted(Right(seq), replyTo)
-            case Failure(err) => CatchUpCompleted(Left(err.getMessage), replyTo)
+            case Success(seq) => CatchUpCompleted(Right(seq), offer.leaderCommitSeq, replyTo)
+            case Failure(err) => CatchUpCompleted(Left(err.getMessage), offer.leaderCommitSeq, replyTo)
           }
           Behaviors.same
 
-        case CatchUpCompleted(Right(seq), replyTo) =>
-          if (seq > commitSeq) {
-            commitSeq = seq
+        case CatchUpCompleted(Right(replicatedSeq), leaderCommitSeq, replyTo) =>
+          commitSeq = math.min(commitSeq, store.persistedCommitSeq)
+          val boundedCommit = math.min(leaderCommitSeq, replicatedSeq)
+          if (boundedCommit > commitSeq) {
+            commitSeq = boundedCommit
             store.persistCommitSeq(commitSeq)
           }
           replyTo ! ReplicaStatus(replicaId, role, currentEpoch, store.lastSeq, commitSeq)
           Behaviors.same
 
-        case CatchUpCompleted(Left(_), replyTo) =>
+        case CatchUpCompleted(Left(_), _, replyTo) =>
           replyTo ! ReplicaStatus(replicaId, role, currentEpoch, store.lastSeq, commitSeq)
           Behaviors.same
       }

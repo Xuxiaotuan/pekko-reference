@@ -13,7 +13,8 @@ object WalWireProtocol {
       firstSeq: Long,
       lastSeq: Long,
       frameCount: Int,
-      rawBytes: Array[Byte])
+      rawBytes: Array[Byte],
+      leaderCommitSeq: Long = 0L)
       extends BinaryWireSerializable
 
   final case class WalWireAck(

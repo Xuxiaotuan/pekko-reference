@@ -6,7 +6,7 @@ import cn.xuyinyin.magic.cdc.sharedlog.wal.PekkoWalPrimaryLog
 import cn.xuyinyin.magic.cdc.spi.SharedLogFrame
 
 import java.util.concurrent.{ConcurrentHashMap, Executors, ScheduledExecutorService, TimeUnit}
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 import scala.collection.mutable
 import scala.util.control.NonFatal
 
@@ -18,7 +18,8 @@ import scala.util.control.NonFatal
  * in one dedicated collaborator rather than interleaving with MySQL `pekko_capture_log` SQL code.
  */
 object CapturePrimaryWalAppender {
-  private val WatermarkFlushDebounceMs = 100L
+  private val WatermarkFlushDebounceMs      = 100L
+  private val WatermarkFlushMaxRetryDelayMs = 5000L
   private val sharedWatermarkFlusher: ScheduledExecutorService =
     Executors.newSingleThreadScheduledExecutor { r =>
       val t = new Thread(r, "cdc-wal-watermark-flusher")
@@ -63,6 +64,7 @@ private[store] final class CapturePrimaryWalAppender(
   private val tableMetaCache     = new ConcurrentHashMap[String, WalTableMeta]()
   private val dirtyWalWatermarks = new ConcurrentHashMap[String, java.lang.Long]()
   private val flushScheduled     = new AtomicBoolean(false)
+  private val flushRetryAttempts = new AtomicInteger(0)
   private val appendLock         = new AnyRef
 
   def invalidateMeta(): Unit = tableMetaCache.clear()
@@ -100,22 +102,49 @@ private[store] final class CapturePrimaryWalAppender(
     ()
   }
 
-  private def scheduleWatermarkFlush(): Unit =
+  private def hasFlushableDirtyWatermark(): Boolean = {
+    val commitCap = wal.store.persistedCommitSeq
+    if (commitCap <= 0L || dirtyWalWatermarks.isEmpty) return false
+    val it = dirtyWalWatermarks.values().iterator()
+    while (it.hasNext) {
+      if (it.next().longValue() <= commitCap) return true
+    }
+    false
+  }
+
+  private def scheduleWatermarkFlush(delayMs: Long = CapturePrimaryWalAppender.WatermarkFlushDebounceMs): Unit =
     if (flushScheduled.compareAndSet(false, true)) {
       CapturePrimaryWalAppender.sharedWatermarkFlusher.schedule(
         new Runnable {
           override def run(): Unit = {
             flushScheduled.set(false)
-            try flushCommittedWatermarks()
-            catch {
+            try {
+              flushCommittedWatermarks()
+              flushRetryAttempts.set(0)
+              if (hasFlushableDirtyWatermark()) {
+                scheduleWatermarkFlush(CapturePrimaryWalAppender.WatermarkFlushDebounceMs)
+              }
+            } catch {
               case NonFatal(err) =>
+                val attempt = flushRetryAttempts.incrementAndGet()
+                val retryDelayMs = math.min(
+                  CapturePrimaryWalAppender.WatermarkFlushMaxRetryDelayMs,
+                  CapturePrimaryWalAppender.WatermarkFlushDebounceMs * (1L << math.min(attempt, 6)))
                 org.slf4j.LoggerFactory
                   .getLogger(classOf[CapturePrimaryWalAppender])
-                  .debug("Deferred WAL watermark flush skipped for capture={}: {}", captureId, err.getMessage)
+                  .debug(
+                    "Deferred WAL watermark flush failed for capture={} (attempt={}, retryInMs={}): {}",
+                    captureId,
+                    Int.box(attempt),
+                    Long.box(retryDelayMs),
+                    err.getMessage)
+                if (hasFlushableDirtyWatermark()) {
+                  scheduleWatermarkFlush(retryDelayMs)
+                }
             }
           }
         },
-        CapturePrimaryWalAppender.WatermarkFlushDebounceMs,
+        delayMs,
         TimeUnit.MILLISECONDS)
       ()
     }
@@ -124,23 +153,23 @@ private[store] final class CapturePrimaryWalAppender(
    * Flushes coalesced, quorum-committed (`seq <= persistedCommitSeq`) WAL subscription watermarks into
    * `pekko_capture_subscriptions.last_group_seq` so independent Worker pods (`walBacked = true, primaryWal = None`)
    * reliably discover dormant WAL backlogs even after dropped Artery push packets.
+   *
+   * Entries are removed via CAS (`remove(subId, boxedSeq)`) ONLY after the DB update succeeds, so transient DB
+   * failures never drop pending wakeup hints and concurrent newer watermarks are preserved.
    */
   def flushCommittedWatermarks(): Int = {
     val commitCap = wal.store.persistedCommitSeq
     if (commitCap <= 0L || dirtyWalWatermarks.isEmpty) return 0
-    val batch = Vector.newBuilder[(String, Long)]
-    val it    = dirtyWalWatermarks.entrySet().iterator()
+    val candidates = Vector.newBuilder[(String, java.lang.Long)]
+    val it         = dirtyWalWatermarks.entrySet().iterator()
     while (it.hasNext) {
-      val e     = it.next()
-      val subId = e.getKey
-      val seq   = e.getValue.longValue()
-      if (seq <= commitCap) {
-        if (dirtyWalWatermarks.remove(subId, e.getValue)) {
-          batch += (subId -> seq)
-        }
+      val e = it.next()
+      if (e.getValue.longValue() <= commitCap) {
+        candidates += (e.getKey -> e.getValue)
       }
     }
-    val updates = batch.result()
+    val updates = candidates.result()
+    var flushed = 0
     if (updates.nonEmpty) {
       jdbc.connection { c =>
         updates.grouped(256).foreach { chunk =>
@@ -151,12 +180,19 @@ private[store] final class CapturePrimaryWalAppender(
           val sql =
             s"UPDATE pekko_capture_subscriptions SET last_group_seq = CASE request_id $cases ELSE last_group_seq END WHERE capture_id = ? AND request_id IN ($ids)"
           val args: Seq[Any] =
-            chunk.flatMap { case (subId, m) => Vector[Any](subId, m, m) } ++ Vector[Any](captureId) ++ chunk.map(_._1)
+            chunk.flatMap { case (subId, m) =>
+              val v = m.longValue()
+              Vector[Any](subId, v, v)
+            } ++ Vector[Any](captureId) ++ chunk.map(_._1)
           jdbc.update(c, sql, args: _*)
+          chunk.foreach { case (subId, boxedSeq) =>
+            dirtyWalWatermarks.remove(subId, boxedSeq)
+            flushed += 1
+          }
         }
       }
     }
-    updates.size
+    flushed
   }
 
   private def loadTableMeta(table: String): WalTableMeta =
