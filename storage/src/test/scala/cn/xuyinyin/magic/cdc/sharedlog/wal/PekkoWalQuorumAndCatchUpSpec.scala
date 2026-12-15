@@ -266,6 +266,33 @@ final class PekkoWalQuorumAndCatchUpSpec extends AnyFunSuite with Matchers with 
         val status = statusProbe.receiveMessage(5.seconds)
         status.lastSeq shouldBe 5L
         status.commitSeq shouldBe 2L
+
+        // P0-A hard invariant: readableSeq <= committedSeq <= lastSeq across both PrimaryLog and CaptureRingResponder!
+        val reopenedWal = new PekkoWalPrimaryLog(reopened)
+        reopenedWal.latestKnownSeq("sub-orders") shouldBe 2L
+        reopenedWal.fetchSubscriptionGroups("sub-orders", afterSeq = 0L, limit = 10).map(_.sequence) shouldBe Vector(1L, 2L)
+        reopenedWal.fetchSubscriptionGroupsChecked("sub-orders", afterSeq = 2L, limit = 10) shouldBe
+          WalReadResult.CaughtUp(2L)
+
+        val coldRing  = new cn.xuyinyin.magic.cdc.sharedlog.ring.CaptureRingBuffer()
+        val responder = testKit.spawn(
+          cn.xuyinyin.magic.cdc.sharedlog.ring.CaptureRingResponder(
+            "cap-cmeta-read",
+            coldRing,
+            Some(reopenedWal),
+            startRegistered = false))
+        val gapProbe = testKit.createTestProbe[cn.xuyinyin.magic.cdc.cluster.CaptureRingProtocol.GapReply]()
+        responder ! cn.xuyinyin.magic.cdc.cluster.CaptureRingProtocol.FetchGap("sub-orders", 2L, 10, gapProbe.ref)
+        val reply = gapProbe.receiveMessage(5.seconds).asInstanceOf[cn.xuyinyin.magic.cdc.cluster.CaptureRingProtocol.GapHit]
+        reply.empty shouldBe true
+        reply.compressedGroups shouldBe empty
+
+        // Once quorum confirms seq 5, frames [3, 4, 5] immediately become contiguously readable
+        reopened.persistCommitSeq(5L)
+        reopenedWal.fetchSubscriptionGroupsChecked("sub-orders", afterSeq = 2L, limit = 10) match {
+          case WalReadResult.Contiguous(gs) => gs.map(_.sequence) shouldBe Vector(3L, 4L, 5L)
+          case other                        => fail(s"Expected contiguous [3, 4, 5] after commitSeq=5, got $other")
+        }
       } finally reopened.close()
     } finally {
       s1.close()

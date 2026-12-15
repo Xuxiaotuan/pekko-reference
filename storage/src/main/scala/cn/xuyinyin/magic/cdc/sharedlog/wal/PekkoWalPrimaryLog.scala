@@ -80,8 +80,10 @@ final class PekkoWalPrimaryLog(val store: PekkoWalSegmentStore) extends AutoClos
       n
     }
 
-  def maxGroupSeqAtOrBefore(subscriptionId: String, cutSeq: Long): Long =
-    store.maxGroupSeqAtOrBefore(subscriptionId, cutSeq)
+  def maxGroupSeqAtOrBefore(subscriptionId: String, cutSeq: Long): Long = {
+    val committedCap = math.min(cutSeq, store.persistedCommitSeq)
+    if (committedCap <= 0L) 0L else store.maxGroupSeqAtOrBefore(subscriptionId, committedCap)
+  }
 
   def totalReclaimedFrames: Long = reclaimedFrames.get()
 
@@ -104,29 +106,27 @@ final class PekkoWalPrimaryLog(val store: PekkoWalSegmentStore) extends AutoClos
     hw != null && hw.longValue() > afterSeq
   }
 
-  /** Highest known `GROUP` sequence for `subscriptionId` across WAL segments and hybrid MySQL fallback. */
+  /** Highest committed `GROUP` sequence for `subscriptionId` across WAL (`<= persistedCommitSeq`) and MySQL fallback. */
   def latestKnownSeq(subscriptionId: String): Long = {
-    val walMax = store.latestGroupSeqFor(subscriptionId)
+    val walMax = store.latestGroupSeqFor(subscriptionId, maxSeqInclusive = store.persistedCommitSeq)
     val extMax = Option(externalFallbackHighWater.get(subscriptionId)).map(_.longValue()).getOrElse(0L)
     math.max(walMax, extMax)
   }
 
   /**
-   * Fetches up to `limit` contiguous `GROUP` frames for `subscriptionId` strictly after `afterSeq`,
-   * enforcing both predecessor continuity (`prevSubscriptionSeq`) and single-schema batch invariants.
-   *
-   * Returns:
-   *   - [[WalReadResult.GapDetected]] if the first retained WAL frame's `prevSubscriptionSeq != afterSeq`
-   *     (e.g. a hybrid MySQL fallback group or reclaimed segment sits between `afterSeq` and WAL), so
-   *     callers MUST fall back to durable MySQL `pekko_capture_log` instead of skipping missing events.
-   *   - [[WalReadResult.CaughtUp]] when no WAL `GROUP` frames exist strictly after `afterSeq`.
-   *   - [[WalReadResult.Contiguous]] with a strictly contiguous single-schema batch otherwise.
+   * Fetches up to `limit` contiguous, quorum-committed `GROUP` frames for `subscriptionId` strictly
+   * in `(afterSeq, store.persistedCommitSeq]`, enforcing `readableSeq <= committedSeq <= lastSeq`,
+   * predecessor continuity (`prevSubscriptionSeq`), and single-schema batch invariants.
    */
   def fetchSubscriptionGroupsChecked(subscriptionId: String, afterSeq: Long, limit: Int): WalReadResult = {
-    val frames = store.fetchSubscriptionFrames(subscriptionId, afterSeq, limit)
+    val commitCap = store.persistedCommitSeq
+    if (afterSeq >= commitCap) {
+      return WalReadResult.CaughtUp(commitCap)
+    }
+    val frames      = store.fetchSubscriptionFrames(subscriptionId, afterSeq, limit, maxSeqInclusive = commitCap)
     val groupFrames = frames.filter(_.kind == "GROUP")
     if (groupFrames.isEmpty) {
-      WalReadResult.CaughtUp(store.lastSeq)
+      WalReadResult.CaughtUp(commitCap)
     } else {
       val first = groupFrames.head
       if (afterSeq > 0L && first.prevSubscriptionSeq != afterSeq) {

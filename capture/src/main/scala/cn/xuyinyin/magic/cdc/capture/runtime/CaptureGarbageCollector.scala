@@ -160,6 +160,7 @@ final private[runtime] class CaptureGarbageCollector(
       more = deleted >= 5000
     }
 
+    entry.store.flushPrimaryWalWatermarks()
     val walReclaimed = entry.store.reclaimPrimaryWalSegments()
     if (walReclaimed > 0L) {
       logger.info(

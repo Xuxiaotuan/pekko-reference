@@ -60,16 +60,76 @@ final class PekkoWalSegmentStore(
     segments.find(s => seq >= s.baseSeq && seq <= s.maxSeq).flatMap(_.epochs.get(seq))
   }
 
-  /** Returns the highest retained `GROUP` frame sequence for `subscriptionId` across all WAL segments. */
-  def latestGroupSeqFor(subscriptionId: String): Long = synchronized {
-    var best = 0L
-    var i    = segments.size - 1
-    while (i >= 0) {
-      val s = segments(i).latestGroupBySub.getOrElse(subscriptionId, 0L)
-      if (s > best) best = s
-      i -= 1
+  /**
+   * Returns the highest retained `GROUP` frame sequence for `subscriptionId` up to `maxSeqInclusive`
+   * (defaults to `Long.MaxValue`; pass `persistedCommitSeq` to enforce committed-only visibility).
+   */
+  def latestGroupSeqFor(subscriptionId: String, maxSeqInclusive: Long = Long.MaxValue): Long = synchronized {
+    if (maxSeqInclusive >= highestSeq) {
+      var best = 0L
+      var i    = segments.size - 1
+      while (i >= 0) {
+        val s = segments(i).latestGroupBySub.getOrElse(subscriptionId, 0L)
+        if (s > best) best = s
+        i -= 1
+      }
+      best
+    } else if (maxSeqInclusive <= 0L) {
+      0L
+    } else {
+      val subHash = PekkoWalFrameCodec.hash64(subscriptionId)
+      var best    = 0L
+      var i       = segments.size - 1
+      while (i >= 0 && best == 0L) {
+        val seg = segments(i)
+        if (seg.baseSeq <= maxSeqInclusive && seg.bloom.mightContain(subHash)) {
+          seg.subOffsets.get(subHash).foreach { pairs =>
+            val ch = openReadChannel(seg)
+            try {
+              var j = pairs.size - 1
+              while (j >= 0 && best == 0L) {
+                val (seq, offset) = pairs(j)
+                if (seq <= maxSeqInclusive) {
+                  val f = readFrameAt(ch, offset)
+                  if (f.kind == "GROUP" && f.subscriptionId == subscriptionId) {
+                    best = seq
+                  }
+                }
+                j -= 1
+              }
+            } finally {
+              if (ch ne activeChannel) ch.close()
+            }
+          }
+        }
+        i -= 1
+      }
+      best
     }
-    best
+  }
+
+  /** Snapshot of highest committed `GROUP` sequence per subscription (`seq <= persistedCommitSeq`). */
+  def committedGroupSeqsBySub(): Map[String, Long] = synchronized {
+    if (committedSeq <= 0L) Map.empty
+    else if (committedSeq >= highestSeq) {
+      val out = mutable.HashMap.empty[String, Long]
+      segments.foreach { seg =>
+        seg.latestGroupBySub.foreach { case (subId, seq) =>
+          val prev = out.getOrElse(subId, 0L)
+          if (seq > prev) out.put(subId, seq)
+        }
+      }
+      out.toMap
+    } else {
+      val subs = mutable.HashSet.empty[String]
+      segments.foreach { seg =>
+        if (seg.baseSeq <= committedSeq) subs ++= seg.latestGroupBySub.keysIterator
+      }
+      subs.iterator.flatMap { subId =>
+        val seq = latestGroupSeqFor(subId, committedSeq)
+        if (seq > 0L) Some(subId -> seq) else None
+      }.toMap
+    }
   }
 
   /**
@@ -130,12 +190,17 @@ final class PekkoWalSegmentStore(
   }
 
   /**
-   * Reads up to `limit` frames for `subscriptionId` strictly after `afterSeq`, skipping unrelated
-   * segments in $O(1)$ RAM via their 4 KB Bloom Filter and `pread`ing exact `.subidx` offsets.
+   * Reads up to `limit` frames for `subscriptionId` with `afterSeq < seq <= maxSeqInclusive`, skipping
+   * unrelated segments in $O(1)$ RAM via their 4 KB Bloom Filter and `pread`ing exact `.subidx` offsets.
    */
-  def fetchSubscriptionFrames(subscriptionId: String, afterSeq: Long, limit: Int): Vector[SharedLogFrame] =
+  def fetchSubscriptionFrames(
+      subscriptionId: String,
+      afterSeq: Long,
+      limit: Int,
+      maxSeqInclusive: Long = Long.MaxValue): Vector[SharedLogFrame] =
     synchronized {
       require(limit > 0, "limit must be positive")
+      if (afterSeq >= maxSeqInclusive) return Vector.empty
       val subHash = PekkoWalFrameCodec.hash64(subscriptionId)
       val out     = Vector.newBuilder[SharedLogFrame]
       var count   = 0
@@ -143,7 +208,7 @@ final class PekkoWalSegmentStore(
       val segIt = segments.iterator
       while (segIt.hasNext && count < limit) {
         val seg = segIt.next()
-        if (seg.maxSeq > afterSeq && seg.bloom.mightContain(subHash)) {
+        if (seg.baseSeq <= maxSeqInclusive && seg.maxSeq > afterSeq && seg.bloom.mightContain(subHash)) {
           seg.subOffsets.get(subHash).foreach { pairs =>
             val ch = openReadChannel(seg)
             try {
@@ -151,7 +216,7 @@ final class PekkoWalSegmentStore(
               val n = pairs.size
               while (i < n && count < limit) {
                 val (seq, offset) = pairs(i)
-                if (seq > afterSeq) {
+                if (seq > afterSeq && seq <= maxSeqInclusive) {
                   val f = readFrameAt(ch, offset)
                   if (f.subscriptionId == subscriptionId) {
                     out += f

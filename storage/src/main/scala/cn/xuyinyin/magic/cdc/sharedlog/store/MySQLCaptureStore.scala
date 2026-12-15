@@ -181,16 +181,19 @@ final class MySQLCaptureStore(
    * Ensures all shared-log tables (`pekko_capture_log`, `pekko_capture_subscriptions`, `pekko_capture_fences`,
    * `pekko_capture_consumers_v1`, `pekko_capture_ack_checkpoints_v1`) exist and match `lineage`.
    */
-  def initialize(): Unit = connection { c =>
-    CaptureStoreSchema.initialize(jdbc, c, captureId, lineage, partitionStep)
-    primaryWal.foreach { wal =>
-      val nextSeq = jdbc
-        .query(c, "SELECT next_seq FROM pekko_capture_readers WHERE capture_id = ?", captureId)
-        .headOption
-        .map(_("next_seq").toLong)
-        .getOrElse(1L)
-      wal.advanceMinNextSeq(nextSeq)
+  def initialize(): Unit = {
+    connection { c =>
+      CaptureStoreSchema.initialize(jdbc, c, captureId, lineage, partitionStep)
+      primaryWal.foreach { wal =>
+        val nextSeq = jdbc
+          .query(c, "SELECT next_seq FROM pekko_capture_readers WHERE capture_id = ?", captureId)
+          .headOption
+          .map(_("next_seq").toLong)
+          .getOrElse(1L)
+        wal.advanceMinNextSeq(nextSeq)
+      }
     }
+    walAppenderOpt.foreach(_.hydrateFromDurableState())
   }
 
   def rememberProfile(profile: String): Long = tx { c =>
@@ -494,6 +497,10 @@ final class MySQLCaptureStore(
         }
       }
   }
+
+  /** Flushes coalesced, quorum-committed WAL subscription watermarks into `pekko_capture_subscriptions.last_group_seq`. */
+  def flushPrimaryWalWatermarks(): Int =
+    walAppenderOpt.map(_.flushCommittedWatermarks()).getOrElse(0)
 
   /** Reclaims sealed WAL segments using zero-event cold-table advancement while preserving lagging subscriptions. */
   def reclaimPrimaryWalSegments(maxRetainedBytes: Long = 4L * 1024L * 1024L * 1024L): Long =
