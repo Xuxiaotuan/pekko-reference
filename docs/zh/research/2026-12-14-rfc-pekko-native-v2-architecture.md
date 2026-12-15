@@ -167,3 +167,16 @@ pekko-cdc-worker (Deployment + HPA, role=worker, 0 HTTP / 0 Debezium)           
 - **零 `state-mysql` 增量日志写实证**：3 轮实测 `SELECT COUNT(*) FROM pekko_capture_log WHERE kind='GROUP'` 均为 **`0`**，全部 `25,000+` 帧经 `PekkoWalPrimaryLog`（20 批合计 `~0.79 s`）落盘，并经 `CdcBinaryWireSerializer`（ID `20261214`，`2.92 MB`）+ `CaptureRingBuffer`（`misses = 0`）直达 Worker。
 - **剩余 `1.71×` 差距的精确归因**：此时共享日志 `L` 的 `state-mysql` I/O 税已彻底归零，剩余约 `0.7×` 仅来自目标库同事务 64 字节幂等收据表 `group_ledger`（提供崩溃 `CommitUnknown` 精确一次幂等防重）与 Capture→Worker 跨容器进程间序列化边界。
 
+### 8.3 生产级全链路闭环（4 项 P0 + 4 项 P1 全部收口）
+
+- **P0-1 多副本 Quorum 复制接线**：新增 `PekkoWalClusterCoordinator`，经 Pekko Receptionist 自动发现同 capture 下的 Capture 副本，租约夺取时 `PromoteToLeader` 自动绑定 2/3 Majority Quorum（单副本退化为 1/1），退位时 `DemoteToFollower` 解绑。
+- **P0-2 WAL 磁盘与堆内存双泄漏根治**：将 `sourceKeys` 与 `epochs` 索引下沉至 `SegmentMeta` 段内，`reclaimSealedSegments` 删段即 $O(1)$ 释放对应内存引用；同时将 `MySQLCaptureStore.reclaimPrimaryWalSegments()` 接入 `CaptureGarbageCollector` 定时 GC 循环。
+- **P0-3 Active Leader 专属 Ring 注册与全异步缺口拉取**：`CaptureRingResponder` 默认 `startRegistered = false`，仅由持有租约的 Active Leader 通过 `SetLeaderActive(true/false)` 动态注册/注销 Receptionist；Worker 侧 `CaptureRingClient.fetchGapAsync` 纯异步 `AskPattern` 拉取且在默认 `mysql` 模式下不产生空闲远程请求。
+- **P0-4 WAL 感知 `/verify` 同切点对账**：`MySQLCaptureStore.verificationCut` 结合 `PekkoWalSegmentStore.maxGroupSeqAtOrBefore` 校验 WAL 帧水位，并由 `CdcCaptureControlService` 将 `primaryWalByCapture` 挂载到 `verificationStores`。
+- **P1-1 ~ P1-4 全量运行时接线**：
+  - `ShardedDaemonTaskActivator` 按 `ownsTask(taskId, partitionId, N)` 为每个分片分配独立 `PartitionReconcileState` 真正并行巡检；
+  - `WorkerGuardian` 在 `external-allocation=true` 时拉起 `HotShardLoadBalancer` ClusterSingleton，并由 `CdcNodeTelemetryActor` 心跳实时上报分片 `rows/s` 驱动 `ExternalShardAllocationClient` 迁移；
+  - `CdcTableSessionFactory` 新增 `-Dpekko.cdc.snapshot.work-pulling=true` 开关切换 `SnapshotWorkPullingCoordinator.executeRangesAsync`；
+  - `BootstrapJournal.durableState` + `JournalGuardian` 新增 `-Dpekko.cdc.journal.backend=durable-state` 开关启用单行 CAS 进度表。
+- **终验结果**：`check-layout.py` PASS（0 拆分包、824 条文档链接全绿），全量 `sbt testAll` **542 项测试全部通过（0 失败，0 编译告警）**。
+

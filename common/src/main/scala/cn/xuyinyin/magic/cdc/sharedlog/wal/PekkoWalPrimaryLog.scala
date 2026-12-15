@@ -15,10 +15,22 @@ import java.util.concurrent.atomic.AtomicLong
  */
 final class PekkoWalPrimaryLog(val store: PekkoWalSegmentStore) extends AutoCloseable {
 
-  private val nextSeqGen   = new AtomicLong(math.max(1L, store.lastSeq + 1L))
-  private val totalFrames  = new AtomicLong(0L)
-  private val totalBatches = new AtomicLong(0L)
-  private val totalNanos   = new AtomicLong(0L)
+  private val nextSeqGen       = new AtomicLong(math.max(1L, store.lastSeq + 1L))
+  private val totalFrames      = new AtomicLong(0L)
+  private val totalBatches     = new AtomicLong(0L)
+  private val totalNanos       = new AtomicLong(0L)
+  private val reclaimedFrames  = new AtomicLong(0L)
+  @volatile private var quorumAppender: Option[Vector[SharedLogFrame] => Unit] = None
+
+  /**
+   * Attaches a cluster 2/3 Quorum replication callback (`PekkoWalReplicationActor`) so every
+   * committed batch is replicated across peer Capture pods before returning to `SharedMySQLCapture`.
+   */
+  def bindQuorumAppender(fn: Option[Vector[SharedLogFrame] => Unit]): Unit = {
+    quorumAppender = fn
+  }
+
+  def isQuorumEnabled: Boolean = quorumAppender.isDefined
 
   def currentNextSeq: Long = nextSeqGen.get()
 
@@ -36,12 +48,29 @@ final class PekkoWalPrimaryLog(val store: PekkoWalSegmentStore) extends AutoClos
   def appendBatchWithStats(frames: Vector[SharedLogFrame]): Unit =
     if (frames.nonEmpty) {
       val t0 = System.nanoTime()
-      store.appendBatch(frames)
+      quorumAppender match {
+        case Some(replicate) => replicate(frames)
+        case None            => store.appendBatch(frames)
+      }
       totalNanos.addAndGet(System.nanoTime() - t0)
       totalFrames.addAndGet(frames.size.toLong)
       totalBatches.incrementAndGet()
       advanceMinNextSeq(frames.last.seq + 1L)
     }
+
+  /** Reclaims sealed WAL segments strictly below `globalSafeFloor` and releases per-segment RAM indexes. */
+  def reclaimUpTo(globalSafeFloor: Long): Long =
+    if (globalSafeFloor <= 0L) 0L
+    else {
+      val n = store.reclaimSealedSegments(globalSafeFloor)
+      if (n > 0L) reclaimedFrames.addAndGet(n)
+      n
+    }
+
+  def maxGroupSeqAtOrBefore(subscriptionId: String, cutSeq: Long): Long =
+    store.maxGroupSeqAtOrBefore(subscriptionId, cutSeq)
+
+  def totalReclaimedFrames: Long = reclaimedFrames.get()
 
   /**
    * Fetches up to `limit` contiguous `GROUP` frames for `subscriptionId` strictly after `afterSeq`,

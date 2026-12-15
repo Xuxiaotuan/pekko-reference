@@ -1,15 +1,17 @@
 package cn.xuyinyin.magic.cdc.worker.stream
 
 import cn.xuyinyin.magic.cdc.model.CborSerializable
+import cn.xuyinyin.magic.cdc.worker.bootstrap.BootstrapStepContinuation
+import cn.xuyinyin.magic.cdc.worker.bootstrap.mysql.{ChunkRange, ChunkSealResult}
 
-import org.apache.pekko.actor.typed.{ActorRef, Behavior}
+import org.apache.pekko.actor.typed.{ActorRef, ActorSystem, Behavior}
 import org.apache.pekko.actor.typed.delivery.{ConsumerController, WorkPullingProducerController}
 import org.apache.pekko.actor.typed.receptionist.ServiceKey
 import org.apache.pekko.actor.typed.scaladsl.Behaviors
 
-import java.util.Locale
+import java.util.{Locale, UUID}
 import scala.collection.mutable
-import scala.concurrent.{ExecutionContext, Future}
+import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.util.{Failure, Success}
 
 /**
@@ -168,4 +170,62 @@ object SnapshotWorkPullingCoordinator {
         }
       }
     }
+
+  /**
+   * Executes a table's snapshot `ranges` across cluster Worker pods via Pekko Typed
+   * `WorkPullingProducerController` + `ConsumerController` (RFC-001 Track B-2, P1-3).
+   */
+  def executeRangesAsync(
+      system: ActorSystem[_],
+      key: ServiceKey[ConsumerController.Command[ChunkWork]],
+      taskId: String,
+      revision: Long,
+      ranges: Vector[ChunkRange],
+      pageRows: Int,
+      maxGlobalInFlight: Int): Future[(Vector[ChunkSealResult], Set[String])] = {
+    if (ranges.isEmpty) {
+      Future.successful((Vector.empty, Set.empty))
+    } else {
+      val promise  = Promise[RunResult]()
+      val rangeMap = ranges.iterator.map(r => r.index -> r).toMap
+      val windowMap =
+        ranges.iterator.map(r => r.index -> BootstrapStepContinuation.windowId(taskId, revision, r.index, 0)).toMap
+      val wpRanges = ranges.map { r =>
+        (taskId, windowMap(r.index), r.index, r.lower, r.upper, pageRows)
+      }
+      val runId = s"wp-${taskId.take(12)}-$revision-${UUID.randomUUID().toString.take(8)}"
+      val collector = system.systemActorOf(
+        Behaviors.receiveMessage[RunResult] { res =>
+          promise.trySuccess(res)
+          Behaviors.stopped
+        },
+        s"snapshot-wp-collector-$runId"
+      )
+      system.systemActorOf(
+        producerBehavior(
+          producerId = runId,
+          key = key,
+          ranges = wpRanges,
+          maxGlobalInFlight = math.max(1, maxGlobalInFlight),
+          replyTo = collector
+        ),
+        s"snapshot-wp-producer-$runId"
+      )
+      promise.future.flatMap { res =>
+        if (res.failed.nonEmpty) {
+          val f = res.failed.head
+          Future.failed(
+            new IllegalStateException(
+              s"work-pulling snapshot chunk failed range=${f.rangeIndex} (${res.failed.size}/${ranges.size} failed): ${f.error}")
+          )
+        } else {
+          val sealedResults = res.completed.map { c =>
+            ChunkSealResult(rangeMap(c.rangeIndex), windowMap(c.rangeIndex), c.digest, c.rows, c.elapsedMs)
+          }
+          val workers = res.completed.map(_.workerId).toSet
+          Future.successful((sealedResults, workers))
+        }
+      }(system.executionContext)
+    }
+  }
 }

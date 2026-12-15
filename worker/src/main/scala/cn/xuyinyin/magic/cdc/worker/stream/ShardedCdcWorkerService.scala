@@ -62,10 +62,16 @@ final class ShardedCdcWorkerService(
 
   // The singleton reconciler owns these cursors. Finish the unserved suffix before
   // fetching the next page, otherwise a small wake budget can starve every page tail.
-  private var pendingCursors = Map.empty[String, String]
-  private var unservedStreamTasks = Set.empty[String]
-  private val wakeWindow = new ShardedCdcWorkerService.WakeWindow(
-    settings.limits.maxPendingOperations, settings.limits.candidatePage)
+  private final class PartitionReconcileState {
+    var pendingCursors      = Map.empty[String, String]
+    var unservedStreamTasks = Set.empty[String]
+    val wakeWindow          = new ShardedCdcWorkerService.WakeWindow(
+      settings.limits.maxPendingOperations,
+      settings.limits.candidatePage)
+  }
+  private val partitionStates = new java.util.concurrent.ConcurrentHashMap[Int, PartitionReconcileState]()
+  private def reconcileStateFor(partitionKey: Int): PartitionReconcileState =
+    partitionStates.computeIfAbsent(partitionKey, _ => new PartitionReconcileState)
 
   def activeLocalEntityCount: Int = activeLocalEntities.get()
 
@@ -253,19 +259,32 @@ final class ShardedCdcWorkerService(
     ShardedCdcWorkerService.queuedEligible(t.phase, t.captureReadiness)
   }
 
-  private[worker] def reconcileRunningTasks(log: org.slf4j.Logger): Unit = {
+  private[worker] def reconcileRunningTasks(
+      log: org.slf4j.Logger,
+      partition: Option[(Int, Int)] = None): Unit = {
     if (stopping) return
+    val pKey  = partition.map(_._1).getOrElse(-1)
+    val state = reconcileStateFor(pKey)
+    val owns: String => Boolean = partition match {
+      case Some((pid, total)) =>
+        id => cn.xuyinyin.magic.cdc.worker.cluster.ShardedDaemonTaskActivator.ownsTask(id, pid, total)
+      case None =>
+        _ => true
+    }
     try {
       val now = System.currentTimeMillis()
-      if (wakeWindow.full) return
+      if (state.wakeWindow.full) return
       val pageSize = ShardedCdcWorkerService.FallbackPageSize
-      val fallback = store.listAwaitingWake(now - ShardedCdcWorkerService.StaleAfterMillis, pageSize, wakeWindow.cursor)
-      val pending = if (unservedStreamTasks.nonEmpty) unservedStreamTasks else {
+      val fallback = store
+        .listAwaitingWake(now - ShardedCdcWorkerService.StaleAfterMillis, pageSize, state.wakeWindow.cursor)
+        .filter(t => owns(t.taskId))
+      val pending = if (state.unservedStreamTasks.nonEmpty) state.unservedStreamTasks else {
         settings.captures.flatMap { capture =>
           try {
-            val (page, next) = kernel.pendingStreamPage(capture.id, pendingCursors.getOrElse(capture.id, ""), pageSize)
-            pendingCursors = pendingCursors.updated(capture.id, next.getOrElse(""))
-            page
+            val (page, next) =
+              kernel.pendingStreamPage(capture.id, state.pendingCursors.getOrElse(capture.id, ""), pageSize)
+            state.pendingCursors = state.pendingCursors.updated(capture.id, next.getOrElse(""))
+            page.filter(owns)
           } catch {
             case NonFatal(error) =>
               log.warn(s"Pending stream scan failed for capture ${capture.id}; retaining cursor", error)
@@ -274,24 +293,24 @@ final class ShardedCdcWorkerService(
         }.toSet
       }
       val streaming = store.tasksForSubscriptionIds(pending).filter(isEligibleToWake)
-      val eligible = fallback.filter(isEligibleToWake) ++ streaming
-      val byId = eligible.iterator.map(task => task.taskId -> task).toMap
-      val batch = wakeWindow.reserve(fallback.map(_.taskId), streaming.map(_.taskId), pageSize)
-      unservedStreamTasks = streaming.iterator.map(_.taskId).toSet -- batch
+      val eligible  = fallback.filter(isEligibleToWake) ++ streaming
+      val byId      = eligible.iterator.map(task => task.taskId -> task).toMap
+      val batch     = state.wakeWindow.reserve(fallback.map(_.taskId), streaming.map(_.taskId), pageSize)
+      state.unservedStreamTasks = streaming.iterator.map(_.taskId).toSet -- batch
       var routed = 0
       batch.foreach { taskId =>
-        if (stopping || !byId.contains(taskId)) wakeWindow.complete(taskId)
+        if (stopping || !byId.contains(taskId)) state.wakeWindow.complete(taskId)
         else try {
           val task = byId(taskId)
           val ref = TableCdcSharding.entityRef(system, taskId)
           val recovery = ShardedCdcWorkerService.wakeWithRecovery(task.phase, task.initializationEvidence)
           ref.ask[TableActor.Reply] { replyTo =>
             if (recovery) TableActor.StartRecovered(replyTo) else TableActor.Start(replyTo)
-          }.onComplete(_ => wakeWindow.complete(taskId))(ec)
+          }.onComplete(_ => state.wakeWindow.complete(taskId))(ec)
           routed += 1
         } catch {
           case NonFatal(e) =>
-            wakeWindow.complete(taskId)
+            state.wakeWindow.complete(taskId)
             log.warn(s"ShardedTaskActivator dispatch failed taskId=$taskId", e)
         }
       }
@@ -301,7 +320,8 @@ final class ShardedCdcWorkerService(
         log.warn("ShardedTaskActivator found {} ready tasks queued for at least 5 minutes; sampleTaskId={}",
           Int.box(stuck.size), stuck.head.taskId.take(12))
       }
-      log.info("ShardedTaskActivator reconciled candidates={} routed={} pendingSubscriptionWork={}",
+      log.info("ShardedTaskActivator reconciled partition={} candidates={} routed={} pendingSubscriptionWork={}",
+        partition.map { case (p, n) => s"$p/$n" }.getOrElse("all"),
         Int.box(eligible.size), Int.box(routed), Int.box(pending.size))
     } catch {
       case NonFatal(e) => log.warn("ShardedTaskActivator reconcile failed: {}", e.getClass.getSimpleName)

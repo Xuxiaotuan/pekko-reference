@@ -20,6 +20,7 @@ import cn.xuyinyin.magic.cdc.worker.stream.{
 
 import org.apache.pekko.actor.typed.scaladsl.Behaviors
 import org.apache.pekko.actor.typed.{ActorRef, ActorSystem, Behavior, SupervisorStrategy}
+import org.apache.pekko.cluster.sharding.external.ExternalShardAllocation
 import org.apache.pekko.cluster.typed.{Cluster, ClusterSingleton, ClusterSingletonSettings, SingletonActor}
 import org.apache.pekko.management.cluster.bootstrap.ClusterBootstrap
 import org.apache.pekko.management.scaladsl.PekkoManagement
@@ -77,8 +78,16 @@ object WorkerGuardian {
       try {
         val (kernel, workerService) = buildServices(ctx.system)
 
+        val rootCfg = ctx.system.settings.config
+        val useDurableStateJournal =
+          rootCfg.hasPath("pekko.cdc.journal.backend") &&
+            rootCfg.getString("pekko.cdc.journal.backend").equalsIgnoreCase("durable-state")
+        val useWorkPullingProducer =
+          rootCfg.hasPath("pekko.cdc.snapshot.work-pulling") &&
+            rootCfg.getBoolean("pekko.cdc.snapshot.work-pulling")
+
         // 1. Supervised Journal & Snapshot Chunk Worker Pool + Declarative Group Router
-        val journalGuardian = ctx.spawn(JournalGuardian(), "JournalGuardian")
+        val journalGuardian = ctx.spawn(JournalGuardian(useDurableStateJournal), "JournalGuardian")
 
         val chunkPoolSize = math.max(2, math.min(settings.limits.snapshotSteps * 2, 8))
         val chunkWorkerPool = ctx.spawn(
@@ -153,9 +162,11 @@ object WorkerGuardian {
                 math.max(1, sysCfg.getInt("pekko.cdc.activator.daemon-partitions"))
               else 1
             ctx.log.info(
-              "WorkerGuardian v2 switches: externalAllocation={} daemonPartitions={} workPulling=enabled",
+              "WorkerGuardian v2 switches: externalAllocation={} daemonPartitions={} workPullingProducer={} journalBackend={}",
               Boolean.box(useExternalAllocation),
-              Int.box(daemonPartitions))
+              Int.box(daemonPartitions),
+              Boolean.box(useWorkPullingProducer),
+              if (useDurableStateJournal) "durable-state" else "event-sourced")
 
             TableCdcSharding.init(
               system = ctx.system,
@@ -179,9 +190,9 @@ object WorkerGuardian {
                 numberOfPartitions = daemonPartitions,
                 sweepInterval = 1.second,
                 blockingEc = kernel.blockingEc,
-                sweepPartition = { (partitionId, _) =>
+                sweepPartition = { (partitionId, totalPartitions) =>
+                  blocking(workerService.reconcileRunningTasks(daemonLog, Some(partitionId -> totalPartitions)))
                   if (partitionId == 0) {
-                    blocking(workerService.reconcileRunningTasks(daemonLog))
                     LedgerRetentionTick.run(settings, kernel.blockingEc)
                   }
                 }
@@ -223,7 +234,62 @@ object WorkerGuardian {
               )
             }
 
+            // 4b. Throughput-Aware Hot-Shard Load Balancer ClusterSingleton (Track B-1)
+            val hotShardLbOpt: Option[ActorRef[HotShardLoadBalancer.Command]] =
+              if (!useExternalAllocation) None
+              else {
+                val extClient = ExternalShardAllocation(ctx.system).clientFor(TableCdcSharding.TypeKey.name)
+                val lb = ClusterSingleton(ctx.system).init(
+                  SingletonActor(
+                    HotShardLoadBalancer(
+                      policy = HotShardLoadBalancer.RebalancePolicy(),
+                      evaluateInterval = 15.seconds,
+                      applyMigration = m => {
+                        extClient.updateShardLocation(m.shardId, HotShardLoadBalancer.parseAddress(m.toNode))
+                        ()
+                      }
+                    ),
+                    "pekko-cdc-hot-shard-load-balancer"
+                  ).withSettings(ClusterSingletonSettings(ctx.system).withRole("worker"))
+                )
+                Some(lb)
+              }
+
             // 5. Actor-based Node Telemetry Reporter (zero Java ScheduledExecutorService)
+            val selfClusterAddr = Cluster(ctx.system).selfMember.address.toString
+            var prevRowsTotal   = 0L
+            var prevPulseMs     = System.currentTimeMillis()
+            val onTelemetryPulse: cn.xuyinyin.magic.cdc.config.CdcNodeHeartbeat => Unit = hb =>
+              hotShardLbOpt.foreach { lb =>
+                val dtSec = math.max(0.5, (hb.updatedAt - prevPulseMs).toDouble / 1000.0)
+                val rps   = math.max(0.0, (hb.rowsAppliedTotal - prevRowsTotal).toDouble / dtSec)
+                prevRowsTotal = hb.rowsAppliedTotal
+                prevPulseMs = hb.updatedAt
+                val shardBuckets = workerService.activeLocalEntityIds.groupBy(id => math.abs(id.hashCode % numShards).toString)
+                val totalEntities = math.max(1, workerService.activeLocalEntityIds.size)
+                val hotShards = shardBuckets.iterator
+                  .map { case (shardId, ids) =>
+                    val shareRps = rps * (ids.size.toDouble / totalEntities.toDouble)
+                    HotShardLoadBalancer.ShardLoadMetric(
+                      shardId = shardId,
+                      rowsPerSec = shareRps,
+                      avgApplyMs = hb.sinkP50Ms,
+                      bootstrapping = false)
+                  }
+                  .toVector
+                  .sortBy(-_.rowsPerSec)
+                  .take(32)
+                lb ! HotShardLoadBalancer.ReportNodeLoad(
+                  HotShardLoadBalancer.NodeShardLoadSnapshot(
+                    nodeAddress = selfClusterAddr,
+                    totalRowsPerSec = rps,
+                    blockingQueueDepth = 0,
+                    hotShards = hotShards,
+                    reportedAtMs = hb.updatedAt
+                  )
+                )
+              }
+
             ctx.spawn(
               CdcNodeTelemetryActor(
                 nodeId = nodeId,
@@ -234,7 +300,8 @@ object WorkerGuardian {
                 activeEntitiesFn = () => workerService.activeLocalEntityCount,
                 hostedShardsFn =
                   () => workerService.activeLocalEntityIds.map(id => math.abs(id.hashCode % numShards)).distinct.size,
-                activeEntityIdsFn = () => workerService.activeLocalEntityIds
+                activeEntityIdsFn = () => workerService.activeLocalEntityIds,
+                onHeartbeat = onTelemetryPulse
               ),
               "NodeTelemetryActor"
             )

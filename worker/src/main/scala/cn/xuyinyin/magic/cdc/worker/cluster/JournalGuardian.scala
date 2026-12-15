@@ -39,7 +39,8 @@ object JournalGuardian {
       .map(_ => ())(ExecutionContext.parasitic)
   }
 
-  def apply(): Behavior[Command] = withJournal(BootstrapJournal(_))
+  def apply(useDurableState: Boolean = false): Behavior[Command] =
+    withJournal(id => if (useDurableState) BootstrapJournal.durableState(id) else BootstrapJournal(id))
 
   private[worker] def withJournal(create: String => Behavior[BootstrapJournal.Command]): Behavior[Command] =
     Behaviors.setup { ctx =>

@@ -3,7 +3,7 @@ package cn.xuyinyin.magic.cdc.capture
 import cn.xuyinyin.magic.cdc.capture.api.{CdcCaptureControlService, CdcControlHttp, CdcControlReadiness, CdcTaskRoutes}
 import cn.xuyinyin.magic.cdc.capture.cluster.CaptureGuardian
 import cn.xuyinyin.magic.cdc.capture.runtime.{CdcAutoRouteEvaluator, CdcCaptureRuntime}
-import cn.xuyinyin.magic.cdc.cluster.{CdcBinaryWireSerializer, CdcRuntimeLeaseStore, TablePushProtocol}
+import cn.xuyinyin.magic.cdc.cluster.{CaptureRingProtocol, CdcBinaryWireSerializer, CdcRuntimeLeaseStore, TablePushProtocol}
 import cn.xuyinyin.magic.cdc.cluster.ddata.CdcQosStateCache
 import cn.xuyinyin.magic.cdc.config.{CdcCaptureSettings, CdcPlatformSettings, CdcTaskService}
 import cn.xuyinyin.magic.cdc.control.{CdcAutoRouteStore, CdcClusterTelemetryStore, CdcQosStore, CdcTaskStore}
@@ -11,7 +11,7 @@ import cn.xuyinyin.magic.cdc.jdbc.{CdcConnectionPool, CdcJdbc, CdcPoolSettings}
 import cn.xuyinyin.magic.cdc.model.{CdcMetrics, CompressedPushBatch, PushedCaptureGroup}
 import cn.xuyinyin.magic.cdc.sharedlog.codec.CapturePayloadCodec
 import cn.xuyinyin.magic.cdc.sharedlog.ring.{CaptureRingBuffer, CaptureRingResponder}
-import cn.xuyinyin.magic.cdc.sharedlog.wal.{PekkoWalPrimaryLog, PekkoWalSegmentStore}
+import cn.xuyinyin.magic.cdc.sharedlog.wal.{PekkoWalClusterCoordinator, PekkoWalPrimaryLog, PekkoWalSegmentStore}
 import cn.xuyinyin.magic.cdc.spi.SharedLogFrame
 
 import org.apache.pekko.http.scaladsl.model.{ContentTypes, HttpEntity, StatusCodes}
@@ -252,12 +252,35 @@ object CdcCaptureRuntimeMain {
             }
           }
         evaluatorRef = autoEvaluator
-        if (clusterActive) {
-          settings.captures.foreach { cap =>
-            sys.systemActorOf(
-              CaptureRingResponder(cap.id, captureRingBuffer, primaryWalByCapture.get(cap.id)),
-              s"cdc-ring-${cap.id}")
-          }
+        val ringResponders =
+          if (clusterActive) {
+            settings.captures.map { cap =>
+              val ref = sys.systemActorOf(
+                CaptureRingResponder(
+                  cap.id,
+                  captureRingBuffer,
+                  primaryWalByCapture.get(cap.id),
+                  startRegistered = false),
+                s"cdc-ring-${cap.id}")
+              cap.id -> ref
+            }.toMap
+          } else Map.empty[String, org.apache.pekko.actor.typed.ActorRef[CaptureRingProtocol.Command]]
+        val walCoordinators =
+          if (clusterActive) {
+            primaryWalByCapture.map { case (capId, pw) =>
+              val ref = sys.systemActorOf(
+                PekkoWalClusterCoordinator(capId, nodeId, pw, configuredQuorum = 2),
+                s"cdc-wal-coord-$capId")
+              capId -> ref
+            }
+          } else Map.empty[String, org.apache.pekko.actor.typed.ActorRef[PekkoWalClusterCoordinator.Command]]
+        val onCaptureLeaderAcquired: (String, Long) => Unit = { (capId, epoch) =>
+          ringResponders.get(capId).foreach(_ ! CaptureRingProtocol.SetLeaderActive(true))
+          walCoordinators.get(capId).foreach(_ ! PekkoWalClusterCoordinator.PromoteToLeader(epoch))
+        }
+        val onCaptureLeaderReleased: (String, Long) => Unit = { (capId, epoch) =>
+          ringResponders.get(capId).foreach(_ ! CaptureRingProtocol.SetLeaderActive(false))
+          walCoordinators.get(capId).foreach(_ ! PekkoWalClusterCoordinator.DemoteToFollower(epoch))
         }
         val onGroupsAppended: Vector[PushedCaptureGroup] => Unit = { groups =>
           captureRingBuffer.recordBatch(groups)
@@ -320,7 +343,9 @@ object CdcCaptureRuntimeMain {
           onRemotePauseTask = onRemotePauseTask,
           autoRouteEvaluatorOpt = Some(autoEvaluator),
           onSubscriptionReady = onSubscriptionReady,
-          primaryWalByCapture = primaryWalByCapture)(sys.executionContext)
+          primaryWalByCapture = primaryWalByCapture,
+          onCaptureLeaderAcquired = onCaptureLeaderAcquired,
+          onCaptureLeaderReleased = onCaptureLeaderReleased)(sys.executionContext)
       },
       readyPromise = readyPromise,
       qosCachePromiseOpt = Some(qosCachePromise)
@@ -357,7 +382,8 @@ object CdcCaptureRuntimeMain {
       autoRouteEvaluatorOpt = Option(evaluatorRef),
       resolveCaptureStoreFn = cid => runtime.activeStore(cid),
       openVerificationSource = Some(cap => java.sql.DriverManager.getConnection(
-        sourceJdbcUrl(cap), cap.source.username, cap.source.password))
+        sourceJdbcUrl(cap), cap.source.username, cap.source.password)),
+      primaryWalByCapture = primaryWalByCapture
     )
 
     val grace =
@@ -378,14 +404,17 @@ object CdcCaptureRuntimeMain {
         val primaryWalSummary = primaryWalByCapture.headOption.map { case (_, pw) =>
           val (pf, pb, pAvgUs) = pw.stats
           JsObject(
-            "enabled"        -> JsBoolean(true),
-            "dir"            -> JsString(primaryWalBaseDir),
-            "lastSeq"        -> JsNumber(pw.store.lastSeq),
-            "segmentCount"   -> JsNumber(pw.store.segmentCount),
-            "pinnedCount"    -> JsNumber(pw.store.pinnedCount),
-            "totalFrames"    -> JsNumber(pf),
-            "totalBatches"   -> JsNumber(pb),
-            "avgBatchMicros" -> JsNumber(BigDecimal(pAvgUs).setScale(2, BigDecimal.RoundingMode.HALF_UP))
+            "enabled"         -> JsBoolean(true),
+            "quorumEnabled"   -> JsBoolean(pw.isQuorumEnabled),
+            "dir"             -> JsString(primaryWalBaseDir),
+            "lastSeq"         -> JsNumber(pw.store.lastSeq),
+            "segmentCount"    -> JsNumber(pw.store.segmentCount),
+            "pinnedCount"     -> JsNumber(pw.store.pinnedCount),
+            "indexedKeyCount" -> JsNumber(pw.store.indexedKeyCount),
+            "reclaimedFrames" -> JsNumber(pw.totalReclaimedFrames),
+            "totalFrames"     -> JsNumber(pf),
+            "totalBatches"    -> JsNumber(pb),
+            "avgBatchMicros"  -> JsNumber(BigDecimal(pAvgUs).setScale(2, BigDecimal.RoundingMode.HALF_UP))
           )
         }.getOrElse(JsObject("enabled" -> JsBoolean(false)))
         val body = JsObject(

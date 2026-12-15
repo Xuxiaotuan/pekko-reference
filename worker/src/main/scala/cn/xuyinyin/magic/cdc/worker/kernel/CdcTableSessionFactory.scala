@@ -39,6 +39,7 @@ import cn.xuyinyin.magic.cdc.worker.stream.{
   AdmittedSinkApplyEngine,
   BootstrapJournalTableGraph,
   SnapshotChunkWorker,
+  SnapshotWorkPullingCoordinator,
   TableCdcGraph,
   TableCdcGraphRuntime,
   TableGraphSettings,
@@ -92,7 +93,12 @@ final private[cdc] class CdcTableSessionFactory(
 
   implicit private val actorEc: ExecutionContext = system.executionContext
   implicit private val scheduler: org.apache.pekko.actor.typed.Scheduler = system.scheduler
-  private lazy val standaloneGuardian = system.systemActorOf(JournalGuardian(), "journal-guardian-" + UUID.randomUUID())
+  private lazy val standaloneGuardian = {
+    val cfg = system.settings.config
+    val useDs =
+      cfg.hasPath("pekko.cdc.journal.backend") && cfg.getString("pekko.cdc.journal.backend").equalsIgnoreCase("durable-state")
+    system.systemActorOf(JournalGuardian(useDs), "journal-guardian-" + UUID.randomUUID())
+  }
   private val verifierCache                      = new ConcurrentHashMap[String, BootstrapJournalProgressVerifier]()
   private val initializedDdlTargets              = ConcurrentHashMap.newKeySet[String]()
   private val migratedLedgerTargets              = ConcurrentHashMap.newKeySet[String]()
@@ -466,29 +472,46 @@ final private[cdc] class CdcTableSessionFactory(
       val isCluster =
         system.settings.config.hasPath("pekko.actor.provider") &&
           system.settings.config.getString("pekko.actor.provider") == "cluster"
+      val useWorkPullingProducer =
+        system.settings.config.hasPath("pekko.cdc.snapshot.work-pulling") &&
+          system.settings.config.getBoolean("pekko.cdc.snapshot.work-pulling")
       val distExecutor: Option[(Long, Vector[ChunkRange], () => Boolean) => scala.concurrent.Future[Option[
         (Vector[ChunkSealResult], Set[String])]]] =
         if (!isCluster || !capture.settings.bootstrapLimits.fastSnapshot || capture.settings.postgresCtidSnapshot) None
         else
           Some { (rev, ranges, canceled) =>
-            clusterRefsOpt match {
-              case Some(refs) =>
-                SnapshotChunkWorker
-                  .executeViaGroupRouterAsync(
-                    system = system,
-                    groupRouter = refs.chunkGroupRouter,
-                    slotCounterOpt = Some(refs.slotCounter),
-                    taskId = id,
-                    revision = rev,
-                    ranges = ranges,
-                    pageRows = capture.settings.bootstrapLimits.pageRows,
-                    clusterParallelism =
-                      if (hasSecUk) 1 else capture.settings.bootstrapLimits.snapshotParallelism,
-                    canceled = canceled
-                  )
-                  .map(Some(_))(actorEc)
-              case None =>
-                scala.concurrent.Future.successful(None)
+            val effPar = if (hasSecUk) 1 else capture.settings.bootstrapLimits.snapshotParallelism
+            if (useWorkPullingProducer) {
+              SnapshotWorkPullingCoordinator
+                .executeRangesAsync(
+                  system = system,
+                  key = SnapshotWorkPullingCoordinator.serviceKey("default"),
+                  taskId = id,
+                  revision = rev,
+                  ranges = ranges,
+                  pageRows = capture.settings.bootstrapLimits.pageRows,
+                  maxGlobalInFlight = effPar
+                )
+                .map(Some(_))(actorEc)
+            } else {
+              clusterRefsOpt match {
+                case Some(refs) =>
+                  SnapshotChunkWorker
+                    .executeViaGroupRouterAsync(
+                      system = system,
+                      groupRouter = refs.chunkGroupRouter,
+                      slotCounterOpt = Some(refs.slotCounter),
+                      taskId = id,
+                      revision = rev,
+                      ranges = ranges,
+                      pageRows = capture.settings.bootstrapLimits.pageRows,
+                      clusterParallelism = effPar,
+                      canceled = canceled
+                    )
+                    .map(Some(_))(actorEc)
+                case None =>
+                  scala.concurrent.Future.successful(None)
+              }
             }
           }
       val projectSchemaIfNeeded: CdcTableSchema => CdcTableSchema =

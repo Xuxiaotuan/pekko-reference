@@ -14,7 +14,7 @@ import org.apache.pekko.util.Timeout
 import java.nio.charset.StandardCharsets.UTF_8
 import java.util.concurrent.atomic.AtomicReference
 import scala.collection.mutable
-import scala.concurrent.Await
+import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.concurrent.duration._
 import scala.util.control.NonFatal
 
@@ -197,32 +197,52 @@ object CaptureRingResponder {
   def apply(
       captureId: String,
       ring: CaptureRingBuffer,
-      walFallbackOpt: Option[PekkoWalPrimaryLog] = None): Behavior[CaptureRingProtocol.Command] =
+      walFallbackOpt: Option[PekkoWalPrimaryLog] = None,
+      startRegistered: Boolean = true): Behavior[CaptureRingProtocol.Command] =
     Behaviors.setup { ctx =>
-      ctx.system.receptionist ! Receptionist.Register(CaptureRingProtocol.serviceKey(captureId), ctx.self)
-      Behaviors.receiveMessage { case CaptureRingProtocol.FetchGap(subId, afterSeq, limit, replyTo) =>
-        ring.fetchGap(subId, afterSeq, limit) match {
-          case RingLookupResult.Hit(groups) =>
-            val packed = if (groups.isEmpty) Array.emptyByteArray else CapturePayloadCodec.packPushBatch(groups)
-            replyTo ! CaptureRingProtocol.GapHit(subId, packed, empty = groups.isEmpty)
-          case RingLookupResult.Miss(evictedFloor) =>
-            walFallbackOpt match {
-              case Some(wal) =>
-                val walGroups = wal.fetchSubscriptionGroups(subId, afterSeq, limit)
-                val packed =
-                  if (walGroups.isEmpty) Array.emptyByteArray else CapturePayloadCodec.packPushBatch(walGroups)
-                replyTo ! CaptureRingProtocol.GapHit(subId, packed, empty = walGroups.isEmpty)
-              case None =>
-                replyTo ! CaptureRingProtocol.GapMiss(subId, evictedFloor)
-            }
-        }
-        Behaviors.same
+      val key        = CaptureRingProtocol.serviceKey(captureId)
+      var registered = false
+      if (startRegistered) {
+        ctx.system.receptionist ! Receptionist.Register(key, ctx.self)
+        registered = true
+      }
+      Behaviors.receiveMessage {
+        case CaptureRingProtocol.SetLeaderActive(active) =>
+          if (active && !registered) {
+            ctx.system.receptionist ! Receptionist.Register(key, ctx.self)
+            registered = true
+            ctx.log.info("CaptureRingResponder registered as active leader for capture={}", captureId)
+          } else if (!active && registered) {
+            ctx.system.receptionist ! Receptionist.Deregister(key, ctx.self)
+            registered = false
+            ctx.log.info("CaptureRingResponder deregistered from active leadership for capture={}", captureId)
+          }
+          Behaviors.same
+
+        case CaptureRingProtocol.FetchGap(subId, afterSeq, limit, replyTo) =>
+          ring.fetchGap(subId, afterSeq, limit) match {
+            case RingLookupResult.Hit(groups) =>
+              val packed = if (groups.isEmpty) Array.emptyByteArray else CapturePayloadCodec.packPushBatch(groups)
+              replyTo ! CaptureRingProtocol.GapHit(subId, packed, empty = groups.isEmpty)
+            case RingLookupResult.Miss(evictedFloor) =>
+              walFallbackOpt match {
+                case Some(wal) =>
+                  val walGroups = wal.fetchSubscriptionGroups(subId, afterSeq, limit)
+                  val packed =
+                    if (walGroups.isEmpty) Array.emptyByteArray else CapturePayloadCodec.packPushBatch(walGroups)
+                  replyTo ! CaptureRingProtocol.GapHit(subId, packed, empty = walGroups.isEmpty)
+                case None =>
+                  replyTo ! CaptureRingProtocol.GapMiss(subId, evictedFloor)
+              }
+          }
+          Behaviors.same
       }
     }
 }
 
 /**
- * Worker-side Receptionist client querying Capture's [[CaptureRingResponder]] over `CdcBinaryWireSerializer`.
+ * Worker-side Receptionist client querying Capture's active-leader [[CaptureRingResponder]] over
+ * `CdcBinaryWireSerializer`. Provides non-blocking `fetchGapAsync` so Worker blocking pools never stall.
  */
 final class CaptureRingClient(captureId: String, system: ActorSystem[_]) {
 
@@ -241,27 +261,29 @@ final class CaptureRingClient(captureId: String, system: ActorSystem[_]) {
 
   system.systemActorOf(subscriberBehavior, s"cdc-ring-client-$captureId-${java.util.UUID.randomUUID().toString.take(8)}")
 
-  def fetchGap(subscriptionId: String, afterSeq: Long, limit: Int): Option[Vector[PushedCaptureGroup]] =
-    currentResponder.get().flatMap { responder =>
-      implicit val timeout: Timeout     = 2.seconds
-      implicit val scheduler            = system.scheduler
-      try {
-        val reply = Await.result(
-          responder.ask[CaptureRingProtocol.GapReply](replyTo =>
+  def fetchGapAsync(subscriptionId: String, afterSeq: Long, limit: Int)(
+      implicit ec: ExecutionContext): Future[Option[Vector[PushedCaptureGroup]]] =
+    currentResponder.get() match {
+      case None => Future.successful(None)
+      case Some(responder) =>
+        implicit val timeout: Timeout = 2.seconds
+        implicit val scheduler        = system.scheduler
+        responder
+          .ask[CaptureRingProtocol.GapReply](replyTo =>
             CaptureRingProtocol.FetchGap(subscriptionId, afterSeq, limit, replyTo)
-          ),
-          3.seconds
-        )
-        reply match {
-          case CaptureRingProtocol.GapHit(_, _, true) =>
-            Some(Vector.empty)
-          case CaptureRingProtocol.GapHit(_, packed, false) =>
-            Some(CapturePayloadCodec.unpackPushBatch(packed))
-          case CaptureRingProtocol.GapMiss(_, _) =>
-            None
-        }
-      } catch {
-        case NonFatal(_) => None
-      }
+          )
+          .map {
+            case CaptureRingProtocol.GapHit(_, _, true) =>
+              Some(Vector.empty[PushedCaptureGroup])
+            case CaptureRingProtocol.GapHit(_, packed, false) =>
+              Some(CapturePayloadCodec.unpackPushBatch(packed))
+            case CaptureRingProtocol.GapMiss(_, _) =>
+              None
+          }
+          .recover { case NonFatal(_) => None }
     }
+
+  def fetchGap(subscriptionId: String, afterSeq: Long, limit: Int): Option[Vector[PushedCaptureGroup]] =
+    try Await.result(fetchGapAsync(subscriptionId, afterSeq, limit)(system.executionContext), 3.seconds)
+    catch { case NonFatal(_) => None }
 }

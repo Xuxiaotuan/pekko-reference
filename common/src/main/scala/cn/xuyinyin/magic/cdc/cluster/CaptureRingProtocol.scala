@@ -27,6 +27,9 @@ object CaptureRingProtocol {
       replyTo: ActorRef[GapReply])
       extends Command
 
+  /** Local-only lifecycle toggle so only the active Capture Leader registers in Pekko Receptionist. */
+  final case class SetLeaderActive(active: Boolean) extends Command
+
   sealed trait GapReply extends BinaryWireSerializable
 
   final case class GapHit(

@@ -100,4 +100,44 @@ final class DurableStateBootstrapJournalSpec extends AnyFunSuite with Matchers w
     // Duplicate same-revision packet MUST also be rejected
     fence.advance("consumer-1", floorSeq = 600L, journalRevision = 91L).accepted shouldBe false
   }
+
+  test("BootstrapJournal.durableState drop-in adapter enforces revision CAS, ReadPersistedProgress, and Cancel") {
+    val taskId = "ds-dropin-01"
+    val ref    = testKit.spawn(BootstrapJournal.durableState(taskId))
+    val resP   = testKit.createTestProbe[BootstrapJournal.Result]()
+    val progP  = testKit.createTestProbe[BootstrapProgress]()
+    val rcptP  = testKit.createTestProbe[Option[BootstrapJournal.PersistedProgress]]()
+
+    ref ! BootstrapJournal.Read(progP.ref)
+    progP.receiveMessage().revision shouldBe 0L
+
+    val s1 = BootstrapProgress(revision = 1L, phase = "QUEUED", definition = "def-1", executionId = "exec-1")
+    ref ! BootstrapJournal.Write(expected = 0L, s1, resP.ref)
+    resP.receiveMessage().accepted shouldBe true
+
+    // Stale revision rejected
+    ref ! BootstrapJournal.Write(expected = 0L, s1.copy(revision = 1L), resP.ref)
+    resP.receiveMessage().accepted shouldBe false
+
+    ref ! BootstrapJournal.ReadPersistedProgress(rcptP.ref)
+    val receipt = rcptP.receiveMessage().get
+    BootstrapJournal.isActorIssuedProgress(receipt) shouldBe true
+    receipt.state.revision shouldBe 1L
+
+    ref ! BootstrapJournal.Cancel(progP.ref)
+    val canceled = progP.receiveMessage()
+    canceled.cancelRequested shouldBe true
+    canceled.phase shouldBe "CANCELING"
+    canceled.revision shouldBe 2L
+
+    // Reincarnate -> single durable_state row recovered in O(1)
+    ref ! BootstrapJournal.Stop
+    Thread.sleep(100L)
+    val reopened = testKit.spawn(BootstrapJournal.durableState(taskId))
+    reopened ! BootstrapJournal.Read(progP.ref)
+    val reloaded = progP.receiveMessage()
+    reloaded.revision shouldBe 2L
+    reloaded.phase shouldBe "CANCELING"
+    reloaded.cancelRequested shouldBe true
+  }
 }

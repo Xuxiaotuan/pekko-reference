@@ -95,7 +95,8 @@ object CdcNodeTelemetryActor {
       hostedShardsFn: () => Int = () => 0,
       activeEntityIdsFn: () => Vector[String] = () => Vector.empty,
       incarnationFn: () => String = () => "",
-      pulseInterval: FiniteDuration = 2.seconds): Behavior[Command] =
+      pulseInterval: FiniteDuration = 2.seconds,
+      onHeartbeat: CdcNodeHeartbeat => Unit = _ => ()): Behavior[Command] =
     Behaviors
       .supervise[Command] {
         Behaviors.setup { ctx =>
@@ -118,6 +119,8 @@ object CdcNodeTelemetryActor {
                 incarnationFn = incarnationFn
               )
               stateCache ! CdcClusterStateCache.UpsertNode(hb)
+              try onHeartbeat(hb)
+              catch { case NonFatal(_) => () } // swallowed: optional hot-shard telemetry observer; heartbeat gossip already succeeded
 
               // Persist coarse low-frequency durable checkpoint every 15 pulses (~30s) for cold audit only
               if (tickIndex % 15L == 0L) {

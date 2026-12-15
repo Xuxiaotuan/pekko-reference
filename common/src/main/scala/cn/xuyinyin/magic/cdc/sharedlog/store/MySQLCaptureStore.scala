@@ -562,20 +562,87 @@ final class MySQLCaptureStore(
       .filter(f => f.subscriptionId == subscriptionId && f.action == "V_END" && f.covered)
       .flatMap(_.sequence)
       .filter { cut =>
-        // Active-subscription GC reclaims only groups below the consumer recovery floors.
-        jdbc.query(
-          c,
-          """SELECT 1 FROM pekko_capture_subscriptions s
-            |WHERE s.capture_id=? AND s.request_id=? AND s.status='CAPTURE_READY'
-            |AND COALESCE((SELECT MAX(l.seq) FROM pekko_capture_log l
-            |    WHERE l.capture_id=s.capture_id AND l.subscription_id=s.request_id
-            |    AND l.kind='GROUP' AND l.seq<=?), 0) <=
-            |    COALESCE((SELECT MAX(p.observed_floor) FROM pekko_capture_consumers_v1 p
-            |    WHERE p.capture_id=s.capture_id AND p.subscription_id=s.request_id
-            |    AND p.consumer_kind IN ('BOOTSTRAP','WORKFLOW') AND (?='' OR p.consumer_id=?)), -1)""".stripMargin,
-          captureId, subscriptionId, cut, consumerId.getOrElse(""), consumerId.getOrElse("")).nonEmpty
+        val subReady = jdbc
+          .query(
+            c,
+            "SELECT 1 FROM pekko_capture_subscriptions WHERE capture_id=? AND request_id=? AND status='CAPTURE_READY'",
+            captureId,
+            subscriptionId)
+          .nonEmpty
+        if (!subReady) false
+        else {
+          val mysqlMax = jdbc
+            .query(
+              c,
+              """SELECT COALESCE(MAX(l.seq), 0) AS m FROM pekko_capture_log l
+                |WHERE l.capture_id=? AND l.subscription_id=? AND l.kind='GROUP' AND l.seq<=?""".stripMargin,
+              captureId,
+              subscriptionId,
+              cut)
+            .headOption
+            .map(_("m").toLong)
+            .getOrElse(0L)
+          val walMax = primaryWal.map(_.maxGroupSeqAtOrBefore(subscriptionId, cut)).getOrElse(0L)
+          val maxGroupAtCut = math.max(mysqlMax, walMax)
+          val observedFloor = jdbc
+            .query(
+              c,
+              """SELECT COALESCE(MAX(p.observed_floor), -1) AS m FROM pekko_capture_consumers_v1 p
+                |WHERE p.capture_id=? AND p.subscription_id=? AND p.consumer_kind IN ('BOOTSTRAP','WORKFLOW')
+                |AND (?='' OR p.consumer_id=?)""".stripMargin,
+              captureId,
+              subscriptionId,
+              consumerId.getOrElse(""),
+              consumerId.getOrElse(""))
+            .headOption
+            .map(_("m").toLong)
+            .getOrElse(-1L)
+          maxGroupAtCut <= observedFloor
+        }
       }
   }
+
+  /**
+   * Reclaims sealed WAL segments strictly below the minimum active consumer `journal_floor` across
+   * all non-terminal subscriptions on this capture (P0-2 WAL disk & per-segment RAM GC).
+   */
+  def reclaimPrimaryWalSegments(): Long =
+    primaryWal match {
+      case None => 0L
+      case Some(wal) =>
+        val safeFloorOpt = connection { c =>
+          val activeSubs = jdbc
+            .query(
+              c,
+              "SELECT request_id FROM pekko_capture_subscriptions WHERE capture_id=? AND status IN ('B_PENDING','CAPTURE_READY')",
+              captureId)
+            .map(_("request_id"))
+          if (activeSubs.isEmpty) {
+            Some(wal.store.lastSeq + 1L)
+          } else {
+            val row = jdbc
+              .query(
+                c,
+                """SELECT COUNT(DISTINCT s.request_id) AS total_subs,
+                  |       COUNT(DISTINCT p.subscription_id) AS tracked_subs,
+                  |       COALESCE(MIN(p.journal_floor), 0) AS min_floor
+                  |FROM pekko_capture_subscriptions s
+                  |LEFT JOIN pekko_capture_consumers_v1 p
+                  |  ON p.capture_id = s.capture_id AND p.subscription_id = s.request_id
+                  |  AND p.consumer_kind IN ('BOOTSTRAP','WORKFLOW')
+                  |WHERE s.capture_id = ? AND s.status IN ('B_PENDING','CAPTURE_READY')""".stripMargin,
+                captureId)
+              .headOption
+            row.flatMap { r =>
+              val total   = r("total_subs").toLong
+              val tracked = r("tracked_subs").toLong
+              val minFl   = r("min_floor").toLong
+              if (tracked >= total && minFl > 0L) Some(minFl) else None
+            }
+          }
+        }
+        safeFloorOpt.map(wal.reclaimUpTo).getOrElse(0L)
+    }
 
   def fenceIntent(operation: String, table: String, generation: String): Option[(CaptureFence, CaptureSubscription)] =
     connection(subscriptionStore.fenceIntent(_, operation, table, generation))

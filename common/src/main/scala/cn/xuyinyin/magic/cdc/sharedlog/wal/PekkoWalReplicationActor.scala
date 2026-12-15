@@ -6,6 +6,7 @@ import cn.xuyinyin.magic.cdc.model.CborSerializable
 import cn.xuyinyin.magic.cdc.spi.{ConsumerFloorAck, SharedLogFrame}
 
 import org.apache.pekko.actor.typed.{ActorRef, Behavior}
+import org.apache.pekko.actor.typed.receptionist.ServiceKey
 import org.apache.pekko.actor.typed.scaladsl.Behaviors
 import org.apache.pekko.stream.SourceRef
 import org.apache.pekko.stream.scaladsl.{Sink, Source, StreamRefs}
@@ -33,8 +34,15 @@ object PekkoWalReplicationActor {
 
   sealed trait Command extends CborSerializable
 
-  final case class BecomeLeader(epoch: Long, followers: Vector[ActorRef[Command]]) extends Command
-  final case class BecomeFollower(epoch: Long, leader: ActorRef[Command])          extends Command
+  final case class BecomeLeader(
+      epoch: Long,
+      followers: Vector[ActorRef[Command]],
+      effectiveQuorumSize: Int = 0)
+      extends Command
+  final case class BecomeFollower(epoch: Long, leader: ActorRef[Command]) extends Command
+
+  def serviceKey(captureId: String): ServiceKey[Command] =
+    ServiceKey[Command](s"pekko-cdc-wal-replica-$captureId")
 
   final case class LeaderAppend(
       frames: Vector[SharedLogFrame],
@@ -103,10 +111,11 @@ object PekkoWalReplicationActor {
       require(quorumSize >= 1, "quorumSize must be >= 1")
       implicit val sys = ctx.system
 
-      var role: String                        = "FOLLOWER"
-      var currentEpoch: Long                  = math.max(initialEpoch, store.lastEpoch)
-      var commitSeq: Long                     = store.lastSeq
+      var role: String                         = "FOLLOWER"
+      var currentEpoch: Long                   = math.max(initialEpoch, store.lastEpoch)
+      var commitSeq: Long                      = store.lastSeq
       var followers: Vector[ActorRef[Command]] = Vector.empty
+      var activeQuorumSize: Int                = quorumSize
 
       final class PendingQuorum(
           val epoch: Long,
@@ -129,11 +138,12 @@ object PekkoWalReplicationActor {
         }
 
       Behaviors.receiveMessage {
-        case BecomeLeader(epoch, newFollowers) =>
+        case BecomeLeader(epoch, newFollowers, overrideQuorum) =>
           require(epoch >= currentEpoch, s"cannot regress epoch: $epoch < $currentEpoch")
           role = "LEADER"
           currentEpoch = epoch
           followers = newFollowers
+          activeQuorumSize = if (overrideQuorum > 0) overrideQuorum else quorumSize
           Behaviors.same
 
         case BecomeFollower(epoch, _) =>
@@ -189,7 +199,7 @@ object PekkoWalReplicationActor {
             )
 
             val pq = new PendingQuorum(currentEpoch, wire.lastSeq, replyTo)
-            if (quorumSize <= 1) {
+            if (activeQuorumSize <= 1) {
               completeQuorum(pq)
             } else {
               pendingQuorums.put(wire.lastSeq, pq)
@@ -202,7 +212,7 @@ object PekkoWalReplicationActor {
           if (ack.success && ack.epoch == currentEpoch) {
             pendingQuorums.get(targetSeq).foreach { pq =>
               pq.acks += 1
-              if (pq.acks >= quorumSize) {
+              if (pq.acks >= activeQuorumSize) {
                 completeQuorum(pq)
                 pendingQuorums.remove(targetSeq)
               }

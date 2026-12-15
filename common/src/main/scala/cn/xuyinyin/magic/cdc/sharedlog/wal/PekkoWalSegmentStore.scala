@@ -38,10 +38,9 @@ final class PekkoWalSegmentStore(
 
   Files.createDirectories(dir)
 
-  private val segments        = mutable.ArrayBuffer.empty[SegmentMeta]
-  private val pinnedFrames    = mutable.HashMap.empty[Long, SharedLogFrame]
-  private val sourceKeyIndex  = mutable.HashMap.empty[String, (Long, String)]
-  private val epochBySeq      = mutable.HashMap.empty[Long, Long]
+  private val segments         = mutable.ArrayBuffer.empty[SegmentMeta]
+  private val pinnedFrames     = mutable.HashMap.empty[Long, SharedLogFrame]
+  private val pinnedSourceKeys = mutable.HashMap.empty[String, (Long, String)]
   private var activeChannel: FileChannel = _
   private var activeSegment: SegmentMeta = _
   private var highestSeq: Long           = 0L
@@ -53,7 +52,10 @@ final class PekkoWalSegmentStore(
   def lastEpoch: Long        = synchronized(highestEpoch)
   def segmentCount: Int      = synchronized(segments.size)
   def pinnedCount: Int       = synchronized(pinnedFrames.size)
-  def epochAt(seq: Long): Option[Long] = synchronized(epochBySeq.get(seq))
+  def indexedKeyCount: Int   = synchronized(segments.iterator.map(_.sourceKeys.size).sum + pinnedSourceKeys.size)
+  def epochAt(seq: Long): Option[Long] = synchronized {
+    segments.find(s => seq >= s.baseSeq && seq <= s.maxSeq).flatMap(_.epochs.get(seq))
+  }
 
   /** Appends a contiguous batch of frames sequentially to disk and updates in-memory/segment indexes. */
   def appendBatch(frames: Vector[SharedLogFrame]): Vector[Array[Byte]] = synchronized {
@@ -82,9 +84,9 @@ final class PekkoWalSegmentStore(
           activeSegment.subOffsets.getOrElseUpdate(subHash, mutable.ArrayBuffer.empty).append(f.seq -> offset)
         }
         if (f.sourceKey.nonEmpty) {
-          sourceKeyIndex.put(f.sourceKey, f.seq -> f.digest)
+          activeSegment.sourceKeys.put(f.sourceKey, f.seq -> f.digest)
         }
-        epochBySeq.put(f.seq, f.epoch)
+        activeSegment.epochs.put(f.seq, f.epoch)
         highestSeq = f.seq
         if (f.epoch > highestEpoch) highestEpoch = f.epoch
         encodedOut += bytes
@@ -151,7 +153,46 @@ final class PekkoWalSegmentStore(
   }
 
   def lookupBySourceKey(sourceKey: String): Option[(Long, String)] = synchronized {
-    sourceKeyIndex.get(sourceKey)
+    var i = segments.size - 1
+    while (i >= 0) {
+      val hit = segments(i).sourceKeys.get(sourceKey)
+      if (hit.isDefined) return hit
+      i -= 1
+    }
+    pinnedSourceKeys.get(sourceKey)
+  }
+
+  /**
+   * Returns the highest `GROUP` sequence for `subscriptionId` at or below `cutSeq` in $O(1)$ per
+   * segment using the 4 KB BloomFilter + `.subOffsets` (used by WAL-aware `verificationCut`).
+   */
+  def maxGroupSeqAtOrBefore(subscriptionId: String, cutSeq: Long): Long = synchronized {
+    val subHash = PekkoWalFrameCodec.hash64(subscriptionId)
+    var found   = 0L
+    var i       = segments.size - 1
+    while (i >= 0 && found == 0L) {
+      val seg = segments(i)
+      if (seg.baseSeq <= cutSeq && seg.bloom.mightContain(subHash)) {
+        seg.subOffsets.get(subHash).foreach { pairs =>
+          var j = pairs.size - 1
+          while (j >= 0 && found == 0L) {
+            val (seq, offset) = pairs(j)
+            if (seq <= cutSeq) {
+              val ch = openReadChannel(seg)
+              try {
+                val f = readFrameAt(ch, offset)
+                if (f.subscriptionId == subscriptionId && f.kind == "GROUP") {
+                  found = seq
+                }
+              } finally if (ch ne activeChannel) ch.close()
+            }
+            j -= 1
+          }
+        }
+      }
+      i -= 1
+    }
+    found
   }
 
   /** Reads raw contiguous frames strictly after `afterSeq` (used by `StreamRefs` lagging-follower catch-up). */
@@ -194,7 +235,6 @@ final class PekkoWalSegmentStore(
       segments.foreach { seg =>
         if (seg.baseSeq >= fromSeq) {
           removed += seg.frameCount.toLong
-          seg.seqOffsets.keysIterator.foreach(epochBySeq.remove)
           deleteSegmentFiles(seg)
         } else {
           kept += seg
@@ -274,6 +314,9 @@ final class PekkoWalSegmentStore(
                 if (PekkoWalFrameCodec.isControlKind(frame.kind) && !pinnedFrames.contains(frame.seq)) {
                   writeFully(pinnedCh, ByteBuffer.wrap(PekkoWalFrameCodec.encodeFrame(frame)))
                   pinnedFrames.put(frame.seq, frame)
+                  if (frame.sourceKey.nonEmpty) {
+                    pinnedSourceKeys.put(frame.sourceKey, frame.seq -> frame.digest)
+                  }
                 }
                 pos = nextPos
               }
@@ -328,7 +371,9 @@ final class PekkoWalSegmentStore(
       bloom = SegmentBloomFilter.empty(),
       sparseIdx = mutable.ArrayBuffer.empty,
       seqOffsets = mutable.HashMap.empty,
-      subOffsets = mutable.HashMap.empty
+      subOffsets = mutable.HashMap.empty,
+      sourceKeys = mutable.HashMap.empty,
+      epochs = mutable.HashMap.empty
     )
     segments += meta
     activeSegment = meta
@@ -374,7 +419,7 @@ final class PekkoWalSegmentStore(
         while (pos < size) {
           val (frame, nextPos) = readFrameAndAdvance(ch, pos)
           pinnedFrames.put(frame.seq, frame)
-          if (frame.sourceKey.nonEmpty) sourceKeyIndex.put(frame.sourceKey, frame.seq -> frame.digest)
+          if (frame.sourceKey.nonEmpty) pinnedSourceKeys.put(frame.sourceKey, frame.seq -> frame.digest)
           pos = nextPos
         }
       } finally ch.close()
@@ -417,6 +462,8 @@ final class PekkoWalSegmentStore(
     val sparseIdx  = mutable.ArrayBuffer.empty[(Long, Long)]
     val seqOffsets = mutable.HashMap.empty[Long, Long]
     val subOffsets = mutable.HashMap.empty[Long, mutable.ArrayBuffer[(Long, Long)]]
+    val sourceKeys = mutable.HashMap.empty[String, (Long, String)]
+    val epochs     = mutable.HashMap.empty[Long, Long]
     var maxSeq     = baseSeq - 1L
     var count      = 0
     var validBytes = 0L
@@ -430,6 +477,8 @@ final class PekkoWalSegmentStore(
         try {
           val (frame, nextPos) = readFrameAndAdvance(ch, pos)
           seqOffsets.put(frame.seq, pos)
+          epochs.put(frame.seq, frame.epoch)
+          if (frame.sourceKey.nonEmpty) sourceKeys.put(frame.sourceKey, frame.seq -> frame.digest)
           if (count % IndexStride == 0) sparseIdx.append(frame.seq -> pos)
           if (frame.subscriptionId.nonEmpty) {
             val h = PekkoWalFrameCodec.hash64(frame.subscriptionId)
@@ -461,31 +510,20 @@ final class PekkoWalSegmentStore(
       bloom = bloom,
       sparseIdx = sparseIdx,
       seqOffsets = seqOffsets,
-      subOffsets = subOffsets
+      subOffsets = subOffsets,
+      sourceKeys = sourceKeys,
+      epochs = epochs
     )
   }
 
   private def rebuildGlobalMaps(): Unit = {
-    epochBySeq.clear()
-    sourceKeyIndex.clear()
     highestSeq = 0L
     highestEpoch = 0L
-    pinnedFrames.valuesIterator.foreach { f =>
-      if (f.sourceKey.nonEmpty) sourceKeyIndex.put(f.sourceKey, f.seq -> f.digest)
-    }
     segments.foreach { seg =>
-      val ch = openReadChannel(seg)
-      try {
-        var pos = 0L
-        while (pos < seg.sizeBytes) {
-          val (frame, nextPos) = readFrameAndAdvance(ch, pos)
-          epochBySeq.put(frame.seq, frame.epoch)
-          if (frame.sourceKey.nonEmpty) sourceKeyIndex.put(frame.sourceKey, frame.seq -> frame.digest)
-          if (frame.seq > highestSeq) highestSeq = frame.seq
-          if (frame.epoch > highestEpoch) highestEpoch = frame.epoch
-          pos = nextPos
-        }
-      } finally ch.close()
+      if (seg.maxSeq > highestSeq) highestSeq = seg.maxSeq
+      seg.epochs.valuesIterator.foreach { ep =>
+        if (ep > highestEpoch) highestEpoch = ep
+      }
     }
   }
 
@@ -538,7 +576,9 @@ object PekkoWalSegmentStore {
       bloom: SegmentBloomFilter,
       sparseIdx: mutable.ArrayBuffer[(Long, Long)],
       seqOffsets: mutable.HashMap[Long, Long],
-      subOffsets: mutable.HashMap[Long, mutable.ArrayBuffer[(Long, Long)]])
+      subOffsets: mutable.HashMap[Long, mutable.ArrayBuffer[(Long, Long)]],
+      sourceKeys: mutable.HashMap[String, (Long, String)],
+      epochs: mutable.HashMap[Long, Long])
 
   def segmentWalPath(dir: Path, baseSeq: Long): Path    = dir.resolve(f"seg_$baseSeq%020d.wal")
   def segmentIdxPath(dir: Path, baseSeq: Long): Path    = dir.resolve(f"seg_$baseSeq%020d.idx")

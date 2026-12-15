@@ -160,6 +160,14 @@ final private[runtime] class CaptureGarbageCollector(
       more = deleted >= 5000
     }
 
+    val walReclaimed = entry.store.reclaimPrimaryWalSegments()
+    if (walReclaimed > 0L) {
+      logger.info(
+        "CDC capture primary WAL GC reclaimed capture={} reclaimedFrames={}",
+        entry.config.id,
+        Long.box(walReclaimed))
+    }
+
     val totalCycleFreed = partRes.freedBytes + ackFreed + totalFreed
     CdcMetrics.updateCaptureLogUsage(entry.config.id, remaining, entry.config.maxLogBytes, totalCycleFreed)
     if (totalDeleted > 0 || ackDeleted > 0) {

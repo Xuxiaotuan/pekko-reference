@@ -84,10 +84,10 @@ final private[cdc] class CdcCaptureRegistry(
       cfg.maxLogBytes,
       walBacked = walBacked)
     store.initialize()
-    val ringGapFetchOpt: Option[(String, Long, Int) => Option[Vector[PushedCaptureGroup]]] =
+    val ringGapFetchAsyncOpt: Option[(String, Long, Int) => Future[Option[Vector[PushedCaptureGroup]]]] =
       systemOpt.map { sys =>
         val client = new CaptureRingClient(cfg.id, sys)
-        (subId: String, afterSeq: Long, limit: Int) => client.fetchGap(subId, afterSeq, limit)
+        (subId: String, afterSeq: Long, limit: Int) => client.fetchGapAsync(subId, afterSeq, limit)(sys.executionContext)
       }
     val reader = clientFactory match {
       case Some(factory) => factory(cfg, store)
@@ -97,7 +97,8 @@ final private[cdc] class CdcCaptureRegistry(
           store,
           Some(() => jdbcConnections.source(cfg)),
           settings.pollIntervalMillis,
-          ringGapFetchOpt)
+          ringGapFetch = None,
+          ringGapFetchAsync = ringGapFetchAsyncOpt)
     }
     val handle = CdcCaptureHandle(cfg, store, reader)
     val registered = synchronized {

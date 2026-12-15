@@ -34,6 +34,7 @@ import cn.xuyinyin.magic.cdc.model.CdcLifecycleTypes.{BatchLifecycleAction, Desi
 import cn.xuyinyin.magic.cdc.verify.LiveXorHashVerifier
 import cn.xuyinyin.magic.cdc.sharedlog.client.SharedLogCaptureClient
 import cn.xuyinyin.magic.cdc.sharedlog.store.MySQLCaptureStore
+import cn.xuyinyin.magic.cdc.sharedlog.wal.PekkoWalPrimaryLog
 import cn.xuyinyin.magic.cdc.jdbc.CdcJdbc
 
 import java.sql.{Connection, DriverManager}
@@ -69,7 +70,8 @@ final class CdcCaptureControlService(
     autoRouteStoreOpt: Option[CdcAutoRouteStore] = None,
     autoRouteEvaluatorOpt: Option[CdcAutoRouteEvaluator] = None,
     resolveCaptureStoreFn: String => Option[MySQLCaptureStore] = _ => None,
-    openVerificationSource: Option[CdcCaptureSettings => Connection] = None
+    openVerificationSource: Option[CdcCaptureSettings => Connection] = None,
+    primaryWalByCapture: Map[String, PekkoWalPrimaryLog] = Map.empty
   )(implicit ec: ExecutionContext)
     extends CdcTaskService with AutoCloseable {
 
@@ -487,7 +489,10 @@ final class CdcCaptureControlService(
     val state = cap.sdkState
     cap.id -> new MySQLCaptureStore(
       () => DriverManager.getConnection(CdcJdbc.withTimeouts(state.jdbcUrl), state.username, state.password),
-      cap.id, cap.sourceLineage, cap.maxLogBytes)
+      cap.id,
+      cap.sourceLineage,
+      cap.maxLogBytes,
+      primaryWal = primaryWalByCapture.get(cap.id))
   }.toMap
 
   private def incompleteVerification(task: CdcTaskView, reason: String): JsObject =

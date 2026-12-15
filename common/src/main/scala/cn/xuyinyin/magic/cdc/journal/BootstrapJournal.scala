@@ -8,6 +8,7 @@ import org.apache.pekko.actor.typed.{ActorRef, Behavior, Scheduler}
 import org.apache.pekko.actor.typed.scaladsl.Behaviors
 import org.apache.pekko.persistence.typed.PersistenceId
 import org.apache.pekko.persistence.typed.scaladsl.{Effect, EventSourcedBehavior, RetentionCriteria}
+import org.apache.pekko.persistence.typed.state.scaladsl.{DurableStateBehavior, Effect => DsEffect}
 import org.apache.pekko.actor.typed.scaladsl.AskPattern._
 import org.apache.pekko.util.Timeout
 import scala.concurrent.{ExecutionContext, Future}
@@ -330,6 +331,172 @@ object BootstrapJournal {
           e.state
         })
         .withRetention(RetentionCriteria.snapshotEvery(numberOfEvents = 100, keepNSnapshots = 2).withDeleteEventsOnSnapshot)
+    }
+
+  /**
+   * Pekko 1.1 `DurableStateBehavior` drop-in backend for `BootstrapJournal` (RFC-001 Track A, P1-4).
+   *
+   * Activated via `-Dpekko.cdc.journal.backend=durable-state`. Preserves the exact `BootstrapJournal.Command`
+   * protocol and transition guards while persisting one single versioned row per table in `durable_state`
+   * (`O(1)` cold-wake PK lookup, zero `event_journal` append bloat, native single-row `revision` CAS).
+   */
+  def durableState(
+      id: String,
+      validatePendingB: (String, BootstrapProgress) => Future[Boolean] = (_, _) => Future.successful(false),
+      validateReceipt: (String, String, BootstrapProgress) => Future[Boolean] = (_, _, _) => Future.successful(false),
+      validateConsumed: (String, String, BootstrapProgress) => Future[Boolean] = (_, _, _) => Future.successful(false))
+      : Behavior[Command] =
+    Behaviors.setup { ctx =>
+      def eligible(s: BootstrapProgress, expected: Long, execution: String, definition: String): Boolean =
+        s.revision == expected && ((s.phase == "PAUSED" && s.failure.contains("local_release_unconfirmed")) ||
+          (s.phase == "QUEUED" && s.failure.isEmpty)) &&
+          execution.nonEmpty && s.executionId == execution && definition.nonEmpty && s.definition == definition && !s.cancelRequested &&
+          !s.planned && s.upper.isEmpty && s.nextLower.isEmpty && s.index == 0 && s.attempt == 0 && s.window.isEmpty &&
+          s.manifest.isEmpty && s.appliedPage == 0 && s.fence.isEmpty && s.deltaAfter == 0 && s.batchSequence == 0 && s.completionRoot.isEmpty
+
+      val rawPid = "bootstrap-ds-v2-" + id
+      DurableStateBehavior[Command, BootstrapProgress](
+        persistenceId = PersistenceId.ofUniqueId(rawPid),
+        emptyState = BootstrapProgress(),
+        commandHandler = { (s, c) =>
+          c match {
+            case Read(r) => DsEffect.reply(r)(s)
+            case ReadPersistedProgress(r) =>
+              DsEffect.reply(r)(if (s.revision > 0L) Some(issueProgress(rawPid, s.revision, s)) else None)
+            case ReadPersistedRecoveryReceipt(r) =>
+              val evidence = for {
+                p <- s.recoveryPermit
+                d <- s.recoveryReceiptDigest if s.executionId.nonEmpty && !s.cancelRequested &&
+                  s.phase == "RECOVERY_PENDING"
+              } yield issueRecovery(rawPid, s.revision, s.revision, s.executionId, p, d, s.phase)
+              DsEffect.reply(r)(evidence)
+            case ResumeExhausted(expected, execution, definition, r) =>
+              resumePhase(s) match {
+                case Some(phase) if s.revision == expected && s.executionId == execution && s.definition == definition =>
+                  DsEffect
+                    .persist(s.copy(
+                      revision = expected + 1,
+                      phase = phase,
+                      recoveryAttempts = 0,
+                      failure = None,
+                      exhaustedPhase = None))
+                    .thenReply(r)(x => Result(true, x))
+                case _ => DsEffect.reply(r)(Result(false, s))
+              }
+            case Write(expected, n, r) =>
+              val valid =
+                s.phase != "RECOVERY_PENDING" && s.phase != "PAUSED" &&
+                  (n.exhaustedPhase.isEmpty || (n.exhaustedPhase.contains(s.phase) && s.failure.exists(resumableFailures) &&
+                    n == s.copy(
+                      revision = expected + 1,
+                      phase = "PAUSED",
+                      exhaustedPhase = Some(s.phase),
+                      failure = Some(ExecutionFailure.BudgetExhausted)))) &&
+                  expected == s.revision && n.revision == expected + 1 && BootstrapPhases.allowed(s.phase, n.phase) &&
+                  (!s.cancelRequested || n.cancelRequested) && (s.definition.isEmpty || n.definition == s.definition) &&
+                  (s.executionId.isEmpty || n.executionId == s.executionId) && n.recoveryPermit == s.recoveryPermit &&
+                  n.recoveryReceiptDigest == s.recoveryReceiptDigest &&
+                  n.recoveryAttempts >= s.recoveryAttempts && n.recoveryAttempts <= BootstrapPhases.MaxRecoveryAttempts &&
+                  n.gcCheckpoint == s.gcCheckpoint
+              if (valid) DsEffect.persist(n).thenReply(r)(x => Result(true, x))
+              else {
+                val reason = BootstrapJournalWriteRejections.classify(s, expected, n)
+                BootstrapJournalWriteRejections
+                  .record(
+                    reason,
+                    id,
+                    s"expectedRevision=$expected actualRevision=${s.revision} currentPhase=${s.phase} proposedPhase=${n.phase}")
+                  .foreach(ctx.log.warn)
+                DsEffect.reply(r)(Result(false, s))
+              }
+            case SealGcCheckpoint(expected, proof, r) =>
+              val valid = scala.util.Try(BootstrapGcCheckpoint.validate(proof, id, s)).isSuccess
+              if (s.phase == "STREAMING" && !s.cancelRequested && expected == s.revision && valid)
+                DsEffect
+                  .persist(s.copy(revision = s.revision + 1, gcCheckpoint = Some(proof)))
+                  .thenReply(r)(x => Result(true, x))
+              else DsEffect.reply(r)(Result(false, s))
+            case Cancel(r) =>
+              if (s.cancelRequested || s.phase == "CANCELED" || s.phase == "PAUSED" || s.phase == "RECOVERY_PENDING")
+                DsEffect.reply(r)(s)
+              else
+                DsEffect
+                  .persist(s.copy(revision = s.revision + 1, phase = "CANCELING", cancelRequested = true))
+                  .thenReply(r)(identity)
+            case Stop =>
+              DsEffect.stop()
+            case ResumePendingB(expected, execution, definition, permit, r) =>
+              if (!eligible(s, expected, execution, definition) || s.recoveryReceiptDigest.nonEmpty || !permit.matches(
+                  "[A-Za-z0-9_-]{1,128}"))
+                DsEffect.reply(r)("REJECTED")
+              else {
+                val checked =
+                  try validatePendingB(permit, s)
+                  catch { case NonFatal(e) => Future.failed(e) }
+                ctx.pipeToSelf(checked)(result =>
+                  ResumeChecked(expected, execution, definition, permit, result.toOption, r))
+                DsEffect.none
+              }
+            case ResumeChecked(expected, execution, definition, permit, accepted, r) =>
+              if (accepted.isEmpty) DsEffect.reply(r)("UNKNOWN")
+              else if (!accepted.contains(true) || !eligible(s, expected, execution, definition))
+                DsEffect.reply(r)("REJECTED")
+              else
+                DsEffect
+                  .persist(
+                    s.copy(revision = s.revision + 1, phase = "QUEUED", failure = None, recoveryPermit = Some(permit)))
+                  .thenReply(r)(_ => "ACCEPTED")
+            case ResumePendingBWithReceipt(expected, execution, definition, permit, digest, r) =>
+              if (!eligible(s, expected, execution, definition) || !permit.matches("[A-Za-z0-9_-]{1,128}") ||
+                !digest.matches("[a-f0-9]{64}") ||
+                s.recoveryReceiptDigest.exists(_ != digest) || s.recoveryPermit.exists(_ != permit))
+                DsEffect.reply(r)("REJECTED")
+              else {
+                val checked =
+                  try validateReceipt(permit, digest, s)
+                  catch { case NonFatal(e) => Future.failed(e) }
+                ctx.pipeToSelf(checked)(result =>
+                  ResumeReceiptChecked(expected, execution, definition, permit, digest, result.toOption, r))
+                DsEffect.none
+              }
+            case ResumeReceiptChecked(expected, execution, definition, permit, digest, accepted, r) =>
+              if (accepted.isEmpty) DsEffect.reply(r)("UNKNOWN")
+              else if (!accepted.contains(true) || !eligible(s, expected, execution, definition) ||
+                s.recoveryReceiptDigest.exists(_ != digest) || s.recoveryPermit.exists(_ != permit))
+                DsEffect.reply(r)("REJECTED")
+              else
+                DsEffect
+                  .persist(
+                    s.copy(
+                      revision = s.revision + 1,
+                      phase = "RECOVERY_PENDING",
+                      failure = None,
+                      recoveryPermit = Some(permit),
+                      recoveryReceiptDigest = Some(digest)))
+                  .thenReply(r)(_ => "ACCEPTED")
+            case CompleteRecoveryReceipt(expected, permit, digest, r) =>
+              if (s.phase != "RECOVERY_PENDING" || s.revision != expected || !s.recoveryPermit.contains(permit) ||
+                !s.recoveryReceiptDigest.contains(digest) || s.cancelRequested) DsEffect.reply(r)("REJECTED")
+              else {
+                val checked =
+                  try validateConsumed(permit, digest, s)
+                  catch { case NonFatal(e) => Future.failed(e) }
+                ctx.pipeToSelf(checked)(result => CompletionChecked(expected, permit, digest, result.toOption, r))
+                DsEffect.none
+              }
+            case CompletionChecked(expected, permit, digest, accepted, r) =>
+              if (accepted.isEmpty) DsEffect.reply(r)("UNKNOWN")
+              else if (!accepted.contains(
+                  true) || s.phase != "RECOVERY_PENDING" || s.revision != expected || s.cancelRequested ||
+                !s.recoveryPermit.contains(permit) || !s.recoveryReceiptDigest.contains(digest))
+                DsEffect.reply(r)("REJECTED")
+              else
+                DsEffect
+                  .persist(s.copy(revision = s.revision + 1, phase = "QUEUED"))
+                  .thenReply(r)(_ => "ACCEPTED")
+          }
+        }
+      )
     }
 }
 

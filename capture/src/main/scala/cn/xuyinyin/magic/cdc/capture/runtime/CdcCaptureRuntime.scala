@@ -52,7 +52,9 @@ final class CdcCaptureRuntime(
     onRemotePauseTask: (String, String) => Unit = (_, _) => (),
     autoRouteEvaluatorOpt: Option[CdcAutoRouteEvaluator] = None,
     onSubscriptionReady: String => Unit = _ => (),
-    primaryWalByCapture: Map[String, PekkoWalPrimaryLog] = Map.empty
+    primaryWalByCapture: Map[String, PekkoWalPrimaryLog] = Map.empty,
+    onCaptureLeaderAcquired: (String, Long) => Unit = (_, _) => (),
+    onCaptureLeaderReleased: (String, Long) => Unit = (_, _) => ()
   )(implicit ec: ExecutionContext)
     extends CaptureRuntimeControl with AutoCloseable {
   import CdcCaptureRuntime.Entry
@@ -574,6 +576,8 @@ final class CdcCaptureRuntime(
           val domEntry = Entry(config, lease, store, reader)
           entries += config.id -> domEntry
           reconciler.resetDomainWake(config.id)
+          try onCaptureLeaderAcquired(config.id, lease.ownerEpoch)
+          catch { case NonFatal(err) => logger.warn("Capture leader callback failed capture={}: {}", config.id, err.getMessage) }
           logger.info(
             "CDC capture domain started capture={} acquireMs={} storeInitMs={} startupGcMs={} readerStartMs={} totalMs={}",
             config.id,
@@ -602,6 +606,8 @@ final class CdcCaptureRuntime(
     entries.remove(captureId) match {
       case None => Future.successful(true)
       case Some(e) =>
+        try onCaptureLeaderReleased(captureId, e.lease.ownerEpoch)
+        catch { case NonFatal(_) => () } // swallowed: lease is being released right below regardless
         e.reader.requestClose().map { evidence =>
           val state = if (evidence.reusable) "STOPPED" else "UNKNOWN"
           leases.releaseCapture(e.lease, state) && evidence.reusable
@@ -629,6 +635,8 @@ final class CdcCaptureRuntime(
 
   def stop(): Future[Boolean] = synchronized {
     val closing = entries.values.toVector.map { e =>
+      try onCaptureLeaderReleased(e.config.id, e.lease.ownerEpoch)
+      catch { case NonFatal(_) => () } // swallowed: runtime is shutting down
       e.reader.requestClose().flatMap { evidence =>
         val state = if (evidence.reusable) "STOPPED" else "UNKNOWN"
         Future.successful(leases.releaseCapture(e.lease, state) && evidence.reusable)

@@ -124,4 +124,42 @@ final class CaptureRingBufferSpec extends AnyFunSuite with Matchers with BeforeA
     batch.rows shouldBe Vector("""{"id":105}""", """{"id":108}""")
     durableReads.get() shouldBe 0
   }
+
+  test("CaptureRingResponder only registers in Receptionist when Active Leader and serves fetchGapAsync") {
+    import org.apache.pekko.actor.typed.scaladsl.adapter._
+    val typedSys = system.toTyped
+    val capId    = "cap-leader-only"
+    val ring     = new CaptureRingBuffer(maxBytes = 1024 * 1024)
+    val g1       = mkGroup("s-lead", seq = 10L, prev = 5L, payload = """{"id":10}""")
+    ring.recordBatch(Vector(g1))
+
+    val responder = typedSys.systemActorOf(
+      CaptureRingResponder(capId, ring, walFallbackOpt = None, startRegistered = false),
+      "ring-responder-leader-only")
+    val client = new CaptureRingClient(capId, typedSys)
+
+    // Before SetLeaderActive(true), standby responder is NOT registered in Receptionist
+    Thread.sleep(150L)
+    Await.result(client.fetchGapAsync("s-lead", 5L, 10)(typedSys.executionContext), 3.seconds) shouldBe None
+
+    // Promote to active leader -> client discovers responder and fetches gap asynchronously
+    responder ! cn.xuyinyin.magic.cdc.cluster.CaptureRingProtocol.SetLeaderActive(true)
+    var fetched = Option.empty[Vector[PushedCaptureGroup]]
+    val deadline = System.currentTimeMillis() + 3000L
+    while (fetched.isEmpty && System.currentTimeMillis() < deadline) {
+      fetched = Await.result(client.fetchGapAsync("s-lead", 5L, 10)(typedSys.executionContext), 3.seconds)
+      if (fetched.isEmpty) Thread.sleep(50L)
+    }
+    fetched.map(_.map(_.sequence)) shouldBe Some(Vector(10L))
+
+    // Demote -> deregisters from Receptionist
+    responder ! cn.xuyinyin.magic.cdc.cluster.CaptureRingProtocol.SetLeaderActive(false)
+    var stillVisible = true
+    val demoteDeadline = System.currentTimeMillis() + 3000L
+    while (stillVisible && System.currentTimeMillis() < demoteDeadline) {
+      stillVisible = Await.result(client.fetchGapAsync("s-lead", 5L, 10)(typedSys.executionContext), 3.seconds).isDefined
+      if (stillVisible) Thread.sleep(50L)
+    }
+    stillVisible shouldBe false
+  }
 }

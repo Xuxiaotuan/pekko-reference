@@ -149,5 +149,82 @@ class PekkoWalPrimaryModeSpec extends STSpec {
         deleteRecursively(dir)
       }
     }
+
+    "reclaim sealed WAL segments & per-segment RAM indexes, validate WAL-aware verificationCut, and replicate via PekkoWalClusterCoordinator" in {
+      val dir1 = Files.createTempDirectory("pekko-wal-gc-leader")
+      val dir2 = Files.createTempDirectory("pekko-wal-gc-follower")
+      val open = newH2Db()
+      val testKit = org.apache.pekko.actor.testkit.typed.scaladsl.ActorTestKit(
+        "wal-coord-spec",
+        com.typesafe.config.ConfigFactory.parseString("pekko.actor.provider = local"))
+      try {
+        val seg1 = new PekkoWalSegmentStore(dir1, maxSegmentBytes = 4096, maxFramesPerSegment = 8)
+        val seg2 = new PekkoWalSegmentStore(dir2, maxSegmentBytes = 4096, maxFramesPerSegment = 8)
+        val wal1 = new PekkoWalPrimaryLog(seg1)
+        val wal2 = new PekkoWalPrimaryLog(seg2)
+
+        val coord1 = testKit.spawn(PekkoWalClusterCoordinator("cap-wal", "leader-1", wal1, configuredQuorum = 2))
+        val coord2 = testKit.spawn(PekkoWalClusterCoordinator("cap-wal", "follower-1", wal2, configuredQuorum = 2))
+
+        // Allow Receptionist peer discovery then promote leader-1
+        Thread.sleep(250L)
+        coord1 ! PekkoWalClusterCoordinator.PromoteToLeader(epoch = 2L)
+        Thread.sleep(150L)
+
+        val store = new MySQLCaptureStore(
+          open,
+          "cap-wal",
+          "uuid-wal",
+          maxBytes = 64L * 1024 * 1024,
+          primaryWal = Some(wal1))
+        store.initialize()
+
+        val schema = store.rememberSchema("orders", """{"columns":["id","v"]}""")
+        store.register("sub-gc", "orders", "gen-1", schema.id)
+        store.bind("sub-gc", CapturePoint("mysql-bin.000001", 10L, 0), "{}", stop = false)
+        store.registerFence("f-gc", "sub-gc", "F", "{}")
+        val fSeq = store.bindFence("f-gc", CapturePoint("mysql-bin.000001", 20L, 0), "{}")
+
+        // Write 20 streaming groups across multiple rolled WAL segments (maxFramesPerSegment = 8)
+        val groups = (1 to 20).toVector.map(i => makeGroup(store, "orders", i, 30L + i * 10L))
+        val (res, ackSeq) = store.appendBatchAndCover(
+          groups,
+          """{"file":"mysql-bin.000001","pos":500}""",
+          alreadyValidated = false,
+          requireAllRouted = true)
+        val lastGroupSeq = res.last._2.get.sequence
+        ackSeq should be > lastGroupSeq
+        seg1.segmentCount should be >= 2
+        // Quorum replication MUST have replicated frames to follower-1's disk WAL!
+        seg2.lastSeq shouldBe ackSeq
+
+        // P0-4: WAL-aware verificationCut refuses cut until consumer observed_floor >= lastGroupSeq
+        val consumerId = CaptureConsumerIdentity.bootstrap("cap-wal", "sub-gc", "gen-1")
+        store.registerConsumer(consumerId, "BOOTSTRAP", "sub-gc", "bootstrap", fSeq)
+        store.registerFence("v-end-1", "sub-gc", "V_END", "{}")
+        val cutSeq = store.bindFence("v-end-1", CapturePoint("mysql-bin.000001", 600L, 0), "{}")
+        store.cover("""{"file":"mysql-bin.000001","pos":600}""", Vector(cutSeq))
+        store.verificationCut("v-end-1", "sub-gc", Some(consumerId)) shouldBe None
+
+        store.projectConsumerJournal(consumerId, "BOOTSTRAP", "sub-gc", "bootstrap", lastGroupSeq, 1L, "cp-wal-1")
+        store.verificationCut("v-end-1", "sub-gc", Some(consumerId)) shouldBe Some(cutSeq)
+
+        // P0-2: Reclaiming sealed segments below consumer floor frees BOTH disk segments and per-segment RAM sourceKeys
+        val keysBefore = seg1.indexedKeyCount
+        keysBefore should be >= 20
+        val reclaimed = wal1.reclaimUpTo(lastGroupSeq)
+        reclaimed should be > 0L
+        seg1.indexedKeyCount should be < keysBefore
+
+        coord1 ! PekkoWalClusterCoordinator.DemoteToFollower(epoch = 3L)
+        coord2 ! PekkoWalClusterCoordinator.DemoteToFollower(epoch = 3L)
+        wal1.close()
+        wal2.close()
+      } finally {
+        testKit.shutdownTestKit()
+        deleteRecursively(dir1)
+        deleteRecursively(dir2)
+      }
+    }
   }
 }
