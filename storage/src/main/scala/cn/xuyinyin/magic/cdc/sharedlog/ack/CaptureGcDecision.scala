@@ -1,5 +1,7 @@
 package cn.xuyinyin.magic.cdc.sharedlog.ack
 
+import cn.xuyinyin.magic.cdc.cluster.CaptureLease
+
 import java.sql.Connection
 
 /**
@@ -118,4 +120,35 @@ private[cdc] object CaptureRetentionPolicy {
     }
 
   type DurableOffsetResolver = Connection => DurableOffsetLookupResult
+}
+
+/**
+ * Explicit caller ownership context for shared-partition GC permit issuance and renewal (A1).
+ *
+ * - [[GcOwnerContext.Managed]]: Production Capture runtime passing its verified lease identity
+ *   (`ownerAttempt`, `ownerEpoch`, `leaseId`, `incarnation`). Never degrades to unmanaged and
+ *   never borrows another owner's row from `pekko_cdc_capture_owner_v1`.
+ * - [[GcOwnerContext.StandaloneCompat]]: Explicit standalone storage compatibility entry point
+ *   for unit fixtures without an explicit `CaptureLease`. Permitted ONLY when never bound to an
+ *   owner attempt and no owner row exists, or when an existing binding matches the current active
+ *   owner row. NEVER downgrades `bound -> unbound` when an owner row disappears or is superseded.
+ */
+sealed trait GcOwnerContext
+
+object GcOwnerContext {
+  final case class Managed(
+      ownerAttempt: String,
+      ownerEpoch: Long,
+      leaseId: Option[String] = None,
+      incarnation: Option[String] = None)
+      extends GcOwnerContext
+
+  case object StandaloneCompat extends GcOwnerContext
+
+  def fromLease(lease: CaptureLease): Managed =
+    Managed(
+      ownerAttempt = lease.ownerAttempt,
+      ownerEpoch = lease.ownerEpoch,
+      leaseId = lease.leaseId,
+      incarnation = Some(lease.incarnation))
 }

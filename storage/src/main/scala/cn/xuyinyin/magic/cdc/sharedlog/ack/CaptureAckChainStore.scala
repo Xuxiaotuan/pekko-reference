@@ -624,39 +624,49 @@ final private[cdc] class CaptureAckChainStore(
       conn: Connection,
       retainRecentAcks: Int,
       maxDeleteRows: Int,
-      resolveDurableOffset: Option[Connection => DurableOffsetLookupResult] = None): AckReclaimResult = {
+      resolveDurableOffset: Option[Connection => DurableOffsetLookupResult] = None,
+      ownerContext: GcOwnerContext = GcOwnerContext.StandaloneCompat): AckReclaimResult = {
     val existingCkptRow = jdbc
       .query(
         conn,
-        """SELECT checkpoint_seq, checkpoint_digest, COALESCE(gc_permit_epoch, 0) AS gc_permit_epoch
+        """SELECT checkpoint_seq,
+          |       checkpoint_digest,
+          |       COALESCE(gc_permit_epoch, 0) AS gc_permit_epoch,
+          |       gc_permit_owner_attempt
           |FROM pekko_capture_ack_checkpoints_v1
           |WHERE capture_id = ?""".stripMargin,
         captureId)
       .headOption
 
-    def persistGcPermit(isBlocked: Boolean, reasonOpt: Option[String], offsetVerified: Boolean): Unit = {
-      val now = System.currentTimeMillis()
-      if (isBlocked) {
-        if (existingCkptRow.nonEmpty) {
-          val updated = jdbc.update(
-            conn,
-            """UPDATE pekko_capture_ack_checkpoints_v1
-              |SET gc_blocked = 1,
-              |    gc_block_reason = ?,
-              |    gc_permit_expires_at = 0,
-              |    updated_at = ?
-              |WHERE capture_id = ?""".stripMargin,
-            reasonOpt.map(_.take(255)).orNull,
-            now,
-            captureId)
-          require(
-            updated == 1,
-            s"failed to persist shared-partition GC block for capture=$captureId (updated=$updated)")
-        }
-      } else if (existingCkptRow.nonEmpty) {
-        val nextEpoch    = existingCkptRow.get("gc_permit_epoch").toLong + 1L
-        val expiresAt    = now + CaptureAckChainStore.DefaultGcPermitTtlMillis
-        val ownerAttempt = CaptureAckChainStore.currentOwnerAttemptOn(jdbc, conn, captureId).orNull
+    val existingBinding: Option[String] =
+      existingCkptRow.flatMap(r => Option(r("gc_permit_owner_attempt")).filter(_.nonEmpty))
+
+    def persistGcBlock(reasonOpt: Option[String]): Unit =
+      if (existingCkptRow.nonEmpty) {
+        val now = System.currentTimeMillis()
+        // Never clear or overwrite gc_permit_owner_attempt on revocation/block so a bound capture
+        // can NEVER degrade from bound -> unbound (A1).
+        val updated = jdbc.update(
+          conn,
+          """UPDATE pekko_capture_ack_checkpoints_v1
+            |SET gc_blocked = 1,
+            |    gc_block_reason = ?,
+            |    gc_permit_expires_at = 0,
+            |    updated_at = ?
+            |WHERE capture_id = ?""".stripMargin,
+          reasonOpt.map(_.take(255)).orNull,
+          now,
+          captureId)
+        require(
+          updated == 1,
+          s"failed to persist shared-partition GC block for capture=$captureId (updated=$updated)")
+      }
+
+    def persistGcGrant(targetOwnerAttempt: Option[String], offsetVerified: Boolean): Unit =
+      if (existingCkptRow.nonEmpty) {
+        val now       = System.currentTimeMillis()
+        val nextEpoch = existingCkptRow.get("gc_permit_epoch").toLong + 1L
+        val expiresAt = now + CaptureAckChainStore.DefaultGcPermitTtlMillis
         val updated = jdbc.update(
           conn,
           """UPDATE pekko_capture_ack_checkpoints_v1
@@ -670,7 +680,7 @@ final private[cdc] class CaptureAckChainStore(
             |WHERE capture_id = ?""".stripMargin,
           nextEpoch,
           expiresAt,
-          ownerAttempt,
+          targetOwnerAttempt.orNull,
           if (offsetVerified) 1 else 0,
           now,
           captureId)
@@ -678,10 +688,9 @@ final private[cdc] class CaptureAckChainStore(
           updated == 1,
           s"failed to persist shared-partition GC permit grant for capture=$captureId (updated=$updated)")
       }
-    }
 
     def blocked(reason: String, dSeq: Option[Long] = None): AckReclaimResult = {
-      persistGcPermit(isBlocked = true, Some(reason), offsetVerified = false)
+      persistGcBlock(Some(reason))
       logger.warn(
         "CDC historical ACK GC blocked capture={} reason={} durableOffsetSeq={}",
         captureId,
@@ -696,6 +705,39 @@ final private[cdc] class CaptureAckChainStore(
         anchorSeq = None,
         durableOffsetSeq = dSeq)
     }
+
+    def refusedWithoutRevoking(reason: String): AckReclaimResult = {
+      logger.warn(
+        "CDC historical ACK GC refused without mutating permit capture={} reason={}",
+        captureId,
+        reason)
+      AckReclaimResult(
+        deletedRows = 0,
+        freedBytes = 0L,
+        remainingUsedBytes = currentUsedBytes(conn),
+        blocked = true,
+        blockReason = Some(reason),
+        anchorSeq = None,
+        durableOffsetSeq = None)
+    }
+
+    // Unified ownership gate shared by BOTH short-tail renewal and full checkpoint anchor upsert (A1).
+    // Evaluated BEFORE touching D, checkpoints, or deleting any historical ACKs.
+    val targetOwnerAttempt: Option[String] =
+      CaptureAckChainStore.evaluateOwnerForPermitIssuance(
+        jdbc,
+        conn,
+        captureId,
+        existingBinding,
+        ownerContext,
+        System.currentTimeMillis()) match {
+        case CaptureAckChainStore.OwnerPermitDecision.Permitted(boundAttempt) =>
+          boundAttempt
+        case CaptureAckChainStore.OwnerPermitDecision.BlockAndPreserveBinding(reason) =>
+          return blocked(reason)
+        case CaptureAckChainStore.OwnerPermitDecision.RefuseWithoutRevoking(reason) =>
+          return refusedWithoutRevoking(reason)
+      }
 
     val recentSql =
       "SELECT seq, digest FROM pekko_capture_log WHERE capture_id = ? AND kind = 'ACK' ORDER BY seq DESC LIMIT ?"
@@ -750,7 +792,7 @@ final private[cdc] class CaptureAckChainStore(
             return blocked(s"ack_chain_corrupted:${Option(err.getMessage).getOrElse(err.getClass.getSimpleName)}", dSeqOpt)
         }
       }
-      persistGcPermit(isBlocked = false, None, offsetVerified = lookupOpt.isDefined)
+      persistGcGrant(targetOwnerAttempt, offsetVerified = lookupOpt.isDefined)
       return AckReclaimResult(0, 0L, currentUsedBytes(conn), blocked = false, durableOffsetSeq = dSeqOpt)
     }
 
@@ -782,11 +824,11 @@ final private[cdc] class CaptureAckChainStore(
       if (effectiveAnchorSeq == anchorSeq) anchorDigest
       else existingCkptRow.get("checkpoint_digest")
 
-    val now               = System.currentTimeMillis()
-    val nextPermitEpoch   = existingCkptRow.map(_("gc_permit_epoch").toLong).getOrElse(0L) + 1L
-    val permitExpiresAt   = now + CaptureAckChainStore.DefaultGcPermitTtlMillis
-    val permitOwnerAttempt = CaptureAckChainStore.currentOwnerAttemptOn(jdbc, conn, captureId).orNull
-    val permitOffsetFlag  = if (lookupOpt.isDefined) 1 else 0
+    val now                = System.currentTimeMillis()
+    val nextPermitEpoch    = existingCkptRow.map(_("gc_permit_epoch").toLong).getOrElse(0L) + 1L
+    val permitExpiresAt    = now + CaptureAckChainStore.DefaultGcPermitTtlMillis
+    val permitOwnerAttempt = targetOwnerAttempt.orNull
+    val permitOffsetFlag   = if (lookupOpt.isDefined) 1 else 0
     val upsertCkptSql =
       if (CaptureLogPartitionManager.isMySql(conn))
         """INSERT INTO pekko_capture_ack_checkpoints_v1(
@@ -960,16 +1002,113 @@ private[cdc] object CaptureAckChainStore {
     finally rs.close()
   }
 
-  private[cdc] def currentOwnerAttemptOn(jdbc: FencedJdbc, conn: Connection, captureId: String): Option[String] =
+  sealed private[cdc] trait OwnerPermitDecision
+  private[cdc] object OwnerPermitDecision {
+    final case class Permitted(targetOwnerAttempt: Option[String]) extends OwnerPermitDecision
+    final case class BlockAndPreserveBinding(reason: String)       extends OwnerPermitDecision
+    final case class RefuseWithoutRevoking(reason: String)         extends OwnerPermitDecision
+  }
+
+  private final case class OwnerLeaseRow(
+      ownerAttempt: String,
+      ownerEpoch: Long,
+      incarnation: String,
+      leaseId: Option[String],
+      state: String,
+      leaseExpiresAt: Long)
+
+  private def readOwnerRowOn(jdbc: FencedJdbc, conn: Connection, captureId: String): Option[OwnerLeaseRow] =
     if (!tableExists(conn, "pekko_cdc_capture_owner_v1")) None
     else
       jdbc
         .query(
           conn,
-          "SELECT owner_attempt FROM pekko_cdc_capture_owner_v1 WHERE capture_id = ?",
+          """SELECT owner_attempt, owner_epoch, incarnation, lease_id, state, lease_expires_at
+            |FROM pekko_cdc_capture_owner_v1
+            |WHERE capture_id = ?""".stripMargin,
           captureId)
         .headOption
-        .flatMap(r => Option(r("owner_attempt")).filter(_.nonEmpty))
+        .map { r =>
+          OwnerLeaseRow(
+            ownerAttempt = Option(r("owner_attempt")).getOrElse(""),
+            ownerEpoch = Option(r("owner_epoch")).map(_.toLong).getOrElse(0L),
+            incarnation = Option(r("incarnation")).getOrElse(""),
+            leaseId = Option(r("lease_id")).filter(_.nonEmpty),
+            state = Option(r("state")).getOrElse(""),
+            leaseExpiresAt = Option(r("lease_expires_at")).map(_.toLong).getOrElse(0L)
+          )
+        }
+
+  /**
+   * Single unified ownership gate shared by BOTH short-tail permit renewal and full checkpoint
+   * anchor upsert (A1). Guarantees:
+   *  - A previously bound permit (`existingBinding.isDefined`) can NEVER degrade to `unbound`.
+   *  - A managed caller (`GcOwnerContext.Managed`) NEVER degrades to unmanaged and NEVER borrows
+   *    another owner's row; stale callers are refused WITHOUT revoking a newer active owner's permit.
+   *  - Startup `ACQUIRING` leases defer GC cleanly without blocking startup or corrupting state.
+   *  - A legitimate new active owner (`Managed` matching current `ACTIVE` row with valid TTL) may
+   *    re-bind the permit only after full `D`, checkpoint anchor, and ACK chain verification.
+   */
+  private[cdc] def evaluateOwnerForPermitIssuance(
+      jdbc: FencedJdbc,
+      conn: Connection,
+      captureId: String,
+      existingBinding: Option[String],
+      ownerContext: GcOwnerContext,
+      nowMillis: Long): OwnerPermitDecision = {
+    val ownerRowOpt = readOwnerRowOn(jdbc, conn, captureId)
+    ownerContext match {
+      case GcOwnerContext.Managed(callerAttempt, callerEpoch, callerLeaseId, callerIncarnation) =>
+        ownerRowOpt match {
+          case None =>
+            OwnerPermitDecision.BlockAndPreserveBinding("gc_owner_missing")
+          case Some(row) =>
+            val identityMatches =
+              row.ownerAttempt == callerAttempt &&
+                row.ownerEpoch == callerEpoch &&
+                callerLeaseId.forall(id => row.leaseId.isEmpty || row.leaseId.contains(id)) &&
+                callerIncarnation.forall(_ == row.incarnation)
+            if (!identityMatches) {
+              OwnerPermitDecision.RefuseWithoutRevoking(
+                s"gc_owner_superseded(caller=$callerAttempt@$callerEpoch,current=${row.ownerAttempt}@${row.ownerEpoch})")
+            } else if (row.state == "ACQUIRING") {
+              OwnerPermitDecision.RefuseWithoutRevoking("gc_owner_acquiring_deferred")
+            } else if (row.state != "ACTIVE") {
+              OwnerPermitDecision.BlockAndPreserveBinding(s"gc_owner_state_not_active:${row.state}")
+            } else if (row.leaseExpiresAt <= nowMillis) {
+              OwnerPermitDecision.BlockAndPreserveBinding("gc_owner_lease_expired")
+            } else {
+              OwnerPermitDecision.Permitted(Some(row.ownerAttempt))
+            }
+        }
+
+      case GcOwnerContext.StandaloneCompat =>
+        ownerRowOpt match {
+          case None =>
+            if (existingBinding.isDefined) {
+              // Previously bound capture lost its owner row: preserve binding and block GC (never degrade!).
+              OwnerPermitDecision.BlockAndPreserveBinding("gc_bound_owner_missing")
+            } else {
+              // Truly unmanaged standalone storage fixture (never bound, no owner row).
+              OwnerPermitDecision.Permitted(None)
+            }
+          case Some(row) =>
+            if (existingBinding.exists(_ != row.ownerAttempt)) {
+              // Compat caller cannot prove it is the new owner generation; refuse without revoking new owner's permit.
+              OwnerPermitDecision.RefuseWithoutRevoking(
+                s"gc_owner_superseded(bound=${existingBinding.get},current=${row.ownerAttempt})")
+            } else if (row.state == "ACQUIRING") {
+              OwnerPermitDecision.RefuseWithoutRevoking("gc_owner_acquiring_deferred")
+            } else if (row.state != "ACTIVE") {
+              OwnerPermitDecision.BlockAndPreserveBinding(s"gc_owner_state_not_active:${row.state}")
+            } else if (row.leaseExpiresAt <= nowMillis) {
+              OwnerPermitDecision.BlockAndPreserveBinding("gc_owner_lease_expired")
+            } else {
+              OwnerPermitDecision.Permitted(Some(row.ownerAttempt))
+            }
+        }
+    }
+  }
 
   private[cdc] def verifyOwnerPermitOn(
       jdbc: FencedJdbc,

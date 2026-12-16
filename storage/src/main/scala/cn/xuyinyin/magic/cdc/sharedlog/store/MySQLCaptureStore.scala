@@ -3,7 +3,7 @@ package cn.xuyinyin.magic.cdc.sharedlog.store
 import cn.xuyinyin.magic.cdc.jdbc.{DeadlockRetry, FencedJdbc}
 import cn.xuyinyin.magic.cdc.journal.{BootstrapJournal, BootstrapJournalProgressVerifier}
 import cn.xuyinyin.magic.cdc.model.{CdcFastJson, MySQLCdcGroup, MySQLCdcGroupProtocol, PushedCaptureGroup}
-import cn.xuyinyin.magic.cdc.sharedlog.ack.{CaptureAckChainStore, CaptureConsumerStore, CaptureWake}
+import cn.xuyinyin.magic.cdc.sharedlog.ack.{CaptureAckChainStore, CaptureConsumerStore, CaptureWake, GcOwnerContext}
 import cn.xuyinyin.magic.cdc.sharedlog.codec.CapturePayloadCodec
 import cn.xuyinyin.magic.cdc.sharedlog.wal.PekkoWalPrimaryLog
 
@@ -31,7 +31,8 @@ final class MySQLCaptureStore(
     val maxBytes: Long,
     val partitionStep: Long = CaptureLogPartitionManager.DefaultPartitionStep,
     val primaryWal: Option[PekkoWalPrimaryLog] = None,
-    val walBacked: Boolean = false) {
+    val walBacked: Boolean = false,
+    val defaultOwnerContext: GcOwnerContext = GcOwnerContext.StandaloneCompat) {
   require(captureId.matches("[A-Za-z0-9_-]{1,64}") && lineage.nonEmpty && maxBytes > 0 && partitionStep >= 16L)
 
   val protocol: MySQLCdcGroupProtocol = MySQLCdcGroupProtocol(captureId, "capture-v1", lineage)
@@ -660,7 +661,8 @@ final class MySQLCaptureStore(
   def checkpointAndReclaimHistoricalAcksChecked(
       retainRecentAcks: Int = 256,
       maxDeleteRows: Int = 10000,
-      resolveDurableOffset: Option[Connection => cn.xuyinyin.magic.cdc.sharedlog.ack.DurableOffsetLookupResult] = None)
+      resolveDurableOffset: Option[Connection => cn.xuyinyin.magic.cdc.sharedlog.ack.DurableOffsetLookupResult] = None,
+      ownerContext: GcOwnerContext = defaultOwnerContext)
       : cn.xuyinyin.magic.cdc.sharedlog.ack.AckReclaimResult = {
     require(retainRecentAcks >= 32 && maxDeleteRows > 0 && maxDeleteRows <= 50000, "invalid ACK GC bounds")
     jdbc.connection { conn =>
@@ -670,7 +672,8 @@ final class MySQLCaptureStore(
             c,
             retainRecentAcks,
             maxDeleteRows,
-            resolveDurableOffset)
+            resolveDurableOffset,
+            ownerContext)
         }
       }
     }

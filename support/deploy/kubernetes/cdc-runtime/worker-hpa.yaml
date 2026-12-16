@@ -9,13 +9,15 @@ spec:
     kind: Deployment
     name: pekko-cdc-worker
   minReplicas: 2
-  # State-DB connection budget formula:
-  #   total_connections = (maxReplicas * 24) + 20 (Capture) + 15 (admin/monitoring reserve)
+  # State-DB connection budget formula (including +1 RollingUpdate maxSurge overlap pod):
+  #   steady_connections = (maxReplicas * 24) + 20 (Capture) + 15 (admin/monitoring reserve)
+  #   peak_connections   = ((maxReplicas + 1) * 24) + 20 (Capture) + 15 (admin/monitoring reserve)
   #   - 24 connections/Worker: state(12) + capture-log(6) + journal(2) + control/material(4)
-  #   - Default maxReplicas: 4 -> 4 * 24 + 20 + 15 = 131 connections, fitting stock MySQL
-  #     default max_connections = 151 with a 20-connection safety margin.
+  #   - Default maxReplicas: 4 -> steady = 131, peak with +1 rolling surge pod = 155 (requires
+  #     State-DB max_connections >= 200; on stock MySQL max_connections = 151, cap maxReplicas at 3
+  #     so peak = 4 * 24 + 20 + 15 = 131 <= 151).
   #   - Raise maxReplicas to 8 only after increasing State-DB max_connections >= 300
-  #     (8 * 24 + 20 + 15 = 227 connections).
+  #     (peak with +1 surge = 9 * 24 + 20 + 15 = 251 connections).
   maxReplicas: 4
   behavior:
     scaleDown: {stabilizationWindowSeconds: 300}

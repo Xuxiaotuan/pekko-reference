@@ -3,8 +3,10 @@ package cn.xuyinyin.magic.cdc.capture.runtime
 import cn.xuyinyin.magic.cdc.capture.gc.{CaptureLogPhysicalReclaimer, PhysicalReclaimPolicy}
 import cn.xuyinyin.magic.cdc.capture.mysql.SharedCaptureStartupSupport
 import cn.xuyinyin.magic.cdc.capture.runtime.CdcCaptureRuntime.Entry
+import cn.xuyinyin.magic.cdc.cluster.CaptureLease
 import cn.xuyinyin.magic.cdc.config.CdcCaptureSettings
 import cn.xuyinyin.magic.cdc.model.CdcMetrics
+import cn.xuyinyin.magic.cdc.sharedlog.ack.GcOwnerContext
 import cn.xuyinyin.magic.cdc.sharedlog.store.{CaptureSubscription, MySQLCaptureStore}
 
 import org.slf4j.LoggerFactory
@@ -28,9 +30,13 @@ final private[runtime] class CaptureGarbageCollector(
   private val logger                = LoggerFactory.getLogger(getClass)
   private val lastPhysicalReclaimAt = new ConcurrentHashMap[String, Long]()
 
-  def runStartupGarbageCollection(config: CdcCaptureSettings, store: MySQLCaptureStore): Unit =
+  def runStartupGarbageCollection(
+      config: CdcCaptureSettings,
+      store: MySQLCaptureStore,
+      lease: CaptureLease): Unit =
     try {
       val dResolver       = SharedCaptureStartupSupport.durableOffsetResolver(config.sdkState, config.id)
+      val ownerCtx        = GcOwnerContext.fromLease(lease)
       var totalAckDeleted = 0
       var totalAckFreed   = 0L
       var ackRound        = 0
@@ -42,7 +48,8 @@ final private[runtime] class CaptureGarbageCollector(
           store.checkpointAndReclaimHistoricalAcksChecked(
             retainRecentAcks = 256,
             maxDeleteRows = 10000,
-            resolveDurableOffset = Some(dResolver))
+            resolveDurableOffset = Some(dResolver),
+            ownerContext = ownerCtx)
         if (ackRes.blocked) {
           ackBlocked = true
           ackBlockReason = ackRes.blockReason
@@ -159,7 +166,8 @@ final private[runtime] class CaptureGarbageCollector(
       entry.store.checkpointAndReclaimHistoricalAcksChecked(
         retainRecentAcks = 256,
         maxDeleteRows = 10000,
-        resolveDurableOffset = Some(dResolver))
+        resolveDurableOffset = Some(dResolver),
+        ownerContext = GcOwnerContext.fromLease(entry.lease))
     val ackDeleted = ackRes.deletedRows
     val ackFreed   = ackRes.freedBytes
 

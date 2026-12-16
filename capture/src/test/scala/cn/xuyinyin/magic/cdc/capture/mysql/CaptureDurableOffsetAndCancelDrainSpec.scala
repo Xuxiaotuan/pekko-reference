@@ -683,6 +683,147 @@ final class CaptureDurableOffsetAndCancelDrainSpec extends AnyFunSuite with Matc
       } finally stmt.close()
     } finally c.close()
   }
+
+  for (mode <- List("absent", "renew", "renewShort"))
+    test(s"A1-G02/G03/G04: missing bound owner never degrades to unbound on renewal (mode=$mode)") {
+      val (open, _) = newH2Db()
+      val leases    = new cn.xuyinyin.magic.cdc.cluster.CdcRuntimeLeaseStore(open)
+      leases.initialize()
+      val a = new MySQLCaptureStore(open, "cap-a", "line-a", 64L * 1024 * 1024, partitionStep = 16L)
+      val b = new MySQLCaptureStore(open, "cap-b", "line-b", 64L * 1024 * 1024, partitionStep = 16L)
+      for (st <- List(a, b)) {
+        val lease = leases.acquireCapture(st.captureId, "line-" + st.captureId, "run1").get
+        leases.markCaptureActive(lease) shouldBe true
+        leases.renewCapture(lease, 120000L) shouldBe true
+        st.initialize()
+        st.tryCompleteConsumerDiscovery() shouldBe true
+        st.rememberSchema("orders", """{"columns":["id","v"]}""")
+        (1 to 300).foreach(i => st.cover(s"""{"file":"mysql-bin.000001","pos":${i * 10}}"""))
+        st.checkpointAndReclaimHistoricalAcksChecked(256, 10000, None).blocked shouldBe false
+      }
+
+      val c = open()
+      try {
+        val jdbc = new cn.xuyinyin.magic.cdc.jdbc.FencedJdbc(open)
+        val st   = c.createStatement()
+        try {
+          def readPermit(): (Long, Option[String], Int, Long) = {
+            val row = jdbc
+              .query(
+                c,
+                "SELECT gc_permit_epoch, gc_permit_owner_attempt, gc_blocked, gc_permit_expires_at FROM pekko_capture_ack_checkpoints_v1 WHERE capture_id = 'cap-a'")
+              .head
+            (
+              row("gc_permit_epoch").toLong,
+              Option(row("gc_permit_owner_attempt")).filter(_.nonEmpty),
+              row("gc_blocked").toInt,
+              row("gc_permit_expires_at").toLong)
+          }
+
+          val (epoch0, binding0, blocked0, _) = readPermit()
+          epoch0 shouldBe 1L
+          binding0 should not be empty
+          blocked0 shouldBe 0
+
+          st.executeUpdate("DELETE FROM pekko_cdc_capture_owner_v1 WHERE capture_id = 'cap-a'") shouldBe 1
+
+          if (mode == "renew") {
+            val res = a.checkpointAndReclaimHistoricalAcksChecked(256, 10000, None)
+            res.blocked shouldBe true
+            res.deletedRows shouldBe 0
+          } else if (mode == "renewShort") {
+            val res = a.checkpointAndReclaimHistoricalAcksChecked(512, 10000, None)
+            res.blocked shouldBe true
+            res.deletedRows shouldBe 0
+          }
+
+          b.checkpointAndReclaimHistoricalAcksChecked(256, 10000, None).blocked shouldBe false
+
+          val (epoch1, binding1, blocked1, expires1) = readPermit()
+          binding1 shouldBe binding0
+          epoch1 shouldBe epoch0
+          if (mode != "absent") {
+            blocked1 shouldBe 1
+            expires1 shouldBe 0L
+          }
+
+          cn.xuyinyin.magic.cdc.sharedlog.store.CaptureLogPartitionManager
+            .computeGlobalSafeDropCeiling(jdbc, c) shouldBe 0L
+          b.maintainPartitions().droppedPartitions shouldBe empty
+        } finally st.close()
+      } finally c.close()
+    }
+
+  test("A1-G05: ACQUIRING defers GC, stale old owner cannot revoke new owner permit, and new active owner re-binds") {
+    val (open, _) = newH2Db()
+    val leases    = new cn.xuyinyin.magic.cdc.cluster.CdcRuntimeLeaseStore(open)
+    leases.initialize()
+
+    val lease1 = leases.acquireCapture("cap-a", "line-a", "inc-1").get
+    leases.markCaptureActive(lease1) shouldBe true
+    leases.renewCapture(lease1, 120000L) shouldBe true
+
+    val store1 = new MySQLCaptureStore(
+      open,
+      "cap-a",
+      "line-a",
+      64L * 1024 * 1024,
+      partitionStep = 16L,
+      defaultOwnerContext = cn.xuyinyin.magic.cdc.sharedlog.ack.GcOwnerContext.fromLease(lease1))
+    store1.initialize()
+    store1.tryCompleteConsumerDiscovery() shouldBe true
+    store1.rememberSchema("orders", """{"columns":["id","v"]}""")
+    (1 to 300).foreach(i => store1.cover(s"""{"file":"mysql-bin.000001","pos":${i * 10}}"""))
+    store1.checkpointAndReclaimHistoricalAcksChecked(256, 10000, None).blocked shouldBe false
+
+    // Release lease1 and acquire lease2 in ACQUIRING state
+    leases.releaseCapture(lease1, "STOPPED") shouldBe true
+    val lease2 = leases.acquireCapture("cap-a", "line-a", "inc-2").get
+    val store2 = new MySQLCaptureStore(
+      open,
+      "cap-a",
+      "line-a",
+      64L * 1024 * 1024,
+      partitionStep = 16L,
+      defaultOwnerContext = cn.xuyinyin.magic.cdc.sharedlog.ack.GcOwnerContext.fromLease(lease2))
+
+    // 1. Startup ACQUIRING defers GC cleanly without mutating checkpoint state
+    val acquiringRes = store2.checkpointAndReclaimHistoricalAcksChecked(256, 10000, None)
+    acquiringRes.blocked shouldBe true
+    acquiringRes.blockReason shouldBe Some("gc_owner_acquiring_deferred")
+
+    // 2. Activate + renew lease2; stale store1 MUST be refused without borrowing lease2
+    leases.markCaptureActive(lease2) shouldBe true
+    leases.renewCapture(lease2, 120000L) shouldBe true
+    val staleBeforeRebind = store1.checkpointAndReclaimHistoricalAcksChecked(256, 10000, None)
+    staleBeforeRebind.blocked shouldBe true
+    staleBeforeRebind.blockReason.exists(_.startsWith("gc_owner_superseded")) shouldBe true
+
+    // 3. Legitimate new owner store2 re-binds permit with monotonic epoch
+    val rebindRes = store2.checkpointAndReclaimHistoricalAcksChecked(256, 10000, None)
+    rebindRes.blocked shouldBe false
+
+    // 4. Stale store1 calling again MUST NOT revoke store2's freshly granted permit!
+    val staleAfterRebind = store1.checkpointAndReclaimHistoricalAcksChecked(256, 10000, None)
+    staleAfterRebind.blocked shouldBe true
+    staleAfterRebind.blockReason.exists(_.startsWith("gc_owner_superseded")) shouldBe true
+
+    val c = open()
+    try {
+      val jdbc = new cn.xuyinyin.magic.cdc.jdbc.FencedJdbc(open)
+      val row = jdbc
+        .query(
+          c,
+          "SELECT gc_permit_epoch, gc_permit_owner_attempt, gc_blocked FROM pekko_capture_ack_checkpoints_v1 WHERE capture_id = 'cap-a'")
+        .head
+      row("gc_permit_epoch").toLong shouldBe 2L
+      row("gc_permit_owner_attempt") shouldBe lease2.ownerAttempt
+      row("gc_blocked").toInt shouldBe 0
+      cn.xuyinyin.magic.cdc.sharedlog.store.CaptureLogPartitionManager
+        .computeGlobalSafeDropCeiling(jdbc, c) should be > 0L
+      store2.maintainPartitions().droppedPartitions should not be empty
+    } finally c.close()
+  }
 }
 
 final class RejectCapAGcBlockTrigger extends org.h2.api.Trigger {

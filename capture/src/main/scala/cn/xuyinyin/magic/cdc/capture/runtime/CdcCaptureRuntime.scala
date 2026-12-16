@@ -479,7 +479,8 @@ final class CdcCaptureRuntime(
           config.id,
           config.sourceLineage,
           config.maxLogBytes,
-          primaryWal = primaryWalByCapture.get(config.id))
+          primaryWal = primaryWalByCapture.get(config.id),
+          defaultOwnerContext = cn.xuyinyin.magic.cdc.sharedlog.ack.GcOwnerContext.fromLease(lease))
         var readerStarted                                 = false
         var startedReaderOpt: Option[SourceCaptureEngine with CaptureControlClient] = None
         try {
@@ -488,7 +489,7 @@ final class CdcCaptureRuntime(
           store.tryCompleteConsumerDiscovery()
           storeMs = elapsedMs(storeStart)
           val gcStart = System.nanoTime()
-          gc.runStartupGarbageCollection(config, store)
+          gc.runStartupGarbageCollection(config, store, lease)
           gcMs = elapsedMs(gcStart)
           val isolateDecodeError: (String, String, String) => Unit = { (subId, tbl, reason) =>
             logger.error(
@@ -575,6 +576,7 @@ final class CdcCaptureRuntime(
           readerStarted = true
           readerMs = elapsedMs(readerStart)
           require(leases.markCaptureActive(lease), "capture owner activation was fenced")
+          require(leases.renewCapture(lease, leaseTtlMillis), "capture initial lease renewal was fenced")
           val domEntry = Entry(config, lease, store, reader)
           entries += config.id -> domEntry
           reconciler.resetDomainWake(config.id)
