@@ -222,9 +222,16 @@ object CaptureLogPartitionManager {
         val capId   = r("capture_id")
         val nextSeq = r("next_seq").toLong
         val ckptOpt = jdbc
-          .query(conn, "SELECT checkpoint_seq FROM pekko_capture_ack_checkpoints_v1 WHERE capture_id = ?", capId)
+          .query(
+            conn,
+            "SELECT checkpoint_seq, COALESCE(gc_blocked, 0) AS gc_blocked FROM pekko_capture_ack_checkpoints_v1 WHERE capture_id = ?",
+            capId)
           .headOption
-          .map(_("checkpoint_seq").toLong)
+          .flatMap { row =>
+            val blockedFlag = row("gc_blocked")
+            if (blockedFlag == "1" || blockedFlag.equalsIgnoreCase("true")) None
+            else Some(row("checkpoint_seq").toLong)
+          }
 
         ckptOpt match {
           case None => 0L

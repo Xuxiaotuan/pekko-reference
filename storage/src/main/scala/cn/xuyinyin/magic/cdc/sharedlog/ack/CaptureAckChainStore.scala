@@ -701,7 +701,19 @@ final private[cdc] class CaptureAckChainStore(
       retainRecentAcks: Int,
       maxDeleteRows: Int,
       resolveDurableOffset: Option[Connection => DurableOffsetLookupResult] = None): AckReclaimResult = {
+    def persistGcPermit(isBlocked: Boolean, reasonOpt: Option[String]): Unit =
+      Try {
+        jdbc.update(
+          conn,
+          "UPDATE pekko_capture_ack_checkpoints_v1 SET gc_blocked = ?, gc_block_reason = ?, updated_at = ? WHERE capture_id = ?",
+          if (isBlocked) 1 else 0,
+          reasonOpt.map(_.take(255)).orNull,
+          System.currentTimeMillis(),
+          captureId)
+      }
+
     def blocked(reason: String, dSeq: Option[Long] = None): AckReclaimResult = {
+      persistGcPermit(isBlocked = true, Some(reason))
       logger.warn(
         "CDC historical ACK GC blocked capture={} reason={} durableOffsetSeq={}",
         captureId,
@@ -717,13 +729,19 @@ final private[cdc] class CaptureAckChainStore(
         durableOffsetSeq = dSeq)
     }
 
+    val existingCkptRow = jdbc
+      .query(
+        conn,
+        "SELECT checkpoint_seq, checkpoint_digest FROM pekko_capture_ack_checkpoints_v1 WHERE capture_id = ?",
+        captureId)
+      .headOption
+
     val recentSql =
       "SELECT seq, digest FROM pekko_capture_log WHERE capture_id = ? AND kind = 'ACK' ORDER BY seq DESC LIMIT ?"
     val recentAcks = jdbc.query(conn, recentSql, captureId, retainRecentAcks)
-    if (recentAcks.size < retainRecentAcks) {
-      return AckReclaimResult(0, 0L, currentUsedBytes(conn), blocked = false)
-    }
 
+    // Validate durable offset D BEFORE the short-tail early return so missing/corrupted D
+    // always reports blocked=true and revokes the shared-partition GC permit even when recentAcks < retainRecentAcks.
     val lookupOpt: Option[DurableOffsetLookupResult] = resolveDurableOffset match {
       case Some(resolver) => Some(resolver(conn))
       case None           => defaultScopedOffsetLookup(conn)
@@ -734,7 +752,8 @@ final private[cdc] class CaptureAckChainStore(
         // Standalone storage unit fixtures without any Debezium offset table in the schema.
         None
       case Some(DurableOffsetLookupResult.Missing) =>
-        return blocked("durable_offset_missing")
+        if (recentAcks.nonEmpty || existingCkptRow.nonEmpty) return blocked("durable_offset_missing")
+        else return AckReclaimResult(0, 0L, currentUsedBytes(conn), blocked = false)
       case Some(DurableOffsetLookupResult.Invalid(reason)) =>
         return blocked(s"durable_offset_invalid:$reason")
       case Some(DurableOffsetLookupResult.Unreadable(reason)) =>
@@ -746,20 +765,7 @@ final private[cdc] class CaptureAckChainStore(
         }
     }
 
-    val anchorRow    = recentAcks.last
-    val rawAnchorSeq = anchorRow("seq").toLong
-    val anchorSeq = dSeqOpt match {
-      case Some(dSeq) if dSeq < rawAnchorSeq => dSeq
-      case _                                 => rawAnchorSeq
-    }
-
     // Verify existing checkpoint anchor integrity and refuse to proceed if it already exceeded D.
-    val existingCkptRow = jdbc
-      .query(
-        conn,
-        "SELECT checkpoint_seq, checkpoint_digest FROM pekko_capture_ack_checkpoints_v1 WHERE capture_id = ?",
-        captureId)
-      .headOption
     existingCkptRow.foreach { row =>
       val prevSeq    = row("checkpoint_seq").toLong
       val prevDigest = row("checkpoint_digest")
@@ -775,12 +781,39 @@ final private[cdc] class CaptureAckChainStore(
       }
     }
 
+    if (recentAcks.size < retainRecentAcks) {
+      dSeqOpt.foreach { dSeq =>
+        try verifyChain(conn, dSeq)
+        catch {
+          case NonFatal(err) =>
+            return blocked(s"ack_chain_corrupted:${Option(err.getMessage).getOrElse(err.getClass.getSimpleName)}", dSeqOpt)
+        }
+      }
+      persistGcPermit(isBlocked = false, None)
+      return AckReclaimResult(0, 0L, currentUsedBytes(conn), blocked = false, durableOffsetSeq = dSeqOpt)
+    }
+
+    val anchorRow    = recentAcks.last
+    val rawAnchorSeq = anchorRow("seq").toLong
+    val anchorSeq = dSeqOpt match {
+      case Some(dSeq) if dSeq < rawAnchorSeq => dSeq
+      case _                                 => rawAnchorSeq
+    }
+
     val verifiedAnchor = Try(readFrame(conn, anchorSeq)).toOption.getOrElse {
       return blocked(s"anchor_frame_missing:$anchorSeq", dSeqOpt)
     }
     val anchorDigest = verifiedAnchor("digest")
     if (verifiedAnchor("kind") != "ACK" || (anchorSeq == rawAnchorSeq && anchorDigest != anchorRow("digest"))) {
       return blocked(s"anchor_frame_corrupted:$anchorSeq", dSeqOpt)
+    }
+
+    // Verify the COMPLETE predecessor proof chain down to the previous checkpoint (or genesis)
+    // BEFORE sealing a new checkpoint anchor or deleting any historical ACK frames (A04).
+    try verifyChain(conn, anchorSeq)
+    catch {
+      case NonFatal(err) =>
+        return blocked(s"ack_chain_corrupted:${Option(err.getMessage).getOrElse(err.getClass.getSimpleName)}", dSeqOpt)
     }
 
     val effectiveAnchorSeq = existingCkptRow.map(_("checkpoint_seq").toLong).filter(_ > anchorSeq).getOrElse(anchorSeq)
@@ -790,15 +823,17 @@ final private[cdc] class CaptureAckChainStore(
 
     val upsertCkptSql =
       if (CaptureLogPartitionManager.isMySql(conn))
-        """INSERT INTO pekko_capture_ack_checkpoints_v1(capture_id, checkpoint_seq, checkpoint_digest, updated_at)
-          |VALUES(?, ?, ?, ?)
+        """INSERT INTO pekko_capture_ack_checkpoints_v1(capture_id, checkpoint_seq, checkpoint_digest, updated_at, gc_blocked, gc_block_reason)
+          |VALUES(?, ?, ?, ?, 0, NULL)
           |ON DUPLICATE KEY UPDATE
           |  checkpoint_seq    = GREATEST(checkpoint_seq, VALUES(checkpoint_seq)),
           |  checkpoint_digest = IF(VALUES(checkpoint_seq) >= checkpoint_seq, VALUES(checkpoint_digest), checkpoint_digest),
-          |  updated_at        = VALUES(updated_at)""".stripMargin
+          |  updated_at        = VALUES(updated_at),
+          |  gc_blocked        = 0,
+          |  gc_block_reason   = NULL""".stripMargin
       else
-        """MERGE INTO pekko_capture_ack_checkpoints_v1(capture_id, checkpoint_seq, checkpoint_digest, updated_at)
-          |KEY(capture_id) VALUES(?, ?, ?, ?)""".stripMargin
+        """MERGE INTO pekko_capture_ack_checkpoints_v1(capture_id, checkpoint_seq, checkpoint_digest, updated_at, gc_blocked, gc_block_reason)
+          |KEY(capture_id) VALUES(?, ?, ?, ?, 0, NULL)""".stripMargin
     jdbc.update(conn, upsertCkptSql, captureId, effectiveAnchorSeq, effectiveAnchorDigest, System.currentTimeMillis())
 
     val ckpt = jdbc

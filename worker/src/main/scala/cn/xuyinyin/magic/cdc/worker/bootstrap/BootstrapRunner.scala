@@ -479,13 +479,23 @@ final class BootstrapRunner(
    * cancelled table stays claimed forever and every later subscription fails with
    * "target already belongs to another initialization".
    */
-  private def releaseTargetOwnership(finalSub: Option[CaptureSubscription]): Boolean = {
-    val released = target.releaseOwnership()
+  private def releaseTargetOwnership(finalSub: Option[CaptureSubscription]): BootstrapTarget.OwnershipReleaseResult = {
+    val outcome = target.releaseOwnershipResult()
+    val releasedFlag = outcome match {
+      case BootstrapTarget.OwnershipReleaseResult.Released(deleted) => deleted
+      case _                                                        => false
+    }
+    val outcomeLabel = outcome match {
+      case BootstrapTarget.OwnershipReleaseResult.Released(deleted)      => s"released:$deleted"
+      case BootstrapTarget.OwnershipReleaseResult.RetainedByPolicy(rows) => s"retained_populated:$rows"
+      case BootstrapTarget.OwnershipReleaseResult.Unknown(reason)        => s"unknown:$reason"
+    }
     emit(
       BootstrapPhase.Canceled,
       "K" -> finalSub.flatMap(_.k).map(_.json.parseJson).getOrElse(JsNull),
-      "ownershipReleased" -> JsBoolean(released))
-    released
+      "ownershipReleased" -> JsBoolean(releasedFlag),
+      "ownershipReleaseOutcome" -> JsString(outcomeLabel))
+    outcome
   }
 
   /**
@@ -493,7 +503,9 @@ final class BootstrapRunner(
    * `scheduledCancel` (step-driven cancel). Enforces:
    *   1. When activated and K is sealed, verifies `deltaAfter >= requiredGroupSeq` (refusing to
    *      treat an empty read as complete if a gap exists before `H`) and persists `DRAINED`.
-   *   2. Releases target ownership and persists `RELEASED` on `pekko_capture_drain_v1` BEFORE
+   *   2. Releases target ownership with a 3-state outcome (`Released`, `RetainedByPolicy`, `Unknown`).
+   *      On `Unknown`, fails closed without marking `RELEASED` or `Canceled`.
+   *   3. Persists `RELEASED` with a confirmed proof ref on `pekko_capture_drain_v1` BEFORE
    *      advancing the bootstrap journal to `Canceled`.
    */
   private def finalizeCancelWithDrainProof(finalSub: Option[CaptureSubscription]): Unit = {
@@ -511,14 +523,22 @@ final class BootstrapRunner(
         }
       }
     }
-    val released = releaseTargetOwnership(finalSub)
+    val execTag = if (state.executionId.nonEmpty) state.executionId else id
+    val releaseProofRef = releaseTargetOwnership(finalSub) match {
+      case BootstrapTarget.OwnershipReleaseResult.Released(_) =>
+        s"released:$execTag"
+      case BootstrapTarget.OwnershipReleaseResult.RetainedByPolicy(rows) =>
+        s"retained-populated:$execTag:$rows"
+      case BootstrapTarget.OwnershipReleaseResult.Unknown(reason) =>
+        stepReleaseUnknown = true
+        throw new IllegalStateException(s"target ownership release unknown: $reason")
+    }
     finalSub.foreach { sub =>
       if (sub.k.nonEmpty) {
-        val proofRef = s"target-released:${state.executionId}:$released"
         logStore.markDrainReleased(
           id,
           sub.generation,
-          proofRef,
+          releaseProofRef,
           allowPreInitDirect = !activated)
       }
     }

@@ -346,17 +346,19 @@ final class ShardedCdcWorkerService(
           val ref = TableCdcSharding.entityRef(system, taskId)
           ref
             .ask[TableActor.Reply](replyTo => TableActor.Stop(replyTo))
-            .recover { case NonFatal(_) => TableActor.Stopped }(ec)
-            .flatMap { _ =>
-              store.getRecord(taskId) match {
-                case Some(rec) if rec.view.desiredState == "CANCELED" && rec.view.phase == "CANCELING" =>
-                  kernel.runCancelDrain(rec.definition, taskId).map { _ =>
-                    store.updatePhase(taskId, "CANCELED", "PAUSED", None, System.currentTimeMillis())
-                    log.info("Cancel drain & release completed taskId={} table={}", taskId, rec.definition.table)
-                  }(kernel.blockingEc)
-                case _ =>
-                  Future.successful(())
-              }
+            .flatMap {
+              case TableActor.Stopped =>
+                store.getRecord(taskId) match {
+                  case Some(rec) if rec.view.desiredState == "CANCELED" && rec.view.phase == "CANCELING" =>
+                    kernel.runCancelDrain(rec.definition, taskId).map { _ =>
+                      store.updatePhase(taskId, "CANCELED", "PAUSED", None, System.currentTimeMillis())
+                      log.info("Cancel drain & release completed taskId={} table={}", taskId, rec.definition.table)
+                    }(kernel.blockingEc)
+                  case _ =>
+                    Future.successful(())
+                }
+              case other =>
+                Future.failed(new IllegalStateException(s"TableActor stop not confirmed before cancel drain: $other"))
             }(ec)
             .onComplete { outcome =>
               inFlightCancelDrains.remove(taskId)

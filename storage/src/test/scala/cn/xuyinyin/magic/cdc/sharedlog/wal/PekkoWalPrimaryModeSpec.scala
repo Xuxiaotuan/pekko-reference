@@ -420,6 +420,21 @@ class PekkoWalPrimaryModeSpec extends STSpec {
           alreadyValidated = false,
           requireAllRouted = true)._1.head._2.get.sequence
         store.projectConsumerJournal(coldConsumer, "BOOTSTRAP", "sub-cold", "bootstrap", coldSeq, 1L, "cp-cold")
+        // Verify journal_floor alongside observed_floor (C01: BOOTSTRAP consumers never reclaim on unverified observed_floor).
+        def setVerifiedFloor(cid: String, seq: Long): Unit = {
+          val c = open()
+          try {
+            val ps = c.prepareStatement(
+              "UPDATE pekko_capture_consumers_v1 SET journal_floor = ? WHERE capture_id = ? AND consumer_id = ?")
+            try {
+              ps.setLong(1, seq)
+              ps.setString(2, "cap-wal")
+              ps.setString(3, cid)
+              ps.executeUpdate()
+            } finally ps.close()
+          } finally c.close()
+        }
+        setVerifiedFloor(coldConsumer, coldSeq)
 
         // hot_t writes 24 groups across multiple rolled WAL segments and catches up to the tip
         val hotGroups = (1 to 24).toVector.map(i => makeGroup(store, "hot_t", i, 30L + i * 10L))
@@ -429,6 +444,7 @@ class PekkoWalPrimaryModeSpec extends STSpec {
           alreadyValidated = false,
           requireAllRouted = true)._1.last._2.get.sequence
         store.projectConsumerJournal(hotConsumer, "BOOTSTRAP", "sub-hot", "bootstrap", hotLast, 1L, "cp-hot")
+        setVerifiedFloor(hotConsumer, hotLast)
         segStore.segmentCount should be >= 3
 
         // 1. Quiet caught-up cold_t (floor == coldSeq) MUST NOT pin WAL segments written for hot_t!
@@ -445,6 +461,7 @@ class PekkoWalPrimaryModeSpec extends STSpec {
         val slowConsumer = CaptureConsumerIdentity.bootstrap("cap-wal", "sub-slow", "gen-1")
         store.registerConsumer(slowConsumer, "BOOTSTRAP", "sub-slow", "bootstrap", slowF)
         store.projectConsumerJournal(slowConsumer, "BOOTSTRAP", "sub-slow", "bootstrap", slowF, 1L, "cp-slow-0")
+        setVerifiedFloor(slowConsumer, slowF)
 
         val slowGroups = Vector(makeGroup(store, "slow_t", 1, 320L), makeGroup(store, "slow_t", 2, 330L))
         val slowSeqs = store.appendBatchAndCover(
@@ -460,6 +477,7 @@ class PekkoWalPrimaryModeSpec extends STSpec {
           alreadyValidated = false,
           requireAllRouted = true)._1.last._2.get.sequence
         store.projectConsumerJournal(hotConsumer, "BOOTSTRAP", "sub-hot", "bootstrap", hotLast2, 2L, "cp-hot-2")
+        setVerifiedFloor(hotConsumer, hotLast2)
 
         // Enforce a tight 256B retention budget: report MUST flag overBudget & identify sub-slow,
         // while NEVER deleting slow_t's unconsumed WAL frames!

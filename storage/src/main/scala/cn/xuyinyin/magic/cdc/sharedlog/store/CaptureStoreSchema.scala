@@ -83,7 +83,9 @@ private[cdc] object CaptureStoreSchema {
       |  capture_id        VARCHAR(64) PRIMARY KEY,
       |  checkpoint_seq    BIGINT NOT NULL,
       |  checkpoint_digest CHAR(64) NOT NULL,
-      |  updated_at        BIGINT NOT NULL
+      |  updated_at        BIGINT NOT NULL,
+      |  gc_blocked        TINYINT(1) NOT NULL DEFAULT 0,
+      |  gc_block_reason   VARCHAR(255) NULL
       |)""".stripMargin,
     """CREATE TABLE IF NOT EXISTS pekko_capture_log(
       |  capture_id      VARCHAR(64),
@@ -279,6 +281,8 @@ private[cdc] object CaptureStoreSchema {
     DdlStatements.foreach(ddl => jdbc.update(conn, ddl + suffix))
     ensureColumn(jdbc, conn, "pekko_capture_subscriptions", "last_group_seq", "BIGINT NULL")
     ensureColumn(jdbc, conn, "pekko_capture_subscriptions", "activation_bucket", "SMALLINT NOT NULL DEFAULT -1")
+    ensureColumn(jdbc, conn, "pekko_capture_ack_checkpoints_v1", "gc_blocked", "TINYINT(1) NOT NULL DEFAULT 0")
+    ensureColumn(jdbc, conn, "pekko_capture_ack_checkpoints_v1", "gc_block_reason", "VARCHAR(255) NULL")
     ensureIndex(
       jdbc,
       conn,

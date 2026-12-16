@@ -60,14 +60,16 @@ private[cdc] object CaptureRetentionPolicy {
    * Computes the conservative retention boundary for a single consumer row.
    *
    * Rules:
-   *  - For `BOOTSTRAP` consumers, when `journal_floor > 0` or `discovery_status == 'COMPLETE'`,
-   *    the verified boundary is `min(observed_floor, journal_floor)` (never trusting unverified `observed_floor` alone).
+   *  - For `BOOTSTRAP` consumers, ALWAYS require verified journal progress (`min(observed_floor, journal_floor)`),
+   *    even when `discovery_status == 'UNKNOWN'`. Unverified `observed_floor` MUST NEVER authorize physical deletion
+   *    while `journal_floor == 0`.
    *  - Whenever `audit_floor > 0`, the boundary is additionally clamped by `audit_floor` so recovery audits
    *    never lose frames they still need to verify.
    */
   def effectiveConsumerFloor(consumer: ConsumerFloorSnapshot, discoveryStatus: String): Long = {
+    val _ = discoveryStatus
     val base =
-      if (consumer.consumerKind == "BOOTSTRAP" && (consumer.journalFloor > 0L || discoveryStatus == "COMPLETE"))
+      if (consumer.consumerKind == "BOOTSTRAP")
         math.min(consumer.observedFloor, consumer.journalFloor)
       else consumer.observedFloor
     if (consumer.auditFloor > 0L) math.min(base, consumer.auditFloor) else base

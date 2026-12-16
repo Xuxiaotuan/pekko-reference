@@ -13,6 +13,16 @@ import java.sql.Connection
 import java.util.Locale
 import spray.json._
 
+object BootstrapTarget {
+  /** Three-state outcome of releasing target ownership during cancel drain (B08). */
+  sealed trait OwnershipReleaseResult
+  object OwnershipReleaseResult {
+    final case class Released(deletedClaim: Boolean) extends OwnershipReleaseResult
+    final case class RetainedByPolicy(rows: String)  extends OwnershipReleaseResult
+    final case class Unknown(reason: String)         extends OwnershipReleaseResult
+  }
+}
+
 /** Initialization receipts have a separate namespace from original CDC complete groups. */
 final class BootstrapTarget(
     open: () => Connection,
@@ -115,34 +125,45 @@ final class BootstrapTarget(
   private val targetKey       = hash(table)
 
   /**
-   * Releases this attempt's ownership of the target table, if it still holds it.
-   *
-   * Ownership was previously **only ever claimed**: cancelling a task left its `pekko_bootstrap_targets`
-   * row behind, so the table could not be subscribed again until someone deleted the row by hand. That is
-   * exactly what "target already belongs to another initialization" meant when a benchmark re-used a table
-   * name after a cancel.
-   *
-   * The delete matches on `bootstrap_id` as well as `target_key`, so it can never remove a row that a
-   * different initialization now owns — the failure mode that would be far worse than the leftover.
+   * Releases this attempt's ownership of the target table, returning a three-state outcome that
+   * distinguishes true release, deliberate retention of a populated table, and an unknown DB failure.
    */
-  def releaseOwnership(): Boolean =
+  def releaseOwnershipResult(): BootstrapTarget.OwnershipReleaseResult =
     try
       transaction { c =>
-        // A claim is only worth something while the target holds rows: an emptied target can be
-        // initialized again by whoever comes first, and keeping the row would force an operator to edit
-        // the state database. A populated target keeps its owner, because taking that over must stay an
-        // explicit `replacesTaskId` decision.
-        targetRowCount(c).forall(_ == "0") && update(
-          c,
-          "DELETE FROM pekko_bootstrap_targets WHERE target_key=? AND bootstrap_id=?",
-          targetKey,
-          id) == 1
+        targetRowCount(c) match {
+          case None | Some("0") =>
+            val deleted = update(
+              c,
+              "DELETE FROM pekko_bootstrap_targets WHERE target_key=? AND bootstrap_id=?",
+              targetKey,
+              id)
+            val stillOwned = query(
+              c,
+              "SELECT 1 AS n FROM pekko_bootstrap_targets WHERE target_key=? AND bootstrap_id=?",
+              targetKey,
+              id).nonEmpty
+            if (stillOwned) BootstrapTarget.OwnershipReleaseResult.Unknown("claim row still present after delete")
+            else BootstrapTarget.OwnershipReleaseResult.Released(deleted == 1)
+          case Some(nonZeroRows) =>
+            // A populated target deliberately keeps its owner so a later task must pass an explicit
+            // `replacesTaskId` decision rather than silently wiping business rows.
+            BootstrapTarget.OwnershipReleaseResult.RetainedByPolicy(nonZeroRows)
+        }
       }
     catch {
-      // The ownership table only exists once something has claimed this target, and a release is best
-      // effort: a cancel must not fail because its cleanup could not run. Both "no table" and "no row"
-      // mean the same thing here — this attempt holds nothing.
-      case scala.util.control.NonFatal(_) => false
+      case e: java.sql.SQLException
+          if Set("42S02", "42P01").contains(e.getSQLState) || Set(1146, 42102).contains(e.getErrorCode) =>
+        // Ownership table does not exist yet: this attempt never held a claim.
+        BootstrapTarget.OwnershipReleaseResult.Released(deletedClaim = false)
+      case scala.util.control.NonFatal(err) =>
+        BootstrapTarget.OwnershipReleaseResult.Unknown(Option(err.getMessage).getOrElse(err.getClass.getSimpleName))
+    }
+
+  def releaseOwnership(): Boolean =
+    releaseOwnershipResult() match {
+      case BootstrapTarget.OwnershipReleaseResult.Released(deleted) => deleted
+      case _                                                        => false
     }
 
   /** Rows currently in the target table, or `None` when the table does not exist (yet). */

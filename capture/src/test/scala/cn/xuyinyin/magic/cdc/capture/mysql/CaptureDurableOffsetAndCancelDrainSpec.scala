@@ -190,25 +190,191 @@ final class CaptureDurableOffsetAndCancelDrainSpec extends AnyFunSuite with Matc
     delWhileSealed shouldBe 0
     store.readForConsumer("sub-safe", fSeq, 20, consumerId).map(_.sequence) shouldBe expected
 
-    // Cannot mark DRAINED before verifiedFloor >= requiredGroupSeq
+    // Cannot mark DRAINED before consumer floor and verifiedFloor >= requiredGroupSeq
     intercept[IllegalArgumentException] {
       store.markDrainDrained("sub-safe", "gen-1", "exec-1", expected.head)
     }
+    // Also rejected when consumer observed_floor still lags below H (B08)
+    intercept[IllegalArgumentException] {
+      store.markDrainDrained("sub-safe", "gen-1", "exec-1", expected.last)
+    }
 
-    // Advance drain proof: SEALED -> DRAINED -> RELEASED
+    // Advance consumer progress through H, then advance drain proof: SEALED -> DRAINED -> RELEASED
+    store.projectConsumerJournal(consumerId, "BOOTSTRAP", "sub-safe", "bootstrap", expected.last, 3L, "cp-drained")
     val drained = store.markDrainDrained("sub-safe", "gen-1", "exec-1", expected.last).get
     drained.state shouldBe CaptureDrainStore.StateDrained
     // Still DRAINED (ownership not yet released) -> still protected from retirement
     val (delWhileDrained, _, _) = store.reclaimConsumedGroups(5000)
     delWhileDrained shouldBe 0
 
-    val released = store.markDrainReleased("sub-safe", "gen-1", "target-released:exec-1:true").get
+    // Unconfirmed / false release proof ref MUST be rejected (B08)
+    intercept[IllegalArgumentException] {
+      store.markDrainReleased("sub-safe", "gen-1", "target-released:exec-1:false")
+    }
+    store.drainRecord("sub-safe", "gen-1").get.isReleased shouldBe false
+
+    val released = store.markDrainReleased("sub-safe", "gen-1", "released:exec-1").get
     released.state shouldBe CaptureDrainStore.StateReleased
 
     // Once RELEASED, GC safely reclaims all 3 retired GROUP rows!
     val (delAfterRelease, _, _) = store.reclaimConsumedGroups(5000)
     delAfterRelease shouldBe 3
   }
+
+  test("A04: missing ACK predecessor chain hole must block GC and must NOT be masked by sealing a new anchor") {
+    val (open, url) = newH2Db()
+    def fresh()     = new MySQLCaptureStore(open, "cap-gc", "uuid-gc", maxBytes = 64L * 1024 * 1024)
+    val store       = fresh()
+    store.initialize()
+    def offset(i: Int) = s"""{"file":"mysql-bin.000001","pos":${i * 10}}"""
+    (1 to 300).foreach(i => store.cover(offset(i)))
+
+    val c = open()
+    try {
+      val state  = MySQLCdcStateConfig(url, "sa", "", "capture_offsets", "capture_history", 1000)
+      val source = MySQLCdcSourceConfig("cap-gc", "localhost", 3306, "db", "rows", "u", "p", 1L, 128, 100)
+      val table  = MySQLDebeziumConnector.connectorProperties(source, state).getProperty("offset.storage.jdbc.table.name")
+      val stmt   = c.createStatement()
+      try {
+        stmt.execute(
+          s"CREATE TABLE `$table` (id VARCHAR(36) NOT NULL, offset_key VARCHAR(1255), offset_val VARCHAR(1255), record_insert_ts TIMESTAMP, record_insert_seq INT, PRIMARY KEY(id))")
+        val ins = c.prepareStatement(s"INSERT INTO `$table` VALUES ('one', ?, ?, CURRENT_TIMESTAMP, 1)")
+        try {
+          ins.setString(1, """["cap-gc",{"server":"cap-gc"}]""")
+          ins.setString(2, offset(20))
+          ins.executeUpdate()
+        } finally ins.close()
+
+        val d = SharedCaptureStartupSupport.readCheckpoint(open, state, "cap-gc")
+        d.status shouldBe "COMPLETE"
+        store.verifyOffset(d.value.get)
+
+        stmt.executeUpdate("DELETE FROM pekko_capture_log WHERE capture_id='cap-gc' AND kind='ACK' AND seq=10") shouldBe 1
+        scala.util.Try(fresh().verifyOffset(d.value.get)).isFailure shouldBe true
+
+        val res = store.checkpointAndReclaimHistoricalAcksChecked(
+          retainRecentAcks = 256,
+          maxDeleteRows = 10000,
+          resolveDurableOffset = Some(SharedCaptureStartupSupport.durableOffsetResolver(state, "cap-gc")))
+        res.blocked shouldBe true
+        res.deletedRows shouldBe 0
+        scala.util.Try(fresh().verifyOffset(d.value.get)).isFailure shouldBe true
+      } finally stmt.close()
+    } finally c.close()
+  }
+
+  test("A03: missing D returns blocked=true even when remaining ACK tail is shorter than retainRecentAcks") {
+    val (open, url) = newH2Db()
+    val store       = new MySQLCaptureStore(open, "cap-gc", "uuid-gc", maxBytes = 64L * 1024 * 1024)
+    store.initialize()
+    def offset(i: Int) = s"""{"file":"mysql-bin.000001","pos":${i * 10}}"""
+    (1 to 300).foreach(i => store.cover(offset(i)))
+
+    val c = open()
+    try {
+      val state  = MySQLCdcStateConfig(url, "sa", "", "capture_offsets", "capture_history", 1000)
+      val source = MySQLCdcSourceConfig("cap-gc", "localhost", 3306, "db", "rows", "u", "p", 1L, 128, 100)
+      val table  = MySQLDebeziumConnector.connectorProperties(source, state).getProperty("offset.storage.jdbc.table.name")
+      val stmt   = c.createStatement()
+      try {
+        stmt.execute(
+          s"CREATE TABLE `$table` (id VARCHAR(36) NOT NULL, offset_key VARCHAR(1255), offset_val VARCHAR(1255), record_insert_ts TIMESTAMP, record_insert_seq INT, PRIMARY KEY(id))")
+        val ins = c.prepareStatement(s"INSERT INTO `$table` VALUES ('one', ?, ?, CURRENT_TIMESTAMP, 1)")
+        try {
+          ins.setString(1, """["cap-gc",{"server":"cap-gc"}]""")
+          ins.setString(2, offset(20))
+          ins.executeUpdate()
+        } finally ins.close()
+
+        val resolver = SharedCaptureStartupSupport.durableOffsetResolver(state, "cap-gc")
+        val first    = store.checkpointAndReclaimHistoricalAcksChecked(256, 10000, Some(resolver))
+        first.blocked shouldBe false
+        first.deletedRows shouldBe 19
+
+        stmt.executeUpdate(s"DELETE FROM `$table`")
+        val second = store.checkpointAndReclaimHistoricalAcksChecked(512, 10000, Some(resolver))
+        second.blocked shouldBe true
+        second.deletedRows shouldBe 0
+      } finally stmt.close()
+    } finally c.close()
+  }
+
+  for (complete <- List(true, false))
+    test(s"C01: BOOTSTRAP consumer with journal_floor=0 blocks GROUP GC even when discovery_status complete=$complete") {
+      val (open, _) = newH2Db()
+      val store     = new MySQLCaptureStore(open, "cap-gc", "uuid-gc", maxBytes = 64L * 1024 * 1024)
+      store.initialize()
+      val schema = store.rememberSchema("orders", """{"columns":["id","v"]}""")
+      store.register("sub-safe", "orders", "gen-1", schema.id)
+      store.bind("sub-safe", CapturePoint("mysql-bin.000001", 10L, 0), "{}", stop = false)
+      store.registerFence("f-safe", "sub-safe", "F", "{}")
+      val fSeq       = store.bindFence("f-safe", CapturePoint("mysql-bin.000001", 20L, 0), "{}")
+      val consumerId = CaptureConsumerIdentity.bootstrap("cap-gc", "sub-safe", "gen-1")
+      store.registerConsumer(consumerId, "BOOTSTRAP", "sub-safe", "bootstrap", fSeq)
+      store.projectConsumerJournal(consumerId, "BOOTSTRAP", "sub-safe", "bootstrap", fSeq, 2L, "cp-obs")
+      (1 to 3).foreach { i =>
+        store.appendBatchAndCover(
+          Vector(makeGroup(store, "orders", i, 30L + i * 10L)),
+          s"""{"file":"mysql-bin.000001","pos":${30L + i * 10L}}""",
+          alreadyValidated = false,
+          requireAllRouted = true)
+      }
+      val seqs = store.readForConsumer("sub-safe", fSeq, 20, consumerId).map(_.sequence)
+      store.projectConsumerJournal(consumerId, "BOOTSTRAP", "sub-safe", "bootstrap", seqs.last, 3L, "cp-later")
+      if (complete) store.tryCompleteConsumerDiscovery() shouldBe true
+      store.reclaimConsumedGroups(5000)._1 shouldBe 0
+    }
+
+  for (invalidate <- List(false, true))
+    test(s"C14: shared-DB multi-capture partition DROP is blocked when peer capture D is invalid (invalidate=$invalidate)") {
+      val (open, url) = newH2Db()
+      val a           = new MySQLCaptureStore(open, "cap-a", "line-a", 64L * 1024 * 1024, partitionStep = 16L)
+      val b           = new MySQLCaptureStore(open, "cap-b", "line-b", 64L * 1024 * 1024, partitionStep = 16L)
+      val c           = open()
+      try {
+        val state = MySQLCdcStateConfig(url, "sa", "", "capture_offsets", "capture_history", 1000)
+        def gc(st: MySQLCaptureStore) =
+          st.checkpointAndReclaimHistoricalAcksChecked(
+            256,
+            10000,
+            Some(SharedCaptureStartupSupport.durableOffsetResolver(state, st.captureId)))
+        def offset(i: Int) = s"""{"file":"mysql-bin.000001","pos":${i * 10}}"""
+        val stmt           = c.createStatement()
+        try {
+          for (st <- List(a, b)) {
+            val id = st.captureId
+            st.initialize()
+            st.tryCompleteConsumerDiscovery() shouldBe true
+            // Record one schema control frame in window [0, 16) so H2 simulated partition maintenance observes rows.
+            st.rememberSchema("orders", """{"columns":["id","v"]}""")
+            (1 to 300).foreach(i => st.cover(offset(i)))
+            val src = MySQLCdcSourceConfig(id, "localhost", 3306, "db", "rows", "u", "p", 1L, 128, 100)
+            val tbl = MySQLDebeziumConnector.connectorProperties(src, state).getProperty("offset.storage.jdbc.table.name")
+            stmt.execute(
+              s"CREATE TABLE `$tbl` (id VARCHAR(36) NOT NULL, offset_key VARCHAR(1255), offset_val VARCHAR(1255), record_insert_ts TIMESTAMP, record_insert_seq INT, PRIMARY KEY(id))")
+            val ins = c.prepareStatement(s"INSERT INTO `$tbl` VALUES ('one', ?, ?, CURRENT_TIMESTAMP, 1)")
+            try {
+              ins.setString(1, s"""["$id",{"server":"$id"}]""")
+              ins.setString(2, offset(300))
+              ins.executeUpdate()
+            } finally ins.close()
+            gc(st).anchorSeq shouldBe Some(46L)
+          }
+          if (invalidate) {
+            stmt.executeUpdate("DELETE FROM `" + MySQLDebeziumConnector.connectorStateTables(state, "cap-a")._1 + "`")
+          }
+          val aa = gc(a)
+          val bb = gc(b)
+          aa.blocked shouldBe invalidate
+          bb.blocked shouldBe false
+          val ceiling = cn.xuyinyin.magic.cdc.sharedlog.store.CaptureLogPartitionManager
+            .computeGlobalSafeDropCeiling(new cn.xuyinyin.magic.cdc.jdbc.FencedJdbc(open), c)
+          if (invalidate) ceiling shouldBe 0L else ceiling shouldBe 46L
+          val dropped = b.maintainPartitions().droppedPartitions
+          dropped.isEmpty shouldBe invalidate
+        } finally stmt.close()
+      } finally c.close()
+    }
 
   test("B06: activated PAUSED cancel stays CANCELING across API cancel, delayed updatePhase, and schema init") {
     val (open, _) = newH2Db()

@@ -39,6 +39,15 @@ private[cdc] object CaptureDrainStore {
   val StateDrained  = "DRAINED"
   val StateReleased = "RELEASED"
 
+  val ProofPrefixReleased          = "released:"
+  val ProofPrefixRetainedPopulated = "retained-populated:"
+
+  def isValidReleaseProof(proofRef: String): Boolean =
+    proofRef != null &&
+      !proofRef.endsWith(":false") &&
+      ((proofRef.startsWith(ProofPrefixReleased) && proofRef.length > ProofPrefixReleased.length) ||
+        (proofRef.startsWith(ProofPrefixRetainedPopulated) && proofRef.length > ProofPrefixRetainedPopulated.length))
+
   val ModeActiveDrain  = "ACTIVE_DRAIN"
   val ModePreInitAbort = "PREINIT_ABORT"
 
@@ -124,6 +133,32 @@ private[cdc] object CaptureDrainStore {
       require(
         verifiedFloor >= current.requiredGroupSeq,
         s"cannot mark drain DRAINED before requiredGroupSeq=${current.requiredGroupSeq} (verifiedFloor=$verifiedFloor)")
+      if (current.requiredGroupSeq > 0L) {
+        val discoveryStatus = jdbc
+          .query(conn, "SELECT discovery_status FROM pekko_capture_gc_state_v1 WHERE capture_id = ?", captureId)
+          .headOption
+          .flatMap(r => Option(r("discovery_status")))
+          .getOrElse("UNKNOWN")
+        val bootstrapConsumers = jdbc.query(
+          conn,
+          """SELECT observed_floor, journal_floor
+            |FROM pekko_capture_consumers_v1
+            |WHERE capture_id = ? AND subscription_id = ? AND consumer_kind = 'BOOTSTRAP'""".stripMargin,
+          captureId,
+          requestId)
+        bootstrapConsumers.foreach { c =>
+          val obs = c("observed_floor").toLong
+          val jf  = c("journal_floor").toLong
+          require(
+            obs >= current.requiredGroupSeq,
+            s"cannot mark drain DRAINED while consumer observed_floor=$obs < requiredGroupSeq=${current.requiredGroupSeq}")
+          if (discoveryStatus == "COMPLETE" || jf > 0L) {
+            require(
+              jf >= current.requiredGroupSeq,
+              s"cannot mark drain DRAINED while verified journal_floor=$jf < requiredGroupSeq=${current.requiredGroupSeq}")
+          }
+        }
+      }
       if (current.isDrained) {
         current
       } else {
@@ -168,7 +203,9 @@ private[cdc] object CaptureDrainStore {
       releaseProofRef: String,
       allowPreInitDirect: Boolean = false,
       now: Long = System.currentTimeMillis()): Option[CaptureDrainRecord] = {
-    require(releaseProofRef != null && releaseProofRef.nonEmpty, "release proof reference required")
+    require(
+      isValidReleaseProof(releaseProofRef),
+      s"invalid or unconfirmed target ownership release proof: $releaseProofRef")
     find(jdbc, conn, captureId, requestId, generation).map { current =>
       if (current.isReleased) {
         current
