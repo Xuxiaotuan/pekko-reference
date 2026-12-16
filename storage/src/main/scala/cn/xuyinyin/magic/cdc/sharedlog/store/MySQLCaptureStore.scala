@@ -663,7 +663,17 @@ final class MySQLCaptureStore(
       resolveDurableOffset: Option[Connection => cn.xuyinyin.magic.cdc.sharedlog.ack.DurableOffsetLookupResult] = None)
       : cn.xuyinyin.magic.cdc.sharedlog.ack.AckReclaimResult = {
     require(retainRecentAcks >= 32 && maxDeleteRows > 0 && maxDeleteRows <= 50000, "invalid ACK GC bounds")
-    tx(ackChainStore.checkpointAndReclaimHistoricalAcksChecked(_, retainRecentAcks, maxDeleteRows, resolveDurableOffset))
+    jdbc.connection { conn =>
+      CaptureLogPartitionManager.withSharedPartitionDropLock(jdbc, conn) {
+        jdbc.transactionOnWithGuard(conn, lockReaderLineage) { c =>
+          ackChainStore.checkpointAndReclaimHistoricalAcksChecked(
+            c,
+            retainRecentAcks,
+            maxDeleteRows,
+            resolveDurableOffset)
+        }
+      }
+    }
   }
 
   def checkpointAndReclaimHistoricalAcks(retainRecentAcks: Int = 256, maxDeleteRows: Int = 10000): (Int, Long, Long) =

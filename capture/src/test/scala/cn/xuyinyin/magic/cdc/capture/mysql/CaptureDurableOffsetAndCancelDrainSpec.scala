@@ -614,6 +614,75 @@ final class CaptureDurableOffsetAndCancelDrainSpec extends AnyFunSuite with Matc
       a.maintainPartitions().droppedPartitions shouldBe empty
     } finally c.close()
   }
+
+  test("C14-2: bound owner row disappearing or superseded blocks shared-partition DROP") {
+    val (open, _) = newH2Db()
+    val leases    = new cn.xuyinyin.magic.cdc.cluster.CdcRuntimeLeaseStore(open)
+    leases.initialize()
+    val leaseA = leases.acquireCapture("cap-a", "line-a", "run1").get
+    leases.markCaptureActive(leaseA) shouldBe true
+    leases.renewCapture(leaseA, 120000L) shouldBe true
+
+    val a = new MySQLCaptureStore(open, "cap-a", "line-a", 64L * 1024 * 1024, partitionStep = 16L)
+    a.initialize()
+    a.tryCompleteConsumerDiscovery() shouldBe true
+    a.rememberSchema("orders", """{"columns":["id","v"]}""")
+    (1 to 300).foreach(i => a.cover(s"""{"file":"mysql-bin.000001","pos":${i * 10}}"""))
+    a.checkpointAndReclaimHistoricalAcks(retainRecentAcks = 256, maxDeleteRows = 10000)
+
+    val c = open()
+    try {
+      val jdbc = new cn.xuyinyin.magic.cdc.jdbc.FencedJdbc(open)
+      val st   = c.createStatement()
+      try {
+        // Active bound owner -> ceiling > 0
+        cn.xuyinyin.magic.cdc.sharedlog.store.CaptureLogPartitionManager
+          .computeGlobalSafeDropCeiling(jdbc, c) should be > 0L
+
+        // Deleting the bound owner row MUST fail closed (0L)
+        st.executeUpdate("DELETE FROM pekko_cdc_capture_owner_v1 WHERE capture_id = 'cap-a'") shouldBe 1
+        cn.xuyinyin.magic.cdc.sharedlog.store.CaptureLogPartitionManager
+          .computeGlobalSafeDropCeiling(jdbc, c) shouldBe 0L
+        a.maintainPartitions().droppedPartitions shouldBe empty
+      } finally st.close()
+    } finally c.close()
+  }
+
+  test("C14-3: corrupted checkpoint anchor digest blocks shared-partition DROP even if revocation SQL fails") {
+    val (open, _) = newH2Db()
+    val a         = new MySQLCaptureStore(open, "cap-a", "line-a", 64L * 1024 * 1024, partitionStep = 16L)
+    val b         = new MySQLCaptureStore(open, "cap-b", "line-b", 64L * 1024 * 1024, partitionStep = 16L)
+    for (st <- List(a, b)) {
+      st.initialize()
+      st.tryCompleteConsumerDiscovery() shouldBe true
+      st.rememberSchema("orders", """{"columns":["id","v"]}""")
+      (1 to 300).foreach(i => st.cover(s"""{"file":"mysql-bin.000001","pos":${i * 10}}"""))
+      st.checkpointAndReclaimHistoricalAcks(retainRecentAcks = 256, maxDeleteRows = 10000)
+    }
+
+    val c = open()
+    try {
+      val jdbc = new cn.xuyinyin.magic.cdc.jdbc.FencedJdbc(open)
+      val stmt = c.createStatement()
+      try {
+        // Corrupt cap-a's checkpoint_digest AND reject gc_blocked=1 persistence via trigger
+        stmt.executeUpdate(
+          s"UPDATE pekko_capture_ack_checkpoints_v1 SET checkpoint_digest = '${"0" * 64}' WHERE capture_id = 'cap-a'") shouldBe 1
+        stmt.execute(
+          s"""CREATE TRIGGER fail_revoke_c14_3 BEFORE UPDATE ON pekko_capture_ack_checkpoints_v1
+             |FOR EACH ROW CALL "${classOf[RejectCapAGcBlockTrigger].getName}"""".stripMargin)
+
+        val aa = scala.util.Try(a.checkpointAndReclaimHistoricalAcksChecked(256, 10000, None))
+        aa.isFailure shouldBe true
+        aa.failed.get.getMessage should include("injected permit revocation failure")
+
+        // Even though gc_blocked stayed 0, live checkpoint anchor verification MUST block peer partition DROP!
+        cn.xuyinyin.magic.cdc.sharedlog.store.CaptureLogPartitionManager
+          .computeGlobalSafeDropCeiling(jdbc, c) shouldBe 0L
+        b.maintainPartitions().droppedPartitions shouldBe empty
+      } finally stmt.close()
+    } finally c.close()
+  }
 }
 
 final class RejectCapAGcBlockTrigger extends org.h2.api.Trigger {

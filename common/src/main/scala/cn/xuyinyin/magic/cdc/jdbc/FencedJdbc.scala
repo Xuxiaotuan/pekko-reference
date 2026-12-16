@@ -78,7 +78,10 @@ final class FencedJdbc(
   def transaction[A](f: Connection => A): A =
     transactionWithGuard(_ => ())(f)
 
-  def transactionWithGuard[A](beforeBody: Connection => Unit)(f: Connection => A): A = connection { conn =>
+  def transactionWithGuard[A](beforeBody: Connection => Unit)(f: Connection => A): A =
+    connection(transactionOnWithGuard(_, beforeBody)(f))
+
+  def transactionOnWithGuard[A](conn: Connection, beforeBody: Connection => Unit)(f: Connection => A): A = {
     conn.setAutoCommit(false)
     val result =
       try {

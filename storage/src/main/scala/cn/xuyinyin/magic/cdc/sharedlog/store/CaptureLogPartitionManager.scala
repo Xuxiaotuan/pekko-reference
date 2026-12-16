@@ -1,13 +1,16 @@
 package cn.xuyinyin.magic.cdc.sharedlog.store
 
 import cn.xuyinyin.magic.cdc.jdbc.FencedJdbc
+import cn.xuyinyin.magic.cdc.model.MySQLCdcGroup
 import cn.xuyinyin.magic.cdc.sharedlog.ack.{CaptureAckChainStore, CaptureRetentionPolicy, ConsumerFloorSnapshot, RetentionDecision}
+import org.slf4j.LoggerFactory
 import spray.json._
 
 import java.sql.Connection
 import java.util.Locale
 import scala.collection.mutable
 import scala.util.Try
+import scala.util.control.NonFatal
 
 /**
  * Metadata describing a finite MySQL `RANGE (seq)` partition `[lowerInclusive, upperExclusive)`
@@ -54,12 +57,55 @@ final case class PartitionMaintenanceResult(
  */
 object CaptureLogPartitionManager {
 
+  private val logger = LoggerFactory.getLogger(getClass)
+
   val DefaultPartitionStep: Long = 100000L
   val SentinelPartitionName      = "p_max"
+
+  private[cdc] val SharedPartitionDropLockTimeoutSeconds: Int = 15
 
   def isMySql(conn: Connection): Boolean =
     Option(conn.getMetaData.getDatabaseProductName)
       .exists(_.toLowerCase(Locale.ROOT).contains("mysql"))
+
+  private[cdc] def sharedPartitionDropLockName(conn: Connection): String = {
+    val catalog = Option(conn.getCatalog).filter(_.nonEmpty).getOrElse("default")
+    "pekko_cdc_pdrop_" + MySQLCdcGroup.hash(catalog).take(32)
+  }
+
+  /**
+   * Serializes shared-partition GC permit updates/revocations (`CaptureAckChainStore`) against
+   * each physical `ALTER TABLE pekko_capture_log DROP PARTITION` using a schema-scoped MySQL
+   * session mutex (`GET_LOCK`).
+   *
+   * Callers MUST acquire this lock BEFORE starting an InnoDB transaction or taking table MDLs,
+   * and MUST commit / finish DDL BEFORE releasing it, establishing a strict single-root lock
+   * order with zero AB-BA deadlock risk. On H2 (unit fixtures), this is a pass-through.
+   */
+  private[cdc] def withSharedPartitionDropLock[A](jdbc: FencedJdbc, conn: Connection)(f: => A): A =
+    if (!isMySql(conn)) f
+    else {
+      val lockName = sharedPartitionDropLockName(conn)
+      val acquired = jdbc
+        .query(conn, "SELECT GET_LOCK(?, ?) AS got", lockName, SharedPartitionDropLockTimeoutSeconds)
+        .headOption
+        .flatMap(r => Option(r("got")))
+        .contains("1")
+      if (!acquired) {
+        throw new IllegalStateException(
+          s"timed out acquiring shared partition GC lock=$lockName after ${SharedPartitionDropLockTimeoutSeconds}s")
+      }
+      try f
+      finally {
+        try {
+          jdbc.query(conn, "SELECT RELEASE_LOCK(?)", lockName)
+          ()
+        } catch {
+          case NonFatal(err) =>
+            logger.warn("Failed to release shared partition GC lock={}: {}", lockName, err.getMessage)
+        }
+      }
+    }
 
   def partitionName(upperExclusive: Long): String = s"p_$upperExclusive"
 
@@ -226,6 +272,7 @@ object CaptureLogPartitionManager {
           .query(
             conn,
             """SELECT checkpoint_seq,
+              |       checkpoint_digest,
               |       COALESCE(gc_blocked, 0) AS gc_blocked,
               |       COALESCE(gc_permit_epoch, 0) AS gc_permit_epoch,
               |       COALESCE(gc_permit_expires_at, 0) AS gc_permit_expires_at,
@@ -244,10 +291,12 @@ object CaptureLogPartitionManager {
             val offsetFlag     = row("gc_permit_offset_verified")
             val offsetRequired = offsetFlag == "1" || offsetFlag.equalsIgnoreCase("true")
             val ckptSeq        = row("checkpoint_seq").toLong
+            val ckptDigest     = Option(row("checkpoint_digest")).getOrElse("")
             val permitValid =
               !isBlocked &&
                 permitEpoch > 0L &&
                 permitExpires > nowMillis &&
+                CaptureAckChainStore.verifyCheckpointAnchorOn(jdbc, conn, capId, ckptSeq, ckptDigest) &&
                 CaptureAckChainStore.verifyOwnerPermitOn(jdbc, conn, capId, ownerAttempt, nowMillis) &&
                 CaptureAckChainStore.verifyDurableOffsetPermitOn(jdbc, conn, capId, ckptSeq, offsetRequired)
             if (permitValid) Some(ckptSeq) else None
@@ -549,6 +598,30 @@ object CaptureLogPartitionManager {
         }
       }
 
+      def executeGuardedPartitionDrop(
+          pName: String,
+          lo: Long,
+          hi: Long,
+          archived: Int,
+          freedJson: String): Boolean = {
+        // End any open InnoDB transaction BEFORE acquiring the root MySQL session lock so we hold
+        // zero row locks/MDLs (deadlock-free) and open a fresh MVCC snapshot seeing every committed
+        // peer permit revocation or offset change (C14-1).
+        if (!conn.getAutoCommit) conn.commit()
+        withSharedPartitionDropLock(jdbc, conn) {
+          if (!conn.getAutoCommit) conn.commit()
+          val liveCeiling = computeGlobalSafeDropCeiling(jdbc, conn)
+          if (hi <= liveCeiling) {
+            upsertOp(pName, lo, hi, "DROP_INTENT", archived, freedJson)
+            if (!conn.getAutoCommit) conn.commit()
+            jdbc.update(conn, buildDropPartitionSql(pName))
+            true
+          } else {
+            false
+          }
+        }
+      }
+
       // 2a. Recover any incomplete partition ops left behind by a prior crash/disconnect.
       val existingPartNames = partitions.map(_.name).toSet
       val pendingOps = Try(
@@ -556,6 +629,7 @@ object CaptureLogPartitionManager {
           conn,
           "SELECT * FROM pekko_capture_partition_ops_v1 WHERE state <> 'ACCOUNTED' ORDER BY lower_inclusive ASC")
       ).getOrElse(Vector.empty)
+      var permitRevoked = false
       pendingOps.foreach { op =>
         val pName     = op("partition_name")
         val lo        = op("lower_inclusive").toLong
@@ -569,7 +643,7 @@ object CaptureLogPartitionManager {
             accountOnce(pName, freed0)
             dropped += pName
           }
-        } else if (hi <= safeCeiling && partitions.size > 1) {
+        } else if (!permitRevoked && hi <= safeCeiling && partitions.size > 1) {
           val (archCnt, freedMap) =
             if (st == "PLANNED") {
               val res = archiveControlFramesInWindow(jdbc, conn, lo, hi)
@@ -578,32 +652,47 @@ object CaptureLogPartitionManager {
               res
             } else (archived0, freed0)
           val freedJson = encodeFreedMap(freedMap)
-          upsertOp(pName, lo, hi, "DROP_INTENT", archCnt, freedJson)
-          jdbc.update(conn, buildDropPartitionSql(pName))
-          upsertOp(pName, lo, hi, "DROP_CONFIRMED", archCnt, freedJson)
-          accountOnce(pName, freedMap)
-          dropped += pName
+          if (executeGuardedPartitionDrop(pName, lo, hi, archCnt, freedJson)) {
+            upsertOp(pName, lo, hi, "DROP_CONFIRMED", archCnt, freedJson)
+            accountOnce(pName, freedMap)
+            if (!conn.getAutoCommit) conn.commit()
+            dropped += pName
+          } else {
+            permitRevoked = true
+          }
         }
       }
 
       // 2b. Drop newly eligible sealed historical partitions below global safe ceiling (retaining >= 1 finite partition).
       val refreshedPartitions = if (dropped.nonEmpty) listMySqlFinitePartitions(jdbc, conn) else partitions
       val droppable =
-        if (refreshedPartitions.size <= 1) Vector.empty
+        if (permitRevoked || refreshedPartitions.size <= 1) Vector.empty
         else refreshedPartitions.init.filter(_.upperExclusive <= safeCeiling)
 
       droppable.foreach { spec =>
-        upsertOp(spec.name, spec.lowerInclusive, spec.upperExclusive, "PLANNED", 0, "{}")
-        val (archived, freedByCap) =
-          archiveControlFramesInWindow(jdbc, conn, spec.lowerInclusive, spec.upperExclusive)
-        totalArchived += archived
-        val freedJson = encodeFreedMap(freedByCap)
-        upsertOp(spec.name, spec.lowerInclusive, spec.upperExclusive, "ARCHIVED", archived, freedJson)
-        upsertOp(spec.name, spec.lowerInclusive, spec.upperExclusive, "DROP_INTENT", archived, freedJson)
-        jdbc.update(conn, buildDropPartitionSql(spec.name))
-        upsertOp(spec.name, spec.lowerInclusive, spec.upperExclusive, "DROP_CONFIRMED", archived, freedJson)
-        accountOnce(spec.name, freedByCap)
-        dropped += spec.name
+        if (!permitRevoked) {
+          // Commit any prior partition's ACCOUNTED tx and re-check live ceiling before even creating a
+          // new PLANNED row, then re-check again inside the serialized drop mutex right before DDL.
+          if (!conn.getAutoCommit) conn.commit()
+          if (spec.upperExclusive > computeGlobalSafeDropCeiling(jdbc, conn)) {
+            permitRevoked = true
+          } else {
+            upsertOp(spec.name, spec.lowerInclusive, spec.upperExclusive, "PLANNED", 0, "{}")
+            val (archived, freedByCap) =
+              archiveControlFramesInWindow(jdbc, conn, spec.lowerInclusive, spec.upperExclusive)
+            val freedJson = encodeFreedMap(freedByCap)
+            upsertOp(spec.name, spec.lowerInclusive, spec.upperExclusive, "ARCHIVED", archived, freedJson)
+            if (executeGuardedPartitionDrop(spec.name, spec.lowerInclusive, spec.upperExclusive, archived, freedJson)) {
+              totalArchived += archived
+              upsertOp(spec.name, spec.lowerInclusive, spec.upperExclusive, "DROP_CONFIRMED", archived, freedJson)
+              accountOnce(spec.name, freedByCap)
+              if (!conn.getAutoCommit) conn.commit()
+              dropped += spec.name
+            } else {
+              permitRevoked = true
+            }
+          }
+        }
       }
 
       PartitionMaintenanceResult(added.toVector, dropped.toVector, totalArchived, totalFreedBytes)

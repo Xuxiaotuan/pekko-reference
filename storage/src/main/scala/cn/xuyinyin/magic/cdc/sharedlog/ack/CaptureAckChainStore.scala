@@ -977,20 +977,43 @@ private[cdc] object CaptureAckChainStore {
       captureId: String,
       recordedOwnerAttempt: Option[String],
       nowMillis: Long): Boolean =
-    if (!tableExists(conn, "pekko_cdc_capture_owner_v1")) true
-    else
+    if (!tableExists(conn, "pekko_cdc_capture_owner_v1")) {
+      // Standalone storage fixture without ownership table: only valid if no owner attempt was ever bound.
+      recordedOwnerAttempt.isEmpty
+    } else {
       jdbc
         .query(
           conn,
           "SELECT owner_attempt, state, lease_expires_at FROM pekko_cdc_capture_owner_v1 WHERE capture_id = ?",
           captureId)
         .headOption match {
-        case None => true
+        case None =>
+          // If the permit was bound to an owner attempt and the owner row later disappeared, fail closed (C14-2).
+          recordedOwnerAttempt.isEmpty
         case Some(row) =>
           val active  = row("state") == "ACTIVE"
           val validTo = Option(row("lease_expires_at")).map(_.toLong).getOrElse(0L)
           active && validTo > nowMillis && recordedOwnerAttempt.contains(row("owner_attempt"))
       }
+    }
+
+  /**
+   * Re-verifies that the checkpoint anchor recorded in `pekko_capture_ack_checkpoints_v1` still
+   * points to an intact `ACK` frame with a matching SHA-256 digest in `pekko_capture_log` or
+   * `pekko_capture_log_pinned` (C14-3). Prevents shared partition `DROP` even if a peer capture
+   * detected anchor corruption and its `gc_blocked=1` revocation SQL failed.
+   */
+  private[cdc] def verifyCheckpointAnchorOn(
+      jdbc: FencedJdbc,
+      conn: Connection,
+      captureId: String,
+      ckptSeq: Long,
+      ckptDigest: String): Boolean =
+    ckptSeq > 0L && ckptDigest != null && ckptDigest.nonEmpty && Try {
+      CaptureLogPartitionManager.lookupFrameRow(jdbc, conn, captureId, ckptSeq).exists { frame =>
+        frame("kind") == "ACK" && frame("digest") == ckptDigest
+      }
+    }.getOrElse(false)
 
   private[cdc] def lookupScopedOffsetOn(conn: Connection, captureId: String): Option[DurableOffsetLookupResult] = {
     val suffix      = MySQLCdcGroup.hash(captureId).take(32)
