@@ -1,6 +1,7 @@
 package cn.xuyinyin.magic.cdc.sharedlog.store
 
 import cn.xuyinyin.magic.cdc.jdbc.FencedJdbc
+import cn.xuyinyin.magic.cdc.sharedlog.ack.CaptureConsumerIdentity
 
 import java.sql.Connection
 
@@ -134,29 +135,46 @@ private[cdc] object CaptureDrainStore {
         verifiedFloor >= current.requiredGroupSeq,
         s"cannot mark drain DRAINED before requiredGroupSeq=${current.requiredGroupSeq} (verifiedFloor=$verifiedFloor)")
       if (current.requiredGroupSeq > 0L) {
+        require(
+          Option(executionId).exists(_.trim.nonEmpty),
+          s"cannot mark drain DRAINED without non-empty executionId for request=$requestId generation=$generation")
         val discoveryStatus = jdbc
           .query(conn, "SELECT discovery_status FROM pekko_capture_gc_state_v1 WHERE capture_id = ?", captureId)
           .headOption
           .flatMap(r => Option(r("discovery_status")))
           .getOrElse("UNKNOWN")
+        require(
+          discoveryStatus == "COMPLETE",
+          s"cannot mark drain DRAINED while consumer discovery_status=$discoveryStatus != COMPLETE")
+        val expectedConsumerId = CaptureConsumerIdentity.bootstrap(captureId, requestId, generation)
         val bootstrapConsumers = jdbc.query(
           conn,
-          """SELECT observed_floor, journal_floor
+          """SELECT consumer_id, observed_floor, journal_floor, journal_revision, checkpoint_id
             |FROM pekko_capture_consumers_v1
             |WHERE capture_id = ? AND subscription_id = ? AND consumer_kind = 'BOOTSTRAP'""".stripMargin,
           captureId,
           requestId)
+        require(
+          bootstrapConsumers.nonEmpty,
+          s"cannot mark drain DRAINED without registered BOOTSTRAP consumer for request=$requestId generation=$generation")
+        require(
+          bootstrapConsumers.exists(_("consumer_id") == expectedConsumerId),
+          s"cannot mark drain DRAINED without expected BOOTSTRAP consumer=$expectedConsumerId for request=$requestId generation=$generation")
         bootstrapConsumers.foreach { c =>
-          val obs = c("observed_floor").toLong
-          val jf  = c("journal_floor").toLong
+          val cid        = c("consumer_id")
+          val obs        = c("observed_floor").toLong
+          val jf         = c("journal_floor").toLong
+          val rev        = c("journal_revision").toLong
+          val checkpoint = Option(c("checkpoint_id")).map(_.trim).getOrElse("")
           require(
             obs >= current.requiredGroupSeq,
-            s"cannot mark drain DRAINED while consumer observed_floor=$obs < requiredGroupSeq=${current.requiredGroupSeq}")
-          if (discoveryStatus == "COMPLETE" || jf > 0L) {
-            require(
-              jf >= current.requiredGroupSeq,
-              s"cannot mark drain DRAINED while verified journal_floor=$jf < requiredGroupSeq=${current.requiredGroupSeq}")
-          }
+            s"cannot mark drain DRAINED while consumer=$cid observed_floor=$obs < requiredGroupSeq=${current.requiredGroupSeq}")
+          require(
+            jf >= current.requiredGroupSeq,
+            s"cannot mark drain DRAINED while consumer=$cid verified journal_floor=$jf < requiredGroupSeq=${current.requiredGroupSeq}")
+          require(
+            rev > 0L && checkpoint.nonEmpty,
+            s"cannot mark drain DRAINED without durable journal evidence for consumer=$cid (revision=$rev checkpoint='$checkpoint')")
         }
       }
       if (current.isDrained) {

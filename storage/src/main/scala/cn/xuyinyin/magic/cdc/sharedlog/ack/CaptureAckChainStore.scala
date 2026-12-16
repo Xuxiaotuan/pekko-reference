@@ -605,87 +605,11 @@ final private[cdc] class CaptureAckChainStore(
       removed
     }
 
-  private def defaultScopedOffsetLookup(conn: Connection): Option[DurableOffsetLookupResult] = {
-    val suffix      = MySQLCdcGroup.hash(captureId).take(32)
-    val scopedTable = s"capture_offsets_$suffix"
-    def tableExists(tableName: String): Boolean = {
-      val rs = conn.getMetaData.getTables(conn.getCatalog, null, tableName, Array("TABLE"))
-      try rs.next()
-      finally rs.close()
-    }
-    def readOffsetTable(tableName: String, checkPartition: Boolean): DurableOffsetLookupResult =
-      try {
-        val st = conn.createStatement()
-        st.setQueryTimeout(5)
-        try {
-          val rs =
-            st.executeQuery(s"SELECT offset_key, offset_val FROM `$tableName` WHERE offset_val IS NOT NULL LIMIT 2")
-          val rows = Vector.newBuilder[(String, String)]
-          try while (rs.next()) rows += (Option(rs.getString(1)).getOrElse("") -> rs.getString(2))
-          finally rs.close()
-          val fetched = rows.result()
-          if (fetched.isEmpty) DurableOffsetLookupResult.Missing
-          else if (fetched.size > 1) DurableOffsetLookupResult.Invalid("CHECKPOINT_MULTIPLE_ROWS")
-          else {
-            val (k, v) = fetched.head
-            if (checkPartition) {
-              val parsedKey = Try(k.parseJson).toOption
-              val expected  = JsArray(JsString(captureId), JsObject("server" -> JsString(captureId)))
-              if (!parsedKey.contains(expected)) return DurableOffsetLookupResult.Invalid("CHECKPOINT_PARTITION_MISMATCH")
-            }
-            val parsedVal = Try(v.parseJson.asJsObject.fields).toOption
-            parsedVal match {
-              case None => DurableOffsetLookupResult.Invalid("CHECKPOINT_JSON_INVALID")
-              case Some(fields) =>
-                fields.get("snapshot") match {
-                  case Some(JsString("INITIAL")) => DurableOffsetLookupResult.Invalid("INITIAL")
-                  case None | Some(JsBoolean(false)) | Some(JsString("false")) =>
-                    DurableOffsetLookupResult.Verified(v)
-                  case _ => DurableOffsetLookupResult.Invalid("CHECKPOINT_SNAPSHOT_INVALID")
-                }
-            }
-          }
-        } finally st.close()
-      } catch {
-        case NonFatal(err) =>
-          DurableOffsetLookupResult.Unreadable(Option(err.getMessage).getOrElse(err.getClass.getSimpleName))
-      }
+  private def defaultScopedOffsetLookup(conn: Connection): Option[DurableOffsetLookupResult] =
+    CaptureAckChainStore.lookupScopedOffsetOn(conn, captureId)
 
-    if (tableExists(scopedTable)) Some(readOffsetTable(scopedTable, checkPartition = true))
-    else if (tableExists("capture_offsets")) Some(readOffsetTable("capture_offsets", checkPartition = false))
-    else None
-  }
-
-  private def findVerifiedAckSeqForOffset(conn: Connection, offsetJson: String): Option[Long] = {
-    val canonical = Try(offsetKey(offsetJson)).toOption.getOrElse(return None)
-    val hash      = MySQLCdcGroup.hash(canonical)
-    val liveOpt = jdbc
-      .query(
-        conn,
-        "SELECT seq FROM pekko_capture_log WHERE capture_id = ? AND kind = 'ACK' AND table_name = ? ORDER BY seq DESC LIMIT 1",
-        captureId,
-        hash)
-      .headOption
-      .map(_("seq").toLong)
-    val pinnedOpt = jdbc
-      .query(
-        conn,
-        "SELECT seq FROM pekko_capture_log_pinned WHERE capture_id = ? AND kind = 'ACK' AND table_name = ? ORDER BY seq DESC LIMIT 1",
-        captureId,
-        hash)
-      .headOption
-      .map(_("seq").toLong)
-    val seqOpt = Vector(liveOpt, pinnedOpt).flatten.maxOption
-    seqOpt.filter { seq =>
-      Try {
-        val frame   = readFrame(conn, seq)
-        val payload = frame("payload").parseJson.asJsObject.fields
-        frame("kind") == "ACK" &&
-          frame("table_name") == hash &&
-          MySQLCdcGroup.canonical(payload("offset")) == canonical
-      }.getOrElse(false)
-    }
-  }
+  private def findVerifiedAckSeqForOffset(conn: Connection, offsetJson: String): Option[Long] =
+    CaptureAckChainStore.findVerifiedAckSeqForOffsetOn(jdbc, conn, captureId, offsetJson)
 
   /**
    * Folds the historical `ACK` hash chain by sealing a monotonic checkpoint anchor in
@@ -701,19 +625,63 @@ final private[cdc] class CaptureAckChainStore(
       retainRecentAcks: Int,
       maxDeleteRows: Int,
       resolveDurableOffset: Option[Connection => DurableOffsetLookupResult] = None): AckReclaimResult = {
-    def persistGcPermit(isBlocked: Boolean, reasonOpt: Option[String]): Unit =
-      Try {
-        jdbc.update(
+    val existingCkptRow = jdbc
+      .query(
+        conn,
+        """SELECT checkpoint_seq, checkpoint_digest, COALESCE(gc_permit_epoch, 0) AS gc_permit_epoch
+          |FROM pekko_capture_ack_checkpoints_v1
+          |WHERE capture_id = ?""".stripMargin,
+        captureId)
+      .headOption
+
+    def persistGcPermit(isBlocked: Boolean, reasonOpt: Option[String], offsetVerified: Boolean): Unit = {
+      val now = System.currentTimeMillis()
+      if (isBlocked) {
+        if (existingCkptRow.nonEmpty) {
+          val updated = jdbc.update(
+            conn,
+            """UPDATE pekko_capture_ack_checkpoints_v1
+              |SET gc_blocked = 1,
+              |    gc_block_reason = ?,
+              |    gc_permit_expires_at = 0,
+              |    updated_at = ?
+              |WHERE capture_id = ?""".stripMargin,
+            reasonOpt.map(_.take(255)).orNull,
+            now,
+            captureId)
+          require(
+            updated == 1,
+            s"failed to persist shared-partition GC block for capture=$captureId (updated=$updated)")
+        }
+      } else if (existingCkptRow.nonEmpty) {
+        val nextEpoch    = existingCkptRow.get("gc_permit_epoch").toLong + 1L
+        val expiresAt    = now + CaptureAckChainStore.DefaultGcPermitTtlMillis
+        val ownerAttempt = CaptureAckChainStore.currentOwnerAttemptOn(jdbc, conn, captureId).orNull
+        val updated = jdbc.update(
           conn,
-          "UPDATE pekko_capture_ack_checkpoints_v1 SET gc_blocked = ?, gc_block_reason = ?, updated_at = ? WHERE capture_id = ?",
-          if (isBlocked) 1 else 0,
-          reasonOpt.map(_.take(255)).orNull,
-          System.currentTimeMillis(),
+          """UPDATE pekko_capture_ack_checkpoints_v1
+            |SET gc_blocked = 0,
+            |    gc_block_reason = NULL,
+            |    gc_permit_epoch = ?,
+            |    gc_permit_expires_at = ?,
+            |    gc_permit_owner_attempt = ?,
+            |    gc_permit_offset_verified = ?,
+            |    updated_at = ?
+            |WHERE capture_id = ?""".stripMargin,
+          nextEpoch,
+          expiresAt,
+          ownerAttempt,
+          if (offsetVerified) 1 else 0,
+          now,
           captureId)
+        require(
+          updated == 1,
+          s"failed to persist shared-partition GC permit grant for capture=$captureId (updated=$updated)")
       }
+    }
 
     def blocked(reason: String, dSeq: Option[Long] = None): AckReclaimResult = {
-      persistGcPermit(isBlocked = true, Some(reason))
+      persistGcPermit(isBlocked = true, Some(reason), offsetVerified = false)
       logger.warn(
         "CDC historical ACK GC blocked capture={} reason={} durableOffsetSeq={}",
         captureId,
@@ -728,13 +696,6 @@ final private[cdc] class CaptureAckChainStore(
         anchorSeq = None,
         durableOffsetSeq = dSeq)
     }
-
-    val existingCkptRow = jdbc
-      .query(
-        conn,
-        "SELECT checkpoint_seq, checkpoint_digest FROM pekko_capture_ack_checkpoints_v1 WHERE capture_id = ?",
-        captureId)
-      .headOption
 
     val recentSql =
       "SELECT seq, digest FROM pekko_capture_log WHERE capture_id = ? AND kind = 'ACK' ORDER BY seq DESC LIMIT ?"
@@ -789,7 +750,7 @@ final private[cdc] class CaptureAckChainStore(
             return blocked(s"ack_chain_corrupted:${Option(err.getMessage).getOrElse(err.getClass.getSimpleName)}", dSeqOpt)
         }
       }
-      persistGcPermit(isBlocked = false, None)
+      persistGcPermit(isBlocked = false, None, offsetVerified = lookupOpt.isDefined)
       return AckReclaimResult(0, 0L, currentUsedBytes(conn), blocked = false, durableOffsetSeq = dSeqOpt)
     }
 
@@ -821,20 +782,48 @@ final private[cdc] class CaptureAckChainStore(
       if (effectiveAnchorSeq == anchorSeq) anchorDigest
       else existingCkptRow.get("checkpoint_digest")
 
+    val now               = System.currentTimeMillis()
+    val nextPermitEpoch   = existingCkptRow.map(_("gc_permit_epoch").toLong).getOrElse(0L) + 1L
+    val permitExpiresAt   = now + CaptureAckChainStore.DefaultGcPermitTtlMillis
+    val permitOwnerAttempt = CaptureAckChainStore.currentOwnerAttemptOn(jdbc, conn, captureId).orNull
+    val permitOffsetFlag  = if (lookupOpt.isDefined) 1 else 0
     val upsertCkptSql =
       if (CaptureLogPartitionManager.isMySql(conn))
-        """INSERT INTO pekko_capture_ack_checkpoints_v1(capture_id, checkpoint_seq, checkpoint_digest, updated_at, gc_blocked, gc_block_reason)
-          |VALUES(?, ?, ?, ?, 0, NULL)
+        """INSERT INTO pekko_capture_ack_checkpoints_v1(
+          |  capture_id, checkpoint_seq, checkpoint_digest, updated_at,
+          |  gc_blocked, gc_block_reason, gc_permit_epoch, gc_permit_expires_at,
+          |  gc_permit_owner_attempt, gc_permit_offset_verified
+          |) VALUES(?, ?, ?, ?, 0, NULL, ?, ?, ?, ?)
           |ON DUPLICATE KEY UPDATE
-          |  checkpoint_seq    = GREATEST(checkpoint_seq, VALUES(checkpoint_seq)),
-          |  checkpoint_digest = IF(VALUES(checkpoint_seq) >= checkpoint_seq, VALUES(checkpoint_digest), checkpoint_digest),
-          |  updated_at        = VALUES(updated_at),
-          |  gc_blocked        = 0,
-          |  gc_block_reason   = NULL""".stripMargin
+          |  checkpoint_seq            = GREATEST(checkpoint_seq, VALUES(checkpoint_seq)),
+          |  checkpoint_digest         = IF(VALUES(checkpoint_seq) >= checkpoint_seq, VALUES(checkpoint_digest), checkpoint_digest),
+          |  updated_at                = VALUES(updated_at),
+          |  gc_blocked                = 0,
+          |  gc_block_reason           = NULL,
+          |  gc_permit_epoch           = VALUES(gc_permit_epoch),
+          |  gc_permit_expires_at      = VALUES(gc_permit_expires_at),
+          |  gc_permit_owner_attempt   = VALUES(gc_permit_owner_attempt),
+          |  gc_permit_offset_verified = VALUES(gc_permit_offset_verified)""".stripMargin
       else
-        """MERGE INTO pekko_capture_ack_checkpoints_v1(capture_id, checkpoint_seq, checkpoint_digest, updated_at, gc_blocked, gc_block_reason)
-          |KEY(capture_id) VALUES(?, ?, ?, ?, 0, NULL)""".stripMargin
-    jdbc.update(conn, upsertCkptSql, captureId, effectiveAnchorSeq, effectiveAnchorDigest, System.currentTimeMillis())
+        """MERGE INTO pekko_capture_ack_checkpoints_v1(
+          |  capture_id, checkpoint_seq, checkpoint_digest, updated_at,
+          |  gc_blocked, gc_block_reason, gc_permit_epoch, gc_permit_expires_at,
+          |  gc_permit_owner_attempt, gc_permit_offset_verified
+          |) KEY(capture_id) VALUES(?, ?, ?, ?, 0, NULL, ?, ?, ?, ?)""".stripMargin
+    val upserted = jdbc.update(
+      conn,
+      upsertCkptSql,
+      captureId,
+      effectiveAnchorSeq,
+      effectiveAnchorDigest,
+      now,
+      nextPermitEpoch,
+      permitExpiresAt,
+      permitOwnerAttempt,
+      permitOffsetFlag)
+    require(
+      upserted >= 1,
+      s"failed to persist ACK checkpoint and GC permit for capture=$captureId (upserted=$upserted)")
 
     val ckpt = jdbc
       .query(conn, "SELECT checkpoint_seq FROM pekko_capture_ack_checkpoints_v1 WHERE capture_id = ?", captureId)
@@ -961,4 +950,149 @@ private[cdc] object CaptureAckChainStore {
 
   /** Raised by the frame reader when a sequence is in neither `L` nor the pinned rescue table. */
   val MissingFrameMessage = "capture proof references a missing frame"
+
+  /** Default validity window for a positive per-capture shared-partition GC permit. */
+  val DefaultGcPermitTtlMillis: Long = 5L * 60L * 1000L
+
+  private def tableExists(conn: Connection, tableName: String): Boolean = {
+    val rs = conn.getMetaData.getTables(conn.getCatalog, null, tableName, Array("TABLE"))
+    try rs.next()
+    finally rs.close()
+  }
+
+  private[cdc] def currentOwnerAttemptOn(jdbc: FencedJdbc, conn: Connection, captureId: String): Option[String] =
+    if (!tableExists(conn, "pekko_cdc_capture_owner_v1")) None
+    else
+      jdbc
+        .query(
+          conn,
+          "SELECT owner_attempt FROM pekko_cdc_capture_owner_v1 WHERE capture_id = ?",
+          captureId)
+        .headOption
+        .flatMap(r => Option(r("owner_attempt")).filter(_.nonEmpty))
+
+  private[cdc] def verifyOwnerPermitOn(
+      jdbc: FencedJdbc,
+      conn: Connection,
+      captureId: String,
+      recordedOwnerAttempt: Option[String],
+      nowMillis: Long): Boolean =
+    if (!tableExists(conn, "pekko_cdc_capture_owner_v1")) true
+    else
+      jdbc
+        .query(
+          conn,
+          "SELECT owner_attempt, state, lease_expires_at FROM pekko_cdc_capture_owner_v1 WHERE capture_id = ?",
+          captureId)
+        .headOption match {
+        case None => true
+        case Some(row) =>
+          val active  = row("state") == "ACTIVE"
+          val validTo = Option(row("lease_expires_at")).map(_.toLong).getOrElse(0L)
+          active && validTo > nowMillis && recordedOwnerAttempt.contains(row("owner_attempt"))
+      }
+
+  private[cdc] def lookupScopedOffsetOn(conn: Connection, captureId: String): Option[DurableOffsetLookupResult] = {
+    val suffix      = MySQLCdcGroup.hash(captureId).take(32)
+    val scopedTable = s"capture_offsets_$suffix"
+    def readOffsetTable(tableName: String, checkPartition: Boolean): DurableOffsetLookupResult =
+      try {
+        val st = conn.createStatement()
+        st.setQueryTimeout(5)
+        try {
+          val rs =
+            st.executeQuery(s"SELECT offset_key, offset_val FROM `$tableName` WHERE offset_val IS NOT NULL LIMIT 2")
+          val rows = Vector.newBuilder[(String, String)]
+          try while (rs.next()) rows += (Option(rs.getString(1)).getOrElse("") -> rs.getString(2))
+          finally rs.close()
+          val fetched = rows.result()
+          if (fetched.isEmpty) DurableOffsetLookupResult.Missing
+          else if (fetched.size > 1) DurableOffsetLookupResult.Invalid("CHECKPOINT_MULTIPLE_ROWS")
+          else {
+            val (k, v) = fetched.head
+            if (checkPartition) {
+              val parsedKey = Try(k.parseJson).toOption
+              val expected  = JsArray(JsString(captureId), JsObject("server" -> JsString(captureId)))
+              if (!parsedKey.contains(expected))
+                return DurableOffsetLookupResult.Invalid("CHECKPOINT_PARTITION_MISMATCH")
+            }
+            val parsedVal = Try(v.parseJson.asJsObject.fields).toOption
+            parsedVal match {
+              case None => DurableOffsetLookupResult.Invalid("CHECKPOINT_JSON_INVALID")
+              case Some(fields) =>
+                fields.get("snapshot") match {
+                  case Some(JsString("INITIAL")) => DurableOffsetLookupResult.Invalid("INITIAL")
+                  case None | Some(JsBoolean(false)) | Some(JsString("false")) =>
+                    DurableOffsetLookupResult.Verified(v)
+                  case _ => DurableOffsetLookupResult.Invalid("CHECKPOINT_SNAPSHOT_INVALID")
+                }
+            }
+          }
+        } finally st.close()
+      } catch {
+        case NonFatal(err) =>
+          DurableOffsetLookupResult.Unreadable(Option(err.getMessage).getOrElse(err.getClass.getSimpleName))
+      }
+
+    if (tableExists(conn, scopedTable)) Some(readOffsetTable(scopedTable, checkPartition = true))
+    else if (tableExists(conn, "capture_offsets")) Some(readOffsetTable("capture_offsets", checkPartition = false))
+    else None
+  }
+
+  private[cdc] def findVerifiedAckSeqForOffsetOn(
+      jdbc: FencedJdbc,
+      conn: Connection,
+      captureId: String,
+      offsetJson: String): Option[Long] = {
+    val canonical = Try(MySQLCdcGroup.canonical(offsetJson.parseJson)).toOption.getOrElse(return None)
+    val hash      = MySQLCdcGroup.hash(canonical)
+    val liveOpt = jdbc
+      .query(
+        conn,
+        "SELECT seq FROM pekko_capture_log WHERE capture_id = ? AND kind = 'ACK' AND table_name = ? ORDER BY seq DESC LIMIT 1",
+        captureId,
+        hash)
+      .headOption
+      .map(_("seq").toLong)
+    val pinnedOpt = jdbc
+      .query(
+        conn,
+        "SELECT seq FROM pekko_capture_log_pinned WHERE capture_id = ? AND kind = 'ACK' AND table_name = ? ORDER BY seq DESC LIMIT 1",
+        captureId,
+        hash)
+      .headOption
+      .map(_("seq").toLong)
+    val seqOpt = Vector(liveOpt, pinnedOpt).flatten.maxOption
+    seqOpt.filter { seq =>
+      Try {
+        CaptureLogPartitionManager.lookupFrameRow(jdbc, conn, captureId, seq).exists { frame =>
+          val payload = frame("payload").parseJson.asJsObject.fields
+          frame("kind") == "ACK" &&
+            frame("table_name") == hash &&
+            MySQLCdcGroup.canonical(payload("offset")) == canonical
+        }
+      }.getOrElse(false)
+    }
+  }
+
+  /**
+   * Live state-DB verification used by [[CaptureLogPartitionManager.computeGlobalSafeDropCeiling]]
+   * so that even if a peer capture fails to persist `gc_blocked = 1` (e.g. DB write rejection or
+   * crash), shared physical partition `DROP` still fails closed whenever any capture's durable
+   * offset `D` in the shared state DB is missing, invalid, unreadable, or behind `ckptSeq`.
+   */
+  private[cdc] def verifyDurableOffsetPermitOn(
+      jdbc: FencedJdbc,
+      conn: Connection,
+      captureId: String,
+      ckptSeq: Long,
+      requireOffsetPresent: Boolean): Boolean =
+    lookupScopedOffsetOn(conn, captureId) match {
+      case None =>
+        !requireOffsetPresent
+      case Some(DurableOffsetLookupResult.Verified(offsetJson)) =>
+        findVerifiedAckSeqForOffsetOn(jdbc, conn, captureId, offsetJson).exists(_ >= ckptSeq)
+      case Some(_) =>
+        false
+    }
 }

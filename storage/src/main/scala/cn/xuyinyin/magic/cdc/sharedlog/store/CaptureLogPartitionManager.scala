@@ -1,7 +1,7 @@
 package cn.xuyinyin.magic.cdc.sharedlog.store
 
 import cn.xuyinyin.magic.cdc.jdbc.FencedJdbc
-import cn.xuyinyin.magic.cdc.sharedlog.ack.{CaptureRetentionPolicy, ConsumerFloorSnapshot, RetentionDecision}
+import cn.xuyinyin.magic.cdc.sharedlog.ack.{CaptureAckChainStore, CaptureRetentionPolicy, ConsumerFloorSnapshot, RetentionDecision}
 import spray.json._
 
 import java.sql.Connection
@@ -218,19 +218,39 @@ object CaptureLogPartitionManager {
     val captures = jdbc.query(conn, "SELECT capture_id, next_seq FROM pekko_capture_readers")
     if (captures.isEmpty) 0L
     else {
+      val nowMillis = System.currentTimeMillis()
       val ceilings = captures.map { r =>
         val capId   = r("capture_id")
         val nextSeq = r("next_seq").toLong
         val ckptOpt = jdbc
           .query(
             conn,
-            "SELECT checkpoint_seq, COALESCE(gc_blocked, 0) AS gc_blocked FROM pekko_capture_ack_checkpoints_v1 WHERE capture_id = ?",
+            """SELECT checkpoint_seq,
+              |       COALESCE(gc_blocked, 0) AS gc_blocked,
+              |       COALESCE(gc_permit_epoch, 0) AS gc_permit_epoch,
+              |       COALESCE(gc_permit_expires_at, 0) AS gc_permit_expires_at,
+              |       gc_permit_owner_attempt,
+              |       COALESCE(gc_permit_offset_verified, 0) AS gc_permit_offset_verified
+              |FROM pekko_capture_ack_checkpoints_v1
+              |WHERE capture_id = ?""".stripMargin,
             capId)
           .headOption
           .flatMap { row =>
-            val blockedFlag = row("gc_blocked")
-            if (blockedFlag == "1" || blockedFlag.equalsIgnoreCase("true")) None
-            else Some(row("checkpoint_seq").toLong)
+            val blockedFlag    = row("gc_blocked")
+            val isBlocked      = blockedFlag == "1" || blockedFlag.equalsIgnoreCase("true")
+            val permitEpoch    = row("gc_permit_epoch").toLong
+            val permitExpires  = row("gc_permit_expires_at").toLong
+            val ownerAttempt   = Option(row("gc_permit_owner_attempt")).filter(_.nonEmpty)
+            val offsetFlag     = row("gc_permit_offset_verified")
+            val offsetRequired = offsetFlag == "1" || offsetFlag.equalsIgnoreCase("true")
+            val ckptSeq        = row("checkpoint_seq").toLong
+            val permitValid =
+              !isBlocked &&
+                permitEpoch > 0L &&
+                permitExpires > nowMillis &&
+                CaptureAckChainStore.verifyOwnerPermitOn(jdbc, conn, capId, ownerAttempt, nowMillis) &&
+                CaptureAckChainStore.verifyDurableOffsetPermitOn(jdbc, conn, capId, ckptSeq, offsetRequired)
+            if (permitValid) Some(ckptSeq) else None
           }
 
         ckptOpt match {

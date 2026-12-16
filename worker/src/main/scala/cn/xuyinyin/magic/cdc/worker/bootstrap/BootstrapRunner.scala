@@ -518,6 +518,12 @@ final class BootstrapRunner(
               throw new IllegalStateException(
                 s"cancel drain incomplete before K: deltaAfter=${state.deltaAfter} < requiredGroupSeq=${drain.requiredGroupSeq} (kSeq=${drain.kSeq})")
             }
+            if (drain.requiredGroupSeq > 0L) {
+              // Ensure both observed and verified journal floors are durably projected through
+              // state.deltaAfter >= H even when streaming had already caught up before cancel ran.
+              registerRetention(state)
+              recordProgress(state)
+            }
             logStore.markDrainDrained(id, sub.generation, state.executionId, state.deltaAfter)
           }
         }

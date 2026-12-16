@@ -81,8 +81,8 @@ private[cdc] object CaptureRetentionPolicy {
    *  - `B_PENDING`: always `Blocked` (has not bound `B` yet).
    *  - `CANCELED`: `Retired` ONLY when `b_seq` was never established or drain proof is `RELEASED`.
    *  - `CAPTURE_STOPPED`: `Retired` ONLY when a matching drain proof row in `pekko_capture_drain_v1`
-   *    has `state == "RELEASED"`. Otherwise, while draining (or legacy `CAPTURE_STOPPED` lacking a proof),
-   *    it is protected at least as strictly as `CAPTURE_READY` (`KeepFrom(minFloor)` or `Blocked`).
+   *    has `state == "RELEASED"`. While `SEALED`, `DRAINED`, or lacking a drain proof, it remains
+   *    `Blocked` so no frame is physically reclaimed until drain + ownership release are durably proven.
    *  - `CAPTURE_READY`: `Blocked` if no consumer is registered or any consumer floor is `<= 0`;
    *    otherwise `KeepFrom(minFloor)`.
    */
@@ -101,13 +101,9 @@ private[cdc] object CaptureRetentionPolicy {
       case "CAPTURE_STOPPED" =>
         if (drainState.contains("RELEASED")) {
           RetentionDecision.Retired("drain_released")
-        } else if (consumers.isEmpty) {
+        } else {
           RetentionDecision.Blocked(
             s"capture_stopped_awaiting_release_proof(drainState=${drainState.getOrElse("ABSENT")})")
-        } else {
-          val minFloor = consumers.map(effectiveConsumerFloor(_, discoveryStatus)).min
-          if (minFloor <= 0L) RetentionDecision.Blocked("capture_stopped_floor_zero")
-          else RetentionDecision.KeepFrom(minFloor)
         }
       case "CAPTURE_READY" =>
         if (consumers.isEmpty) {

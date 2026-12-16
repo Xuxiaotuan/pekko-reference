@@ -199,8 +199,16 @@ final class CaptureDurableOffsetAndCancelDrainSpec extends AnyFunSuite with Matc
       store.markDrainDrained("sub-safe", "gen-1", "exec-1", expected.last)
     }
 
-    // Advance consumer progress through H, then advance drain proof: SEALED -> DRAINED -> RELEASED
+    // Advance consumer progress (both observed_floor and verified journal_floor) through H with COMPLETE discovery,
+    // then advance drain proof: SEALED -> DRAINED -> RELEASED
     store.projectConsumerJournal(consumerId, "BOOTSTRAP", "sub-safe", "bootstrap", expected.last, 3L, "cp-drained")
+    store.tryCompleteConsumerDiscovery() shouldBe true
+    val cVerify = open()
+    try {
+      val st = cVerify.createStatement()
+      try st.executeUpdate(s"UPDATE pekko_capture_consumers_v1 SET journal_floor = ${expected.last}") shouldBe 1
+      finally st.close()
+    } finally cVerify.close()
     val drained = store.markDrainDrained("sub-safe", "gen-1", "exec-1", expected.last).get
     drained.state shouldBe CaptureDrainStore.StateDrained
     // Still DRAINED (ownership not yet released) -> still protected from retirement
@@ -440,4 +448,191 @@ final class CaptureDurableOffsetAndCancelDrainSpec extends AnyFunSuite with Matc
     legacyStore.tryCompleteConsumerDiscovery() shouldBe false
     legacyStore.discoveryComplete shouldBe false
   }
+
+  for (mode <- List("missing", "unverified", "completeZero", "wrongGen", "confirmed"))
+    test(s"B08: markDrainDrained requires trusted COMPLETE consumer proof (mode=$mode)") {
+      val (open, _) = newH2Db()
+      val store     = new MySQLCaptureStore(open, "cap-gc", "uuid-gc", maxBytes = 64L * 1024 * 1024)
+      store.initialize()
+      val schema = store.rememberSchema("orders", """{"columns":["id","v"]}""")
+      store.register("sub-safe", "orders", "gen-1", schema.id)
+      store.bind("sub-safe", CapturePoint("mysql-bin.000001", 10L, 0), "{}", stop = false)
+      store.registerFence("f-safe", "sub-safe", "F", "{}")
+      val fSeq       = store.bindFence("f-safe", CapturePoint("mysql-bin.000001", 20L, 0), "{}")
+      val consumerId =
+        if (mode == "wrongGen") CaptureConsumerIdentity.bootstrap("cap-gc", "sub-safe", "gen-other")
+        else CaptureConsumerIdentity.bootstrap("cap-gc", "sub-safe", "gen-1")
+      if (mode != "missing") {
+        store.registerConsumer(consumerId, "BOOTSTRAP", "sub-safe", "bootstrap", fSeq)
+        store.projectConsumerJournal(consumerId, "BOOTSTRAP", "sub-safe", "bootstrap", fSeq, 2L, "cp-obs")
+      }
+      (1 to 3).foreach { i =>
+        store.appendBatchAndCover(
+          Vector(makeGroup(store, "orders", i, 30L + i * 10L)),
+          s"""{"file":"mysql-bin.000001","pos":${30L + i * 10L}}""",
+          alreadyValidated = false,
+          requireAllRouted = true)
+      }
+
+      store.bind("sub-safe", CapturePoint("mysql-bin.000001", 110L, 0), "{}", stop = true)
+      val h = store.drainRecord("sub-safe", "gen-1").get.requiredGroupSeq
+      h should be > 0L
+
+      if (mode != "missing") {
+        store.projectConsumerJournal(consumerId, "BOOTSTRAP", "sub-safe", "bootstrap", h, 3L, "cp-next")
+      }
+      if (mode == "completeZero" || mode == "wrongGen" || mode == "confirmed") {
+        store.tryCompleteConsumerDiscovery() shouldBe true
+      }
+      if (mode == "wrongGen" || mode == "confirmed") {
+        val c = open()
+        try {
+          val st = c.createStatement()
+          try st.executeUpdate(s"UPDATE pekko_capture_consumers_v1 SET journal_floor = $h") shouldBe 1
+          finally st.close()
+        } finally c.close()
+      }
+
+      val res = scala.util.Try {
+        store.markDrainDrained("sub-safe", "gen-1", "run-1", h)
+        store.markDrainReleased("sub-safe", "gen-1", "released:run-1")
+      }
+      val rec     = store.drainRecord("sub-safe", "gen-1").get
+      val deleted = store.reclaimConsumedGroups(5000)._1
+      if (mode == "confirmed") {
+        res.isSuccess shouldBe true
+        rec.isReleased shouldBe true
+        deleted shouldBe 3
+      } else {
+        res.isFailure shouldBe true
+        rec.state shouldBe CaptureDrainStore.StateSealed
+        rec.isReleased shouldBe false
+        deleted shouldBe 0
+      }
+    }
+
+  for (failRevoke <- List(false, true))
+    test(s"C14: shared-partition GC fails closed even if DB rejects gc_blocked=1 revocation (failRevoke=$failRevoke)") {
+      val (open, url) = newH2Db()
+      val a           = new MySQLCaptureStore(open, "cap-a", "line-a", 64L * 1024 * 1024, partitionStep = 16L)
+      val b           = new MySQLCaptureStore(open, "cap-b", "line-b", 64L * 1024 * 1024, partitionStep = 16L)
+      val c           = open()
+      try {
+        val state = MySQLCdcStateConfig(url, "sa", "", "capture_offsets", "capture_history", 1000)
+        def gc(st: MySQLCaptureStore) =
+          st.checkpointAndReclaimHistoricalAcksChecked(
+            256,
+            10000,
+            Some(SharedCaptureStartupSupport.durableOffsetResolver(state, st.captureId)))
+        def offset(i: Int) = s"""{"file":"mysql-bin.000001","pos":${i * 10}}"""
+        val stmt           = c.createStatement()
+        try {
+          for (st <- List(a, b)) {
+            val id = st.captureId
+            st.initialize()
+            st.tryCompleteConsumerDiscovery() shouldBe true
+            st.rememberSchema("orders", """{"columns":["id","v"]}""")
+            (1 to 300).foreach(i => st.cover(offset(i)))
+            val src = MySQLCdcSourceConfig(id, "localhost", 3306, "db", "rows", "u", "p", 1L, 128, 100)
+            val tbl = MySQLDebeziumConnector.connectorProperties(src, state).getProperty("offset.storage.jdbc.table.name")
+            stmt.execute(
+              s"CREATE TABLE `$tbl` (id VARCHAR(36) NOT NULL, offset_key VARCHAR(1255), offset_val VARCHAR(1255), record_insert_ts TIMESTAMP, record_insert_seq INT, PRIMARY KEY(id))")
+            val ins = c.prepareStatement(s"INSERT INTO `$tbl` VALUES ('one', ?, ?, CURRENT_TIMESTAMP, 1)")
+            try {
+              ins.setString(1, s"""["$id",{"server":"$id"}]""")
+              ins.setString(2, offset(300))
+              ins.executeUpdate()
+            } finally ins.close()
+            gc(st).anchorSeq shouldBe Some(46L)
+          }
+
+          if (failRevoke) {
+            stmt.execute(
+              s"""CREATE TRIGGER fail_revoke BEFORE UPDATE ON pekko_capture_ack_checkpoints_v1
+                 |FOR EACH ROW CALL "${classOf[RejectCapAGcBlockTrigger].getName}"""".stripMargin)
+          }
+          val capATable = MySQLDebeziumConnector.connectorStateTables(state, "cap-a")._1
+          stmt.executeUpdate(s"DELETE FROM `$capATable`")
+
+          val aa      = scala.util.Try(gc(a))
+          val bb      = gc(b)
+          val dropped = b.maintainPartitions().droppedPartitions
+          val rs = stmt.executeQuery("SELECT gc_blocked FROM pekko_capture_ack_checkpoints_v1 WHERE capture_id='cap-a'")
+          try {
+            rs.next() shouldBe true
+            val flag = rs.getInt(1)
+            if (failRevoke) {
+              // Revocation SQL error MUST propagate (never silently swallowed), and peer MUST NOT drop partitions!
+              aa.isFailure shouldBe true
+              flag shouldBe 0
+            } else {
+              aa.isSuccess shouldBe true
+              aa.get.blocked shouldBe true
+              flag shouldBe 1
+            }
+          } finally rs.close()
+          bb.blocked shouldBe false
+          dropped shouldBe empty
+
+          if (!failRevoke) {
+            val restore = c.prepareStatement(s"INSERT INTO `$capATable` VALUES ('restore', ?, ?, CURRENT_TIMESTAMP, 1)")
+            try {
+              restore.setString(1, """["cap-a",{"server":"cap-a"}]""")
+              restore.setString(2, offset(300))
+              restore.executeUpdate()
+            } finally restore.close()
+            gc(a).blocked shouldBe false
+            b.maintainPartitions().droppedPartitions should not be empty
+          }
+        } finally stmt.close()
+      } finally c.close()
+    }
+
+  test("C14: expired positive GC permit blocks shared-partition DROP even when gc_blocked=0") {
+    val (open, _) = newH2Db()
+    val a         = new MySQLCaptureStore(open, "cap-a", "line-a", 64L * 1024 * 1024, partitionStep = 16L)
+    a.initialize()
+    a.tryCompleteConsumerDiscovery() shouldBe true
+    a.rememberSchema("orders", """{"columns":["id","v"]}""")
+    (1 to 300).foreach(i => a.cover(s"""{"file":"mysql-bin.000001","pos":${i * 10}}"""))
+    a.checkpointAndReclaimHistoricalAcks(retainRecentAcks = 256, maxDeleteRows = 10000)
+
+    val c = open()
+    try {
+      val jdbc = new cn.xuyinyin.magic.cdc.jdbc.FencedJdbc(open)
+      // Positive permit valid -> ceiling > 0
+      cn.xuyinyin.magic.cdc.sharedlog.store.CaptureLogPartitionManager
+        .computeGlobalSafeDropCeiling(jdbc, c) should be > 0L
+
+      // Expire the positive permit while leaving gc_blocked = 0 -> MUST fail closed (0L)
+      val st = c.createStatement()
+      try st.executeUpdate("UPDATE pekko_capture_ack_checkpoints_v1 SET gc_permit_expires_at = 1 WHERE capture_id = 'cap-a'") shouldBe 1
+      finally st.close()
+
+      cn.xuyinyin.magic.cdc.sharedlog.store.CaptureLogPartitionManager
+        .computeGlobalSafeDropCeiling(jdbc, c) shouldBe 0L
+      a.maintainPartitions().droppedPartitions shouldBe empty
+    } finally c.close()
+  }
+}
+
+final class RejectCapAGcBlockTrigger extends org.h2.api.Trigger {
+  override def init(
+      conn: Connection,
+      schemaName: String,
+      triggerName: String,
+      tableName: String,
+      before: Boolean,
+      `type`: Int): Unit = ()
+
+  override def fire(conn: Connection, oldRow: Array[AnyRef], newRow: Array[AnyRef]): Unit = {
+    val captureId = Option(newRow(0)).map(_.toString).getOrElse("")
+    val gcBlocked = Option(newRow(4)).exists(v => v.toString == "1" || v.toString.equalsIgnoreCase("true"))
+    if (captureId == "cap-a" && gcBlocked) {
+      throw new java.sql.SQLException("injected permit revocation failure", "45000")
+    }
+  }
+
+  override def close(): Unit  = ()
+  override def remove(): Unit = ()
 }
