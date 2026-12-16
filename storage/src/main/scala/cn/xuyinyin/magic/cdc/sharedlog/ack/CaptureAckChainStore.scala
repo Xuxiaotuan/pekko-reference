@@ -3,14 +3,16 @@ package cn.xuyinyin.magic.cdc.sharedlog.ack
 import cn.xuyinyin.magic.cdc.jdbc.FencedJdbc
 import cn.xuyinyin.magic.cdc.model.MySQLCdcGroup
 import cn.xuyinyin.magic.cdc.sharedlog.codec.CapturePayloadCodec
-import cn.xuyinyin.magic.cdc.sharedlog.store.{CaptureLogPartitionManager, CapturePoint}
+import cn.xuyinyin.magic.cdc.sharedlog.store.{CaptureDrainStore, CaptureLogPartitionManager, CapturePoint}
 import cn.xuyinyin.magic.cdc.model.JsonFields._
+import org.slf4j.LoggerFactory
 
 import spray.json._
 
 import java.sql.Connection
 import scala.collection.mutable
 import scala.util.Try
+import scala.util.control.NonFatal
 
 /** Traverses the actual D ACK's immutable parent chain, with a bounded recovery budget. */
 private[magic] object CaptureAckProof {
@@ -90,6 +92,8 @@ final private[cdc] class CaptureAckChainStore(
     readFrame: (Connection, Long) => Map[String, String],
     appendRaw: (Connection, String, String, String, String, String, String, Option[CapturePoint], String) => Long,
     frameDigest: (String, String, String, String, String, Option[String]) => String) {
+
+  private val logger = LoggerFactory.getLogger(getClass)
 
   private val recentFrameDigests = new java.util.LinkedHashMap[java.lang.Long, String](2048, 0.75f, true) {
     override protected def removeEldestEntry(eldest: java.util.Map.Entry[java.lang.Long, String]): Boolean =
@@ -490,34 +494,62 @@ final private[cdc] class CaptureAckChainStore(
    * @return `(deletedFrameCount, freedBytes, remainingUsedBytes)`
    */
   def reclaimConsumedGroups(conn: Connection, maxDeleteRows: Int): (Int, Long, Long) = {
-    val activeFloorSql =
-      """SELECT s.request_id AS sub_id,
-        |       MIN(CASE
-        |         WHEN c.consumer_kind = 'BOOTSTRAP' AND (c.journal_floor > 0 OR COALESCE(g.discovery_status, 'UNKNOWN') = 'COMPLETE')
-        |           THEN LEAST(c.observed_floor, c.journal_floor)
-        |         ELSE c.observed_floor
-        |       END) AS floor_seq
-        |FROM pekko_capture_subscriptions s
-        |JOIN pekko_capture_consumers_v1 c
-        |  ON c.capture_id = s.capture_id AND c.subscription_id = s.request_id
-        |LEFT JOIN pekko_capture_gc_state_v1 g
-        |  ON g.capture_id = s.capture_id
-        |WHERE s.capture_id = ? AND s.status = 'CAPTURE_READY'
-        |GROUP BY s.request_id""".stripMargin
-    val activeFloors = jdbc.query(conn, activeFloorSql, captureId).flatMap { r =>
-      val floor = r("floor_seq").toLong - 1L
-      if (floor > 0L) Some(r("sub_id") -> floor) else None
-    }
+    val discoveryStatus = jdbc
+      .query(conn, "SELECT discovery_status FROM pekko_capture_gc_state_v1 WHERE capture_id = ?", captureId)
+      .headOption
+      .flatMap(r => Option(r("discovery_status")))
+      .getOrElse("UNKNOWN")
 
-    val stoppedSql =
-      "SELECT request_id AS sub_id FROM pekko_capture_subscriptions WHERE capture_id = ? AND status IN ('CANCELED', 'CAPTURE_STOPPED')"
-    val stoppedSubs = jdbc.query(conn, stoppedSql, captureId).map(_("sub_id"))
+    val subs = jdbc.query(
+      conn,
+      "SELECT request_id, generation, status, b_seq FROM pekko_capture_subscriptions WHERE capture_id = ?",
+      captureId)
+
+    val consumersBySub: Map[String, Vector[ConsumerFloorSnapshot]] = jdbc
+      .query(
+        conn,
+        """SELECT subscription_id, consumer_kind, observed_floor, journal_floor, audit_floor
+          |FROM pekko_capture_consumers_v1
+          |WHERE capture_id = ?""".stripMargin,
+        captureId)
+      .groupBy(_("subscription_id"))
+      .view
+      .mapValues(_.map { r =>
+        ConsumerFloorSnapshot(
+          consumerKind = r("consumer_kind"),
+          observedFloor = r("observed_floor").toLong,
+          journalFloor = r("journal_floor").toLong,
+          auditFloor = r("audit_floor").toLong)
+      })
+      .toMap
+
+    val drainStates = CaptureDrainStore.drainStatesBySubscription(jdbc, conn, captureId)
+
+    val boundedDeletes = Vector.newBuilder[(String, Long)]
+    val retiredSubs    = Vector.newBuilder[String]
+
+    subs.foreach { sub =>
+      val subId      = sub("request_id")
+      val generation = sub("generation")
+      val status     = sub("status")
+      val hasB       = Option(sub("b_seq")).exists(_.nonEmpty)
+      val drainState = drainStates.get((subId, generation))
+      val consumers  = consumersBySub.getOrElse(subId, Vector.empty)
+      CaptureRetentionPolicy.evaluateSubscription(status, hasB, drainState, discoveryStatus, consumers) match {
+        case RetentionDecision.KeepFrom(keepSeq) if keepSeq > 1L =>
+          boundedDeletes += (subId -> (keepSeq - 1L))
+        case RetentionDecision.Retired(_) =>
+          retiredSubs += subId
+        case _ =>
+          ()
+      }
+    }
 
     var remainingBudget = maxDeleteRows
     val allSeqs         = Vector.newBuilder[Long]
     var totalFreedBytes = 0L
 
-    activeFloors.foreach { case (subId, safeFloor) =>
+    boundedDeletes.result().foreach { case (subId, safeFloor) =>
       if (remainingBudget > 0) {
         val sql =
           """SELECT seq, OCTET_LENGTH(payload) + OCTET_LENGTH(COALESCE(resume_json, '')) + 256 AS sz
@@ -533,7 +565,8 @@ final private[cdc] class CaptureAckChainStore(
       }
     }
 
-    stoppedSubs.foreach { subId =>
+    val retired = retiredSubs.result()
+    retired.foreach { subId =>
       if (remainingBudget > 0) {
         val sql =
           """SELECT seq, OCTET_LENGTH(payload) + OCTET_LENGTH(COALESCE(resume_json, '')) + 256 AS sz
@@ -550,132 +583,296 @@ final private[cdc] class CaptureAckChainStore(
     }
 
     val deleted = deleteFramesAndAdjustBytes(conn, "GROUP", allSeqs.result(), totalFreedBytes, batchChunk = 500)
-    releaseTerminalConsumers(conn)
+    releaseTerminalConsumers(conn, retired.toSet)
     deleted
   }
 
   /**
-   * Drops consumer rows belonging to terminally cancelled subscriptions.
-   *
-   * Why this is not just housekeeping: a consumer row pins `journal_floor`, and once the log GC has
-   * reclaimed the frames below that floor the row can neither resume nor be verified — every
-   * re-subscription of that table then deferred forever with `capture proof references a missing
-   * frame`. 29 of 74 rows were in that state on a long-running deployment, and the only recovery was
-   * a hand-written DELETE. Released at the terminal transition instead, the rows never accumulate.
-   *
-   * `CAPTURE_STOPPED` is deliberately excluded: a stopped subscription may still have a worker
-   * draining its last batch, and deleting the row mid-flight would fail that ack.
+   * Drops consumer rows belonging strictly to terminally retired subscriptions (`CANCELED` without `B`
+   * or `CAPTURE_STOPPED` with durable `RELEASED` drain proof).
    */
-  private def releaseTerminalConsumers(conn: Connection): Int = {
-    val sql =
-      """DELETE c FROM pekko_capture_consumers_v1 c
-        |JOIN pekko_capture_subscriptions s
-        |  ON s.capture_id = c.capture_id AND s.request_id = c.subscription_id
-        |WHERE c.capture_id = ? AND s.status = 'CANCELED'""".stripMargin
-    Try(jdbc.update(conn, sql, captureId)).getOrElse(0)
+  private def releaseTerminalConsumers(conn: Connection, retiredSubscriptions: Set[String]): Int =
+    if (retiredSubscriptions.isEmpty) 0
+    else {
+      var removed = 0
+      retiredSubscriptions.toVector.grouped(256).foreach { chunk =>
+        val placeholders = chunk.map(_ => "?").mkString(",")
+        val sql =
+          s"DELETE FROM pekko_capture_consumers_v1 WHERE capture_id = ? AND subscription_id IN ($placeholders)"
+        val args: Vector[Any] = Vector[Any](captureId) ++ chunk
+        removed += Try(jdbc.update(conn, sql, args: _*)).getOrElse(0)
+      }
+      removed
+    }
+
+  private def defaultScopedOffsetLookup(conn: Connection): Option[DurableOffsetLookupResult] = {
+    val suffix      = MySQLCdcGroup.hash(captureId).take(32)
+    val scopedTable = s"capture_offsets_$suffix"
+    def tableExists(tableName: String): Boolean = {
+      val rs = conn.getMetaData.getTables(conn.getCatalog, null, tableName, Array("TABLE"))
+      try rs.next()
+      finally rs.close()
+    }
+    def readOffsetTable(tableName: String, checkPartition: Boolean): DurableOffsetLookupResult =
+      try {
+        val st = conn.createStatement()
+        st.setQueryTimeout(5)
+        try {
+          val rs =
+            st.executeQuery(s"SELECT offset_key, offset_val FROM `$tableName` WHERE offset_val IS NOT NULL LIMIT 2")
+          val rows = Vector.newBuilder[(String, String)]
+          try while (rs.next()) rows += (Option(rs.getString(1)).getOrElse("") -> rs.getString(2))
+          finally rs.close()
+          val fetched = rows.result()
+          if (fetched.isEmpty) DurableOffsetLookupResult.Missing
+          else if (fetched.size > 1) DurableOffsetLookupResult.Invalid("CHECKPOINT_MULTIPLE_ROWS")
+          else {
+            val (k, v) = fetched.head
+            if (checkPartition) {
+              val parsedKey = Try(k.parseJson).toOption
+              val expected  = JsArray(JsString(captureId), JsObject("server" -> JsString(captureId)))
+              if (!parsedKey.contains(expected)) return DurableOffsetLookupResult.Invalid("CHECKPOINT_PARTITION_MISMATCH")
+            }
+            val parsedVal = Try(v.parseJson.asJsObject.fields).toOption
+            parsedVal match {
+              case None => DurableOffsetLookupResult.Invalid("CHECKPOINT_JSON_INVALID")
+              case Some(fields) =>
+                fields.get("snapshot") match {
+                  case Some(JsString("INITIAL")) => DurableOffsetLookupResult.Invalid("INITIAL")
+                  case None | Some(JsBoolean(false)) | Some(JsString("false")) =>
+                    DurableOffsetLookupResult.Verified(v)
+                  case _ => DurableOffsetLookupResult.Invalid("CHECKPOINT_SNAPSHOT_INVALID")
+                }
+            }
+          }
+        } finally st.close()
+      } catch {
+        case NonFatal(err) =>
+          DurableOffsetLookupResult.Unreadable(Option(err.getMessage).getOrElse(err.getClass.getSimpleName))
+      }
+
+    if (tableExists(scopedTable)) Some(readOffsetTable(scopedTable, checkPartition = true))
+    else if (tableExists("capture_offsets")) Some(readOffsetTable("capture_offsets", checkPartition = false))
+    else None
+  }
+
+  private def findVerifiedAckSeqForOffset(conn: Connection, offsetJson: String): Option[Long] = {
+    val canonical = Try(offsetKey(offsetJson)).toOption.getOrElse(return None)
+    val hash      = MySQLCdcGroup.hash(canonical)
+    val liveOpt = jdbc
+      .query(
+        conn,
+        "SELECT seq FROM pekko_capture_log WHERE capture_id = ? AND kind = 'ACK' AND table_name = ? ORDER BY seq DESC LIMIT 1",
+        captureId,
+        hash)
+      .headOption
+      .map(_("seq").toLong)
+    val pinnedOpt = jdbc
+      .query(
+        conn,
+        "SELECT seq FROM pekko_capture_log_pinned WHERE capture_id = ? AND kind = 'ACK' AND table_name = ? ORDER BY seq DESC LIMIT 1",
+        captureId,
+        hash)
+      .headOption
+      .map(_("seq").toLong)
+    val seqOpt = Vector(liveOpt, pinnedOpt).flatten.maxOption
+    seqOpt.filter { seq =>
+      Try {
+        val frame   = readFrame(conn, seq)
+        val payload = frame("payload").parseJson.asJsObject.fields
+        frame("kind") == "ACK" &&
+          frame("table_name") == hash &&
+          MySQLCdcGroup.canonical(payload("offset")) == canonical
+      }.getOrElse(false)
+    }
   }
 
   /**
    * Folds the historical `ACK` hash chain by sealing a monotonic checkpoint anchor in
    * `pekko_capture_ack_checkpoints_v1`, then deletes older `ACK` frames while preserving any `ACK`
-   * still referenced by an active `pekko_capture_fences.covered_seq` proof.
+   * still referenced by `D`, `pekko_capture_fences.covered_seq`, or `B_INTENT`.
    *
-   * @param conn             active fenced state-database connection
-   * @param retainRecentAcks minimum tail of recent `ACK` frames retained above the folded anchor
-   * @param maxDeleteRows    maximum `ACK` rows deleted per transaction batch
-   * @return `(deletedAckCount, freedBytes, remainingUsedBytes)`
+   * When `resolveDurableOffset` is supplied (all production Capture GC paths), missing, unreadable,
+   * invalid, uncovered, or behind-anchor `D` fails closed (`blocked = true`, 0 deletes) so callers
+   * also halt partition `DROP` on the same cycle.
    */
-  def checkpointAndReclaimHistoricalAcks(
+  def checkpointAndReclaimHistoricalAcksChecked(
       conn: Connection,
       retainRecentAcks: Int,
-      maxDeleteRows: Int): (Int, Long, Long) = {
+      maxDeleteRows: Int,
+      resolveDurableOffset: Option[Connection => DurableOffsetLookupResult] = None): AckReclaimResult = {
+    def blocked(reason: String, dSeq: Option[Long] = None): AckReclaimResult = {
+      logger.warn(
+        "CDC historical ACK GC blocked capture={} reason={} durableOffsetSeq={}",
+        captureId,
+        reason,
+        dSeq.map(_.toString).getOrElse("none"))
+      AckReclaimResult(
+        deletedRows = 0,
+        freedBytes = 0L,
+        remainingUsedBytes = currentUsedBytes(conn),
+        blocked = true,
+        blockReason = Some(reason),
+        anchorSeq = None,
+        durableOffsetSeq = dSeq)
+    }
+
     val recentSql =
       "SELECT seq, digest FROM pekko_capture_log WHERE capture_id = ? AND kind = 'ACK' ORDER BY seq DESC LIMIT ?"
     val recentAcks = jdbc.query(conn, recentSql, captureId, retainRecentAcks)
     if (recentAcks.size < retainRecentAcks) {
-      (0, 0L, currentUsedBytes(conn))
-    } else {
-      val anchorRow    = recentAcks.last
-      val rawAnchorSeq = anchorRow("seq").toLong
-      val dOffsetFloorOpt: Option[Long] = Try {
-        jdbc
-          .query(conn, "SELECT offset_val FROM capture_offsets WHERE offset_val IS NOT NULL")
-          .flatMap { r =>
-            val hash = MySQLCdcGroup.hash(offsetKey(r("offset_val")))
-            jdbc
-              .query(
-                conn,
-                "SELECT seq FROM pekko_capture_log WHERE capture_id = ? AND kind = 'ACK' AND table_name = ? ORDER BY seq DESC LIMIT 1",
-                captureId,
-                hash)
-              .headOption
-              .map(_("seq").toLong)
-          }
-          .minOption
-      }.toOption.flatten
-      val anchorSeq = dOffsetFloorOpt match {
-        case Some(dSeq) if dSeq < rawAnchorSeq => dSeq
-        case _                                 => rawAnchorSeq
-      }
-      val anchorDigest =
-        if (anchorSeq == rawAnchorSeq) anchorRow("digest")
-        else readFrame(conn, anchorSeq)("digest")
-      val verifiedAnchor = readFrame(conn, anchorSeq)
-      require(
-        verifiedAnchor("kind") == "ACK" && verifiedAnchor("digest") == anchorDigest,
-        "ACK checkpoint anchor corrupted")
-
-      val upsertCkptSql =
-        if (CaptureLogPartitionManager.isMySql(conn))
-          """INSERT INTO pekko_capture_ack_checkpoints_v1(capture_id, checkpoint_seq, checkpoint_digest, updated_at)
-            |VALUES(?, ?, ?, ?)
-            |ON DUPLICATE KEY UPDATE
-            |  checkpoint_seq    = GREATEST(checkpoint_seq, VALUES(checkpoint_seq)),
-            |  checkpoint_digest = IF(VALUES(checkpoint_seq) >= checkpoint_seq, VALUES(checkpoint_digest), checkpoint_digest),
-            |  updated_at        = VALUES(updated_at)""".stripMargin
-        else
-          """MERGE INTO pekko_capture_ack_checkpoints_v1(capture_id, checkpoint_seq, checkpoint_digest, updated_at)
-            |KEY(capture_id) VALUES(?, ?, ?, ?)""".stripMargin
-      jdbc.update(conn, upsertCkptSql, captureId, anchorSeq, anchorDigest, System.currentTimeMillis())
-
-      val ckpt = jdbc
-        .query(conn, "SELECT checkpoint_seq FROM pekko_capture_ack_checkpoints_v1 WHERE capture_id = ?", captureId)
-        .head("checkpoint_seq")
-        .toLong
-
-      val pinned = mutable.Set[Long](ckpt)
-      jdbc
-        .query(
-          conn,
-          "SELECT DISTINCT covered_seq FROM pekko_capture_fences WHERE capture_id = ? AND covered_seq IS NOT NULL",
-          captureId)
-        .foreach(r => pinned += r("covered_seq").toLong)
-      jdbc
-        .query(
-          conn,
-          """SELECT payload FROM pekko_capture_log WHERE capture_id = ? AND kind = 'B_INTENT'
-            |UNION
-            |SELECT payload FROM pekko_capture_log_pinned WHERE capture_id = ? AND kind = 'B_INTENT'""".stripMargin,
-          captureId,
-          captureId)
-        .foreach { r =>
-          r("payload").parseJson.asJsObject.optLong("ack").foreach(pinned += _)
-        }
-
-      val candidateSql =
-        """SELECT seq, OCTET_LENGTH(payload) + OCTET_LENGTH(COALESCE(resume_json, '')) + 256 AS sz
-          |FROM pekko_capture_log
-          |WHERE capture_id = ? AND kind = 'ACK' AND seq < ?
-          |ORDER BY seq ASC LIMIT ?""".stripMargin
-      val candidates = jdbc
-        .query(conn, candidateSql, captureId, ckpt, maxDeleteRows)
-        .filterNot(r => pinned.contains(r("seq").toLong))
-
-      val seqs       = candidates.map(_("seq").toLong)
-      val freedBytes = candidates.map(_("sz").toLong).sum
-      deleteFramesAndAdjustBytes(conn, "ACK", seqs, freedBytes, batchChunk = 1000)
+      return AckReclaimResult(0, 0L, currentUsedBytes(conn), blocked = false)
     }
+
+    val lookupOpt: Option[DurableOffsetLookupResult] = resolveDurableOffset match {
+      case Some(resolver) => Some(resolver(conn))
+      case None           => defaultScopedOffsetLookup(conn)
+    }
+
+    val dSeqOpt: Option[Long] = lookupOpt match {
+      case None =>
+        // Standalone storage unit fixtures without any Debezium offset table in the schema.
+        None
+      case Some(DurableOffsetLookupResult.Missing) =>
+        return blocked("durable_offset_missing")
+      case Some(DurableOffsetLookupResult.Invalid(reason)) =>
+        return blocked(s"durable_offset_invalid:$reason")
+      case Some(DurableOffsetLookupResult.Unreadable(reason)) =>
+        return blocked(s"durable_offset_unreadable:$reason")
+      case Some(DurableOffsetLookupResult.Verified(offsetJson)) =>
+        findVerifiedAckSeqForOffset(conn, offsetJson) match {
+          case Some(seq) => Some(seq)
+          case None      => return blocked("durable_offset_uncovered")
+        }
+    }
+
+    val anchorRow    = recentAcks.last
+    val rawAnchorSeq = anchorRow("seq").toLong
+    val anchorSeq = dSeqOpt match {
+      case Some(dSeq) if dSeq < rawAnchorSeq => dSeq
+      case _                                 => rawAnchorSeq
+    }
+
+    // Verify existing checkpoint anchor integrity and refuse to proceed if it already exceeded D.
+    val existingCkptRow = jdbc
+      .query(
+        conn,
+        "SELECT checkpoint_seq, checkpoint_digest FROM pekko_capture_ack_checkpoints_v1 WHERE capture_id = ?",
+        captureId)
+      .headOption
+    existingCkptRow.foreach { row =>
+      val prevSeq    = row("checkpoint_seq").toLong
+      val prevDigest = row("checkpoint_digest")
+      val prevValid = Try {
+        val frame = readFrame(conn, prevSeq)
+        frame("kind") == "ACK" && frame("digest") == prevDigest
+      }.getOrElse(false)
+      if (!prevValid) {
+        return blocked(s"existing_checkpoint_corrupted:$prevSeq", dSeqOpt)
+      }
+      if (dSeqOpt.exists(_ < prevSeq)) {
+        return blocked(s"durable_offset_behind_checkpoint(d=${dSeqOpt.get},ckpt=$prevSeq)", dSeqOpt)
+      }
+    }
+
+    val verifiedAnchor = Try(readFrame(conn, anchorSeq)).toOption.getOrElse {
+      return blocked(s"anchor_frame_missing:$anchorSeq", dSeqOpt)
+    }
+    val anchorDigest = verifiedAnchor("digest")
+    if (verifiedAnchor("kind") != "ACK" || (anchorSeq == rawAnchorSeq && anchorDigest != anchorRow("digest"))) {
+      return blocked(s"anchor_frame_corrupted:$anchorSeq", dSeqOpt)
+    }
+
+    val effectiveAnchorSeq = existingCkptRow.map(_("checkpoint_seq").toLong).filter(_ > anchorSeq).getOrElse(anchorSeq)
+    val effectiveAnchorDigest =
+      if (effectiveAnchorSeq == anchorSeq) anchorDigest
+      else existingCkptRow.get("checkpoint_digest")
+
+    val upsertCkptSql =
+      if (CaptureLogPartitionManager.isMySql(conn))
+        """INSERT INTO pekko_capture_ack_checkpoints_v1(capture_id, checkpoint_seq, checkpoint_digest, updated_at)
+          |VALUES(?, ?, ?, ?)
+          |ON DUPLICATE KEY UPDATE
+          |  checkpoint_seq    = GREATEST(checkpoint_seq, VALUES(checkpoint_seq)),
+          |  checkpoint_digest = IF(VALUES(checkpoint_seq) >= checkpoint_seq, VALUES(checkpoint_digest), checkpoint_digest),
+          |  updated_at        = VALUES(updated_at)""".stripMargin
+      else
+        """MERGE INTO pekko_capture_ack_checkpoints_v1(capture_id, checkpoint_seq, checkpoint_digest, updated_at)
+          |KEY(capture_id) VALUES(?, ?, ?, ?)""".stripMargin
+    jdbc.update(conn, upsertCkptSql, captureId, effectiveAnchorSeq, effectiveAnchorDigest, System.currentTimeMillis())
+
+    val ckpt = jdbc
+      .query(conn, "SELECT checkpoint_seq FROM pekko_capture_ack_checkpoints_v1 WHERE capture_id = ?", captureId)
+      .head("checkpoint_seq")
+      .toLong
+
+    val pinned = mutable.Set[Long](ckpt)
+    dSeqOpt.foreach(pinned += _)
+    jdbc
+      .query(
+        conn,
+        "SELECT DISTINCT covered_seq FROM pekko_capture_fences WHERE capture_id = ? AND covered_seq IS NOT NULL",
+        captureId)
+      .foreach(r => pinned += r("covered_seq").toLong)
+    jdbc
+      .query(
+        conn,
+        """SELECT payload FROM pekko_capture_log WHERE capture_id = ? AND kind = 'B_INTENT'
+          |UNION
+          |SELECT payload FROM pekko_capture_log_pinned WHERE capture_id = ? AND kind = 'B_INTENT'""".stripMargin,
+        captureId,
+        captureId)
+      .foreach { r =>
+        r("payload").parseJson.asJsObject.optLong("ack").foreach(pinned += _)
+      }
+
+    // Keyset scan past pinned pages so a page full of pinned ACKs never hides eligible older ACKs.
+    val collectedSeqs = Vector.newBuilder[Long]
+    var collectedCnt  = 0
+    var freedBytes    = 0L
+    var cursorSeq     = 0L
+    val pageLimit     = math.min(2000, math.max(256, maxDeleteRows))
+    var scanMore      = true
+    val candidateSql =
+      """SELECT seq, OCTET_LENGTH(payload) + OCTET_LENGTH(COALESCE(resume_json, '')) + 256 AS sz
+        |FROM pekko_capture_log
+        |WHERE capture_id = ? AND kind = 'ACK' AND seq > ? AND seq < ?
+        |ORDER BY seq ASC LIMIT ?""".stripMargin
+    while (scanMore && collectedCnt < maxDeleteRows) {
+      val page = jdbc.query(conn, candidateSql, captureId, cursorSeq, ckpt, pageLimit)
+      if (page.isEmpty) {
+        scanMore = false
+      } else {
+        cursorSeq = page.last("seq").toLong
+        page.foreach { r =>
+          val s = r("seq").toLong
+          if (collectedCnt < maxDeleteRows && !pinned.contains(s)) {
+            collectedSeqs += s
+            freedBytes += r("sz").toLong
+            collectedCnt += 1
+          }
+        }
+        if (page.size < pageLimit) scanMore = false
+      }
+    }
+
+    val (deleted, actualFreed, remaining) =
+      deleteFramesAndAdjustBytes(conn, "ACK", collectedSeqs.result(), freedBytes, batchChunk = 1000)
+    AckReclaimResult(
+      deletedRows = deleted,
+      freedBytes = actualFreed,
+      remainingUsedBytes = remaining,
+      blocked = false,
+      blockReason = None,
+      anchorSeq = Some(ckpt),
+      durableOffsetSeq = dSeqOpt)
   }
+
+  def checkpointAndReclaimHistoricalAcks(
+      conn: Connection,
+      retainRecentAcks: Int,
+      maxDeleteRows: Int): (Int, Long, Long) =
+    checkpointAndReclaimHistoricalAcksChecked(conn, retainRecentAcks, maxDeleteRows, None).tuple
 
   private def deleteFramesAndAdjustBytes(
       conn: Connection,
@@ -686,6 +883,7 @@ final private[cdc] class CaptureAckChainStore(
     if (seqs.isEmpty) {
       (0, 0L, currentUsedBytes(conn))
     } else {
+      var actualDeleted = 0
       seqs.grouped(batchChunk).foreach { chunk =>
         val placeholders = chunk.map(_ => "?").mkString(",")
         val ps = conn.prepareStatement(
@@ -695,15 +893,21 @@ final private[cdc] class CaptureAckChainStore(
           ps.setString(1, captureId)
           ps.setString(2, kind)
           chunk.zipWithIndex.foreach { case (s, i) => ps.setLong(i + 3, s) }
-          ps.executeUpdate()
+          actualDeleted += ps.executeUpdate()
         } finally ps.close()
       }
-      jdbc.update(
-        conn,
-        "UPDATE pekko_capture_readers SET used_bytes = GREATEST(0, used_bytes - ?) WHERE capture_id = ?",
-        freedBytes,
-        captureId)
-      (seqs.size, freedBytes, currentUsedBytes(conn))
+      val effectiveFreed =
+        if (actualDeleted <= 0) 0L
+        else if (actualDeleted == seqs.size) freedBytes
+        else (freedBytes * actualDeleted) / seqs.size
+      if (effectiveFreed > 0L) {
+        jdbc.update(
+          conn,
+          "UPDATE pekko_capture_readers SET used_bytes = GREATEST(0, used_bytes - ?) WHERE capture_id = ?",
+          effectiveFreed,
+          captureId)
+      }
+      (actualDeleted, effectiveFreed, currentUsedBytes(conn))
     }
 
   private def currentUsedBytes(conn: Connection): Long =

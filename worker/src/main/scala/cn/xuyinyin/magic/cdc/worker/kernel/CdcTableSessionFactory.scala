@@ -235,6 +235,30 @@ final private[cdc] class CdcTableSessionFactory(
       forStreamingOnly = forStreamingOnly)
   }
 
+  private def registerPgLedgerScopeCached(
+      endpointKey: String,
+      openTargetConn: () => java.sql.Connection,
+      scope: String): Option[String] = {
+    val cached = registeredLedgerScopes.synchronized(Option(registeredLedgerScopes.get((endpointKey, scope))))
+    if (cached.isDefined) cached
+    else {
+      try {
+        scala.util.Using.resource(openTargetConn()) { c =>
+          val out = PostgresSinkApplyEngine.registerLedgerScope(c, scope)
+          out.foreach(s => registeredLedgerScopes.synchronized(registeredLedgerScopes.put((endpointKey, scope), s)))
+          out
+        }
+      } catch {
+        case scala.util.control.NonFatal(error) =>
+          SwallowedFailures.run(
+            "worker.session-factory.register-pg-ledger-scope",
+            "PostgreSQL target ledger retention scope was not registered; ledger rows stay retained until next attempt"
+          )(throw error)(org.slf4j.LoggerFactory.getLogger(getClass))
+          None
+      }
+    }
+  }
+
   private def registerLedgerScopeCached(
       endpointKey: String,
       openTargetConn: () => java.sql.Connection,
@@ -371,11 +395,13 @@ final private[cdc] class CdcTableSessionFactory(
         strategyLog.warn(s"CDC write strategy constrained task=$id requested=${requestedWrite.mode} effective=${effectiveWrite.mode} dialect=$targetDialect secondaryUniqueKeys=$hasSecUk")
       strategyLog.info(s"CDC write strategy task=$id mode=${effectiveWrite.mode} parallelism=${effectiveWrite.parallelism} window=${effectiveWrite.pipelineWindow}")
       val subSpanK = effectiveWrite.lanes
-      val ledgerScope = if (targetDialect != "mysql") None else {
-        val scope = cn.xuyinyin.magic.cdc.model.MySQLCdcGroup.hash(
-          JsArray(Vector(task.targetTable, task.captureId, capture.store.lineage, id, task.generation).map(JsString(_))).compactPrint)
-        registerLedgerScopeCached(targetEndpointKey, openTargetConn, scope)
-      }
+      val ledgerScope =
+        if (targetDialect == "mysql" || targetDialect == "postgres") {
+          val scope = cn.xuyinyin.magic.cdc.model.MySQLCdcGroup.hash(
+            JsArray(Vector(task.targetTable, task.captureId, capture.store.lineage, id, task.generation).map(JsString(_))).compactPrint)
+          if (targetDialect == "postgres") registerPgLedgerScopeCached(targetEndpointKey, openTargetConn, scope)
+          else registerLedgerScopeCached(targetEndpointKey, openTargetConn, scope)
+        } else None
       val (rawReplaySink, rawGraphSink): (CdcReplaySink, SinkApplyEngine) =
         if (targetDialect == "postgres") {
           val pgReplayEngine = new PostgresSinkApplyEngine(
@@ -385,7 +411,8 @@ final private[cdc] class CdcTableSessionFactory(
               projectedPkColumns,
               coalescePhase = CoalescePhase.Replaying,
               preserveCrossKeyOrder = strictOrder,
-              requireOwnership = true)
+              requireOwnership = true,
+              ledgerScope = ledgerScope)
           )
           val pgStreamEngine = new PostgresSinkApplyEngine(
             openTargetConn,
@@ -394,7 +421,8 @@ final private[cdc] class CdcTableSessionFactory(
               projectedPkColumns,
               coalescePhase = CoalescePhase.Streaming,
               preserveCrossKeyOrder = strictOrder,
-              requireOwnership = true)
+              requireOwnership = true,
+              ledgerScope = ledgerScope)
           )
           val pgReplay = new CdcReplaySink {
             override def commitBatch(
@@ -465,7 +493,9 @@ final private[cdc] class CdcTableSessionFactory(
           (projectedReplay, projectedGraphSink)
       }
 
-      val progressVerifier = if (targetEndpoint.isDefined) None else createProgressVerifier(capture)
+      // Three-DB deployment (separate external Target DB) still shares State DB == Journal DB;
+      // verifier creation depends solely on State/Journal co-location & persistence plugin, NOT on Target locality.
+      val progressVerifier = createProgressVerifier(capture)
       val isCluster =
         system.settings.config.hasPath("pekko.actor.provider") &&
           system.settings.config.getString("pekko.actor.provider") == "cluster"
@@ -622,7 +652,10 @@ final private[cdc] class CdcTableSessionFactory(
             .projectBootstrapVerified(consumerId, id, task.generation, runner.state.definition, receipt, verifier)
           ledgerScope.foreach { scope =>
             scala.util.Using.resource(openTargetConn()) { c =>
-              GroupLedgerStore.publishFloor(c, scope, receipt.state.deltaAfter)
+              if (targetDialect == "postgres")
+                PostgresSinkApplyEngine.publishLedgerFloor(c, scope, receipt.state.deltaAfter)
+              else
+                GroupLedgerStore.publishFloor(c, scope, receipt.state.deltaAfter)
             }
           }
         }
@@ -712,13 +745,21 @@ final private[cdc] class CdcTableSessionFactory(
   }
 
   private def createProgressVerifier(capture: CdcCaptureHandle): Option[BootstrapJournalProgressVerifier] = {
-    if (!capture.store.discoveryComplete) None
+    val cfg = system.settings.config
+    val jdbcJournalConfigured =
+      cfg.hasPath("pekko.persistence.journal.plugin") &&
+        cfg.getString("pekko.persistence.journal.plugin") == "jdbc-journal" &&
+        cfg.hasPath("jdbc-journal.use-shared-db") &&
+        cfg.getString("jdbc-journal.use-shared-db") == "slick" &&
+        cfg.hasPath("pekko-persistence-jdbc.shared-databases.slick.db")
+    if (!jdbcJournalConfigured) None
+    else if (!capture.store.discoveryComplete && !capture.store.tryCompleteConsumerDiscovery()) None
     else {
       Some(
         verifierCache.computeIfAbsent(
           capture.store.captureId,
           _ => {
-            val journal = system.settings.config.getConfig("pekko-persistence-jdbc.shared-databases.slick.db")
+            val journal = cfg.getConfig("pekko-persistence-jdbc.shared-databases.slick.db")
             val jUrl    = journal.getString("url")
             val jUser   = journal.getString("user")
             val jPass   = journal.getString("password")

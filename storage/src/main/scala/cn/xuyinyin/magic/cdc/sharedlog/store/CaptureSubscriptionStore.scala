@@ -353,12 +353,46 @@ final private[cdc] class CaptureSubscriptionStore(
           Some(point),
           resume)
         if (stop) {
+          val kDigest = readFrame(conn, seq)("digest")
+          val liveMaxGroup = jdbc
+            .query(
+              conn,
+              """SELECT COALESCE(MAX(seq), 0) AS max_g
+                |FROM pekko_capture_log
+                |WHERE capture_id = ? AND subscription_id = ? AND kind = 'GROUP' AND seq < ?""".stripMargin,
+              captureId,
+              id,
+              seq)
+            .head("max_g")
+            .toLong
+          val trackedMaxGroup = jdbc
+            .query(
+              conn,
+              "SELECT COALESCE(last_group_seq, 0) AS lg FROM pekko_capture_subscriptions WHERE capture_id = ? AND request_id = ?",
+              captureId,
+              id)
+            .headOption
+            .map(_("lg").toLong)
+            .filter(_ < seq)
+            .getOrElse(0L)
+          val requiredGroupSeq = math.max(liveMaxGroup, trackedMaxGroup)
           jdbc.update(
             conn,
             "UPDATE pekko_capture_subscriptions SET status = 'CAPTURE_STOPPED', k_point = ? WHERE capture_id = ? AND request_id = ?",
             point.json,
             captureId,
             id)
+          CaptureDrainStore.sealOnK(
+            jdbc = jdbc,
+            conn = conn,
+            captureId = captureId,
+            requestId = id,
+            generation = s.generation,
+            lineage = lineage,
+            bSeq = s.bSequence,
+            kSeq = seq,
+            kDigest = kDigest,
+            requiredGroupSeq = requiredGroupSeq)
         } else {
           jdbc.update(
             conn,

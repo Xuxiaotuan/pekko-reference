@@ -1,6 +1,7 @@
 package cn.xuyinyin.magic.cdc.sharedlog.store
 
 import cn.xuyinyin.magic.cdc.jdbc.FencedJdbc
+import cn.xuyinyin.magic.cdc.sharedlog.ack.{CaptureRetentionPolicy, ConsumerFloorSnapshot, RetentionDecision}
 import cn.xuyinyin.magic.cdc.model.{CdcFastJson, CdcMetrics, MySQLCdcGroup, MySQLCdcGroupProtocol, PushedCaptureGroup}
 import cn.xuyinyin.magic.cdc.sharedlog.wal.PekkoWalPrimaryLog
 import cn.xuyinyin.magic.cdc.spi.SharedLogFrame
@@ -455,61 +456,78 @@ private[store] final class CapturePrimaryWalAppender(
       maxRetainedBytes: Long = 4L * 1024L * 1024L * 1024L): CapturePrimaryWalAppender.WalReclaimReport = {
     val walTailFloor = wal.store.lastSeq + 1L
     val (safeFloorOpt, blockers) = jdbc.connection { c =>
-      val rows = jdbc.query(
+      val discoveryStatus = jdbc
+        .query(c, "SELECT discovery_status FROM pekko_capture_gc_state_v1 WHERE capture_id = ?", captureId)
+        .headOption
+        .flatMap(g => Option(g("discovery_status")))
+        .getOrElse("UNKNOWN")
+
+      val subs = jdbc.query(
         c,
-        """SELECT s.request_id,
-          |       s.status,
-          |       COALESCE(s.last_group_seq, 0) AS mysql_last_seq,
-          |       COALESCE(MIN(CASE
-          |         WHEN p.consumer_kind = 'BOOTSTRAP' AND (p.journal_floor > 0 OR COALESCE(g.discovery_status, 'UNKNOWN') = 'COMPLETE')
-          |           THEN LEAST(p.observed_floor, p.journal_floor)
-          |         ELSE p.observed_floor
-          |       END), 0) AS consumer_floor,
-          |       COUNT(p.subscription_id) AS consumer_cnt
-          |FROM pekko_capture_subscriptions s
-          |LEFT JOIN pekko_capture_consumers_v1 p
-          |  ON p.capture_id = s.capture_id AND p.subscription_id = s.request_id
-          |  AND p.consumer_kind IN ('BOOTSTRAP','WORKFLOW')
-          |LEFT JOIN pekko_capture_gc_state_v1 g
-          |  ON g.capture_id = s.capture_id
-          |WHERE s.capture_id = ? AND s.status IN ('B_PENDING','CAPTURE_READY')
-          |GROUP BY s.request_id, s.status, s.last_group_seq""".stripMargin,
+        """SELECT request_id, generation, status, b_seq, COALESCE(last_group_seq, 0) AS mysql_last_seq
+          |FROM pekko_capture_subscriptions
+          |WHERE capture_id = ?""".stripMargin,
         captureId)
 
-      if (rows.isEmpty) {
+      val consumersBySub: Map[String, Vector[ConsumerFloorSnapshot]] = jdbc
+        .query(
+          c,
+          """SELECT subscription_id, consumer_kind, observed_floor, journal_floor, audit_floor
+            |FROM pekko_capture_consumers_v1
+            |WHERE capture_id = ? AND consumer_kind IN ('BOOTSTRAP','WORKFLOW')""".stripMargin,
+          captureId)
+        .groupBy(_("subscription_id"))
+        .view
+        .mapValues(_.map { p =>
+          ConsumerFloorSnapshot(
+            consumerKind = p("consumer_kind"),
+            observedFloor = p("observed_floor").toLong,
+            journalFloor = p("journal_floor").toLong,
+            auditFloor = p("audit_floor").toLong)
+        })
+        .toMap
+
+      val drainStates = CaptureDrainStore.drainStatesBySubscription(jdbc, c, captureId)
+
+      if (subs.isEmpty) {
         (Some(walTailFloor), Vector.empty[CapturePrimaryWalAppender.LaggingWalBlocker])
       } else {
         var minEffectiveFloor = Long.MaxValue
-        var allTracked        = true
+        var allSafe           = true
         val lagBuf            = Vector.newBuilder[CapturePrimaryWalAppender.LaggingWalBlocker]
 
-        rows.foreach { r =>
-          val subId        = r("request_id")
-          val status       = r("status")
-          val consumerCnt  = r("consumer_cnt").toLong
-          val floor        = r("consumer_floor").toLong
-          val latestSeq    = math.max(r("mysql_last_seq").toLong, wal.latestKnownSeq(subId))
+        subs.foreach { r =>
+          val subId      = r("request_id")
+          val generation = r("generation")
+          val status     = r("status")
+          val hasB       = Option(r("b_seq")).exists(_.nonEmpty)
+          val drainState = drainStates.get((subId, generation))
+          val consumers  = consumersBySub.getOrElse(subId, Vector.empty)
+          val latestSeq  = math.max(r("mysql_last_seq").toLong, wal.latestKnownSeq(subId))
 
-          if (consumerCnt <= 0L) {
-            // Untracked subscription: safe only if already CAPTURE_READY with zero events ever written?
-            // Conservatively refuse to reclaim past an untracked subscription.
-            allTracked = false
-            lagBuf += CapturePrimaryWalAppender.LaggingWalBlocker(subId, consumerFloor = 0L, latestSeq = latestSeq)
-          } else if (status == "CAPTURE_READY" && floor >= latestSeq) {
-            // Provably caught-up cold table: zero unconsumed events in (floor, wal.lastSeq],
-            // so it does NOT pin sealed WAL segments written solely for other tables.
-            if (walTailFloor < minEffectiveFloor) minEffectiveFloor = walTailFloor
-          } else {
-            // Genuinely lagging table or mid-bootstrap B_PENDING: strictly preserve from `floor` upward.
-            if (floor < minEffectiveFloor) minEffectiveFloor = floor
-            if (floor < latestSeq) {
-              lagBuf += CapturePrimaryWalAppender.LaggingWalBlocker(subId, consumerFloor = floor, latestSeq = latestSeq)
-            }
+          CaptureRetentionPolicy.evaluateSubscription(status, hasB, drainState, discoveryStatus, consumers) match {
+            case RetentionDecision.Retired(_) =>
+              // Safely retired (CANCELED without B or CAPTURE_STOPPED with durable RELEASED drain proof).
+              if (walTailFloor < minEffectiveFloor) minEffectiveFloor = walTailFloor
+            case RetentionDecision.Blocked(_) =>
+              allSafe = false
+              lagBuf += CapturePrimaryWalAppender.LaggingWalBlocker(subId, consumerFloor = 0L, latestSeq = latestSeq)
+            case RetentionDecision.KeepFrom(floor) =>
+              if (status == "CAPTURE_READY" && floor >= latestSeq) {
+                // Provably caught-up cold table: zero unconsumed events in (floor, wal.lastSeq].
+                if (walTailFloor < minEffectiveFloor) minEffectiveFloor = walTailFloor
+              } else {
+                // Lagging CAPTURE_READY or draining CAPTURE_STOPPED: strictly preserve from `floor` upward.
+                if (floor < minEffectiveFloor) minEffectiveFloor = floor
+                if (floor < latestSeq) {
+                  lagBuf += CapturePrimaryWalAppender.LaggingWalBlocker(subId, consumerFloor = floor, latestSeq = latestSeq)
+                }
+              }
           }
         }
 
         val effectiveOpt =
-          if (allTracked && minEffectiveFloor > 0L && minEffectiveFloor < Long.MaxValue) Some(minEffectiveFloor)
+          if (allSafe && minEffectiveFloor > 0L && minEffectiveFloor < Long.MaxValue) Some(minEffectiveFloor)
           else None
         (effectiveOpt, lagBuf.result().sortBy(_.consumerFloor))
       }

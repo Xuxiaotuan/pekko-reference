@@ -1,6 +1,7 @@
 package cn.xuyinyin.magic.cdc.capture.runtime
 
 import cn.xuyinyin.magic.cdc.capture.gc.{CaptureLogPhysicalReclaimer, PhysicalReclaimPolicy}
+import cn.xuyinyin.magic.cdc.capture.mysql.SharedCaptureStartupSupport
 import cn.xuyinyin.magic.cdc.capture.runtime.CdcCaptureRuntime.Entry
 import cn.xuyinyin.magic.cdc.config.CdcCaptureSettings
 import cn.xuyinyin.magic.cdc.model.CdcMetrics
@@ -29,30 +30,52 @@ final private[runtime] class CaptureGarbageCollector(
 
   def runStartupGarbageCollection(config: CdcCaptureSettings, store: MySQLCaptureStore): Unit =
     try {
+      val dResolver       = SharedCaptureStartupSupport.durableOffsetResolver(config.sdkState, config.id)
       var totalAckDeleted = 0
       var totalAckFreed   = 0L
       var ackRound        = 0
       var moreAcks        = true
+      var ackBlocked      = false
+      var ackBlockReason  = Option.empty[String]
       while (moreAcks && ackRound < 25) {
-        val (ackDel, ackFree, _) =
-          store.checkpointAndReclaimHistoricalAcks(retainRecentAcks = 256, maxDeleteRows = 10000)
-        totalAckDeleted += ackDel
-        totalAckFreed += ackFree
-        ackRound += 1
-        moreAcks = ackDel >= 5000
+        val ackRes =
+          store.checkpointAndReclaimHistoricalAcksChecked(
+            retainRecentAcks = 256,
+            maxDeleteRows = 10000,
+            resolveDurableOffset = Some(dResolver))
+        if (ackRes.blocked) {
+          ackBlocked = true
+          ackBlockReason = ackRes.blockReason
+          moreAcks = false
+        } else {
+          totalAckDeleted += ackRes.deletedRows
+          totalAckFreed += ackRes.freedBytes
+          ackRound += 1
+          moreAcks = ackRes.deletedRows >= 5000
+        }
       }
 
-      val partRes = store.maintainPartitions()
-      if (partRes.preSplitAdded.nonEmpty || partRes.droppedPartitions.nonEmpty) {
-        CdcMetrics.recordPartitionMaintenance(partRes.droppedPartitions.size, partRes.archivedControlRows)
-        logger.info(
-          "CDC capture startup partition maintenance capture={} preSplit={} dropped={} archivedControls={} freedBytes={}",
-          config.id,
-          partRes.preSplitAdded.mkString(","),
-          partRes.droppedPartitions.mkString(","),
-          Int.box(partRes.archivedControlRows),
-          Long.box(partRes.freedBytes))
-      }
+      val partFreedBytes =
+        if (ackBlocked) {
+          logger.warn(
+            "CDC capture startup partition maintenance skipped because ACK GC is blocked capture={} reason={}",
+            config.id,
+            ackBlockReason.getOrElse("unknown"))
+          0L
+        } else {
+          val partRes = store.maintainPartitions()
+          if (partRes.preSplitAdded.nonEmpty || partRes.droppedPartitions.nonEmpty) {
+            CdcMetrics.recordPartitionMaintenance(partRes.droppedPartitions.size, partRes.archivedControlRows)
+            logger.info(
+              "CDC capture startup partition maintenance capture={} preSplit={} dropped={} archivedControls={} freedBytes={}",
+              config.id,
+              partRes.preSplitAdded.mkString(","),
+              partRes.droppedPartitions.mkString(","),
+              Int.box(partRes.archivedControlRows),
+              Long.box(partRes.freedBytes))
+          }
+          partRes.freedBytes
+        }
 
       val (deleted, freed, remaining) = store.reclaimConsumedGroups(maxDeleteRows = 20000)
       if (deleted > 0 || totalAckDeleted > 0) {
@@ -61,7 +84,7 @@ final private[runtime] class CaptureGarbageCollector(
           config.id,
           Int.box(deleted),
           Int.box(totalAckDeleted),
-          Long.box(freed + totalAckFreed + partRes.freedBytes),
+          Long.box(freed + totalAckFreed + partFreedBytes),
           Long.box(remaining))
       }
     } catch {
@@ -131,20 +154,36 @@ final private[runtime] class CaptureGarbageCollector(
     }
 
   private def reclaimConsumedAndHistoricalLogs(entry: Entry): Unit = {
-    val (ackDeleted, ackFreed, _) =
-      entry.store.checkpointAndReclaimHistoricalAcks(retainRecentAcks = 256, maxDeleteRows = 10000)
+    val dResolver = SharedCaptureStartupSupport.durableOffsetResolver(entry.config.sdkState, entry.config.id)
+    val ackRes =
+      entry.store.checkpointAndReclaimHistoricalAcksChecked(
+        retainRecentAcks = 256,
+        maxDeleteRows = 10000,
+        resolveDurableOffset = Some(dResolver))
+    val ackDeleted = ackRes.deletedRows
+    val ackFreed   = ackRes.freedBytes
 
-    val partRes = entry.store.maintainPartitions()
-    if (partRes.preSplitAdded.nonEmpty || partRes.droppedPartitions.nonEmpty) {
-      CdcMetrics.recordPartitionMaintenance(partRes.droppedPartitions.size, partRes.archivedControlRows)
-      logger.info(
-        "CDC capture partition maintenance capture={} preSplit={} dropped={} archivedControls={} freedBytes={}",
-        entry.config.id,
-        partRes.preSplitAdded.mkString(","),
-        partRes.droppedPartitions.mkString(","),
-        Int.box(partRes.archivedControlRows),
-        Long.box(partRes.freedBytes))
-    }
+    val partResOpt =
+      if (ackRes.blocked) {
+        logger.warn(
+          "CDC capture partition maintenance skipped because ACK GC is blocked capture={} reason={}",
+          entry.config.id,
+          ackRes.blockReason.getOrElse("unknown"))
+        None
+      } else {
+        val partRes = entry.store.maintainPartitions()
+        if (partRes.preSplitAdded.nonEmpty || partRes.droppedPartitions.nonEmpty) {
+          CdcMetrics.recordPartitionMaintenance(partRes.droppedPartitions.size, partRes.archivedControlRows)
+          logger.info(
+            "CDC capture partition maintenance capture={} preSplit={} dropped={} archivedControls={} freedBytes={}",
+            entry.config.id,
+            partRes.preSplitAdded.mkString(","),
+            partRes.droppedPartitions.mkString(","),
+            Int.box(partRes.archivedControlRows),
+            Long.box(partRes.freedBytes))
+        }
+        Some(partRes)
+      }
 
     var totalDeleted = 0
     var totalFreed   = 0L
@@ -169,7 +208,7 @@ final private[runtime] class CaptureGarbageCollector(
         Long.box(walReclaimed))
     }
 
-    val totalCycleFreed = partRes.freedBytes + ackFreed + totalFreed
+    val totalCycleFreed = partResOpt.map(_.freedBytes).getOrElse(0L) + ackFreed + totalFreed
     CdcMetrics.updateCaptureLogUsage(entry.config.id, remaining, entry.config.maxLogBytes, totalCycleFreed)
     if (totalDeleted > 0 || ackDeleted > 0) {
       logger.info(

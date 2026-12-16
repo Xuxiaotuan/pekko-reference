@@ -13,6 +13,7 @@ import cn.xuyinyin.magic.cdc.capture.guard.{
 }
 import cn.xuyinyin.magic.cdc.config.{MySQLCdcSourceConfig, MySQLCdcStateConfig}
 import cn.xuyinyin.magic.cdc.model.{CdcExecutionException, ExecutionFailure}
+import cn.xuyinyin.magic.cdc.sharedlog.ack.DurableOffsetLookupResult
 import cn.xuyinyin.magic.cdc.sharedlog.store.{
   BatchMarker,
   CaptureAdmissionException,
@@ -32,7 +33,7 @@ import scala.util.control.NonFatal
  * Source precondition validation, startup recovery admission, Debezium configuration builder,
  * and low-level JDBC helpers extracted from [[SharedMySQLCapture]].
  */
-private[mysql] object SharedCaptureStartupSupport {
+private[capture] object SharedCaptureStartupSupport {
 
   def releaseUnknown(stage: String, cause: Throwable): CdcExecutionException =
     new CdcExecutionException(ExecutionFailure(ExecutionFailure.ReleaseUnknown, stage, releaseConfirmed = false), cause)
@@ -71,9 +72,18 @@ private[mysql] object SharedCaptureStartupSupport {
 
   def stateTableExists(conn: Connection, name: String): Boolean = {
     require(name.matches("[A-Za-z0-9_]+"), "invalid checkpoint table")
-    val sql =
-      s"SELECT 1 FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = '$name' LIMIT 1"
-    query(conn, sql).nonEmpty
+    val isH2 =
+      try Option(conn.getMetaData.getDatabaseProductName).exists(_.equalsIgnoreCase("H2"))
+      catch { case NonFatal(_) => false }
+    if (isH2) {
+      val rs = conn.getMetaData.getTables(conn.getCatalog, null, name, Array("TABLE"))
+      try rs.next()
+      finally rs.close()
+    } else {
+      val sql =
+        s"SELECT 1 FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = '$name' LIMIT 1"
+      query(conn, sql).nonEmpty
+    }
   }
 
   def inspectSourcePreconditions(conn: Connection, expectedLineage: String): (String, Boolean) = {
@@ -154,29 +164,59 @@ private[mysql] object SharedCaptureStartupSupport {
     } finally st.close()
   }
 
+  def readCheckpointOn(
+      conn: Connection,
+      state: MySQLCdcStateConfig,
+      captureId: String): CaptureCheckpoint = {
+    val offsetTable = MySQLDebeziumConnector.connectorStateTables(state, captureId)._1
+    if (!stateTableExists(conn, offsetTable)) CaptureCheckpoint.missing
+    else {
+      val st = conn.createStatement()
+      st.setQueryTimeout(5)
+      try {
+        val rs =
+          st.executeQuery(s"SELECT offset_key, offset_val FROM `$offsetTable` WHERE offset_val IS NOT NULL LIMIT 2")
+        val rows = Vector.newBuilder[(String, String)]
+        try while (rs.next()) rows += rs.getString(1) -> rs.getString(2)
+        finally rs.close()
+        CaptureCheckpoint.decode(captureId, rows.result())
+      } finally st.close()
+    }
+  }
+
   def readCheckpoint(
       openStateConnection: () => Connection,
       state: MySQLCdcStateConfig,
       captureId: String): CaptureCheckpoint = {
     val conn = openStateConnection()
-    try {
-      val offsetTable = MySQLDebeziumConnector.connectorStateTables(state, captureId)._1
-      if (!stateTableExists(conn, offsetTable)) CaptureCheckpoint.missing
-      else {
-        val st = conn.createStatement()
-        st.setQueryTimeout(5)
-        try {
-          val rs =
-            st.executeQuery(s"SELECT offset_key, offset_val FROM `$offsetTable` WHERE offset_val IS NOT NULL LIMIT 2")
-          val rows = Vector.newBuilder[(String, String)]
-          try while (rs.next()) rows += rs.getString(1) -> rs.getString(2)
-          finally rs.close()
-          CaptureCheckpoint.decode(captureId, rows.result())
-        } finally st.close()
-      }
-    } finally {
+    try readCheckpointOn(conn, state, captureId)
+    finally {
       try conn.close()
       catch { case e: Throwable => throw releaseUnknown("capture-checkpoint-close", e) }
+    }
+  }
+
+  /**
+   * Builds a side-effect-free Debezium durable offset (`D`) resolver bound to the caller's state transaction.
+   * Storage invokes this function during historical ACK folding without depending on the `capture` module.
+   */
+  def durableOffsetResolver(
+      state: MySQLCdcStateConfig,
+      captureId: String): Connection => DurableOffsetLookupResult = { conn =>
+    try {
+      val cp = readCheckpointOn(conn, state, captureId)
+      cp.status match {
+        case "COMPLETE" =>
+          cp.value match {
+            case Some(v) if v.nonEmpty => DurableOffsetLookupResult.Verified(v)
+            case _                     => DurableOffsetLookupResult.Invalid("CHECKPOINT_EMPTY_VALUE")
+          }
+        case "MISSING" => DurableOffsetLookupResult.Missing
+        case other     => DurableOffsetLookupResult.Invalid(cp.reason.getOrElse(other))
+      }
+    } catch {
+      case NonFatal(err) =>
+        DurableOffsetLookupResult.Unreadable(Option(err.getMessage).getOrElse(err.getClass.getSimpleName))
     }
   }
 

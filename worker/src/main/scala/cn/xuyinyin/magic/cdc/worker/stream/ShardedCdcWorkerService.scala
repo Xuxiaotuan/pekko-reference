@@ -104,6 +104,7 @@ final class ShardedCdcWorkerService(
   }
 
   private val wakeRecordCache = new java.util.concurrent.ConcurrentHashMap[String, (Long, cn.xuyinyin.magic.cdc.config.CdcTaskRecord)]()
+  private val inFlightCancelDrains = java.util.concurrent.ConcurrentHashMap.newKeySet[String]()
   private val WakeRecordCacheTtlMs = 2000L
 
   private def cachedOrLoadRecord(taskId: String): Option[cn.xuyinyin.magic.cdc.config.CdcTaskRecord] = {
@@ -336,6 +337,35 @@ final class ShardedCdcWorkerService(
       log.info("ShardedTaskActivator reconciled partition={} candidates={} routed={} pendingSubscriptionWork={}",
         partition.map { case (p, n) => s"$p/$n" }.getOrElse("all"),
         Int.box(eligible.size), Int.box(routed), Int.box(pending.size))
+
+      // Dispatch durable K-drain & ownership release for any CANCELING tasks owned by this partition.
+      val cancelingTasks = store.listCancelingTasks(pageSize, ownedBuckets).filter(t => owns(t.taskId))
+      cancelingTasks.foreach { task =>
+        val taskId = task.taskId
+        if (!stopping && inFlightCancelDrains.add(taskId)) {
+          val ref = TableCdcSharding.entityRef(system, taskId)
+          ref
+            .ask[TableActor.Reply](replyTo => TableActor.Stop(replyTo))
+            .recover { case NonFatal(_) => TableActor.Stopped }(ec)
+            .flatMap { _ =>
+              store.getRecord(taskId) match {
+                case Some(rec) if rec.view.desiredState == "CANCELED" && rec.view.phase == "CANCELING" =>
+                  kernel.runCancelDrain(rec.definition, taskId).map { _ =>
+                    store.updatePhase(taskId, "CANCELED", "PAUSED", None, System.currentTimeMillis())
+                    log.info("Cancel drain & release completed taskId={} table={}", taskId, rec.definition.table)
+                  }(kernel.blockingEc)
+                case _ =>
+                  Future.successful(())
+              }
+            }(ec)
+            .onComplete { outcome =>
+              inFlightCancelDrains.remove(taskId)
+              outcome.failed.foreach { err =>
+                log.warn(s"Cancel drain deferred for taskId=$taskId: ${err.getMessage}")
+              }
+            }(ec)
+        }
+      }
     } catch {
       case NonFatal(e) => log.warn("ShardedTaskActivator reconcile failed: {}", e.getClass.getSimpleName)
     }

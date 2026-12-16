@@ -267,6 +267,67 @@ final private[cdc] class CaptureConsumerStore(
   }
 
   /**
+   * Audited transition of `pekko_capture_gc_state_v1.discovery_status` from `UNKNOWN` to `COMPLETE`.
+   *
+   * Acquires the reader head lock and verifies that every `CAPTURE_READY` or non-released `CAPTURE_STOPPED`
+   * subscription already has a registered consumer in `pekko_capture_consumers_v1` (which is trivially satisfied
+   * on a brand-new empty domain with zero subscriptions). If any active or un-released subscription lacks a
+   * registered consumer, remains `UNKNOWN` (fail-closed) and returns `false`.
+   */
+  def tryCompleteConsumerDiscovery(): Boolean = tx { c =>
+    val state = jdbc
+      .query(
+        c,
+        "SELECT discovery_status, barrier_status FROM pekko_capture_gc_state_v1 WHERE capture_id=? FOR UPDATE",
+        captureId)
+      .headOption
+    state match {
+      case Some(s) if s("discovery_status") == "COMPLETE" => true
+      case Some(s) if s("barrier_status") != "OPEN"       => false
+      case Some(_) =>
+        val pendingCount = jdbc
+          .query(
+            c,
+            "SELECT COUNT(*) AS n FROM pekko_capture_subscriptions WHERE capture_id=? AND status='B_PENDING'",
+            captureId)
+          .head("n")
+          .toInt
+        val missingConsumers = jdbc
+          .query(
+            c,
+            """SELECT COUNT(*) AS n
+              |FROM pekko_capture_subscriptions s
+              |LEFT JOIN pekko_capture_consumers_v1 c
+              |  ON c.capture_id = s.capture_id AND c.subscription_id = s.request_id
+              |LEFT JOIN pekko_capture_drain_v1 d
+              |  ON d.capture_id = s.capture_id AND d.request_id = s.request_id AND d.generation = s.generation
+              |WHERE s.capture_id = ?
+              |  AND (s.status = 'CAPTURE_READY'
+              |       OR (s.status = 'CAPTURE_STOPPED' AND COALESCE(d.state, '') <> 'RELEASED'))
+              |  AND c.consumer_id IS NULL""".stripMargin,
+            captureId)
+          .head("n")
+          .toInt
+        if (pendingCount == 0 && missingConsumers == 0) {
+          jdbc.update(
+            c,
+            "UPDATE pekko_capture_gc_state_v1 SET discovery_status = 'COMPLETE' WHERE capture_id = ?",
+            captureId)
+          logger.info("CDC consumer discovery audited and marked COMPLETE capture={}", captureId)
+          true
+        } else {
+          logger.info(
+            "CDC consumer discovery remains UNKNOWN capture={} pendingB={} missingConsumers={}",
+            captureId,
+            Int.box(pendingCount),
+            Int.box(missingConsumers))
+          false
+        }
+      case None => false
+    }
+  }
+
+  /**
    * Advances `journal_floor` for physical log GC only after verifying the persisted `EventSourcedBehavior`
    * receipt inside the SAME `REPEATABLE READ` transaction (`LIMIT 2 FOR SHARE` Zombie-Worker Fence),
    * guaranteeing a stale/rebalanced worker can never advance GC past an active shard incarnation's cursor.

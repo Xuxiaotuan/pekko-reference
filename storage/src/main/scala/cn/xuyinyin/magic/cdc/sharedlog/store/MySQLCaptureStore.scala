@@ -248,6 +248,32 @@ final class MySQLCaptureStore(
 
   private[magic] def discoveryComplete: Boolean = consumerStore.discoveryComplete
 
+  private[magic] def tryCompleteConsumerDiscovery(): Boolean = consumerStore.tryCompleteConsumerDiscovery()
+
+  def drainRecord(requestId: String, generation: String): Option[CaptureDrainRecord] =
+    connection(CaptureDrainStore.find(jdbc, _, captureId, requestId, generation))
+
+  def latestDrainRecord(requestId: String): Option[CaptureDrainRecord] =
+    connection(CaptureDrainStore.findLatestForSubscription(jdbc, _, captureId, requestId))
+
+  def markDrainDrained(
+      requestId: String,
+      generation: String,
+      executionId: String,
+      verifiedFloor: Long,
+      now: Long = System.currentTimeMillis()): Option[CaptureDrainRecord] =
+    tx(CaptureDrainStore.markDrained(jdbc, _, captureId, requestId, generation, executionId, verifiedFloor, now))
+
+  def markDrainReleased(
+      requestId: String,
+      generation: String,
+      releaseProofRef: String,
+      allowPreInitDirect: Boolean = false,
+      now: Long = System.currentTimeMillis()): Option[CaptureDrainRecord] =
+    tx(
+      CaptureDrainStore
+        .markReleased(jdbc, _, captureId, requestId, generation, releaseProofRef, allowPreInitDirect, now))
+
   private[magic] def projectBootstrapVerified(
       consumer: String,
       subscription: String,
@@ -631,10 +657,17 @@ final class MySQLCaptureStore(
     CaptureLogPartitionManager.maintainPartitions(jdbc, c, partitionStep)
   }
 
-  def checkpointAndReclaimHistoricalAcks(retainRecentAcks: Int = 256, maxDeleteRows: Int = 10000): (Int, Long, Long) = {
+  def checkpointAndReclaimHistoricalAcksChecked(
+      retainRecentAcks: Int = 256,
+      maxDeleteRows: Int = 10000,
+      resolveDurableOffset: Option[Connection => cn.xuyinyin.magic.cdc.sharedlog.ack.DurableOffsetLookupResult] = None)
+      : cn.xuyinyin.magic.cdc.sharedlog.ack.AckReclaimResult = {
     require(retainRecentAcks >= 32 && maxDeleteRows > 0 && maxDeleteRows <= 50000, "invalid ACK GC bounds")
-    tx(ackChainStore.checkpointAndReclaimHistoricalAcks(_, retainRecentAcks, maxDeleteRows))
+    tx(ackChainStore.checkpointAndReclaimHistoricalAcksChecked(_, retainRecentAcks, maxDeleteRows, resolveDurableOffset))
   }
+
+  def checkpointAndReclaimHistoricalAcks(retainRecentAcks: Int = 256, maxDeleteRows: Int = 10000): (Int, Long, Long) =
+    checkpointAndReclaimHistoricalAcksChecked(retainRecentAcks, maxDeleteRows, None).tuple
 
   def nextCaptureEpoch(): Long = querySupport.nextCaptureEpoch()
 

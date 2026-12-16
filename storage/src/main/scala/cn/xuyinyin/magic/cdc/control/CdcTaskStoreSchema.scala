@@ -175,10 +175,12 @@ private[cdc] object CdcTaskStoreSchema {
           c,
           "UPDATE snapshot SET snapshot_ser_manifest = REPLACE(snapshot_ser_manifest, 'cn.xuyinyin.magic.cdc.bootstrap.', 'cn.xuyinyin.magic.cdc.journal.') WHERE snapshot_ser_manifest LIKE 'cn.xuyinyin.magic.cdc.bootstrap.%'")
       catch { case NonFatal(_) => () } // swallowed: column renamed in a later schema version; PersistenceSchema.ensure made the table itself
-      // Finalize any tasks whose desired_state was already CANCELED before an in-flight worker paused/restarted.
+      // Finalize ONLY provably pre-execution tasks whose desired_state was already CANCELED.
+      // Activated or B-bound tasks must stay in CANCELING (schedulable = TRUE) across restarts so
+      // the worker drains up to K and releases target ownership before reaching CANCELED.
       update(
         c,
-        "UPDATE pekko_cdc_tasks_v1 SET phase='CANCELED',schedulable=FALSE,cancel_evidence=COALESCE(cancel_evidence,'CANCELED_RECONCILED') WHERE desired_state='CANCELED' AND phase<>'CANCELED'")
+        "UPDATE pekko_cdc_tasks_v1 SET phase='CANCELED',schedulable=FALSE,cancel_evidence=COALESCE(cancel_evidence,'CANCELED_RECONCILED') WHERE desired_state='CANCELED' AND phase<>'CANCELED' AND initialization_evidence IS NULL AND execution_id IS NULL AND capture_readiness NOT IN ('CAPTURE_READY','CAPTURE_STOPPED')")
       // Backfill deterministic activation_bucket for legacy rows created before P1-1 partition pushdown.
       val unbucketed = query(c, "SELECT task_id FROM pekko_cdc_tasks_v1 WHERE activation_bucket < 0 ORDER BY task_id")
         .map(_("task_id"))

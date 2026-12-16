@@ -258,10 +258,19 @@ final class CdcTaskStore(
       actorPause: Boolean = false): Unit = transaction { c =>
     val existing = row(c, id, lock = true)
     if (existing.exists(_.view.desiredState == "CANCELED")) {
-      if (existing.exists(_.view.phase != "CANCELED")) {
+      val v = existing.get.view
+      val preExecutionOnly =
+        v.initializationEvidence.isEmpty &&
+          v.captureReadiness != "CAPTURE_READY" &&
+          v.captureReadiness != "CAPTURE_STOPPED"
+      // Only finalize to CANCELED when the worker itself reports Canceled (after drain & release)
+      // or when the task was provably never bound/activated. Delayed PAUSED/STREAMING callbacks
+      // MUST NOT bypass K drain by flipping an activated CANCELING task straight to CANCELED.
+      if (v.phase != "CANCELED" && (phase == "CANCELED" || preExecutionOnly)) {
         update(
           c,
-          "UPDATE pekko_cdc_tasks_v1 SET phase='CANCELED',schedulable=FALSE,cancel_evidence=COALESCE(cancel_evidence,'STOPPED_AFTER_CANCEL'),observed_at=?,last_verified_at=? WHERE task_id=?",
+          "UPDATE pekko_cdc_tasks_v1 SET phase='CANCELED',schedulable=FALSE,cancel_evidence=COALESCE(cancel_evidence,?),observed_at=?,last_verified_at=? WHERE task_id=?",
+          if (phase == "CANCELED") "DRAIN_RELEASED_CANCEL" else "STOPPED_AFTER_CANCEL",
           now,
           now,
           id)
@@ -364,6 +373,41 @@ final class CdcTaskStore(
     }
   }
 
+  /**
+   * Lists tasks awaiting bounded K drain and target ownership release on Worker partitions.
+   * Pushes the 64-bucket filter into SQL identically to [[listAwaitingWake]].
+   */
+  def listCancelingTasks(
+      limit: Int,
+      buckets: Option[Vector[Int]] = None): Vector[CdcTaskView] = {
+    if (limit < 1 || limit > 1000) throw new CdcPlatformException("INVALID_PAGE")
+    buckets match {
+      case Some(bs) if bs.isEmpty => Vector.empty
+      case _ =>
+        connection { c =>
+          val (bucketClause, bucketParams) = buckets match {
+            case Some(bs) =>
+              val distinct = bs.distinct
+              (s"  AND t.activation_bucket IN (${Vector.fill(distinct.size)("?").mkString(",")})\n", distinct.map(Int.box))
+            case None =>
+              ("", Vector.empty[Any])
+          }
+          val sql =
+            s"""SELECT t.*, COALESCE(s.capture_readiness, t.capture_readiness) AS live_capture_readiness
+               |FROM pekko_cdc_tasks_v1 t
+               |LEFT JOIN pekko_cdc_capture_subscription_v1 s ON s.task_id = t.task_id
+               |WHERE t.desired_state = 'CANCELED'
+               |  AND t.phase = 'CANCELING'
+               |  AND t.schedulable = TRUE
+               |  AND t.release_status <> 'UNKNOWN'
+               |${bucketClause}ORDER BY t.task_id LIMIT ?""".stripMargin
+          val params: Vector[Any] = bucketParams :+ limit
+          query(c, sql, params: _*)
+            .map(m => record(m.updated("capture_readiness", m("live_capture_readiness"))).view)
+        }
+    }
+  }
+
   /** Recover only streaming tasks named by the capture log; bootstrap has its own fairness cursor. */
   def tasksForSubscriptionIds(ids: Iterable[String]): Vector[CdcTaskView] = {
     val wanted = ids.iterator.filter(_ != null).map(_.trim).filter(_.nonEmpty).toVector.distinct
@@ -402,7 +446,15 @@ final class CdcTaskStore(
       if (v.releaseStatus == "UNKNOWN") throw new CdcPlatformException("CANCEL_NOT_PERMITTED")
       val canceling = v.desiredState != "CANCELED" && v.phase != "CANCELED"
       if (canceling) {
-        val immediate = (v.executionId.isEmpty && v.phase == "QUEUED") || v.phase == "PAUSED"
+        // Only tasks that have never started execution and never bound a B boundary may short-circuit
+        // to immediate PREEXEC_CANCEL. Activated tasks (even when currently PAUSED) must enter
+        // CANCELING so the worker seals K, drains through H, and releases ownership before CANCELED.
+        val preExecutionOnly =
+          v.initializationEvidence.isEmpty &&
+            v.executionId.isEmpty &&
+            v.captureReadiness != "CAPTURE_READY" &&
+            v.captureReadiness != "CAPTURE_STOPPED"
+        val immediate = preExecutionOnly && (v.phase == "QUEUED" || v.phase == "PAUSED")
         val cancelTaskSql =
           """UPDATE pekko_cdc_tasks_v1
             |SET desired_state = 'CANCELED',

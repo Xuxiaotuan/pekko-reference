@@ -182,6 +182,33 @@ final class CdcBootstrapKernel(
       }(system.executionContext)
 
   /**
+   * Executes bounded K drain, target ownership release, and durable `pekko_capture_drain_v1`
+   * (`SEALED -> DRAINED -> RELEASED`) completion for a `CANCELING` task after its streaming
+   * `TableActor` has stopped.
+   */
+  def runCancelDrain(task: CdcTaskRequest, taskId: String): Future[Done] =
+    Future
+      .fromTry(scala.util.Try(captureRegistry.handle(task.captureId)))
+      .flatMap { handle =>
+        tableSessionFactory
+          .createAsync(
+            task,
+            taskId,
+            handle,
+            stopJournal = _ ! BootstrapJournal.Stop)
+          .flatMap { session =>
+            Future(scala.concurrent.blocking {
+              try {
+                session.runner.cancelStep()
+                Done
+              } finally {
+                session.journal ! BootstrapJournal.Stop
+              }
+            })(graphBlockingEc)
+          }(system.executionContext)
+      }(system.executionContext)
+
+  /**
    * Executes a single disjoint snapshot chunk range `(lower, upper]` directly on this Worker pod's
    * pooled source and target connections, enabling cluster-wide scan & upsert parallelism.
    */

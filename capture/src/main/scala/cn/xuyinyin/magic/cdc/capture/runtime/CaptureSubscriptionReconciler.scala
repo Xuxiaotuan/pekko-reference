@@ -212,18 +212,37 @@ final private[runtime] class CaptureSubscriptionReconciler(
       }
 
       if (subscription.status == "CAPTURE_STOPPED" || subscription.status == "CANCELED") {
-        val finalizeCancel = connection.prepareStatement(
-          """UPDATE pekko_cdc_tasks_v1
-            |SET phase = 'CANCELED',
-            |    runtime_health = 'PAUSED',
-            |    cancel_evidence = COALESCE(cancel_evidence, 'K_SEALED_CANCEL'),
-            |    schedulable = FALSE,
-            |    observed_at = ?
-            |WHERE task_id = ?
-            |  AND desired_state = 'CANCELED'
-            |  AND phase = 'CANCELING'
-            |  AND release_status = 'RELEASED'""".stripMargin
-        )
+        // For CAPTURE_STOPPED (K bound), activated tasks must not be finalized until the worker's
+        // durable drain proof (`pekko_capture_drain_v1`) reaches `RELEASED`. Pre-init tasks or
+        // CANCELED (no B) subscriptions may finalize directly.
+        val drainReleased =
+          subscription.status == "CANCELED" ||
+            entry.store.drainRecord(subscription.requestId, subscription.generation).exists(_.isReleased)
+        val finalizeSql =
+          if (drainReleased)
+            """UPDATE pekko_cdc_tasks_v1
+              |SET phase = 'CANCELED',
+              |    runtime_health = 'PAUSED',
+              |    cancel_evidence = COALESCE(cancel_evidence, 'K_SEALED_CANCEL'),
+              |    schedulable = FALSE,
+              |    observed_at = ?
+              |WHERE task_id = ?
+              |  AND desired_state = 'CANCELED'
+              |  AND phase = 'CANCELING'
+              |  AND release_status = 'RELEASED'""".stripMargin
+          else
+            """UPDATE pekko_cdc_tasks_v1
+              |SET phase = 'CANCELED',
+              |    runtime_health = 'PAUSED',
+              |    cancel_evidence = COALESCE(cancel_evidence, 'K_SEALED_CANCEL'),
+              |    schedulable = FALSE,
+              |    observed_at = ?
+              |WHERE task_id = ?
+              |  AND desired_state = 'CANCELED'
+              |  AND phase = 'CANCELING'
+              |  AND release_status = 'RELEASED'
+              |  AND initialization_evidence IS NULL""".stripMargin
+        val finalizeCancel = connection.prepareStatement(finalizeSql)
         try {
           finalizeCancel.setLong(1, System.currentTimeMillis())
           finalizeCancel.setString(2, subscription.requestId)

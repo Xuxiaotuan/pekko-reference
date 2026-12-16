@@ -120,6 +120,35 @@ private[cdc] object CaptureStoreSchema {
       |  UNIQUE KEY occurrence_pinned(capture_id, source_key),
       |  INDEX idx_pinned_table_kind(capture_id, table_name, kind, subscription_id),
       |  INDEX idx_pinned_kind_seq(capture_id, kind, seq)
+      |)""".stripMargin,
+    """CREATE TABLE IF NOT EXISTS pekko_capture_drain_v1(
+      |  capture_id         VARCHAR(64) NOT NULL,
+      |  request_id         VARCHAR(128) NOT NULL,
+      |  generation         VARCHAR(128) NOT NULL,
+      |  lineage            VARCHAR(255) NOT NULL,
+      |  b_seq              BIGINT NULL,
+      |  k_seq              BIGINT NOT NULL,
+      |  k_digest           CHAR(64) NOT NULL,
+      |  required_group_seq BIGINT NOT NULL,
+      |  mode               VARCHAR(24) NOT NULL,
+      |  state              VARCHAR(16) NOT NULL,
+      |  version            BIGINT NOT NULL,
+      |  execution_id       VARCHAR(128) NULL,
+      |  verified_floor     BIGINT NOT NULL DEFAULT 0,
+      |  release_proof_ref  VARCHAR(255) NULL,
+      |  reason             VARCHAR(255) NULL,
+      |  updated_at         BIGINT NOT NULL,
+      |  PRIMARY KEY(capture_id, request_id, generation),
+      |  INDEX idx_drain_capture_state(capture_id, state, request_id)
+      |)""".stripMargin,
+    """CREATE TABLE IF NOT EXISTS pekko_capture_partition_ops_v1(
+      |  partition_name   VARCHAR(64) PRIMARY KEY,
+      |  lower_inclusive  BIGINT NOT NULL,
+      |  upper_exclusive  BIGINT NOT NULL,
+      |  state            VARCHAR(24) NOT NULL,
+      |  archived_rows    INT NOT NULL DEFAULT 0,
+      |  freed_bytes_json LONGTEXT NOT NULL,
+      |  updated_at       BIGINT NOT NULL
       |)""".stripMargin
   )
 
@@ -233,7 +262,9 @@ private[cdc] object CaptureStoreSchema {
       |    'pekko_capture_fences',
       |    'pekko_capture_gc_state_v1',
       |    'pekko_capture_consumers_v1',
-      |    'pekko_capture_epochs_v1'
+      |    'pekko_capture_epochs_v1',
+      |    'pekko_capture_drain_v1',
+      |    'pekko_capture_partition_ops_v1'
       |  )
       |  AND engine = 'InnoDB'""".stripMargin
 
@@ -263,7 +294,7 @@ private[cdc] object CaptureStoreSchema {
       "consumer_route",
       "capture_id, subscription_id, observed_floor")
     if (mySql) {
-      require(jdbc.query(conn, VerifyInnoDbSql).head("total") == "9", "capture state requires InnoDB")
+      require(jdbc.query(conn, VerifyInnoDbSql).head("total") == "11", "capture state requires InnoDB")
       CaptureLogPartitionManager.ensureMySqlPartitioned(jdbc, conn, partitionStep)
     }
     backfillLastGroupSeq(jdbc, conn, captureId)

@@ -488,7 +488,44 @@ final class BootstrapRunner(
     released
   }
 
-  private[bootstrap] def cancelStep(): Unit = {
+  /**
+   * Shared terminal drain & release gate used by both `cancelStep` (synchronous stop) and
+   * `scheduledCancel` (step-driven cancel). Enforces:
+   *   1. When activated and K is sealed, verifies `deltaAfter >= requiredGroupSeq` (refusing to
+   *      treat an empty read as complete if a gap exists before `H`) and persists `DRAINED`.
+   *   2. Releases target ownership and persists `RELEASED` on `pekko_capture_drain_v1` BEFORE
+   *      advancing the bootstrap journal to `Canceled`.
+   */
+  private def finalizeCancelWithDrainProof(finalSub: Option[CaptureSubscription]): Unit = {
+    val activated = target.activation.nonEmpty
+    finalSub.foreach { sub =>
+      if (sub.k.nonEmpty) {
+        logStore.drainRecord(id, sub.generation).foreach { drain =>
+          if (activated) {
+            if (state.deltaAfter < drain.requiredGroupSeq) {
+              throw new IllegalStateException(
+                s"cancel drain incomplete before K: deltaAfter=${state.deltaAfter} < requiredGroupSeq=${drain.requiredGroupSeq} (kSeq=${drain.kSeq})")
+            }
+            logStore.markDrainDrained(id, sub.generation, state.executionId, state.deltaAfter)
+          }
+        }
+      }
+    }
+    val released = releaseTargetOwnership(finalSub)
+    finalSub.foreach { sub =>
+      if (sub.k.nonEmpty) {
+        val proofRef = s"target-released:${state.executionId}:$released"
+        logStore.markDrainReleased(
+          id,
+          sub.generation,
+          proofRef,
+          allowPreInitDirect = !activated)
+      }
+    }
+    update(_.copy(phase = BootstrapPhase.Canceled))
+  }
+
+  private[worker] def cancelStep(): Unit = {
     logStore.subscription(id).foreach { sub =>
       if (sub.status == BootstrapPhase.BPending) {
         capture.cancelPending(id)
@@ -501,8 +538,7 @@ final class BootstrapRunner(
     if (target.activation.nonEmpty && finalSub.exists(_.k.nonEmpty)) {
       while (replay(tail = true)) {}
     }
-    update(_.copy(phase = BootstrapPhase.Canceled))
-    releaseTargetOwnership(finalSub)
+    finalizeCancelWithDrainProof(finalSub)
   }
 
   @volatile private[bootstrap] var stepPrepared                                  = false
@@ -555,11 +591,7 @@ final class BootstrapRunner(
       if (sub.exists(_.status == BootstrapPhase.CaptureReady)) false
       else if (target.activation.nonEmpty && sub.exists(_.k.nonEmpty) && replay(tail = true)) true
       else {
-        // Terminal cancel: this attempt will never write this table again, so hand the target back.
-        // Without this the ownership row survives the task and every later subscription hits
-        // "target already belongs to another initialization" until someone edits the state database.
-        update(_.copy(phase = BootstrapPhase.Canceled))
-        releaseTargetOwnership(sub)
+        finalizeCancelWithDrainProof(sub)
         true
       }
     }

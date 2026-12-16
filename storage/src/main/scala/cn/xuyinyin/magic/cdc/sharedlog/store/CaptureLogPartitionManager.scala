@@ -1,10 +1,13 @@
 package cn.xuyinyin.magic.cdc.sharedlog.store
 
 import cn.xuyinyin.magic.cdc.jdbc.FencedJdbc
+import cn.xuyinyin.magic.cdc.sharedlog.ack.{CaptureRetentionPolicy, ConsumerFloorSnapshot, RetentionDecision}
+import spray.json._
 
 import java.sql.Connection
 import java.util.Locale
 import scala.collection.mutable
+import scala.util.Try
 
 /**
  * Metadata describing a finite MySQL `RANGE (seq)` partition `[lowerInclusive, upperExclusive)`
@@ -205,10 +208,11 @@ object CaptureLogPartitionManager {
    * Computes the cluster-wide highest sequence `safeDropCeiling` such that EVERY frame with
    * `seq < safeDropCeiling` across ALL capture domains in `pekko_capture_readers` has:
    *   1. Been folded beneath `pekko_capture_ack_checkpoints_v1.checkpoint_seq`; and
-   *   2. Been durably consumed and acknowledged (`< MIN(observed_floor)`) by all active subscriptions.
+   *   2. Passed the unified [[CaptureRetentionPolicy]] truth table across every subscription
+   *      (`B_PENDING`, `CAPTURE_READY`, `CAPTURE_STOPPED`, `CANCELED`).
    *
    * Returns `0L` (fail-closed, dropping nothing) whenever any capture lacks a checkpoint anchor or has
-   * an unconsumed `B_PENDING` / un-floored `CAPTURE_READY` subscription.
+   * any `Blocked` subscription (`B_PENDING`, untracked `CAPTURE_READY`, or un-released `CAPTURE_STOPPED`).
    */
   def computeGlobalSafeDropCeiling(jdbc: FencedJdbc, conn: Connection): Long = {
     val captures = jdbc.query(conn, "SELECT capture_id, next_seq FROM pekko_capture_readers")
@@ -225,37 +229,59 @@ object CaptureLogPartitionManager {
         ckptOpt match {
           case None => 0L
           case Some(ckptSeq) =>
-            val pendingCount = jdbc
+            val discoveryStatus = jdbc
+              .query(conn, "SELECT discovery_status FROM pekko_capture_gc_state_v1 WHERE capture_id = ?", capId)
+              .headOption
+              .flatMap(g => Option(g("discovery_status")))
+              .getOrElse("UNKNOWN")
+
+            val subs = jdbc.query(
+              conn,
+              "SELECT request_id, generation, status, b_seq FROM pekko_capture_subscriptions WHERE capture_id = ?",
+              capId)
+
+            val consumersBySub: Map[String, Vector[ConsumerFloorSnapshot]] = jdbc
               .query(
                 conn,
-                "SELECT COUNT(*) AS n FROM pekko_capture_subscriptions WHERE capture_id = ? AND status = 'B_PENDING'",
+                """SELECT subscription_id, consumer_kind, observed_floor, journal_floor, audit_floor
+                  |FROM pekko_capture_consumers_v1
+                  |WHERE capture_id = ?""".stripMargin,
                 capId)
-              .head("n")
-              .toInt
-            if (pendingCount > 0) 0L
-            else {
-              val readySubs = jdbc.query(
-                conn,
-                """SELECT s.request_id,
-                  |       COALESCE(MIN(CASE
-                  |         WHEN c.consumer_kind = 'BOOTSTRAP' AND (c.journal_floor > 0 OR COALESCE(g.discovery_status, 'UNKNOWN') = 'COMPLETE')
-                  |           THEN LEAST(c.observed_floor, c.journal_floor)
-                  |         ELSE c.observed_floor
-                  |       END), 0) AS min_floor
-                  |FROM pekko_capture_subscriptions s
-                  |LEFT JOIN pekko_capture_consumers_v1 c
-                  |  ON c.capture_id = s.capture_id AND c.subscription_id = s.request_id
-                  |LEFT JOIN pekko_capture_gc_state_v1 g
-                  |  ON g.capture_id = s.capture_id
-                  |WHERE s.capture_id = ? AND s.status = 'CAPTURE_READY'
-                  |GROUP BY s.request_id""".stripMargin,
-                capId
-              )
-              val consumerCeiling =
-                if (readySubs.isEmpty) ckptSeq
-                else readySubs.map(_("min_floor").toLong).min
-              math.max(0L, math.min(ckptSeq, math.min(consumerCeiling, nextSeq - 1L)))
+              .groupBy(_("subscription_id"))
+              .view
+              .mapValues(_.map { c =>
+                ConsumerFloorSnapshot(
+                  consumerKind = c("consumer_kind"),
+                  observedFloor = c("observed_floor").toLong,
+                  journalFloor = c("journal_floor").toLong,
+                  auditFloor = c("audit_floor").toLong)
+              })
+              .toMap
+
+            val drainStates = CaptureDrainStore.drainStatesBySubscription(jdbc, conn, capId)
+
+            var blocked         = false
+            var consumerCeiling = ckptSeq
+            subs.foreach { sub =>
+              if (!blocked) {
+                val subId      = sub("request_id")
+                val generation = sub("generation")
+                val status     = sub("status")
+                val hasB       = Option(sub("b_seq")).exists(_.nonEmpty)
+                val drainState = drainStates.get((subId, generation))
+                val consumers  = consumersBySub.getOrElse(subId, Vector.empty)
+                CaptureRetentionPolicy.evaluateSubscription(status, hasB, drainState, discoveryStatus, consumers) match {
+                  case RetentionDecision.Blocked(_) =>
+                    blocked = true
+                  case RetentionDecision.KeepFrom(seq) =>
+                    if (seq < consumerCeiling) consumerCeiling = seq
+                  case RetentionDecision.Retired(_) =>
+                    ()
+                }
+              }
             }
+            if (blocked) 0L
+            else math.max(0L, math.min(ckptSeq, math.min(consumerCeiling, nextSeq - 1L)))
         }
       }
       ceilings.min
@@ -443,29 +469,113 @@ object CaptureLogPartitionManager {
         partitions = listMySqlFinitePartitions(jdbc, conn)
       }
 
-      // 2. Drop sealed historical partitions below global safe ceiling (retaining >= 1 finite partition)
-      val safeCeiling = computeGlobalSafeDropCeiling(jdbc, conn)
-      val droppable =
-        if (partitions.size <= 1) Vector.empty else partitions.init.filter(_.upperExclusive <= safeCeiling)
+      // 2. Crash-recoverable partition DROP FSM (`PLANNED -> ARCHIVED -> DROP_INTENT -> DROP_CONFIRMED -> ACCOUNTED`).
+      //    Crucially, `used_bytes` is NEVER deducted prior to `DROP PARTITION` confirming, preventing double-deduction
+      //    or premature byte loss across MySQL implicit-commit DDL disconnects.
+      val safeCeiling     = computeGlobalSafeDropCeiling(jdbc, conn)
       val dropped         = mutable.ArrayBuffer.empty[String]
       var totalArchived   = 0
       var totalFreedBytes = 0L
 
+      def encodeFreedMap(m: Map[String, Long]): String =
+        JsObject(m.map { case (k, v) => k -> JsNumber(v) }).compactPrint
+
+      def decodeFreedMap(json: String): Map[String, Long] =
+        Try(json.parseJson.asJsObject.fields.collect { case (k, JsNumber(v)) => k -> v.toLong }).getOrElse(Map.empty)
+
+      def upsertOp(name: String, lo: Long, hi: Long, state: String, archived: Int, freedJson: String): Unit =
+        jdbc.update(
+          conn,
+          """INSERT INTO pekko_capture_partition_ops_v1(
+            |  partition_name, lower_inclusive, upper_exclusive, state, archived_rows, freed_bytes_json, updated_at
+            |) VALUES (?, ?, ?, ?, ?, ?, ?)
+            |ON DUPLICATE KEY UPDATE
+            |  state = VALUES(state),
+            |  archived_rows = VALUES(archived_rows),
+            |  freed_bytes_json = VALUES(freed_bytes_json),
+            |  updated_at = VALUES(updated_at)""".stripMargin,
+          name,
+          lo,
+          hi,
+          state,
+          archived,
+          freedJson,
+          System.currentTimeMillis())
+
+      def accountOnce(name: String, freedByCap: Map[String, Long]): Unit = {
+        val updated = jdbc.update(
+          conn,
+          "UPDATE pekko_capture_partition_ops_v1 SET state = 'ACCOUNTED', updated_at = ? WHERE partition_name = ? AND state = 'DROP_CONFIRMED'",
+          System.currentTimeMillis(),
+          name)
+        if (updated == 1) {
+          freedByCap.foreach { case (capId, bytes) =>
+            if (bytes > 0L) {
+              jdbc.update(
+                conn,
+                "UPDATE pekko_capture_readers SET used_bytes = GREATEST(0, used_bytes - ?) WHERE capture_id = ?",
+                bytes,
+                capId)
+              totalFreedBytes += bytes
+            }
+          }
+        }
+      }
+
+      // 2a. Recover any incomplete partition ops left behind by a prior crash/disconnect.
+      val existingPartNames = partitions.map(_.name).toSet
+      val pendingOps = Try(
+        jdbc.query(
+          conn,
+          "SELECT * FROM pekko_capture_partition_ops_v1 WHERE state <> 'ACCOUNTED' ORDER BY lower_inclusive ASC")
+      ).getOrElse(Vector.empty)
+      pendingOps.foreach { op =>
+        val pName     = op("partition_name")
+        val lo        = op("lower_inclusive").toLong
+        val hi        = op("upper_exclusive").toLong
+        val st        = op("state")
+        val archived0 = op("archived_rows").toInt
+        val freed0    = decodeFreedMap(op("freed_bytes_json"))
+        if (!existingPartNames.contains(pName)) {
+          if (st == "DROP_INTENT" || st == "DROP_CONFIRMED") {
+            if (st == "DROP_INTENT") upsertOp(pName, lo, hi, "DROP_CONFIRMED", archived0, op("freed_bytes_json"))
+            accountOnce(pName, freed0)
+            dropped += pName
+          }
+        } else if (hi <= safeCeiling && partitions.size > 1) {
+          val (archCnt, freedMap) =
+            if (st == "PLANNED") {
+              val res = archiveControlFramesInWindow(jdbc, conn, lo, hi)
+              totalArchived += res._1
+              upsertOp(pName, lo, hi, "ARCHIVED", res._1, encodeFreedMap(res._2))
+              res
+            } else (archived0, freed0)
+          val freedJson = encodeFreedMap(freedMap)
+          upsertOp(pName, lo, hi, "DROP_INTENT", archCnt, freedJson)
+          jdbc.update(conn, buildDropPartitionSql(pName))
+          upsertOp(pName, lo, hi, "DROP_CONFIRMED", archCnt, freedJson)
+          accountOnce(pName, freedMap)
+          dropped += pName
+        }
+      }
+
+      // 2b. Drop newly eligible sealed historical partitions below global safe ceiling (retaining >= 1 finite partition).
+      val refreshedPartitions = if (dropped.nonEmpty) listMySqlFinitePartitions(jdbc, conn) else partitions
+      val droppable =
+        if (refreshedPartitions.size <= 1) Vector.empty
+        else refreshedPartitions.init.filter(_.upperExclusive <= safeCeiling)
+
       droppable.foreach { spec =>
+        upsertOp(spec.name, spec.lowerInclusive, spec.upperExclusive, "PLANNED", 0, "{}")
         val (archived, freedByCap) =
           archiveControlFramesInWindow(jdbc, conn, spec.lowerInclusive, spec.upperExclusive)
         totalArchived += archived
-        freedByCap.foreach { case (capId, bytes) =>
-          if (bytes > 0L) {
-            jdbc.update(
-              conn,
-              "UPDATE pekko_capture_readers SET used_bytes = GREATEST(0, used_bytes - ?) WHERE capture_id = ?",
-              bytes,
-              capId)
-            totalFreedBytes += bytes
-          }
-        }
+        val freedJson = encodeFreedMap(freedByCap)
+        upsertOp(spec.name, spec.lowerInclusive, spec.upperExclusive, "ARCHIVED", archived, freedJson)
+        upsertOp(spec.name, spec.lowerInclusive, spec.upperExclusive, "DROP_INTENT", archived, freedJson)
         jdbc.update(conn, buildDropPartitionSql(spec.name))
+        upsertOp(spec.name, spec.lowerInclusive, spec.upperExclusive, "DROP_CONFIRMED", archived, freedJson)
+        accountOnce(spec.name, freedByCap)
         dropped += spec.name
       }
 

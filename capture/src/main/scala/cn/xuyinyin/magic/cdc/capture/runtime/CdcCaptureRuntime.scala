@@ -485,6 +485,7 @@ final class CdcCaptureRuntime(
         try {
           val storeStart = System.nanoTime()
           store.initialize()
+          store.tryCompleteConsumerDiscovery()
           storeMs = elapsedMs(storeStart)
           val gcStart = System.nanoTime()
           gc.runStartupGarbageCollection(config, store)
